@@ -1,0 +1,21 @@
+[package]
+name = "cantus-ffi"
+description = "Unified native C-ABI facade with opaque handles for multi-language Cantus bindings."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+cantus-core = { workspace = true }
+cantus-fermata = { workspace = true }
+cantus-clef = { workspace = true }
+cantus-keysig = { workspace = true }
+cantus-cadence = { workspace = true }
+
+[lints]
+workspace = true

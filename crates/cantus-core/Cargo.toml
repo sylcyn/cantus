@@ -1,0 +1,13 @@
+[package]
+name = "cantus-core"
+description = "Zero-dependency core domain IDs, Hybrid Logical Clock, canonical binary codec, and zeroizing secret memory for Cantus."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,0 +1,21 @@
+[package]
+name = "cantus-clef"
+description = "Three-mode zero-knowledge identity and authentication library for Cantus."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cantus-core = { workspace = true }
+cantus-fermata = { workspace = true }
+
+[features]
+default = []
+sqlite = []
+postgres = []
+federation = []
+
+[lints]
+workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "cantus-fermata"
+description = "End-to-end encrypted envelope standard and swappable Layer 0 crypto boundary for Cantus."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cantus-core = { workspace = true }
+
+[features]
+default = []
+# Reserved feature flag for future RFC 9420 MLS streaming envelopes.
+stream = []
+
+[lints]
+workspace = true

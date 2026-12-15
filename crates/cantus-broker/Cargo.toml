@@ -1,0 +1,16 @@
+[package]
+name = "cantus-broker"
+description = "Standalone Clef identity node and blind Cadence encrypted sync relay."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cantus-core = { workspace = true }
+cantus-clef = { workspace = true }
+cantus-cadence = { workspace = true }
+
+[lints]
+workspace = true
