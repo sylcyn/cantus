@@ -1,0 +1,354 @@
+//! Isolated Layer 0 cryptographic primitive boundary.
+//!
+//! No module outside `cantus_fermata::prim` imports external cryptography crates.
+//! Swapping or auditing Layer 0 primitives only requires modifying this module.
+
+use argon2::{Algorithm, Argon2, Params, Version};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use ed25519_compact::x25519;
+use ml_kem::array::Array;
+use ml_kem::kem::{Decapsulate, KeyExport};
+use ml_kem::{B32, DecapsulationKey, EncapsulationKey, MlKem768, Seed as MlKemSeed};
+
+use cantus_core::SecretBytes;
+use cantus_core::secret::zeroize_slice;
+
+use crate::error::FermataError;
+
+/// Length in bytes of a symmetric AEAD key (`XChaCha20-Poly1305`).
+pub const SYMMETRIC_KEY_LEN: usize = 32;
+/// Length in bytes of an `XChaCha20-Poly1305` nonce.
+pub const AEAD_NONCE_LEN: usize = 24;
+/// Length in bytes of a `BLAKE3` digest.
+pub const HASH_LEN: usize = 32;
+/// Length in bytes of an `Ed25519` public key or seed.
+pub const ED25519_KEY_LEN: usize = 32;
+/// Length in bytes of an `Ed25519` signature.
+pub const ED25519_SIG_LEN: usize = 64;
+/// Length in bytes of an `X25519` public or secret key.
+pub const X25519_KEY_LEN: usize = 32;
+/// Length in bytes of a FIPS 203 `ML-KEM-768` private seed.
+pub const MLKEM768_SEED_LEN: usize = 64;
+/// Length in bytes of a FIPS 203 `ML-KEM-768` encapsulation (public) key.
+pub const MLKEM768_EK_LEN: usize = 1184;
+/// Length in bytes of a FIPS 203 `ML-KEM-768` ciphertext.
+pub const MLKEM768_CT_LEN: usize = 1088;
+
+const HYBRID_KEM_CONTEXT: &str = "cantus.fermata.v1.hybrid-kem.x25519-mlkem768-blake3";
+
+/// Tunable parameters for `Argon2id` password key derivation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Argon2Params {
+    /// Memory cost in KiB (e.g., `65_536` = 64 MiB).
+    pub memory_kib: u32,
+    /// Number of iterations (time cost).
+    pub iterations: u32,
+    /// Degree of parallelism (lanes).
+    pub lanes: u32,
+}
+
+impl Argon2Params {
+    /// Hardened interactive default (64 MiB memory, 3 iterations, 1 lane).
+    pub const INTERACTIVE: Self = Self {
+        memory_kib: 65_536,
+        iterations: 3,
+        lanes: 1,
+    };
+
+    /// Lightweight preset strictly for fast unit tests.
+    #[cfg(test)]
+    pub const TEST_FAST: Self = Self {
+        memory_kib: 1_024,
+        iterations: 1,
+        lanes: 1,
+    };
+}
+
+/// Fills `dest` with cryptographically secure random bytes from the OS CSPRNG.
+pub fn random_bytes(dest: &mut [u8]) -> Result<(), FermataError> {
+    getrandom::fill(dest).map_err(|_| FermataError::RngFailed)
+}
+
+/// Generates a random fixed-size byte array from the OS CSPRNG.
+pub fn random_array<const N: usize>() -> Result<[u8; N], FermataError> {
+    let mut buf = [0u8; N];
+    random_bytes(&mut buf)?;
+    Ok(buf)
+}
+
+/// Computes a 32-byte `BLAKE3` cryptographic hash.
+pub fn hash(data: &[u8]) -> [u8; HASH_LEN] {
+    *blake3::hash(data).as_bytes()
+}
+
+/// Derives a domain-separated 32-byte subkey using `BLAKE3` `derive_key`.
+pub fn kdf_derive_key(context: &str, key_material: &[u8]) -> [u8; SYMMETRIC_KEY_LEN] {
+    blake3::derive_key(context, key_material)
+}
+
+/// Encrypts and authenticates `plaintext` under `XChaCha20-Poly1305` with associated data `aad`.
+pub fn aead_seal(
+    key: &[u8; SYMMETRIC_KEY_LEN],
+    nonce: &[u8; AEAD_NONCE_LEN],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, FermataError> {
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let xnonce = XNonce::from(*nonce);
+    cipher
+        .encrypt(
+            &xnonce,
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| FermataError::DecryptionFailed)
+}
+
+/// Decrypts and verifies `ciphertext` under `XChaCha20-Poly1305` with associated data `aad`.
+pub fn aead_open(
+    key: &[u8; SYMMETRIC_KEY_LEN],
+    nonce: &[u8; AEAD_NONCE_LEN],
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, FermataError> {
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let xnonce = XNonce::from(*nonce);
+    cipher
+        .decrypt(
+            &xnonce,
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
+        .map_err(|_| FermataError::DecryptionFailed)
+}
+
+/// Derives a 32-byte secret key from a password and 16-byte salt using `Argon2id` v19.
+pub fn pwhash_argon2id(
+    password: &[u8],
+    salt: &[u8; 16],
+    params: Argon2Params,
+) -> Result<SecretBytes, FermataError> {
+    let argon_params = Params::new(
+        params.memory_kib,
+        params.iterations,
+        params.lanes,
+        Some(SYMMETRIC_KEY_LEN),
+    )
+    .map_err(|_| FermataError::PasswordKdfFailed)?;
+
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon_params);
+    let mut out = SecretBytes::zeroed(SYMMETRIC_KEY_LEN);
+    argon2
+        .hash_password_into(password, salt, out.as_mut_slice())
+        .map_err(|_| FermataError::PasswordKdfFailed)?;
+    Ok(out)
+}
+
+/// Generates a new `Ed25519` 32-byte seed and corresponding 32-byte public verifying key.
+pub fn ed25519_keygen() -> Result<(SecretBytes, [u8; ED25519_KEY_LEN]), FermataError> {
+    let mut raw_seed = random_array::<ED25519_KEY_LEN>()?;
+    let kp = ed25519_compact::KeyPair::from_seed(ed25519_compact::Seed::new(raw_seed));
+    let pk = *kp.pk;
+    let seed = SecretBytes::from_vec(raw_seed.to_vec());
+    zeroize_slice(&mut raw_seed);
+    Ok((seed, pk))
+}
+
+/// Derives the `Ed25519` public key from a 32-byte seed.
+pub fn ed25519_public_from_seed(seed: &[u8]) -> Result<[u8; ED25519_KEY_LEN], FermataError> {
+    let seed_arr: [u8; ED25519_KEY_LEN] = seed
+        .try_into()
+        .map_err(|_| FermataError::InvalidKeyMaterial)?;
+    let kp = ed25519_compact::KeyPair::from_seed(ed25519_compact::Seed::new(seed_arr));
+    Ok(*kp.pk)
+}
+
+/// Produces a deterministic `Ed25519` signature over `message`.
+pub fn ed25519_sign(seed: &[u8], message: &[u8]) -> Result<[u8; ED25519_SIG_LEN], FermataError> {
+    let seed_arr: [u8; ED25519_KEY_LEN] = seed
+        .try_into()
+        .map_err(|_| FermataError::InvalidKeyMaterial)?;
+    let kp = ed25519_compact::KeyPair::from_seed(ed25519_compact::Seed::new(seed_arr));
+    let sig = kp.sk.sign(message, None);
+    Ok(*sig)
+}
+
+/// Verifies an `Ed25519` signature over `message`.
+pub fn ed25519_verify(
+    public_key: &[u8; ED25519_KEY_LEN],
+    message: &[u8],
+    signature: &[u8; ED25519_SIG_LEN],
+) -> Result<(), FermataError> {
+    let pk = ed25519_compact::PublicKey::new(*public_key);
+    let sig = ed25519_compact::Signature::new(*signature);
+    pk.verify(message, &sig)
+        .map_err(|_| FermataError::SignatureInvalid)
+}
+
+/// Generates a new `X25519` secret key and public key pair.
+pub fn x25519_keygen() -> Result<(SecretBytes, [u8; X25519_KEY_LEN]), FermataError> {
+    let mut raw_sk = random_array::<X25519_KEY_LEN>()?;
+    let sk = x25519::SecretKey::new(raw_sk);
+    let pk = sk
+        .recover_public_key()
+        .map_err(|_| FermataError::InvalidKeyMaterial)?;
+    let secret = SecretBytes::from_vec(raw_sk.to_vec());
+    zeroize_slice(&mut raw_sk);
+    Ok((secret, *pk))
+}
+
+/// Generates a new FIPS 203 `ML-KEM-768` 64-byte private seed and 1184-byte encapsulation key.
+pub fn mlkem768_keygen() -> Result<(SecretBytes, Vec<u8>), FermataError> {
+    let mut raw_seed = random_array::<MLKEM768_SEED_LEN>()?;
+    let seed = MlKemSeed::from(raw_seed);
+    let dk = DecapsulationKey::<MlKem768>::from_seed(seed);
+    let ek_bytes = dk.encapsulation_key().to_bytes().to_vec();
+    let secret = SecretBytes::from_vec(raw_seed.to_vec());
+    zeroize_slice(&mut raw_seed);
+    Ok((secret, ek_bytes))
+}
+
+/// Validates a serialized 1184-byte `ML-KEM-768` encapsulation key.
+pub fn mlkem768_validate_ek(ek_bytes: &[u8]) -> Result<(), FermataError> {
+    let ek_arr: [u8; MLKEM768_EK_LEN] = ek_bytes
+        .try_into()
+        .map_err(|_| FermataError::InvalidKeyMaterial)?;
+    let _ = EncapsulationKey::<MlKem768>::new(&Array::from(ek_arr))
+        .map_err(|_| FermataError::InvalidKeyMaterial)?;
+    Ok(())
+}
+
+/// Result of hybrid `X25519 + ML-KEM-768` encapsulation.
+pub struct HybridEncapOutput {
+    /// Ephemeral `X25519` public key sent to the recipient.
+    pub ephemeral_x25519_pk: [u8; X25519_KEY_LEN],
+    /// `ML-KEM-768` ciphertext (1088 bytes) sent to the recipient.
+    pub mlkem_ciphertext: Vec<u8>,
+    /// Combined 32-byte post-quantum hybrid shared secret.
+    pub shared_secret: SecretBytes,
+}
+
+fn combine_hybrid_shared_secret(
+    ss_x25519: &[u8; X25519_KEY_LEN],
+    ss_mlkem: &[u8; 32],
+    eph_x25519_pk: &[u8; X25519_KEY_LEN],
+    recipient_x25519_pk: &[u8; X25519_KEY_LEN],
+    mlkem_ct: &[u8],
+    recipient_mlkem_ek: &[u8],
+) -> SecretBytes {
+    // Domain-separated IND-CCA2 combiner binding both shared secrets, ciphertexts, and public keys.
+    let mut hasher = blake3::Hasher::new_derive_key(HYBRID_KEM_CONTEXT);
+    hasher.update(ss_x25519);
+    hasher.update(ss_mlkem);
+    hasher.update(eph_x25519_pk);
+    hasher.update(recipient_x25519_pk);
+    hasher.update(mlkem_ct);
+    hasher.update(recipient_mlkem_ek);
+    let mut out = SecretBytes::zeroed(SYMMETRIC_KEY_LEN);
+    out.as_mut_slice()
+        .copy_from_slice(hasher.finalize().as_bytes());
+    out
+}
+
+/// Performs hybrid `X25519 + ML-KEM-768` encapsulation to a recipient's public keys.
+pub fn hybrid_kem_encap(
+    recipient_x25519_pk: &[u8; X25519_KEY_LEN],
+    recipient_mlkem_ek: &[u8],
+) -> Result<HybridEncapOutput, FermataError> {
+    // 1. Validate recipient public keys.
+    let r_x25519 = x25519::PublicKey::from_slice(recipient_x25519_pk)
+        .map_err(|_| FermataError::InvalidKeyMaterial)?;
+    let ek_arr: [u8; MLKEM768_EK_LEN] = recipient_mlkem_ek
+        .try_into()
+        .map_err(|_| FermataError::InvalidKeyMaterial)?;
+    let r_mlkem = EncapsulationKey::<MlKem768>::new(&Array::from(ek_arr))
+        .map_err(|_| FermataError::InvalidKeyMaterial)?;
+
+    // 2. Ephemeral X25519 key agreement.
+    let (eph_secret_bytes, eph_public) = x25519_keygen()?;
+    let mut eph_secret_arr: [u8; X25519_KEY_LEN] = eph_secret_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| FermataError::InvalidKeyMaterial)?;
+    let eph_secret = x25519::SecretKey::new(eph_secret_arr);
+    zeroize_slice(&mut eph_secret_arr);
+    let dh_out = r_x25519
+        .dh(&eph_secret)
+        .map_err(|_| FermataError::InvalidKeyMaterial)?;
+
+    // 3. ML-KEM-768 encapsulation using fresh OS CSPRNG seed.
+    let mut mlkem_m = random_array::<32>()?;
+    let (mlkem_ct, mlkem_ss) = r_mlkem.encapsulate_deterministic(&B32::from(mlkem_m));
+    zeroize_slice(&mut mlkem_m);
+
+    let mut mlkem_ss_arr = [0u8; 32];
+    mlkem_ss_arr.copy_from_slice(mlkem_ss.as_slice());
+
+    let shared_secret = combine_hybrid_shared_secret(
+        &dh_out,
+        &mlkem_ss_arr,
+        &eph_public,
+        recipient_x25519_pk,
+        mlkem_ct.as_slice(),
+        recipient_mlkem_ek,
+    );
+    zeroize_slice(&mut mlkem_ss_arr);
+
+    Ok(HybridEncapOutput {
+        ephemeral_x25519_pk: eph_public,
+        mlkem_ciphertext: mlkem_ct.as_slice().to_vec(),
+        shared_secret,
+    })
+}
+
+/// Performs hybrid `X25519 + ML-KEM-768` decapsulation using the recipient's private keys.
+pub fn hybrid_kem_decap(
+    recipient_x25519_secret: &[u8],
+    recipient_x25519_public: &[u8; X25519_KEY_LEN],
+    recipient_mlkem_seed: &[u8],
+    recipient_mlkem_ek: &[u8],
+    ephemeral_x25519_pk: &[u8; X25519_KEY_LEN],
+    mlkem_ciphertext: &[u8],
+) -> Result<SecretBytes, FermataError> {
+    let eph_pk = x25519::PublicKey::from_slice(ephemeral_x25519_pk)
+        .map_err(|_| FermataError::DecryptionFailed)?;
+    let mut x_sk_arr: [u8; X25519_KEY_LEN] = recipient_x25519_secret
+        .try_into()
+        .map_err(|_| FermataError::InvalidKeyMaterial)?;
+    let x_sk = x25519::SecretKey::new(x_sk_arr);
+    zeroize_slice(&mut x_sk_arr);
+    let dh_out = eph_pk
+        .dh(&x_sk)
+        .map_err(|_| FermataError::DecryptionFailed)?;
+
+    let mut seed_arr: [u8; MLKEM768_SEED_LEN] = recipient_mlkem_seed
+        .try_into()
+        .map_err(|_| FermataError::InvalidKeyMaterial)?;
+    let dk = DecapsulationKey::<MlKem768>::from_seed(MlKemSeed::from(seed_arr));
+    zeroize_slice(&mut seed_arr);
+
+    let ct_arr: [u8; MLKEM768_CT_LEN] = mlkem_ciphertext
+        .try_into()
+        .map_err(|_| FermataError::DecryptionFailed)?;
+    let mlkem_ss = dk.decapsulate(&Array::from(ct_arr));
+
+    let mut mlkem_ss_arr = [0u8; 32];
+    mlkem_ss_arr.copy_from_slice(mlkem_ss.as_slice());
+
+    let shared_secret = combine_hybrid_shared_secret(
+        &dh_out,
+        &mlkem_ss_arr,
+        ephemeral_x25519_pk,
+        recipient_x25519_public,
+        mlkem_ciphertext,
+        recipient_mlkem_ek,
+    );
+    zeroize_slice(&mut mlkem_ss_arr);
+
+    Ok(shared_secret)
+}

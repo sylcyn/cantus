@@ -78,7 +78,7 @@ The five core crates (`cantus-core`, `cantus-fermata`, `cantus-clef`, `cantus-ke
 * **Binary Envelope Header:**
   * `version` (1 byte)
   * `envelope_mode` (1 byte): `0x01 = Vault (Epoch Keys)` *(primary)* · `0x02 = Stream (MLS / RFC 9420)` *(reserved placeholder)*
-  * `cipher_suite` (2 bytes): e.g., `ChaCha20-Poly1305 + X25519 + ML-KEM-768 + BLAKE3`
+  * `cipher_suite` (2 bytes): e.g., `XChaCha20-Poly1305 + X25519 + ML-KEM-768 + BLAKE3`
   * `wrapped_deks[]`: Per-record 256-bit DEK wrapped for target `EpochKey` / recipients
   * `padded_ciphertext`: AEAD payload padded to bucket boundaries, authenticated with `AAD = (opus_id || octave_id || record_id || version || header_bytes)`.
 * **Key Isolation & Recovery:**
