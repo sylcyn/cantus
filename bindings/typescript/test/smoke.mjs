@@ -59,8 +59,8 @@ assert.throws(
 const freed = [];
 const mockBridge = {
   abiVersion: () => 1,
-  fourPartVersion: () => "0.1.0.6",
-  versionInfoString: () => "0.1.0.6 (test)",
+  fourPartVersion: () => "1.0.0.7",
+  versionInfoString: () => "1.0.0.7 (test)",
   handleFree: (h) => freed.push(h),
   masterKeyGenerate: () => 101n,
   masterKeyDeriveAppKey: () => 102n,

@@ -6,11 +6,15 @@
 //! * [`ports`] — Storage-agnostic [`ClefStore`] trait (zero SQL or network imports).
 //! * [`service`] — [`ClefService`] application use cases.
 //! * [`adapters`] — Concrete adapters (`MemoryClefStore`, `LocalIdentityBroker`, and optional
-//!   feature-gated `SqliteClefStore` with embedded `.sql` migrations).
+//!   feature-gated `SqliteClefStore` with pure-Rust dialect migrations).
+//! * `federation` *(optional feature)* — Zero-dependency OIDC (PKCE + `EdDSA` JWT), SAML 2.0,
+//!   and SCIM 2.0 provisioning gateway.
 
 pub mod adapters;
 pub mod domain;
 pub mod error;
+#[cfg(feature = "federation")]
+pub mod federation;
 pub mod ports;
 pub mod service;
 
@@ -36,6 +40,10 @@ pub use domain::roster::{
 pub use domain::token::{IdentityClaims, IdentityToken};
 pub use domain::totp::{TotpConfig, TotpSecret};
 pub use error::ClefError;
+#[cfg(feature = "federation")]
+pub use federation::{
+    FederatedIdentity, FederatedSession, FederationGateway, FederationGatewayBuilder,
+};
 pub use ports::store::ClefStore;
 pub use service::clef_service::{
     AuthenticatedSession, ClefService, CreateGroupRequest, CreatedGroup, RegisterUserRequest,

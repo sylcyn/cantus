@@ -116,10 +116,11 @@ The five core crates (`cantus-core`, `cantus-fermata`, `cantus-clef`, `cantus-ke
 
 ---
 
-## 6. Phased Build Roadmap (`v0.1` -> `v1.0`)
+## 6. Phased Build Roadmap (`v0.1` -> `v1.0+`)
 
-1. **Phase 1 (`v0.1`):** Workspace setup, `deny.toml`, `cantus-core` (zero-dep foundations), `cantus-fermata` (`prim` boundary + `Vault` binary envelope + `Stream` placeholder).
-2. **Phase 2 (`v0.2`):** `cantus-clef` (OPAQUE, TOTP, Passkeys, Recovery Kit, Octave Escrow, `sqlite` adapter + migrations) + Mode 2 Local IPC / Mode 3 `cantus-broker` auth, validated with two minimal multi-app harnesses.
-3. **Phase 3 (`v0.3`):** `cantus-cadence` (Field CRDT, Soft-Delete/Shred, Text CRDT, Ephemeral Presence, Blob Store, Phase 1 `RelayTransport` + blind relay in `cantus-broker`).
-4. **Phase 4 (`v0.4`):** `cantus-keysig` (RBAC/ABAC/ReBAC), `cantus-ffi` unified binary + CI cross-compilation, and bindings for `.NET`, TypeScript, Python, Go, and Java.
-5. **Phase 5 (`v1.0+`):** `LanPeerTransport` (blinded mDNS + Noise LAN P2P), `cantus-clef` `federation` (SAML/OIDC/SCIM), `postgres` storage adapter, and `cantus-fermata` `Stream` (MLS / RFC 9420).
+1. **Phase 1 (`v0.1` — Completed):** Workspace setup, `deny.toml`, `cantus-core` (zero-dep foundations, 4-part version info, pure-Rust dialect migrations), `cantus-fermata` (`prim` boundary + `Vault` binary envelope + `Stream` placeholder).
+2. **Phase 2 (`v0.2` — Completed):** `cantus-clef` (split-key ZK auth, TOTP, Passkeys, Recovery Kit, Octave Escrow, `sqlite` adapter + pure-Rust migrations) + Mode 2 Local IPC broker, validated with multi-app harnesses.
+3. **Phase 3 (`v0.3` — Completed):** `cantus-cadence` (Field CRDT, Soft-Delete/Shred, Text CRDT, Ephemeral Presence, Blob Store, blind relay + shared SQLite coexistence).
+4. **Phase 4 (`v0.4` — Completed):** `cantus-keysig` (RBAC/ABAC/ReBAC), `cantus-ffi` unified C-ABI binary, and verified bindings for `.NET 11`, `Python 3.15`, `Go 1.27`, `Java 25 FFM`, and `TypeScript 7 / Node 26 LTS`.
+5. **Phase 5 (`v1.0` — Completed):** `cantus-fermata::channel` (mutually authenticated Noise-style encrypted framing), live standalone `cantus-broker` TCP server & `BrokerClient` (`impl SyncTransport`) with fluent builders, `LanPeerTransport` (blinded rotating UDP discovery + direct P2P sync under `lan-p2p`), and `cantus-clef` `federation` (OIDC PKCE + `EdDSA` JWT, SAML 2.0 with replay cache, SCIM 2.0 provisioning).
+6. **Post-v1 Reserved Milestones:** `postgres` storage adapter (dialect SQL already rendered & verified by `MigrationBuilder`) and `cantus-fermata` `Stream` mode (`0x02` MLS / RFC 9420).

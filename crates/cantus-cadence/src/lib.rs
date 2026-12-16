@@ -16,10 +16,19 @@ pub mod error;
 pub mod ports;
 pub mod service;
 
+#[cfg(feature = "lan-p2p")]
+pub use adapters::lan::{
+    BEACON_PACKET_LEN, DiscoveredPeer, DiscoveryBeacon, DiscoveryKey, LanBeaconSocket, LanPeerNode,
+    LanPeerNodeBuilder, LanPeerTransport, LanPeerTransportBuilder,
+};
 pub use adapters::memory::MemoryCadenceStore;
 pub use adapters::relay::BlindRelayHub;
 #[cfg(feature = "sqlite")]
 pub use adapters::sqlite::{SharedSqliteConnection, SqliteCadenceStore};
+pub use adapters::wire::{
+    MAX_WIRE_FRAME_LEN, SyncWireRequest, SyncWireResponse, dispatch_sync_request,
+    read_length_prefixed, write_length_prefixed,
+};
 pub use cantus_core::{DeviceId, Hlc, OctaveId, OpusId, RecordFilter, RecordId};
 pub use cantus_fermata::EnvelopeMode;
 pub use domain::blobs::{

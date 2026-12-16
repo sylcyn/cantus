@@ -1,0 +1,347 @@
+//! Fluent [`BrokerClient`] connecting to a live [`crate::BrokerServer`] over TCP.
+//!
+//! Directly implements `cantus_cadence::SyncTransport` so any `CadenceEngine` can sync over the
+//! network, while also exposing blind Mode 3 `Clef` password authentication over the exact same
+//! mutually-authenticated `cantus-fermata::channel` connection.
+
+use std::net::{SocketAddr, TcpStream};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use cantus_cadence::{
+    CadenceError, EncryptedBlobChunk, EncryptedOpEnvelope, EncryptedPresenceFrame, OpId,
+    SyncTransport, SyncWireRequest, SyncWireResponse, read_length_prefixed, write_length_prefixed,
+};
+use cantus_clef::{AuthenticatedSession, LoginChallenge, LoginProof, Username};
+use cantus_core::{DeviceId, OctaveId, OpusId};
+use cantus_fermata::{ChannelInitiator, SigningKeyPair, TransportSession, VerifyingKey};
+
+use crate::error::BrokerError;
+use crate::protocol::{BrokerRequest, BrokerResponse, BrokerServerInfo, TransportSecurity};
+use crate::server::BROKER_CHANNEL_PROLOGUE;
+
+/// Fluent builder for [`BrokerClient`].
+pub struct BrokerClientBuilder {
+    identity: Option<SigningKeyPair>,
+    target_addr: Option<SocketAddr>,
+    expected_server_key: Option<VerifyingKey>,
+    security: TransportSecurity,
+    io_timeout: Duration,
+}
+
+impl BrokerClientBuilder {
+    /// Sets the target broker TCP address (e.g., `127.0.0.1:7443`).
+    #[must_use]
+    pub const fn connect_to(mut self, addr: SocketAddr) -> Self {
+        self.target_addr = Some(addr);
+        self
+    }
+
+    /// Sets the client's `Ed25519` transport identity keypair (auto-generated if omitted).
+    #[must_use]
+    pub fn with_client_identity(mut self, keypair: SigningKeyPair) -> Self {
+        self.identity = Some(keypair);
+        self
+    }
+
+    /// Pins the broker's expected `Ed25519` public transport key to block MITM attacks.
+    #[must_use]
+    pub const fn expect_server_key(mut self, key: VerifyingKey) -> Self {
+        self.expected_server_key = Some(key);
+        self
+    }
+
+    /// Explicitly opts into plaintext dev mode (must match broker `--allow-plaintext-dev`).
+    #[must_use]
+    pub const fn allow_plaintext_dev(mut self, allow: bool) -> Self {
+        self.security = if allow {
+            TransportSecurity::PlaintextDev
+        } else {
+            TransportSecurity::FermataChannel
+        };
+        self
+    }
+
+    /// Configures TCP connect/read/write timeouts (defaults to 5 seconds).
+    #[must_use]
+    pub const fn with_io_timeout(mut self, timeout: Duration) -> Self {
+        self.io_timeout = timeout;
+        self
+    }
+
+    /// Connects to the broker, completes the mutual `Fermata` Noise handshake (unless in dev mode),
+    /// and returns a live [`BrokerClient`].
+    pub fn connect(self) -> Result<BrokerClient, BrokerError> {
+        let addr = self
+            .target_addr
+            .ok_or_else(|| BrokerError::Config("broker target address not set".to_owned()))?;
+        let mut stream = TcpStream::connect_timeout(&addr, self.io_timeout)
+            .map_err(|e| BrokerError::Io(format!("connect to {addr} failed: {e}")))?;
+        let _ = stream.set_read_timeout(Some(self.io_timeout));
+        let _ = stream.set_write_timeout(Some(self.io_timeout));
+
+        let session = match self.security {
+            TransportSecurity::FermataChannel => {
+                let id = match self.identity {
+                    Some(kp) => kp,
+                    None => SigningKeyPair::generate()?,
+                };
+                let (init, msg1) =
+                    ChannelInitiator::start(id, BROKER_CHANNEL_PROLOGUE, self.expected_server_key)?;
+                write_length_prefixed(&mut stream, &msg1)?;
+                let msg2 = read_length_prefixed(&mut stream)?.ok_or_else(|| {
+                    BrokerError::Io("broker closed connection during handshake".to_owned())
+                })?;
+                let (msg3, sess) = init.finish(&msg2)?;
+                write_length_prefixed(&mut stream, &msg3)?;
+                Some(sess)
+            }
+            TransportSecurity::PlaintextDev => None,
+        };
+
+        let server_key = session.as_ref().map(TransportSession::peer_verifying_key);
+        Ok(BrokerClient {
+            server_key,
+            conn: Mutex::new(ClientConn { stream, session }),
+        })
+    }
+}
+
+struct ClientConn {
+    stream: TcpStream,
+    session: Option<TransportSession>,
+}
+
+/// Persistent client session connected to a live [`crate::BrokerServer`].
+pub struct BrokerClient {
+    server_key: Option<VerifyingKey>,
+    conn: Mutex<ClientConn>,
+}
+
+impl BrokerClient {
+    /// Starts a fluent [`BrokerClientBuilder`].
+    pub const fn builder() -> BrokerClientBuilder {
+        BrokerClientBuilder {
+            identity: None,
+            target_addr: None,
+            expected_server_key: None,
+            security: TransportSecurity::FermataChannel,
+            io_timeout: Duration::from_secs(5),
+        }
+    }
+
+    /// Returns the authenticated `Ed25519` public transport key of the connected broker
+    /// (`None` only when explicitly running in `PlaintextDev` mode).
+    pub const fn server_verifying_key(&self) -> Option<VerifyingKey> {
+        self.server_key
+    }
+
+    fn rpc(&self, req: &BrokerRequest) -> Result<BrokerResponse, BrokerError> {
+        let plain_req = req.encode()?;
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| BrokerError::Io("client connection lock poisoned".to_owned()))?;
+        let ClientConn { stream, session } = &mut *guard;
+        let raw_resp = if let Some(sess) = session.as_mut() {
+            let enc_req = sess.seal_frame(&plain_req)?;
+            write_length_prefixed(stream, &enc_req)?;
+            let enc_resp = read_length_prefixed(stream)?
+                .ok_or_else(|| BrokerError::Io("broker closed connection".to_owned()))?;
+            sess.open_frame(&enc_resp)?
+        } else {
+            write_length_prefixed(stream, &plain_req)?;
+            read_length_prefixed(stream)?
+                .ok_or_else(|| BrokerError::Io("broker closed connection".to_owned()))?
+        };
+        drop(guard);
+
+        let resp = BrokerResponse::decode(&raw_resp)?;
+        if let BrokerResponse::Error(msg) = resp {
+            return Err(BrokerError::Protocol(msg));
+        }
+        Ok(resp)
+    }
+
+    /// Queries the connected broker's 4-part version and public verifying keys.
+    pub fn server_info(&self) -> Result<BrokerServerInfo, BrokerError> {
+        match self.rpc(&BrokerRequest::ServerInfo)? {
+            BrokerResponse::ServerInfo(info) => Ok(info),
+            _ => Err(BrokerError::Protocol(
+                "unexpected ServerInfo response".to_owned(),
+            )),
+        }
+    }
+
+    /// Subscribes `device_id` to in-memory ephemeral live cursor broadcasts on this broker.
+    pub fn register_presence_peer(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        device_id: DeviceId,
+    ) -> Result<(), BrokerError> {
+        match self.rpc(&BrokerRequest::RegisterPresencePeer {
+            opus_id,
+            octave_id,
+            device_id,
+        })? {
+            BrokerResponse::OkEmpty => Ok(()),
+            _ => Err(BrokerError::Protocol(
+                "unexpected RegisterPresencePeer response".to_owned(),
+            )),
+        }
+    }
+
+    /// Blind Mode 3 password login Step 1: hashes `username` locally so plaintext never crosses
+    /// the wire, returning a one-time [`LoginChallenge`].
+    pub fn begin_password_login(
+        &self,
+        opus_id: OpusId,
+        username: &Username,
+        now_ms: u64,
+    ) -> Result<LoginChallenge, BrokerError> {
+        let lookup_hash = username.lookup_hash(opus_id);
+        match self.rpc(&BrokerRequest::BeginPasswordLogin {
+            opus_id,
+            username_lookup_hash: lookup_hash,
+            now_ms,
+        })? {
+            BrokerResponse::LoginChallenge(ch) => Ok(ch),
+            _ => Err(BrokerError::Protocol(
+                "unexpected BeginPasswordLogin response".to_owned(),
+            )),
+        }
+    }
+
+    /// Blind Mode 3 password login Step 2: submits the zero-knowledge `Ed25519` proof (plus
+    /// optional TOTP code) and receives an offline-verifiable `IdentityToken` + encrypted UMK.
+    pub fn finish_password_login(
+        &self,
+        proof: &LoginProof,
+        now_ms: u64,
+    ) -> Result<AuthenticatedSession, BrokerError> {
+        match self.rpc(&BrokerRequest::FinishPasswordLogin {
+            proof: proof.clone(),
+            now_ms,
+        })? {
+            BrokerResponse::AuthenticatedSession(sess) => Ok(sess),
+            _ => Err(BrokerError::Protocol(
+                "unexpected FinishPasswordLogin response".to_owned(),
+            )),
+        }
+    }
+
+    fn sync_rpc(&self, sync_req: SyncWireRequest) -> Result<SyncWireResponse, CadenceError> {
+        let resp = self
+            .rpc(&BrokerRequest::Sync(sync_req))
+            .map_err(|e| CadenceError::Transport(e.to_string()))?;
+        match resp {
+            BrokerResponse::Sync(SyncWireResponse::Error { message }) => {
+                Err(CadenceError::Transport(message))
+            }
+            BrokerResponse::Sync(inner) => Ok(inner),
+            _ => Err(CadenceError::Transport(
+                "unexpected broker sync response".to_owned(),
+            )),
+        }
+    }
+}
+
+impl SyncTransport for BrokerClient {
+    fn push_ops(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        ops: &[EncryptedOpEnvelope],
+    ) -> Result<Vec<(OpId, u64)>, CadenceError> {
+        match self.sync_rpc(SyncWireRequest::PushOps {
+            opus_id,
+            octave_id,
+            ops: ops.to_vec(),
+        })? {
+            SyncWireResponse::PushOpsAck { acks } => Ok(acks),
+            _ => Err(CadenceError::Transport(
+                "unexpected PushOps response".to_owned(),
+            )),
+        }
+    }
+
+    fn pull_ops(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        since_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<EncryptedOpEnvelope>, CadenceError> {
+        let limit_u32 = u32::try_from(limit).unwrap_or(u32::MAX);
+        match self.sync_rpc(SyncWireRequest::PullOps {
+            opus_id,
+            octave_id,
+            since_seq,
+            limit: limit_u32,
+        })? {
+            SyncWireResponse::PullOpsData { ops } => Ok(ops),
+            _ => Err(CadenceError::Transport(
+                "unexpected PullOps response".to_owned(),
+            )),
+        }
+    }
+
+    fn broadcast_presence(&self, frame: &EncryptedPresenceFrame) -> Result<(), CadenceError> {
+        match self.sync_rpc(SyncWireRequest::BroadcastPresence {
+            frame: frame.clone(),
+        })? {
+            SyncWireResponse::OkEmpty => Ok(()),
+            _ => Err(CadenceError::Transport(
+                "unexpected BroadcastPresence response".to_owned(),
+            )),
+        }
+    }
+
+    fn poll_presence(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        receiver_device_id: DeviceId,
+    ) -> Result<Vec<EncryptedPresenceFrame>, CadenceError> {
+        match self.sync_rpc(SyncWireRequest::PollPresence {
+            opus_id,
+            octave_id,
+            receiver_device_id,
+        })? {
+            SyncWireResponse::PollPresenceData { frames } => Ok(frames),
+            _ => Err(CadenceError::Transport(
+                "unexpected PollPresence response".to_owned(),
+            )),
+        }
+    }
+
+    fn put_blob_chunk(&self, chunk: &EncryptedBlobChunk) -> Result<(), CadenceError> {
+        match self.sync_rpc(SyncWireRequest::PutBlobChunk {
+            chunk: chunk.clone(),
+        })? {
+            SyncWireResponse::OkEmpty => Ok(()),
+            _ => Err(CadenceError::Transport(
+                "unexpected PutBlobChunk response".to_owned(),
+            )),
+        }
+    }
+
+    fn fetch_blob_chunk(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        chunk_hash: &[u8; 32],
+    ) -> Result<Option<EncryptedBlobChunk>, CadenceError> {
+        match self.sync_rpc(SyncWireRequest::FetchBlobChunk {
+            opus_id,
+            octave_id,
+            chunk_hash: *chunk_hash,
+        })? {
+            SyncWireResponse::BlobChunkData { chunk } => Ok(chunk),
+            _ => Err(CadenceError::Transport(
+                "unexpected FetchBlobChunk response".to_owned(),
+            )),
+        }
+    }
+}

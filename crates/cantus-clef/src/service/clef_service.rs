@@ -366,9 +366,20 @@ impl<S: ClefStore> ClefService<S> {
         now_ms: u64,
     ) -> Result<LoginChallenge, ClefError> {
         let lookup_hash = username.lookup_hash(opus_id);
+        self.begin_login_by_lookup_hash(opus_id, &lookup_hash, now_ms)
+    }
+
+    /// Blind Mode 3 equivalent of [`Self::begin_login`]: accepts a client-computed `lookup_hash`
+    /// so plaintext usernames never cross the wire to a network broker.
+    pub fn begin_login_by_lookup_hash(
+        &self,
+        opus_id: OpusId,
+        lookup_hash: &[u8; 32],
+        now_ms: u64,
+    ) -> Result<LoginChallenge, ClefError> {
         let user = self
             .store
-            .find_user_by_lookup_hash(opus_id, &lookup_hash)?
+            .find_user_by_lookup_hash(opus_id, lookup_hash)?
             .ok_or(ClefError::AuthenticationFailed)?;
         if user.disabled {
             return Err(ClefError::Unauthorized);
@@ -814,6 +825,21 @@ impl<S: ClefStore> ClefService<S> {
         let events = self.store.list_roster_events(group_id)?;
         let _ = verify_roster_chain(&events, &group.admin_verifying_key)?;
         Ok(events)
+    }
+
+    /// Issues an offline-verifiable [`IdentityToken`] for an active user already authenticated
+    /// via a verified external OIDC or SAML 2.0 federation assertion.
+    #[cfg(feature = "federation")]
+    pub fn issue_federated_token(
+        &self,
+        user_id: UserId,
+        now_ms: u64,
+    ) -> Result<IdentityToken, ClefError> {
+        let user = self.store.get_user(user_id)?.ok_or(ClefError::NotFound)?;
+        if user.disabled {
+            return Err(ClefError::Unauthorized);
+        }
+        self.issue_identity_token(&user, now_ms)
     }
 
     fn issue_identity_token(

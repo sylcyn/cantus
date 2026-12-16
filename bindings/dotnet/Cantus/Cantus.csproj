@@ -5,7 +5,7 @@
     <Nullable>enable</Nullable>
     <AssemblyName>Cantus</AssemblyName>
     <RootNamespace>Cantus</RootNamespace>
-    <Version>0.1.0</Version>
-    <FileVersion>0.1.0.6</FileVersion>
+    <Version>1.0.0</Version>
+    <FileVersion>1.0.0.7</FileVersion>
   </PropertyGroup>
 </Project>

@@ -1,0 +1,384 @@
+//! Live standalone `BrokerServer` with fluent `.NET`-inspired [`BrokerServerBuilder`].
+//!
+//! Serves both blind `Clef` identity endpoints and blind `Cadence` sync/presence/blob relay
+//! endpoints over `std::net::TcpListener` with zero async runtime dependencies.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use cantus_cadence::{dispatch_sync_request, read_length_prefixed, write_length_prefixed};
+use cantus_clef::{ClefService, PasswordPolicy, SharedSqliteConnection, SqliteClefStore};
+use cantus_core::migration::MigrationReport;
+use cantus_fermata::{Argon2Params, ChannelResponder, EpochKey, SigningKeyPair, VerifyingKey};
+
+use crate::error::BrokerError;
+use crate::protocol::{BrokerRequest, BrokerResponse, BrokerServerInfo, TransportSecurity};
+use crate::storage::BrokerRelayStore;
+
+/// Handshake prologue separating `cantus-broker` connections from LAN P2P or other channels.
+pub const BROKER_CHANNEL_PROLOGUE: &[u8] = b"cantus.broker.v1";
+
+enum SqliteTarget {
+    InMemory,
+    File(PathBuf),
+    Shared(SharedSqliteConnection),
+}
+
+/// Fluent builder for [`BrokerServer`] styled after `.NET`'s `HostApplicationBuilder`.
+pub struct BrokerServerBuilder {
+    bind_addr: String,
+    sqlite_target: SqliteTarget,
+    node_identity: Option<SigningKeyPair>,
+    authority_keypair: Option<SigningKeyPair>,
+    totp_seal_key: Option<EpochKey>,
+    password_policy: PasswordPolicy,
+    argon2_params: Argon2Params,
+    security: TransportSecurity,
+    io_timeout: Duration,
+}
+
+impl BrokerServerBuilder {
+    /// Sets the TCP listen address (defaults to `"127.0.0.1:0"`).
+    #[must_use]
+    pub fn bind(mut self, addr: impl Into<String>) -> Self {
+        self.bind_addr = addr.into();
+        self
+    }
+
+    /// Configures an in-memory SQLite database (ideal for ephemeral tests or stateless relays).
+    #[must_use]
+    pub fn with_sqlite_in_memory(mut self) -> Self {
+        self.sqlite_target = SqliteTarget::InMemory;
+        self
+    }
+
+    /// Configures a persistent file-backed SQLite database shared by `clef_*` and `broker_*` tables.
+    #[must_use]
+    pub fn with_sqlite_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.sqlite_target = SqliteTarget::File(path.into());
+        self
+    }
+
+    /// Attaches an already-opened [`SharedSqliteConnection`].
+    #[must_use]
+    pub fn with_shared_sqlite(mut self, conn: SharedSqliteConnection) -> Self {
+        self.sqlite_target = SqliteTarget::Shared(conn);
+        self
+    }
+
+    /// Sets the broker's static `Ed25519` transport identity keypair (auto-generated if omitted).
+    #[must_use]
+    pub fn with_node_identity(mut self, keypair: SigningKeyPair) -> Self {
+        self.node_identity = Some(keypair);
+        self
+    }
+
+    /// Sets the `Clef` `Opus` authority signing keypair and TOTP sealing epoch key.
+    #[must_use]
+    pub fn with_authority_keys(
+        mut self,
+        authority_keypair: SigningKeyPair,
+        totp_seal_key: EpochKey,
+    ) -> Self {
+        self.authority_keypair = Some(authority_keypair);
+        self.totp_seal_key = Some(totp_seal_key);
+        self
+    }
+
+    /// Configures the `Clef` [`PasswordPolicy`] enforced on this node.
+    #[must_use]
+    pub fn with_password_policy(mut self, policy: PasswordPolicy) -> Self {
+        self.password_policy = policy;
+        self
+    }
+
+    /// Configures `Argon2id` parameters for password stretching.
+    #[must_use]
+    pub const fn with_argon2_params(mut self, params: Argon2Params) -> Self {
+        self.argon2_params = params;
+        self
+    }
+
+    /// Explicitly toggles local-only plaintext wire framing (`false` by default = encrypted Noise channel).
+    #[must_use]
+    pub const fn allow_plaintext_dev(mut self, allow: bool) -> Self {
+        self.security = if allow {
+            TransportSecurity::PlaintextDev
+        } else {
+            TransportSecurity::FermataChannel
+        };
+        self
+    }
+
+    /// Configures per-connection read/write timeouts (defaults to 10 seconds).
+    #[must_use]
+    pub const fn with_io_timeout(mut self, timeout: Duration) -> Self {
+        self.io_timeout = timeout;
+        self
+    }
+
+    /// Applies pure-Rust migrations, binds the TCP socket, spawns the accept loop, and returns
+    /// the running [`BrokerServer`].
+    pub fn start(self) -> Result<BrokerServer, BrokerError> {
+        let shared_conn = match self.sqlite_target {
+            SqliteTarget::InMemory => BrokerRelayStore::open_in_memory_connection()?,
+            SqliteTarget::File(ref path) => BrokerRelayStore::open_file_connection(path)?,
+            SqliteTarget::Shared(conn) => conn,
+        };
+
+        let clef_store = SqliteClefStore::from_shared(Arc::clone(&shared_conn))?;
+        let relay = Arc::new(BrokerRelayStore::attach(&clef_store)?);
+
+        let node_identity = match self.node_identity {
+            Some(kp) => kp,
+            None => SigningKeyPair::generate()?,
+        };
+        let authority_keypair = match self.authority_keypair {
+            Some(kp) => kp,
+            None => SigningKeyPair::generate()?,
+        };
+        let totp_seal_key = match self.totp_seal_key {
+            Some(k) => k,
+            None => EpochKey::generate(1)?,
+        };
+
+        let clef = Arc::new(
+            ClefService::new(clef_store, authority_keypair, totp_seal_key)
+                .with_password_policy(self.password_policy)
+                .with_argon2_params(self.argon2_params),
+        );
+
+        let listener = TcpListener::bind(&self.bind_addr)
+            .map_err(|e| BrokerError::Io(format!("failed to bind {}: {e}", self.bind_addr)))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| BrokerError::Io(format!("local_addr failed: {e}")))?;
+
+        let node_verifying_key = node_identity.verifying_key();
+        let authority_verifying_key = clef.authority_verifying_key();
+        let state = Arc::new(BrokerSharedState {
+            node_identity,
+            clef: Arc::clone(&clef),
+            relay: Arc::clone(&relay),
+            security: self.security,
+            io_timeout: self.io_timeout,
+        });
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let loop_shutdown = Arc::clone(&shutdown);
+        let loop_state = Arc::clone(&state);
+
+        let accept_thread = thread::spawn(move || {
+            for incoming in listener.incoming() {
+                if loop_shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(stream) = incoming else {
+                    continue;
+                };
+                let conn_state = Arc::clone(&loop_state);
+                thread::spawn(move || {
+                    let _ = handle_connection(stream, &conn_state);
+                });
+            }
+        });
+
+        Ok(BrokerServer {
+            local_addr,
+            node_verifying_key,
+            authority_verifying_key,
+            security: self.security,
+            clef,
+            relay,
+            shutdown,
+            accept_thread: Some(accept_thread),
+        })
+    }
+}
+
+struct BrokerSharedState {
+    node_identity: SigningKeyPair,
+    clef: Arc<ClefService<SqliteClefStore>>,
+    relay: Arc<BrokerRelayStore>,
+    security: TransportSecurity,
+    io_timeout: Duration,
+}
+
+fn handle_connection(mut stream: TcpStream, state: &BrokerSharedState) -> Result<(), BrokerError> {
+    let _ = stream.set_read_timeout(Some(state.io_timeout));
+    let _ = stream.set_write_timeout(Some(state.io_timeout));
+
+    match state.security {
+        TransportSecurity::FermataChannel => {
+            let Some(msg1) = read_length_prefixed(&mut stream)? else {
+                return Ok(());
+            };
+            let (responder, msg2) = ChannelResponder::accept(
+                &state.node_identity,
+                BROKER_CHANNEL_PROLOGUE,
+                &msg1,
+                None,
+            )?;
+            write_length_prefixed(&mut stream, &msg2)?;
+            let Some(msg3) = read_length_prefixed(&mut stream)? else {
+                return Ok(());
+            };
+            let mut session = responder.finish(&msg3)?;
+
+            while let Some(enc_req) = read_length_prefixed(&mut stream)? {
+                let plain_req = session.open_frame(&enc_req)?;
+                let resp = dispatch_broker_bytes(state, &plain_req);
+                let plain_resp = resp.encode()?;
+                let enc_resp = session.seal_frame(&plain_resp)?;
+                write_length_prefixed(&mut stream, &enc_resp)?;
+            }
+        }
+        TransportSecurity::PlaintextDev => {
+            while let Some(plain_req) = read_length_prefixed(&mut stream)? {
+                let resp = dispatch_broker_bytes(state, &plain_req);
+                let plain_resp = resp.encode()?;
+                write_length_prefixed(&mut stream, &plain_resp)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn dispatch_broker_bytes(state: &BrokerSharedState, req_bytes: &[u8]) -> BrokerResponse {
+    let req = match BrokerRequest::decode(req_bytes) {
+        Ok(r) => r,
+        Err(e) => return BrokerResponse::Error(e.to_string()),
+    };
+
+    match req {
+        BrokerRequest::ServerInfo => BrokerResponse::ServerInfo(BrokerServerInfo {
+            four_part_version: cantus_core::version_info().four_part.to_owned(),
+            node_verifying_key: state.node_identity.verifying_key(),
+            authority_verifying_key: state.clef.authority_verifying_key(),
+        }),
+        BrokerRequest::Sync(sync_req) => {
+            BrokerResponse::Sync(dispatch_sync_request(state.relay.as_ref(), &sync_req))
+        }
+        BrokerRequest::RegisterPresencePeer {
+            opus_id,
+            octave_id,
+            device_id,
+        } => match state
+            .relay
+            .register_presence_peer(opus_id, octave_id, device_id)
+        {
+            Ok(()) => BrokerResponse::OkEmpty,
+            Err(e) => BrokerResponse::Error(e.to_string()),
+        },
+        BrokerRequest::BeginPasswordLogin {
+            opus_id,
+            username_lookup_hash,
+            now_ms,
+        } => match state
+            .clef
+            .begin_login_by_lookup_hash(opus_id, &username_lookup_hash, now_ms)
+        {
+            Ok(ch) => BrokerResponse::LoginChallenge(ch),
+            Err(e) => BrokerResponse::Error(e.to_string()),
+        },
+        BrokerRequest::FinishPasswordLogin { proof, now_ms } => {
+            match state.clef.finish_password_login(&proof, now_ms) {
+                Ok(session) => BrokerResponse::AuthenticatedSession(session),
+                Err(e) => BrokerResponse::Error(e.to_string()),
+            }
+        }
+    }
+}
+
+/// Running standalone `cantus-broker` server hosting blind `Clef` auth and blind `Cadence` relay.
+pub struct BrokerServer {
+    local_addr: SocketAddr,
+    node_verifying_key: VerifyingKey,
+    authority_verifying_key: VerifyingKey,
+    security: TransportSecurity,
+    clef: Arc<ClefService<SqliteClefStore>>,
+    relay: Arc<BrokerRelayStore>,
+    shutdown: Arc<AtomicBool>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl BrokerServer {
+    /// Starts a fluent [`BrokerServerBuilder`] with secure defaults (encrypted `FermataChannel`).
+    pub fn builder() -> BrokerServerBuilder {
+        BrokerServerBuilder {
+            bind_addr: "127.0.0.1:0".to_owned(),
+            sqlite_target: SqliteTarget::InMemory,
+            node_identity: None,
+            authority_keypair: None,
+            totp_seal_key: None,
+            password_policy: PasswordPolicy::standard(),
+            argon2_params: Argon2Params::INTERACTIVE,
+            security: TransportSecurity::FermataChannel,
+            io_timeout: Duration::from_secs(10),
+        }
+    }
+
+    /// Returns the actual bound TCP [`SocketAddr`].
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Returns the broker node's `Ed25519` public transport key for client pinning.
+    pub const fn node_verifying_key(&self) -> VerifyingKey {
+        self.node_verifying_key
+    }
+
+    /// Returns the `Clef` authority `Ed25519` public key for offline `IdentityToken` verification.
+    pub const fn authority_verifying_key(&self) -> VerifyingKey {
+        self.authority_verifying_key
+    }
+
+    /// Returns the active [`TransportSecurity`] mode.
+    pub const fn security(&self) -> TransportSecurity {
+        self.security
+    }
+
+    /// Returns a handle to the embedded `ClefService` (e.g., for initial admin bootstrap/tests).
+    pub fn clef(&self) -> Arc<ClefService<SqliteClefStore>> {
+        Arc::clone(&self.clef)
+    }
+
+    /// Returns a handle to the blind SQLite relay store.
+    pub fn relay(&self) -> Arc<BrokerRelayStore> {
+        Arc::clone(&self.relay)
+    }
+
+    /// Returns read-only migration reports for both `"cantus-clef"` and `"cantus-broker"`.
+    pub fn inspect_migrations(
+        &self,
+    ) -> Result<(Vec<MigrationReport>, Vec<MigrationReport>), BrokerError> {
+        let clef_report = self.clef.store().inspect_migrations()?;
+        let broker_report = BrokerRelayStore::inspect_migrations(self.clef.store())?;
+        Ok((clef_report, broker_report))
+    }
+
+    /// Gracefully shuts down the TCP accept loop and joins its background thread.
+    pub fn shutdown(&mut self) {
+        if !self.shutdown.swap(true, Ordering::AcqRel) {
+            let wake_ip = match self.local_addr.ip() {
+                IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+                other => other,
+            };
+            let _ = TcpStream::connect(SocketAddr::new(wake_ip, self.local_addr.port()));
+        }
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for BrokerServer {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}

@@ -1,0 +1,292 @@
+//! End-to-end live integration tests for `cantus-broker`:
+//! * Fluent `.NET`-inspired `BrokerServer::builder()` & `BrokerClient::builder()`
+//! * Mutual `cantus-fermata::channel` encrypted TCP framing (with MITM key-pinning rejection)
+//! * Blind Mode 3 password login (plaintext username/password never cross the wire)
+//! * Live multi-device `CadenceEngine` sync (fields, collaborative text, live cursors, attachments)
+//! * Hostile Cloud zero-knowledge verification directly on raw SQLite database file bytes
+//! * Opt-in `--allow-plaintext-dev` local debugging mode
+
+use std::time::Duration;
+
+use cantus_broker::{BrokerClient, BrokerError, BrokerServer, TransportSecurity};
+use cantus_cadence::{
+    CadenceEngine, CadenceError, ConflictPolicy, DeviceId, FieldValue, MemoryCadenceStore,
+    OctaveId, OpusId, PresenceUpdate, RecordId,
+};
+use cantus_clef::{
+    AttributeValue, RegisterUserRequest, UserProfile, Username, prove_password_login,
+};
+use cantus_core::{MigrationStatus, UserId};
+use cantus_fermata::{
+    Argon2Params, EnvelopeContext, EpochKey, FermataError, SigningKeyPair, UserMasterKey,
+    VaultEnvelope, random_array,
+};
+
+const FAST_ARGON2: Argon2Params = Argon2Params {
+    memory_kib: 1_024,
+    iterations: 1,
+    lanes: 1,
+};
+
+struct TempDbGuard(std::path::PathBuf);
+
+impl Drop for TempDbGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let mut wal = self.0.as_os_str().to_os_string();
+        wal.push("-wal");
+        let _ = std::fs::remove_file(&wal);
+        let mut shm = self.0.as_os_str().to_os_string();
+        shm.push("-shm");
+        let _ = std::fs::remove_file(&shm);
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn live_tcp_broker_blind_auth_sync_presence_blobs_and_zero_plaintext_on_disk()
+-> Result<(), BrokerError> {
+    let rand_suffix = u64::from_be_bytes(random_array::<8>()?);
+    let db_path = std::env::temp_dir().join(format!("cantus_live_broker_{rand_suffix:016x}.db"));
+    let _cleanup = TempDbGuard(db_path.clone());
+
+    // 1. Start live SQLite-backed broker using fluent builder (encrypted FermataChannel by default).
+    let mut broker = BrokerServer::builder()
+        .bind("127.0.0.1:0")
+        .with_sqlite_file(&db_path)
+        .with_argon2_params(FAST_ARGON2)
+        .with_io_timeout(Duration::from_secs(5))
+        .start()?;
+    assert_eq!(broker.security(), TransportSecurity::FermataChannel);
+
+    // Inspect EF-style pure-Rust migrations for both components.
+    let (clef_migs, broker_migs) = broker.inspect_migrations()?;
+    assert_eq!(clef_migs.len(), 1);
+    assert_eq!(clef_migs[0].status, MigrationStatus::Applied);
+    assert_eq!(broker_migs.len(), 1);
+    assert_eq!(broker_migs[0].status, MigrationStatus::Applied);
+
+    // Bootstrap Opus/Octave & register Alice on the broker's Clef service.
+    let opus = OpusId::DEFAULT;
+    let octave = OctaveId::DEFAULT;
+    let t0: u64 = 1_765_900_000_000;
+    broker.clef().bootstrap_default_workspace(t0)?;
+
+    let alice_username = Username::parse("alice_sovereign")?;
+    let alice_password = "Correct!Horse9Battery#Staple";
+    let mut profile = UserProfile::new(&alice_username);
+    profile.set_attribute(
+        "email",
+        AttributeValue::Text("alice.secret@home.local".to_owned()),
+    );
+    let registered = broker.clef().register_user(
+        &RegisterUserRequest {
+            opus_id: opus,
+            octave_id: octave,
+            username: alice_username.clone(),
+            password: alice_password.to_owned(),
+            profile,
+        },
+        t0,
+    )?;
+
+    // 2. MITM rejection: connecting with wrong pinned server key fails closed during handshake.
+    let wrong_key = SigningKeyPair::generate()?.verifying_key();
+    let mitm_attempt = BrokerClient::builder()
+        .connect_to(broker.local_addr())
+        .expect_server_key(wrong_key)
+        .connect();
+    assert!(matches!(
+        mitm_attempt,
+        Err(BrokerError::Fermata(FermataError::HandshakeFailed))
+    ));
+
+    // 3. Connect two live client devices over mutually authenticated FermataChannel TCP.
+    let laptop_client = BrokerClient::builder()
+        .connect_to(broker.local_addr())
+        .expect_server_key(broker.node_verifying_key())
+        .with_io_timeout(Duration::from_secs(5))
+        .connect()?;
+    let phone_client = BrokerClient::builder()
+        .connect_to(broker.local_addr())
+        .expect_server_key(broker.node_verifying_key())
+        .with_io_timeout(Duration::from_secs(5))
+        .connect()?;
+
+    let info = laptop_client.server_info()?;
+    assert_eq!(info.node_verifying_key, broker.node_verifying_key());
+    assert_eq!(
+        info.authority_verifying_key,
+        broker.authority_verifying_key()
+    );
+    assert_eq!(
+        info.four_part_version,
+        cantus_core::version_info().four_part
+    );
+
+    // 4. Blind Mode 3 zero-knowledge password login over live TCP.
+    let challenge = laptop_client.begin_password_login(opus, &alice_username, t0 + 100)?;
+    let (proof, vault_kek) = prove_password_login(&challenge, alice_password.as_bytes(), None)?;
+    let session = laptop_client.finish_password_login(&proof, t0 + 200)?;
+
+    // Offline verification of the Ed25519-signed IdentityToken using the broker's authority key.
+    session
+        .token
+        .verify(&info.authority_verifying_key, t0 + 250)?;
+    assert_eq!(session.token.claims.user_id, registered.user_id);
+
+    // Unwrap Alice's UserMasterKey strictly on the client using client-only vault_kek.
+    let enc_umk = session
+        .encrypted_umk
+        .ok_or_else(|| BrokerError::Protocol("missing encrypted_umk".to_owned()))?;
+    let umk_ctx = EnvelopeContext {
+        opus_id: opus,
+        octave_id: octave,
+        record_id: RecordId::from_bytes(*registered.user_id.as_bytes()),
+        version: session.credential_version,
+    };
+    let raw_umk = VaultEnvelope::open_with_epoch(&umk_ctx, &enc_umk, &vault_kek)?;
+    let unlocked_umk = UserMasterKey::from_bytes(cantus_core::SecretBytes::from_vec(raw_umk))?;
+    assert_eq!(
+        unlocked_umk.derive_app_key(opus, octave, "todo")?.key_id(),
+        registered
+            .master_key
+            .derive_app_key(opus, octave, "todo")?
+            .key_id()
+    );
+
+    // 5. Two live CadenceEngines syncing over TCP through BrokerClient (impl SyncTransport).
+    let dev_laptop = DeviceId::from_bytes([0x01; 16]);
+    let dev_phone = DeviceId::from_bytes([0x02; 16]);
+    let epoch_key = EpochKey::generate(1)?;
+
+    laptop_client.register_presence_peer(opus, octave, dev_laptop)?;
+    phone_client.register_presence_peer(opus, octave, dev_phone)?;
+
+    let mut laptop = CadenceEngine::new(MemoryCadenceStore::new(), opus, octave, dev_laptop, t0);
+    let mut phone = CadenceEngine::new(MemoryCadenceStore::new(), opus, octave, dev_phone, t0);
+
+    let note_id = RecordId::from_bytes([0x44; 16]);
+    laptop.set_field(
+        note_id,
+        "journal",
+        "title",
+        FieldValue::Text("Ultra Secret Tax Return 2026".to_owned()),
+        ConflictPolicy::LastWriteWins,
+        &epoch_key,
+        t0 + 1_000,
+    )?;
+    laptop.insert_text(
+        note_id,
+        "journal",
+        "body",
+        0,
+        "Confidential home vault body.",
+        &epoch_key,
+        t0 + 1_010,
+    )?;
+
+    // Upload a chunked encrypted attachment over live TCP.
+    let secret_pdf = b"PDF-SECRET-BANK-ACCOUNT-99887766-CANNOT-LEAK-TO-CLOUD".repeat(200);
+    let manifest = laptop.store_attachment(&secret_pdf, &epoch_key, 4_096)?;
+    let uploaded = laptop.push_attachment_chunks(&laptop_client, &manifest)?;
+    assert_eq!(uploaded, manifest.chunk_hashes.len());
+
+    // Push from laptop -> broker SQLite -> pull on phone over live TCP.
+    let pushed = laptop.sync_with(&laptop_client, "broker", &epoch_key, t0 + 1_020)?;
+    assert!(pushed.pushed_ops >= 2);
+    let pulled = phone.sync_with(&phone_client, "broker", &epoch_key, t0 + 1_030)?;
+    assert_eq!(pulled.applied_remote_ops, pushed.pushed_ops);
+
+    let phone_rec = phone
+        .get_record(note_id, &epoch_key)?
+        .ok_or(CadenceError::NotFound)?;
+    assert_eq!(
+        phone_rec.fields["title"].value,
+        FieldValue::Text("Ultra Secret Tax Return 2026".to_owned())
+    );
+    let FieldValue::CollaborativeText(ref crdt) = phone_rec.fields["body"].value else {
+        return Err(BrokerError::Cadence(CadenceError::FieldTypeMismatch));
+    };
+    assert_eq!(crdt.render_string(), "Confidential home vault body.");
+
+    // Lazily fetch encrypted attachment chunks over live TCP and verify byte-exact equality.
+    let fetched_pdf = phone.load_attachment(Some(&phone_client), &manifest, &epoch_key)?;
+    assert_eq!(fetched_pdf, secret_pdf);
+
+    // Live ephemeral cursor presence routed in-memory through the live TCP broker.
+    let anchor = crdt.anchor_for_visible_pos(12);
+    phone.publish_presence(
+        &phone_client,
+        &PresenceUpdate {
+            opus_id: opus,
+            octave_id: octave,
+            user_id: UserId::from_bytes(*registered.user_id.as_bytes()),
+            device_id: dev_phone,
+            record_id: note_id,
+            field_name: "body".to_owned(),
+            cursor_anchor: anchor,
+            selection_end: None,
+            typing: true,
+            updated_at_ms: t0 + 1_100,
+        },
+        &epoch_key,
+    )?;
+    assert_eq!(
+        laptop.poll_presence(&laptop_client, &epoch_key, t0 + 1_110)?,
+        1
+    );
+    assert_eq!(laptop.active_cursors(note_id, t0 + 1_120).len(), 1);
+
+    // 6. Shut down broker cleanly and inspect raw SQLite file bytes on disk for zero leakage!
+    drop(laptop_client);
+    drop(phone_client);
+    broker.shutdown();
+
+    let raw_db_bytes = std::fs::read(&db_path)
+        .map_err(|e| BrokerError::Io(format!("read sqlite file failed: {e}")))?;
+    assert_ne!(raw_db_bytes.len(), 0);
+    let forbidden: &[&[u8]] = &[
+        b"alice_sovereign",
+        b"Correct!Horse9Battery#Staple",
+        b"alice.secret@home.local",
+        b"Ultra Secret Tax Return 2026",
+        b"Confidential home vault body.",
+        b"PDF-SECRET-BANK-ACCOUNT-99887766",
+        b"journal",
+    ];
+    for needle in forbidden {
+        assert!(
+            !raw_db_bytes.windows(needle.len()).any(|w| w == *needle),
+            "SQLite broker file leaked plaintext bytes!"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn broker_explicit_plaintext_dev_mode_works_when_opted_in() -> Result<(), BrokerError> {
+    let mut broker = BrokerServer::builder()
+        .bind("127.0.0.1:0")
+        .with_sqlite_in_memory()
+        .allow_plaintext_dev(true)
+        .start()?;
+    assert_eq!(broker.security(), TransportSecurity::PlaintextDev);
+
+    let client = BrokerClient::builder()
+        .connect_to(broker.local_addr())
+        .allow_plaintext_dev(true)
+        .connect()?;
+    assert!(client.server_verifying_key().is_none());
+
+    let info = client.server_info()?;
+    assert_eq!(
+        info.four_part_version,
+        cantus_core::version_info().four_part
+    );
+
+    drop(client);
+    broker.shutdown();
+    Ok(())
+}

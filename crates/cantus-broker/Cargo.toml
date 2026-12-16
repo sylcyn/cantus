@@ -9,8 +9,10 @@ publish.workspace = true
 
 [dependencies]
 cantus-core = { workspace = true }
-cantus-clef = { workspace = true }
-cantus-cadence = { workspace = true }
+cantus-fermata = { workspace = true }
+cantus-clef = { workspace = true, features = ["sqlite"] }
+cantus-cadence = { workspace = true, features = ["sqlite", "lan-p2p"] }
+rusqlite = { workspace = true }
 
 [lints]
 workspace = true

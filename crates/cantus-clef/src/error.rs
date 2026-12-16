@@ -46,6 +46,8 @@ pub enum ClefError {
     Storage(String),
     /// Database schema migration or checksum validation error.
     MigrationFailed(String),
+    /// Enterprise federation (OIDC, SAML 2.0, or SCIM 2.0) protocol or policy error.
+    Federation(String),
 }
 
 impl From<CoreError> for ClefError {
@@ -83,6 +85,7 @@ impl fmt::Display for ClefError {
             Self::EscrowNotEnabled => f.write_str("octave admin escrow is not enabled"),
             Self::Storage(msg) => write!(f, "storage error: {msg}"),
             Self::MigrationFailed(msg) => write!(f, "migration error: {msg}"),
+            Self::Federation(msg) => write!(f, "federation error: {msg}"),
         }
     }
 }

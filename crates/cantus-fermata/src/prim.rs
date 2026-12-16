@@ -82,6 +82,11 @@ pub fn hash(data: &[u8]) -> [u8; HASH_LEN] {
     *blake3::hash(data).as_bytes()
 }
 
+/// Computes a 32-byte keyed `BLAKE3` MAC.
+pub fn keyed_hash(key: &[u8; HASH_LEN], data: &[u8]) -> [u8; HASH_LEN] {
+    *blake3::keyed_hash(key, data).as_bytes()
+}
+
 /// Derives a domain-separated 32-byte subkey using `BLAKE3` `derive_key`.
 pub fn kdf_derive_key(context: &str, key_material: &[u8]) -> [u8; SYMMETRIC_KEY_LEN] {
     blake3::derive_key(context, key_material)
@@ -200,6 +205,22 @@ pub fn x25519_keygen() -> Result<(SecretBytes, [u8; X25519_KEY_LEN]), FermataErr
     let secret = SecretBytes::from_vec(raw_sk.to_vec());
     zeroize_slice(&mut raw_sk);
     Ok((secret, *pk))
+}
+
+/// Computes an `X25519` Diffie-Hellman shared secret, rejecting low-order public keys.
+pub fn x25519_dh(
+    secret: &[u8],
+    peer_public: &[u8; X25519_KEY_LEN],
+) -> Result<SecretBytes, FermataError> {
+    let peer_pk =
+        x25519::PublicKey::from_slice(peer_public).map_err(|_| FermataError::InvalidKeyMaterial)?;
+    let mut raw_sk: [u8; X25519_KEY_LEN] = secret
+        .try_into()
+        .map_err(|_| FermataError::InvalidKeyMaterial)?;
+    let sk = x25519::SecretKey::new(raw_sk);
+    zeroize_slice(&mut raw_sk);
+    let dh = peer_pk.dh(&sk).map_err(|_| FermataError::HandshakeFailed)?;
+    Ok(SecretBytes::from_vec(dh.to_vec()))
 }
 
 /// Generates a new FIPS 203 `ML-KEM-768` 64-byte private seed and 1184-byte encapsulation key.

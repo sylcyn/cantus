@@ -31,6 +31,10 @@ pub enum FermataError {
     PasswordKdfFailed,
     /// Recovery kit string failed syntax or checksum verification.
     InvalidRecoveryKit,
+    /// Authenticated transport handshake failed (malformed message, bad peer key, or tampered transcript).
+    HandshakeFailed,
+    /// Transport session sequence counter reached its safety limit.
+    NonceExhausted,
     /// Underlying canonical codec error.
     Codec(CoreError),
 }
@@ -62,6 +66,8 @@ impl fmt::Display for FermataError {
             Self::SignatureInvalid => f.write_str("signature verification failed"),
             Self::PasswordKdfFailed => f.write_str("Argon2id key derivation failed"),
             Self::InvalidRecoveryKit => f.write_str("invalid or corrupted recovery kit"),
+            Self::HandshakeFailed => f.write_str("authenticated transport handshake failed"),
+            Self::NonceExhausted => f.write_str("transport session nonce counter exhausted"),
             Self::Codec(err) => write!(f, "envelope codec error: {err}"),
         }
     }

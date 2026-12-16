@@ -10,6 +10,7 @@
 //!   bucket padding, and multi-recipient wrapping (plus a reserved `Stream` mode header byte).
 //! * [`recovery`] — Checksummed Crockford Base32 Personal Recovery Kits and `Argon2id` password wrapping.
 
+pub mod channel;
 pub mod envelope;
 pub mod error;
 pub mod keys;
@@ -18,6 +19,9 @@ pub(crate) mod prim;
 pub mod recovery;
 
 pub use cantus_core::{OctaveId, OpusId, RecordId, SecretBytes};
+pub use channel::{
+    CHANNEL_PROTOCOL_VERSION, ChannelInitiator, ChannelResponder, ChannelRole, TransportSession,
+};
 pub use envelope::{
     EnvelopeContext, EnvelopeHeader, RecipientSlotSummary, VaultEnvelope, VaultRecipient,
 };
@@ -43,6 +47,11 @@ pub fn random_array<const N: usize>() -> Result<[u8; N], FermataError> {
 /// Computes a 32-byte `BLAKE3` cryptographic digest.
 pub fn blake3_hash(data: &[u8]) -> [u8; 32] {
     prim::hash(data)
+}
+
+/// Computes a 32-byte keyed `BLAKE3` MAC.
+pub fn blake3_keyed_hash(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
+    prim::keyed_hash(key, data)
 }
 
 /// Derives a domain-separated 32-byte subkey via `BLAKE3` `derive_key`.
