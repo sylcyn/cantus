@@ -1,12 +1,17 @@
-//! `cantus-keysig` — Optional offline authorization policy engine (RBAC / ABAC / `ReBAC`).
+//! `cantus-keysig` — Strictly optional offline authorization policy engine (RBAC / ABAC / `ReBAC`).
+//!
+//! Depends solely on `cantus-core` so simple applications using `Clef` group membership checks
+//! never compile or ship a policy engine unless they opt in.
+
+pub mod domain;
+pub mod error;
+pub mod service;
 
 pub use cantus_core::{GroupId, OctaveId, OpusId, UserId};
-
-/// Authorization decision returned by local policy evaluation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Decision {
-    /// Access is explicitly permitted.
-    Allow,
-    /// Access is denied.
-    Deny,
-}
+pub use domain::policy::{Condition, Effect, PolicyStatement, PrincipalMatcher};
+pub use domain::rebac::{EntityRef, MAX_REBAC_DEPTH, RelationshipGraph, RelationshipTuple};
+pub use domain::request::{
+    Decision, EvaluationReason, EvaluationReport, PrincipalContext, ResourceContext,
+};
+pub use error::KeysigError;
+pub use service::engine::PolicyEngine;

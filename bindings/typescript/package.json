@@ -1,0 +1,16 @@
+{
+  "name": "@cantus/sdk",
+  "version": "0.1.0",
+  "description": "Zero-knowledge, local-first identity, encryption, policy, and sync SDK for TypeScript and JavaScript.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./fermata": "./src/fermata.ts",
+    "./keysig": "./src/keysig.ts",
+    "./clef": "./src/clef.ts",
+    "./cadence": "./src/cadence.ts"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

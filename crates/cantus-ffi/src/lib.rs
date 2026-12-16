@@ -1,8 +1,13 @@
-//! `cantus-ffi` — Unified native binary boundary for .NET, TypeScript, Python, Go, and Java.
+//! `cantus-ffi` — Unified native binary boundary for `.NET`, TypeScript, Python, Go, and Java 22+ FFM.
 //!
-//! All secret key material remains inside Rust locked memory behind opaque numeric handles.
+//! All secret key material remains inside Rust zeroizing memory behind opaque numeric handles.
+
+pub mod arena;
+pub mod c_api;
 
 use cantus_core::VersionInfo;
+
+pub use c_api::{CantusBuffer, CantusStatus};
 
 /// Returns the ABI protocol version exposed by the compiled native library.
 pub const fn abi_version() -> u32 {

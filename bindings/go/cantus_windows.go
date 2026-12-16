@@ -1,0 +1,374 @@
+//go:build windows
+
+package cantus
+
+import (
+	"fmt"
+	"os"
+	"sync"
+	"syscall"
+	"unsafe"
+)
+
+const ExpectedABIVersion uint32 = 1
+
+type Status int32
+
+const (
+	StatusOK               Status = 0
+	StatusInvalidArgument  Status = 1
+	StatusInvalidHandle    Status = 2
+	StatusCryptoError      Status = 3
+	StatusDecryptionFailed Status = 4
+	StatusNotFound         Status = 5
+	StatusInternalPanic    Status = 99
+)
+
+type PaddingProfile uint8
+
+const (
+	PaddingExact     PaddingProfile = 0
+	PaddingBucket256 PaddingProfile = 1
+	PaddingBucket4K  PaddingProfile = 2
+)
+
+type Error struct {
+	Status  Status
+	Message string
+}
+
+func (e *Error) Error() string {
+	return fmt.Sprintf("cantus error (%d): %s", e.Status, e.Message)
+}
+
+type cantusBuffer struct {
+	ptr uintptr
+	len uintptr
+	cap uintptr
+}
+
+var (
+	initOnce sync.Once
+	initErr  error
+
+	procAbiVersion        *syscall.LazyProc
+	procVersionFourPart   *syscall.LazyProc
+	procVersionInfoString *syscall.LazyProc
+	procLastError         *syscall.LazyProc
+	procBufferFree        *syscall.LazyProc
+	procHandleFree        *syscall.LazyProc
+	procMasterKeyGen      *syscall.LazyProc
+	procDeriveAppKey      *syscall.LazyProc
+	procVaultSealApp      *syscall.LazyProc
+	procVaultOpenApp      *syscall.LazyProc
+	procRecoveryCreate    *syscall.LazyProc
+	procRecoveryUnwrap    *syscall.LazyProc
+	procKeysigNew         *syscall.LazyProc
+	procKeysigAssignRole  *syscall.LazyProc
+	procKeysigRevokeRole  *syscall.LazyProc
+	procKeysigAddPolicy   *syscall.LazyProc
+	procKeysigEvaluate    *syscall.LazyProc
+)
+
+func ensureLoaded() error {
+	initOnce.Do(func() {
+		libPath := os.Getenv("CANTUS_NATIVE_LIB")
+		if libPath == "" {
+			libPath = "cantus_ffi.dll"
+		}
+		dll := syscall.NewLazyDLL(libPath)
+		if err := dll.Load(); err != nil {
+			initErr = err
+			return
+		}
+		procAbiVersion = dll.NewProc("cantus_abi_version")
+		procVersionFourPart = dll.NewProc("cantus_version_four_part")
+		procVersionInfoString = dll.NewProc("cantus_version_info_string")
+		procLastError = dll.NewProc("cantus_last_error")
+		procBufferFree = dll.NewProc("cantus_buffer_free")
+		procHandleFree = dll.NewProc("cantus_handle_free")
+		procMasterKeyGen = dll.NewProc("cantus_master_key_generate")
+		procDeriveAppKey = dll.NewProc("cantus_master_key_derive_app_key")
+		procVaultSealApp = dll.NewProc("cantus_vault_seal_for_app")
+		procVaultOpenApp = dll.NewProc("cantus_vault_open_for_app")
+		procRecoveryCreate = dll.NewProc("cantus_recovery_kit_create_and_wrap")
+		procRecoveryUnwrap = dll.NewProc("cantus_recovery_kit_unwrap")
+		procKeysigNew = dll.NewProc("cantus_keysig_new")
+		procKeysigAssignRole = dll.NewProc("cantus_keysig_assign_user_role")
+		procKeysigRevokeRole = dll.NewProc("cantus_keysig_revoke_user_role")
+		procKeysigAddPolicy = dll.NewProc("cantus_keysig_add_role_policy")
+		procKeysigEvaluate = dll.NewProc("cantus_keysig_evaluate")
+
+		abi, _, _ := procAbiVersion.Call()
+		if uint32(abi) != ExpectedABIVersion {
+			initErr = &Error{
+				Status:  StatusInvalidArgument,
+				Message: fmt.Sprintf("ABI mismatch: expected %d, got %d", ExpectedABIVersion, uint32(abi)),
+			}
+		}
+	})
+	return initErr
+}
+
+func slicePtr(b []byte) uintptr {
+	if len(b) == 0 {
+		return 0
+	}
+	return uintptr(unsafe.Pointer(&b[0]))
+}
+
+func takeAndFree(buf *cantusBuffer) []byte {
+	defer procBufferFree.Call(uintptr(unsafe.Pointer(buf)))
+	if buf.ptr == 0 || buf.len == 0 {
+		return nil
+	}
+	src := unsafe.Slice((*byte)(unsafe.Pointer(buf.ptr)), int(buf.len))
+	out := make([]byte, len(src))
+	copy(out, src)
+	return out
+}
+
+func checkStatus(r1 uintptr) error {
+	st := Status(int32(r1))
+	if st == StatusOK {
+		return nil
+	}
+	var errBuf cantusBuffer
+	var detail string
+	if er, _, _ := procLastError.Call(uintptr(unsafe.Pointer(&errBuf))); Status(int32(er)) == StatusOK {
+		detail = string(takeAndFree(&errBuf))
+	}
+	return &Error{Status: st, Message: detail}
+}
+
+func ABIVersion() (uint32, error) {
+	if err := ensureLoaded(); err != nil {
+		return 0, err
+	}
+	r, _, _ := procAbiVersion.Call()
+	return uint32(r), nil
+}
+
+func FourPartVersion() (string, error) {
+	if err := ensureLoaded(); err != nil {
+		return "", err
+	}
+	var buf cantusBuffer
+	r, _, _ := procVersionFourPart.Call(uintptr(unsafe.Pointer(&buf)))
+	if err := checkStatus(r); err != nil {
+		return "", err
+	}
+	return string(takeAndFree(&buf)), nil
+}
+
+func VersionInfoString() (string, error) {
+	if err := ensureLoaded(); err != nil {
+		return "", err
+	}
+	var buf cantusBuffer
+	r, _, _ := procVersionInfoString.Call(uintptr(unsafe.Pointer(&buf)))
+	if err := checkStatus(r); err != nil {
+		return "", err
+	}
+	return string(takeAndFree(&buf)), nil
+}
+
+type MasterKey struct{ handle uint64 }
+type AppKey struct{ handle uint64 }
+type PolicyEngine struct{ handle uint64 }
+
+func GenerateMasterKey() (*MasterKey, error) {
+	if err := ensureLoaded(); err != nil {
+		return nil, err
+	}
+	var h uint64
+	r, _, _ := procMasterKeyGen.Call(uintptr(unsafe.Pointer(&h)))
+	if err := checkStatus(r); err != nil {
+		return nil, err
+	}
+	return &MasterKey{handle: h}, nil
+}
+
+func RecoverMasterKey(printableKit string, wrapped []byte) (*MasterKey, error) {
+	if err := ensureLoaded(); err != nil {
+		return nil, err
+	}
+	kitBytes := []byte(printableKit)
+	var h uint64
+	r, _, _ := procRecoveryUnwrap.Call(
+		slicePtr(kitBytes), uintptr(len(kitBytes)),
+		slicePtr(wrapped), uintptr(len(wrapped)),
+		uintptr(unsafe.Pointer(&h)),
+	)
+	if err := checkStatus(r); err != nil {
+		return nil, err
+	}
+	return &MasterKey{handle: h}, nil
+}
+
+func (m *MasterKey) Close() error {
+	if m == nil || m.handle == 0 {
+		return nil
+	}
+	h := m.handle
+	m.handle = 0
+	r, _, _ := procHandleFree.Call(uintptr(h))
+	return checkStatus(r)
+}
+
+func (m *MasterKey) DeriveAppKey(opusID, octaveID [16]byte, appID string) (*AppKey, error) {
+	appBytes := []byte(appID)
+	var h uint64
+	r, _, _ := procDeriveAppKey.Call(
+		uintptr(m.handle),
+		uintptr(unsafe.Pointer(&opusID[0])),
+		uintptr(unsafe.Pointer(&octaveID[0])),
+		slicePtr(appBytes), uintptr(len(appBytes)),
+		uintptr(unsafe.Pointer(&h)),
+	)
+	if err := checkStatus(r); err != nil {
+		return nil, err
+	}
+	return &AppKey{handle: h}, nil
+}
+
+func (m *MasterKey) CreateRecoveryKit() (string, []byte, error) {
+	var kitBuf, wrapBuf cantusBuffer
+	r, _, _ := procRecoveryCreate.Call(
+		uintptr(m.handle),
+		uintptr(unsafe.Pointer(&kitBuf)),
+		uintptr(unsafe.Pointer(&wrapBuf)),
+	)
+	if err := checkStatus(r); err != nil {
+		return "", nil, err
+	}
+	return string(takeAndFree(&kitBuf)), takeAndFree(&wrapBuf), nil
+}
+
+func (a *AppKey) Close() error {
+	if a == nil || a.handle == 0 {
+		return nil
+	}
+	h := a.handle
+	a.handle = 0
+	r, _, _ := procHandleFree.Call(uintptr(h))
+	return checkStatus(r)
+}
+
+func (a *AppKey) Seal(opusID, octaveID, recordID [16]byte, version uint64, plaintext []byte, padding PaddingProfile) ([]byte, error) {
+	var out cantusBuffer
+	r, _, _ := procVaultSealApp.Call(
+		uintptr(a.handle),
+		uintptr(unsafe.Pointer(&opusID[0])),
+		uintptr(unsafe.Pointer(&octaveID[0])),
+		uintptr(unsafe.Pointer(&recordID[0])),
+		uintptr(version),
+		slicePtr(plaintext), uintptr(len(plaintext)),
+		uintptr(padding),
+		uintptr(unsafe.Pointer(&out)),
+	)
+	if err := checkStatus(r); err != nil {
+		return nil, err
+	}
+	return takeAndFree(&out), nil
+}
+
+func (a *AppKey) Open(opusID, octaveID, recordID [16]byte, version uint64, envelope []byte) ([]byte, error) {
+	var out cantusBuffer
+	r, _, _ := procVaultOpenApp.Call(
+		uintptr(a.handle),
+		uintptr(unsafe.Pointer(&opusID[0])),
+		uintptr(unsafe.Pointer(&octaveID[0])),
+		uintptr(unsafe.Pointer(&recordID[0])),
+		uintptr(version),
+		slicePtr(envelope), uintptr(len(envelope)),
+		uintptr(unsafe.Pointer(&out)),
+	)
+	if err := checkStatus(r); err != nil {
+		return nil, err
+	}
+	return takeAndFree(&out), nil
+}
+
+func NewPolicyEngine() (*PolicyEngine, error) {
+	if err := ensureLoaded(); err != nil {
+		return nil, err
+	}
+	var h uint64
+	r, _, _ := procKeysigNew.Call(uintptr(unsafe.Pointer(&h)))
+	if err := checkStatus(r); err != nil {
+		return nil, err
+	}
+	return &PolicyEngine{handle: h}, nil
+}
+
+func (p *PolicyEngine) Close() error {
+	if p == nil || p.handle == 0 {
+		return nil
+	}
+	h := p.handle
+	p.handle = 0
+	r, _, _ := procHandleFree.Call(uintptr(h))
+	return checkStatus(r)
+}
+
+func (p *PolicyEngine) AssignUserRole(userID [16]byte, role string) error {
+	rb := []byte(role)
+	r, _, _ := procKeysigAssignRole.Call(
+		uintptr(p.handle),
+		uintptr(unsafe.Pointer(&userID[0])),
+		slicePtr(rb), uintptr(len(rb)),
+	)
+	return checkStatus(r)
+}
+
+func (p *PolicyEngine) RevokeUserRole(userID [16]byte, role string) error {
+	rb := []byte(role)
+	r, _, _ := procKeysigRevokeRole.Call(
+		uintptr(p.handle),
+		uintptr(unsafe.Pointer(&userID[0])),
+		slicePtr(rb), uintptr(len(rb)),
+	)
+	return checkStatus(r)
+}
+
+func (p *PolicyEngine) AddRolePolicy(policyID string, allow bool, role, action, resourceType string, requireSameOctave bool) error {
+	pid, rb, ab, rtb := []byte(policyID), []byte(role), []byte(action), []byte(resourceType)
+	var allowU, sameOctU uintptr
+	if allow {
+		allowU = 1
+	}
+	if requireSameOctave {
+		sameOctU = 1
+	}
+	r, _, _ := procKeysigAddPolicy.Call(
+		uintptr(p.handle),
+		slicePtr(pid), uintptr(len(pid)),
+		allowU,
+		slicePtr(rb), uintptr(len(rb)),
+		slicePtr(ab), uintptr(len(ab)),
+		slicePtr(rtb), uintptr(len(rtb)),
+		sameOctU,
+	)
+	return checkStatus(r)
+}
+
+func (p *PolicyEngine) Evaluate(userID, opusID, principalOctave [16]byte, action, resourceType, resourceID string, resourceOctave [16]byte) (bool, error) {
+	ab, rtb, ridb := []byte(action), []byte(resourceType), []byte(resourceID)
+	var out byte
+	r, _, _ := procKeysigEvaluate.Call(
+		uintptr(p.handle),
+		uintptr(unsafe.Pointer(&userID[0])),
+		uintptr(unsafe.Pointer(&opusID[0])),
+		uintptr(unsafe.Pointer(&principalOctave[0])),
+		slicePtr(ab), uintptr(len(ab)),
+		slicePtr(rtb), uintptr(len(rtb)),
+		slicePtr(ridb), uintptr(len(ridb)),
+		uintptr(unsafe.Pointer(&resourceOctave[0])),
+		uintptr(unsafe.Pointer(&out)),
+	)
+	if err := checkStatus(r); err != nil {
+		return false, err
+	}
+	return out != 0, nil
+}

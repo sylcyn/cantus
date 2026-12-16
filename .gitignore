@@ -16,16 +16,37 @@
 !/docs/**/
 !/docs/**/*.md
 
-# Rust workspace crates
+# Rust workspace crates & C-ABI headers
 !/crates/
 !/crates/**/
 !/crates/**/Cargo.toml
 !/crates/**/*.rs
+!/crates/**/include/
+!/crates/**/include/*.h
 
-# Multi-language bindings (extend with language-specific extensions as bindings are added)
+# Multi-language bindings (purposeful source & manifest files only)
 !/bindings/
 !/bindings/**/
 !/bindings/**/*.md
+!/bindings/dotnet/**/*.csproj
+!/bindings/dotnet/**/*.cs
+!/bindings/python/**/*.py
+!/bindings/go/**/go.mod
+!/bindings/go/**/*.go
+!/bindings/java/**/*.java
+!/bindings/typescript/**/package.json
+!/bindings/typescript/**/tsconfig.json
+!/bindings/typescript/**/*.ts
+!/bindings/typescript/**/*.mjs
 
-# Hard-exclude build artifacts anywhere in the tree
+# Hard-exclude build/runtime outputs anywhere in the tree
 target/
+bin/
+obj/
+__pycache__/
+node_modules/
+*.class
+*.dll
+*.so
+*.dylib
+*.exe
