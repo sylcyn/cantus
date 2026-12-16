@@ -34,6 +34,8 @@ pub enum CoreError {
     InvalidBool(u8),
     /// Unconsumed trailing bytes remained after decoding a canonical frame.
     TrailingBytes(usize),
+    /// SQL schema identifier contained invalid characters or exceeded length bounds.
+    InvalidIdentifier(String),
     /// Logical clock counter overflowed `u32::MAX`.
     ClockOverflow,
     /// Remote HLC timestamp exceeded the allowed physical drift bound.
@@ -68,6 +70,9 @@ impl fmt::Display for CoreError {
             Self::InvalidBool(b) => write!(f, "invalid boolean byte 0x{b:02x}"),
             Self::TrailingBytes(n) => {
                 write!(f, "{n} unexpected trailing byte(s) in canonical frame")
+            }
+            Self::InvalidIdentifier(name) => {
+                write!(f, "invalid SQL schema identifier '{name}'")
             }
             Self::ClockOverflow => f.write_str("hybrid logical clock counter overflow"),
             Self::ClockDriftExceeded {

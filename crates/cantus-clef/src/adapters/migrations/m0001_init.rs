@@ -1,0 +1,173 @@
+//! Initial `cantus-clef` schema (`clef_*` prefixed tables, zero plaintext credentials/attributes).
+
+use cantus_core::migration::{MigrationBuilder, MigrationSpec, OnDelete};
+
+/// Migration specification `1`: initial `cantus-clef` identity schema.
+pub const SPEC: MigrationSpec = MigrationSpec {
+    version: 1,
+    name: "m0001_init",
+    up,
+    down: Some(down),
+};
+
+/// Creates all `clef_*` tables and secondary indexes.
+pub fn up(m: &mut MigrationBuilder) {
+    create_hierarchy_tables(m);
+    create_credential_tables(m);
+    create_group_tables(m);
+}
+
+fn create_hierarchy_tables(m: &mut MigrationBuilder) {
+    m.create_table("clef_opuses", |t| {
+        t.blob("opus_id").primary_key();
+        t.blob("authority_verifying_key").not_null();
+        t.blob("encrypted_metadata").not_null();
+        t.int64("created_at_ms").not_null();
+    });
+
+    m.create_table("clef_octaves", |t| {
+        t.blob("octave_id").primary_key();
+        t.blob("opus_id")
+            .not_null()
+            .references("clef_opuses", "opus_id", OnDelete::Cascade);
+        t.blob("escrow_x25519_pk").nullable();
+        t.blob("escrow_mlkem_ek").nullable();
+        t.blob("encrypted_metadata").not_null();
+        t.int64("created_at_ms").not_null();
+    });
+    m.create_index("idx_clef_octaves_opus", "clef_octaves", &["opus_id"]);
+
+    m.create_table("clef_users", |t| {
+        t.blob("user_id").primary_key();
+        t.blob("opus_id")
+            .not_null()
+            .references("clef_opuses", "opus_id", OnDelete::Cascade);
+        t.blob("octave_id")
+            .not_null()
+            .references("clef_octaves", "octave_id", OnDelete::Restrict);
+        t.blob("username_lookup_hash").not_null();
+        t.blob("enc_x25519_pk").not_null();
+        t.blob("enc_mlkem_ek").not_null();
+        t.blob("signing_verifying_key").not_null();
+        t.blob("encrypted_profile").not_null();
+        t.blob("recovery_wrapped_umk").not_null();
+        t.bool("disabled").not_null().default_bool(false);
+        t.int64("created_at_ms").not_null();
+        t.unique(&["opus_id", "username_lookup_hash"]);
+    });
+}
+
+fn create_credential_tables(m: &mut MigrationBuilder) {
+    m.create_table("clef_password_credentials", |t| {
+        t.blob("user_id")
+            .primary_key()
+            .references("clef_users", "user_id", OnDelete::Cascade);
+        t.blob("pw_salt").not_null();
+        t.int64("argon2_memory_kib").not_null();
+        t.int64("argon2_iterations").not_null();
+        t.int64("argon2_lanes").not_null();
+        t.blob("auth_verifying_key").not_null();
+        t.blob("encrypted_umk").not_null();
+        t.int64("credential_version").not_null();
+    });
+
+    m.create_table("clef_totp_credentials", |t| {
+        t.blob("user_id")
+            .primary_key()
+            .references("clef_users", "user_id", OnDelete::Cascade);
+        t.blob("encrypted_secret").not_null();
+        t.int64("last_used_step").nullable();
+        t.bool("enabled").not_null().default_bool(false);
+    });
+
+    m.create_table("clef_passkey_credentials", |t| {
+        t.blob("credential_id").primary_key();
+        t.blob("user_id")
+            .not_null()
+            .references("clef_users", "user_id", OnDelete::Cascade);
+        t.text("rp_id").not_null();
+        t.blob("public_key").not_null();
+        t.int64("sign_count").not_null().default_int(0);
+        t.blob("prf_wrapped_umk").nullable();
+        t.int64("created_at_ms").not_null();
+    });
+    m.create_index(
+        "idx_clef_passkeys_user",
+        "clef_passkey_credentials",
+        &["user_id"],
+    );
+
+    m.create_table("clef_login_challenges", |t| {
+        t.blob("challenge_id").primary_key();
+        t.blob("user_id")
+            .not_null()
+            .references("clef_users", "user_id", OnDelete::Cascade);
+        t.blob("opus_id").not_null();
+        t.blob("octave_id").not_null();
+        t.blob("pw_salt").not_null();
+        t.int64("argon2_memory_kib").not_null();
+        t.int64("argon2_iterations").not_null();
+        t.int64("argon2_lanes").not_null();
+        t.blob("server_nonce").not_null();
+        t.int64("expires_at_ms").not_null();
+    });
+}
+
+fn create_group_tables(m: &mut MigrationBuilder) {
+    m.create_table("clef_groups", |t| {
+        t.blob("group_id").primary_key();
+        t.blob("opus_id")
+            .not_null()
+            .references("clef_opuses", "opus_id", OnDelete::Cascade);
+        t.blob("octave_id")
+            .not_null()
+            .references("clef_octaves", "octave_id", OnDelete::Cascade);
+        t.blob("admin_verifying_key").not_null();
+        t.int64("current_epoch").not_null();
+        t.blob("encrypted_metadata").not_null();
+        t.int64("created_at_ms").not_null();
+    });
+    m.create_index("idx_clef_groups_octave", "clef_groups", &["octave_id"]);
+
+    m.create_table("clef_group_members", |t| {
+        t.blob("group_id")
+            .not_null()
+            .references("clef_groups", "group_id", OnDelete::Cascade);
+        t.blob("user_id")
+            .not_null()
+            .references("clef_users", "user_id", OnDelete::Cascade);
+        t.primary_key(&["group_id", "user_id"]);
+    });
+    m.create_index(
+        "idx_clef_group_members_user",
+        "clef_group_members",
+        &["user_id"],
+    );
+
+    m.create_table("clef_roster_events", |t| {
+        t.blob("group_id")
+            .not_null()
+            .references("clef_groups", "group_id", OnDelete::Cascade);
+        t.int64("seq").not_null();
+        t.blob("event_bytes").not_null();
+        t.primary_key(&["group_id", "seq"]);
+    });
+}
+
+/// Drops all `clef_*` tables in reverse foreign-key dependency order.
+pub fn down(m: &mut MigrationBuilder) {
+    m.drop_table("clef_roster_events");
+    m.drop_index("idx_clef_group_members_user");
+    m.drop_table("clef_group_members");
+    m.drop_index("idx_clef_groups_octave");
+    m.drop_table("clef_groups");
+    m.drop_table("clef_login_challenges");
+    m.drop_index("idx_clef_passkeys_user");
+    m.drop_table("clef_passkey_credentials");
+    m.drop_table("clef_totp_credentials");
+    m.drop_table("clef_password_credentials");
+    m.drop_table("clef_users");
+    m.drop_index("idx_clef_octaves_opus");
+    m.drop_table("clef_octaves");
+    m.drop_table("clef_opuses");
+}

@@ -50,6 +50,15 @@ pub fn kdf_derive_key(context: &str, key_material: &[u8]) -> [u8; 32] {
     prim::kdf_derive_key(context, key_material)
 }
 
+/// Derives a 32-byte key from a user password and 16-byte salt using `Argon2id` v19.
+pub fn derive_password_key(
+    password: &[u8],
+    salt: &[u8; 16],
+    params: Argon2Params,
+) -> Result<SecretBytes, FermataError> {
+    prim::pwhash_argon2id(password, salt, params)
+}
+
 /// Envelope format version supported by this crate.
 pub const ENVELOPE_VERSION: u8 = 1;
 

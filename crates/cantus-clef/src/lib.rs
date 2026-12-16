@@ -1,7 +1,46 @@
-//! `cantus-clef` — Zero-knowledge identity, authentication, and multi-mode broker library.
+//! `cantus-clef` — Three-mode zero-knowledge identity, authentication, and multi-app vault broker.
+//!
+//! Organized strictly along Clean Architecture & DDD boundaries:
+//! * [`domain`] — Pure entities (`Opus`, `Octave`, `Group`, `User`), `PasswordPolicy`, RFC 6238
+//!   TOTP, Passkey PRF, offline-verifiable `IdentityToken`, and Admin-signed roster chains.
+//! * [`ports`] — Storage-agnostic [`ClefStore`] trait (zero SQL or network imports).
+//! * [`service`] — [`ClefService`] application use cases.
+//! * [`adapters`] — Concrete adapters (`MemoryClefStore`, `LocalIdentityBroker`, and optional
+//!   feature-gated `SqliteClefStore` with embedded `.sql` migrations).
 
+pub mod adapters;
+pub mod domain;
+pub mod error;
+pub mod ports;
+pub mod service;
+
+pub use adapters::ipc::{AppSessionGrant, LocalIdentityBroker};
+pub use adapters::memory::MemoryClefStore;
+#[cfg(feature = "sqlite")]
+pub use adapters::sqlite::SqliteClefStore;
 pub use cantus_core::{GroupId, OctaveId, OpusId, UserId};
 pub use cantus_fermata::EnvelopeMode;
+pub use domain::auth::{
+    LoginChallenge, LoginProof, PasskeyAssertion, PasskeyCredentialRecord,
+    PasswordCredentialRecord, TotpCredentialRecord, build_passkey_transcript, prove_password_login,
+    unwrap_umk_with_passkey_prf, wrap_umk_with_passkey_prf,
+};
+pub use domain::entities::{
+    AttributeValue, GroupRecord, OctaveRecord, OpusRecord, UserProfile, UserRecord, Username,
+};
+pub use domain::password::{PasswordPolicy, PasswordViolation};
+pub use domain::roster::{
+    RosterEventKind, SignedRosterEvent, WrappedEpochGrant, unwrap_epoch_key_grant,
+    verify_roster_chain,
+};
+pub use domain::token::{IdentityClaims, IdentityToken};
+pub use domain::totp::{TotpConfig, TotpSecret};
+pub use error::ClefError;
+pub use ports::store::ClefStore;
+pub use service::clef_service::{
+    AuthenticatedSession, ClefService, CreateGroupRequest, CreatedGroup, RegisterUserRequest,
+    RegisteredUser, RotatedGroupEpoch,
+};
 
 /// Operating mode for the `Clef` identity provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

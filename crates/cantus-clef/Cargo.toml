@@ -10,11 +10,14 @@ publish.workspace = true
 [dependencies]
 cantus-core = { workspace = true }
 cantus-fermata = { workspace = true }
+rusqlite = { workspace = true, optional = true }
 
 [features]
 default = []
-sqlite = []
+sqlite = ["dep:rusqlite"]
+# Reserved feature flag for post-v1 PostgreSQL adapter.
 postgres = []
+# Reserved feature flag for Phase 5 SAML 2.0 / OIDC / SCIM 2.0 federation bridge.
 federation = []
 
 [lints]

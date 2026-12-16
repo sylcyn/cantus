@@ -1,0 +1,262 @@
+//! Deterministic in-memory [`ClefStore`] adapter for unit tests and ephemeral workspaces.
+
+use std::collections::BTreeMap;
+use std::sync::RwLock;
+
+use cantus_core::{GroupId, OctaveId, OpusId, UserId};
+
+use crate::domain::auth::{
+    LoginChallenge, PasskeyCredentialRecord, PasswordCredentialRecord, TotpCredentialRecord,
+};
+use crate::domain::entities::{GroupRecord, OctaveRecord, OpusRecord, UserRecord};
+use crate::domain::roster::SignedRosterEvent;
+use crate::error::ClefError;
+use crate::ports::store::ClefStore;
+
+#[derive(Default)]
+struct InnerState {
+    opuses: BTreeMap<OpusId, OpusRecord>,
+    octaves: BTreeMap<OctaveId, OctaveRecord>,
+    users: BTreeMap<UserId, UserRecord>,
+    username_index: BTreeMap<(OpusId, [u8; 32]), UserId>,
+    passwords: BTreeMap<UserId, PasswordCredentialRecord>,
+    totp: BTreeMap<UserId, TotpCredentialRecord>,
+    passkeys: BTreeMap<Vec<u8>, PasskeyCredentialRecord>,
+    challenges: BTreeMap<[u8; 16], LoginChallenge>,
+    groups: BTreeMap<GroupId, GroupRecord>,
+    group_members: BTreeMap<GroupId, Vec<UserId>>,
+    roster_events: BTreeMap<GroupId, Vec<SignedRosterEvent>>,
+}
+
+/// Thread-safe, zero-dependency in-memory implementation of [`ClefStore`].
+#[derive(Default)]
+pub struct MemoryClefStore {
+    state: RwLock<InnerState>,
+}
+
+impl MemoryClefStore {
+    /// Creates an empty in-memory store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn read_state(&self) -> Result<std::sync::RwLockReadGuard<'_, InnerState>, ClefError> {
+        self.state
+            .read()
+            .map_err(|_| ClefError::Storage("in-memory lock poisoned".to_owned()))
+    }
+
+    fn write_state(&self) -> Result<std::sync::RwLockWriteGuard<'_, InnerState>, ClefError> {
+        self.state
+            .write()
+            .map_err(|_| ClefError::Storage("in-memory lock poisoned".to_owned()))
+    }
+}
+
+impl ClefStore for MemoryClefStore {
+    fn save_opus(&self, opus: &OpusRecord) -> Result<(), ClefError> {
+        self.write_state()?
+            .opuses
+            .insert(opus.opus_id, opus.clone());
+        Ok(())
+    }
+
+    fn get_opus(&self, opus_id: OpusId) -> Result<Option<OpusRecord>, ClefError> {
+        Ok(self.read_state()?.opuses.get(&opus_id).cloned())
+    }
+
+    fn list_opuses(&self) -> Result<Vec<OpusRecord>, ClefError> {
+        Ok(self.read_state()?.opuses.values().cloned().collect())
+    }
+
+    fn save_octave(&self, octave: &OctaveRecord) -> Result<(), ClefError> {
+        self.write_state()?
+            .octaves
+            .insert(octave.octave_id, octave.clone());
+        Ok(())
+    }
+
+    fn get_octave(&self, octave_id: OctaveId) -> Result<Option<OctaveRecord>, ClefError> {
+        Ok(self.read_state()?.octaves.get(&octave_id).cloned())
+    }
+
+    fn list_octaves(&self, opus_id: OpusId) -> Result<Vec<OctaveRecord>, ClefError> {
+        Ok(self
+            .read_state()?
+            .octaves
+            .values()
+            .filter(|o| o.opus_id == opus_id)
+            .cloned()
+            .collect())
+    }
+
+    fn create_user_with_password(
+        &self,
+        user: &UserRecord,
+        cred: &PasswordCredentialRecord,
+    ) -> Result<(), ClefError> {
+        let mut s = self.write_state()?;
+        let key = (user.opus_id, user.username_lookup_hash);
+        if s.username_index.contains_key(&key) || s.users.contains_key(&user.user_id) {
+            return Err(ClefError::AlreadyExists);
+        }
+        s.username_index.insert(key, user.user_id);
+        s.users.insert(user.user_id, user.clone());
+        s.passwords.insert(cred.user_id, cred.clone());
+        Ok(())
+    }
+
+    fn get_user(&self, user_id: UserId) -> Result<Option<UserRecord>, ClefError> {
+        Ok(self.read_state()?.users.get(&user_id).cloned())
+    }
+
+    fn find_user_by_lookup_hash(
+        &self,
+        opus_id: OpusId,
+        lookup_hash: &[u8; 32],
+    ) -> Result<Option<UserRecord>, ClefError> {
+        let s = self.read_state()?;
+        let Some(&uid) = s.username_index.get(&(opus_id, *lookup_hash)) else {
+            return Ok(None);
+        };
+        Ok(s.users.get(&uid).cloned())
+    }
+
+    fn get_password_credential(
+        &self,
+        user_id: UserId,
+    ) -> Result<Option<PasswordCredentialRecord>, ClefError> {
+        Ok(self.read_state()?.passwords.get(&user_id).cloned())
+    }
+
+    fn update_password_credential(&self, cred: &PasswordCredentialRecord) -> Result<(), ClefError> {
+        let mut s = self.write_state()?;
+        if !s.users.contains_key(&cred.user_id) {
+            return Err(ClefError::NotFound);
+        }
+        s.passwords.insert(cred.user_id, cred.clone());
+        Ok(())
+    }
+
+    fn save_totp_credential(&self, totp: &TotpCredentialRecord) -> Result<(), ClefError> {
+        self.write_state()?.totp.insert(totp.user_id, totp.clone());
+        Ok(())
+    }
+
+    fn get_totp_credential(
+        &self,
+        user_id: UserId,
+    ) -> Result<Option<TotpCredentialRecord>, ClefError> {
+        Ok(self.read_state()?.totp.get(&user_id).cloned())
+    }
+
+    fn update_totp_last_step(&self, user_id: UserId, step: u64) -> Result<(), ClefError> {
+        let mut s = self.write_state()?;
+        let rec = s.totp.get_mut(&user_id).ok_or(ClefError::NotFound)?;
+        rec.last_used_step = Some(step);
+        Ok(())
+    }
+
+    fn save_passkey(&self, passkey: &PasskeyCredentialRecord) -> Result<(), ClefError> {
+        self.write_state()?
+            .passkeys
+            .insert(passkey.credential_id.clone(), passkey.clone());
+        Ok(())
+    }
+
+    fn get_passkey(
+        &self,
+        credential_id: &[u8],
+    ) -> Result<Option<PasskeyCredentialRecord>, ClefError> {
+        Ok(self.read_state()?.passkeys.get(credential_id).cloned())
+    }
+
+    fn update_passkey_sign_count(
+        &self,
+        credential_id: &[u8],
+        new_count: u32,
+    ) -> Result<(), ClefError> {
+        let mut s = self.write_state()?;
+        let rec = s
+            .passkeys
+            .get_mut(credential_id)
+            .ok_or(ClefError::NotFound)?;
+        rec.sign_count = new_count;
+        Ok(())
+    }
+
+    fn save_challenge(&self, challenge: &LoginChallenge) -> Result<(), ClefError> {
+        self.write_state()?
+            .challenges
+            .insert(challenge.challenge_id, challenge.clone());
+        Ok(())
+    }
+
+    fn take_challenge(&self, challenge_id: &[u8; 16]) -> Result<Option<LoginChallenge>, ClefError> {
+        Ok(self.write_state()?.challenges.remove(challenge_id))
+    }
+
+    fn save_group_with_event(
+        &self,
+        group: &GroupRecord,
+        members: &[UserId],
+        event: &SignedRosterEvent,
+    ) -> Result<(), ClefError> {
+        let mut s = self.write_state()?;
+        if s.groups.contains_key(&group.group_id) {
+            return Err(ClefError::AlreadyExists);
+        }
+        s.groups.insert(group.group_id, group.clone());
+        s.group_members.insert(group.group_id, members.to_vec());
+        s.roster_events.insert(group.group_id, vec![event.clone()]);
+        Ok(())
+    }
+
+    fn get_group(&self, group_id: GroupId) -> Result<Option<GroupRecord>, ClefError> {
+        Ok(self.read_state()?.groups.get(&group_id).cloned())
+    }
+
+    fn list_user_groups(&self, user_id: UserId) -> Result<Vec<GroupId>, ClefError> {
+        let s = self.read_state()?;
+        Ok(s.group_members
+            .iter()
+            .filter_map(|(&gid, members)| members.contains(&user_id).then_some(gid))
+            .collect())
+    }
+
+    fn list_group_members(&self, group_id: GroupId) -> Result<Vec<UserId>, ClefError> {
+        Ok(self
+            .read_state()?
+            .group_members
+            .get(&group_id)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn commit_roster_event(
+        &self,
+        group_id: GroupId,
+        new_epoch: u32,
+        members: &[UserId],
+        event: &SignedRosterEvent,
+    ) -> Result<(), ClefError> {
+        let mut s = self.write_state()?;
+        let group = s.groups.get_mut(&group_id).ok_or(ClefError::NotFound)?;
+        group.current_epoch = new_epoch;
+        s.group_members.insert(group_id, members.to_vec());
+        s.roster_events
+            .entry(group_id)
+            .or_default()
+            .push(event.clone());
+        Ok(())
+    }
+
+    fn list_roster_events(&self, group_id: GroupId) -> Result<Vec<SignedRosterEvent>, ClefError> {
+        Ok(self
+            .read_state()?
+            .roster_events
+            .get(&group_id)
+            .cloned()
+            .unwrap_or_default())
+    }
+}

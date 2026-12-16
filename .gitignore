@@ -21,8 +21,6 @@
 !/crates/**/
 !/crates/**/Cargo.toml
 !/crates/**/*.rs
-!/crates/**/migrations/
-!/crates/**/migrations/*.sql
 
 # Multi-language bindings (extend with language-specific extensions as bindings are added)
 !/bindings/

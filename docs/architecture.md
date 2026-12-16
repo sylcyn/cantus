@@ -111,7 +111,7 @@ The five core crates (`cantus-core`, `cantus-fermata`, `cantus-clef`, `cantus-ke
 
 ## 5. Storage & Multi-Language Packaging Strategy
 
-* **Storage Traits (No Heavy ORM):** Domain traits (`ClefStore`, `CadenceStore`) with verified **SQLite** adapter + embedded squashable `.sql` migration runner; **PostgreSQL** deferred post-v1.
+* **Storage Traits (No Heavy ORM):** Domain traits (`ClefStore`, `CadenceStore`) backed by pure-Rust dialect-aware migrations (`cantus-core::migration::MigrationBuilder`, rendering both SQLite and PostgreSQL DDL), component-namespaced history (`_cantus_migrations(component, version)`), and strict crate table prefixes (`clef_*`, `cadence_*`). **SQLite** verified first; **PostgreSQL** deferred post-v1.
 * **Single Unified Native Binary (`cantus-ffi`):** One shared library (`cantus_native.dll` / `.so` / `.dylib` / `.wasm`) keeps all secret keys trapped inside Rust behind opaque handles with zero runtime duplication.
 
 ---

@@ -1,0 +1,905 @@
+//! Core `ClefService` orchestrating registration, zero-knowledge login, MFA, Passkeys,
+//! signed group epoch rotation, Octave Admin Escrow, and offline recovery.
+
+use cantus_core::{GroupId, OctaveId, OpusId, RecordId, SecretBytes, UserId};
+use cantus_fermata::{
+    Argon2Params, EnvelopeContext, EpochKey, HybridKeyPair, HybridPublicKey, PaddingProfile,
+    RecoveryKit, SigningKeyPair, UserMasterKey, VaultEnvelope, VaultRecipient, VerifyingKey,
+    random_array,
+};
+
+use crate::domain::auth::{
+    LoginChallenge, LoginProof, PasskeyAssertion, PasskeyCredentialRecord,
+    PasswordCredentialRecord, TotpCredentialRecord, build_login_transcript,
+    build_passkey_transcript, derive_client_password_material, umk_envelope_context,
+};
+use crate::domain::entities::{
+    GroupRecord, OctaveRecord, OpusRecord, UserProfile, UserRecord, Username,
+};
+use crate::domain::password::PasswordPolicy;
+use crate::domain::roster::{
+    RosterEventKind, SignedRosterEvent, WrappedEpochGrant, verify_roster_chain,
+    wrap_epoch_key_for_recipient,
+};
+use crate::domain::token::{IdentityClaims, IdentityToken};
+use crate::domain::totp::{TotpConfig, TotpSecret};
+use crate::error::ClefError;
+use crate::ports::store::ClefStore;
+
+const DEFAULT_TOKEN_TTL_MS: u64 = 60 * 60 * 1_000; // 1 hour
+const DEFAULT_CHALLENGE_TTL_MS: u64 = 2 * 60 * 1_000; // 2 minutes
+
+/// Input parameters for registering a new user account.
+pub struct RegisterUserRequest {
+    /// Target `Opus` (defaults to [`OpusId::DEFAULT`] in single-org apps).
+    pub opus_id: OpusId,
+    /// Target `Octave` (defaults to [`OctaveId::DEFAULT`] in single-location apps).
+    pub octave_id: OctaveId,
+    /// Validated username.
+    pub username: Username,
+    /// Plaintext password (validated and stretched client-side; never persisted).
+    pub password: String,
+    /// Optional profile carrying custom attributes (e.g., `email`, `department`).
+    pub profile: UserProfile,
+}
+
+/// Client-side output from user registration, containing secrets that stay strictly on the client.
+pub struct RegisteredUser {
+    /// Newly assigned opaque 128-bit user ID.
+    pub user_id: UserId,
+    /// User's unlocked root [`UserMasterKey`].
+    pub master_key: UserMasterKey,
+    /// Printable Personal [`RecoveryKit`] (display once to the user).
+    pub recovery_kit: RecoveryKit,
+    /// User's hybrid post-quantum keypair (`X25519 + ML-KEM-768`) for group key sharing.
+    pub encryption_keypair: HybridKeyPair,
+    /// User's `Ed25519` signing keypair for signing client & admin assertions.
+    pub signing_keypair: SigningKeyPair,
+}
+
+/// Output returned by the authority upon successful password or Passkey authentication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedSession {
+    /// Stateless `Ed25519`-signed token verifiable 100% offline by any app.
+    pub token: IdentityToken,
+    /// Encrypted `UserMasterKey` envelope released ONLY after proof + MFA verification.
+    pub encrypted_umk: Option<Vec<u8>>,
+    /// Credential version bound into `encrypted_umk`'s AAD.
+    pub credential_version: u64,
+}
+
+/// Input parameters for creating a new cryptographic `Group`.
+pub struct CreateGroupRequest<'a> {
+    /// Owning `Opus` identifier.
+    pub opus_id: OpusId,
+    /// Owning `Octave` identifier.
+    pub octave_id: OctaveId,
+    /// Admin user authoring the initial signed roster event.
+    pub admin_user_id: UserId,
+    /// Admin's `Ed25519` signing keypair.
+    pub admin_signing_keypair: &'a SigningKeyPair,
+    /// Founding member `UserId`s receiving wrapped epoch `1` grants.
+    pub initial_members: &'a [UserId],
+    /// `Fermata`-encrypted group metadata (e.g., human-readable group name).
+    pub encrypted_metadata: Vec<u8>,
+}
+
+/// Result of creating a new `Group` with its initial cryptographic epoch.
+pub struct CreatedGroup {
+    /// Persisted group record.
+    pub group: GroupRecord,
+    /// Epoch `1` symmetric key (held client-side by authorized members).
+    pub epoch_key: EpochKey,
+    /// Initial `seq = 1` Admin-signed roster event.
+    pub event: SignedRosterEvent,
+}
+
+/// Result of revoking a member and rotating a group's epoch key.
+pub struct RotatedGroupEpoch {
+    /// Fresh `epoch + 1` symmetric key inaccessible to the revoked member.
+    pub new_epoch_key: EpochKey,
+    /// Newly appended Admin-signed roster event.
+    pub event: SignedRosterEvent,
+}
+
+/// Clean Architecture Application Service for `cantus-clef`.
+pub struct ClefService<S: ClefStore> {
+    store: S,
+    authority_keypair: SigningKeyPair,
+    totp_seal_key: EpochKey,
+    password_policy: PasswordPolicy,
+    argon2_params: Argon2Params,
+    totp_config: TotpConfig,
+    token_ttl_ms: u64,
+}
+
+impl<S: ClefStore> ClefService<S> {
+    /// Constructs a new `ClefService` over `store`.
+    pub fn new(store: S, authority_keypair: SigningKeyPair, totp_seal_key: EpochKey) -> Self {
+        Self {
+            store,
+            authority_keypair,
+            totp_seal_key,
+            password_policy: PasswordPolicy::standard(),
+            argon2_params: Argon2Params::INTERACTIVE,
+            totp_config: TotpConfig::default(),
+            token_ttl_ms: DEFAULT_TOKEN_TTL_MS,
+        }
+    }
+
+    /// Configures a custom [`PasswordPolicy`] (e.g., [`PasswordPolicy::enterprise`]).
+    #[must_use]
+    pub fn with_password_policy(mut self, policy: PasswordPolicy) -> Self {
+        self.password_policy = policy;
+        self
+    }
+
+    /// Configures custom `Argon2id` parameters (useful for device-tuned cost or fast tests).
+    #[must_use]
+    pub const fn with_argon2_params(mut self, params: Argon2Params) -> Self {
+        self.argon2_params = params;
+        self
+    }
+
+    /// Configures the lifetime of issued offline-verifiable [`IdentityToken`]s.
+    #[must_use]
+    pub const fn with_token_ttl_ms(mut self, ttl_ms: u64) -> Self {
+        self.token_ttl_ms = ttl_ms;
+        self
+    }
+
+    /// Returns a reference to the underlying storage adapter.
+    pub const fn store(&self) -> &S {
+        &self.store
+    }
+
+    /// Returns the `Opus` authority's `Ed25519` public key for offline token verification.
+    pub const fn authority_verifying_key(&self) -> VerifyingKey {
+        self.authority_keypair.verifying_key()
+    }
+
+    /// Idempotently initializes the implicit single-`Opus` (`OpusId::DEFAULT`) and single-`Octave`
+    /// (`OctaveId::DEFAULT`) records so standalone apps require zero multi-tenant boilerplate.
+    pub fn bootstrap_default_workspace(&self, now_ms: u64) -> Result<(), ClefError> {
+        if self.store.get_opus(OpusId::DEFAULT)?.is_none() {
+            let opus = OpusRecord {
+                opus_id: OpusId::DEFAULT,
+                authority_verifying_key: self.authority_keypair.verifying_key(),
+                encrypted_metadata: Vec::new(),
+                created_at_ms: now_ms,
+            };
+            self.store.save_opus(&opus)?;
+        }
+
+        if self.store.get_octave(OctaveId::DEFAULT)?.is_none() {
+            let octave = OctaveRecord {
+                octave_id: OctaveId::DEFAULT,
+                opus_id: OpusId::DEFAULT,
+                escrow_public_key: None,
+                encrypted_metadata: Vec::new(),
+                created_at_ms: now_ms,
+            };
+            self.store.save_octave(&octave)?;
+        }
+
+        Ok(())
+    }
+
+    /// Creates an additional `Opus` (organization) for multi-org deployments.
+    pub fn create_opus(
+        &self,
+        encrypted_metadata: Vec<u8>,
+        now_ms: u64,
+    ) -> Result<OpusRecord, ClefError> {
+        let opus = OpusRecord {
+            opus_id: OpusId::from_bytes(random_array::<16>()?),
+            authority_verifying_key: self.authority_keypair.verifying_key(),
+            encrypted_metadata,
+            created_at_ms: now_ms,
+        };
+        self.store.save_opus(&opus)?;
+        Ok(opus)
+    }
+
+    /// Creates a new `Octave` (tenant / branch / home location) inside an existing `Opus`.
+    pub fn create_octave(
+        &self,
+        opus_id: OpusId,
+        escrow_public_key: Option<HybridPublicKey>,
+        encrypted_metadata: Vec<u8>,
+        now_ms: u64,
+    ) -> Result<OctaveRecord, ClefError> {
+        if self.store.get_opus(opus_id)?.is_none() {
+            return Err(ClefError::NotFound);
+        }
+        let octave = OctaveRecord {
+            octave_id: OctaveId::from_bytes(random_array::<16>()?),
+            opus_id,
+            escrow_public_key,
+            encrypted_metadata,
+            created_at_ms: now_ms,
+        };
+        self.store.save_octave(&octave)?;
+        Ok(octave)
+    }
+
+    /// Enables or rotates the optional enterprise **Octave Admin Escrow** public key on an `Octave`.
+    pub fn set_octave_escrow(
+        &self,
+        octave_id: OctaveId,
+        escrow_public_key: Option<HybridPublicKey>,
+    ) -> Result<OctaveRecord, ClefError> {
+        let mut octave = self
+            .store
+            .get_octave(octave_id)?
+            .ok_or(ClefError::NotFound)?;
+        octave.escrow_public_key = escrow_public_key;
+        self.store.save_octave(&octave)?;
+        Ok(octave)
+    }
+
+    /// Registers a new user with password policy enforcement, zero-knowledge split-key credential,
+    /// encrypted optional profile attributes, and a Personal Recovery Kit.
+    pub fn register_user(
+        &self,
+        req: &RegisterUserRequest,
+        now_ms: u64,
+    ) -> Result<RegisteredUser, ClefError> {
+        let octave = self
+            .store
+            .get_octave(req.octave_id)?
+            .ok_or(ClefError::NotFound)?;
+        if octave.opus_id != req.opus_id {
+            return Err(ClefError::NotFound);
+        }
+
+        self.password_policy
+            .validate(&req.password, Some(&req.username))
+            .map_err(ClefError::PasswordPolicyViolation)?;
+
+        let lookup_hash = req.username.lookup_hash(req.opus_id);
+        if self
+            .store
+            .find_user_by_lookup_hash(req.opus_id, &lookup_hash)?
+            .is_some()
+        {
+            return Err(ClefError::AlreadyExists);
+        }
+
+        let user_id = UserId::from_bytes(random_array::<16>()?);
+        let master_key = UserMasterKey::generate()?;
+        let recovery_kit = RecoveryKit::generate()?;
+        let encryption_keypair = HybridKeyPair::generate()?;
+        let signing_keypair = SigningKeyPair::generate()?;
+
+        let pw_salt = random_array::<16>()?;
+        let derived =
+            derive_client_password_material(req.password.as_bytes(), &pw_salt, self.argon2_params)?;
+
+        let umk_ctx = umk_envelope_context(req.opus_id, req.octave_id, user_id, 1);
+        let encrypted_umk = VaultEnvelope::seal(
+            &umk_ctx,
+            master_key.as_bytes(),
+            &[VaultRecipient::Epoch(&derived.vault_kek)],
+            PaddingProfile::Bucket256,
+        )?;
+
+        let recovery_wrapped_umk = recovery_kit.wrap_master_key(&master_key)?;
+
+        // Seal profile (username + optional custom attributes) under an isolated profile AppKey.
+        let profile_app_key =
+            master_key.derive_app_key(req.opus_id, req.octave_id, "cantus.clef.profile")?;
+        let profile_ctx = EnvelopeContext {
+            opus_id: req.opus_id,
+            octave_id: req.octave_id,
+            record_id: RecordId::from_bytes(*user_id.as_bytes()),
+            version: 1,
+        };
+        let mut profile_bytes = req.profile.to_canonical_bytes()?;
+        let encrypted_profile = VaultEnvelope::seal_for_app(
+            &profile_ctx,
+            &profile_bytes,
+            &profile_app_key,
+            PaddingProfile::Bucket256,
+        );
+        cantus_core::secret::zeroize_slice(&mut profile_bytes);
+        let encrypted_profile = encrypted_profile?;
+
+        let user = UserRecord {
+            user_id,
+            opus_id: req.opus_id,
+            octave_id: req.octave_id,
+            username_lookup_hash: lookup_hash,
+            encryption_public_key: encryption_keypair.public_key().clone(),
+            signing_verifying_key: signing_keypair.verifying_key(),
+            encrypted_profile,
+            recovery_wrapped_umk,
+            disabled: false,
+            created_at_ms: now_ms,
+        };
+
+        let cred = PasswordCredentialRecord {
+            user_id,
+            pw_salt,
+            argon2_params: self.argon2_params,
+            auth_verifying_key: derived.auth_keypair.verifying_key(),
+            encrypted_umk,
+            credential_version: 1,
+        };
+
+        self.store.create_user_with_password(&user, &cred)?;
+
+        Ok(RegisteredUser {
+            user_id,
+            master_key,
+            recovery_kit,
+            encryption_keypair,
+            signing_keypair,
+        })
+    }
+
+    /// Decrypts a user's encrypted profile (display username + optional custom attributes) client-side.
+    pub fn decrypt_user_profile(
+        &self,
+        user_id: UserId,
+        master_key: &UserMasterKey,
+    ) -> Result<UserProfile, ClefError> {
+        let user = self.store.get_user(user_id)?.ok_or(ClefError::NotFound)?;
+        let profile_app_key =
+            master_key.derive_app_key(user.opus_id, user.octave_id, "cantus.clef.profile")?;
+        let profile_ctx = EnvelopeContext {
+            opus_id: user.opus_id,
+            octave_id: user.octave_id,
+            record_id: RecordId::from_bytes(*user.user_id.as_bytes()),
+            version: 1,
+        };
+        let raw =
+            VaultEnvelope::open_with_app(&profile_ctx, &user.encrypted_profile, &profile_app_key)?;
+        UserProfile::from_canonical_bytes(&raw)
+    }
+
+    /// Step 1 of zero-knowledge login: issues a one-time [`LoginChallenge`] for `username`.
+    pub fn begin_login(
+        &self,
+        opus_id: OpusId,
+        username: &Username,
+        now_ms: u64,
+    ) -> Result<LoginChallenge, ClefError> {
+        let lookup_hash = username.lookup_hash(opus_id);
+        let user = self
+            .store
+            .find_user_by_lookup_hash(opus_id, &lookup_hash)?
+            .ok_or(ClefError::AuthenticationFailed)?;
+        if user.disabled {
+            return Err(ClefError::Unauthorized);
+        }
+        let cred = self
+            .store
+            .get_password_credential(user.user_id)?
+            .ok_or(ClefError::AuthenticationFailed)?;
+
+        let challenge = LoginChallenge {
+            challenge_id: random_array::<16>()?,
+            user_id: user.user_id,
+            opus_id: user.opus_id,
+            octave_id: user.octave_id,
+            pw_salt: cred.pw_salt,
+            argon2_params: cred.argon2_params,
+            server_nonce: random_array::<32>()?,
+            expires_at_ms: now_ms.saturating_add(DEFAULT_CHALLENGE_TTL_MS),
+        };
+        self.store.save_challenge(&challenge)?;
+        Ok(challenge)
+    }
+
+    /// Step 2 of zero-knowledge password login: verifies the client's `Ed25519` proof and optional
+    /// TOTP MFA code, then issues an offline-verifiable [`IdentityToken`] and releases `encrypted_umk`.
+    pub fn finish_password_login(
+        &self,
+        proof: &LoginProof,
+        now_ms: u64,
+    ) -> Result<AuthenticatedSession, ClefError> {
+        let challenge = self
+            .store
+            .take_challenge(&proof.challenge_id)?
+            .ok_or(ClefError::AuthenticationFailed)?;
+        if now_ms >= challenge.expires_at_ms {
+            return Err(ClefError::AuthenticationFailed);
+        }
+
+        let user = self
+            .store
+            .get_user(challenge.user_id)?
+            .ok_or(ClefError::AuthenticationFailed)?;
+        if user.disabled {
+            return Err(ClefError::Unauthorized);
+        }
+        let cred = self
+            .store
+            .get_password_credential(user.user_id)?
+            .ok_or(ClefError::AuthenticationFailed)?;
+
+        let transcript = build_login_transcript(&challenge, &proof.client_nonce)?;
+        cred.auth_verifying_key
+            .verify(&transcript, &proof.signature)
+            .map_err(|_| ClefError::AuthenticationFailed)?;
+
+        // Enforce TOTP MFA if enrolled and enabled on this user.
+        if let Some(totp_rec) = self.store.get_totp_credential(user.user_id)?
+            && totp_rec.enabled
+        {
+            let code = proof.totp_code.ok_or(ClefError::TotpRequired)?;
+            let secret = self.unseal_totp_secret(&user, &totp_rec)?;
+            let matched_step = secret.verify_code(
+                code,
+                now_ms / 1_000,
+                totp_rec.last_used_step,
+                self.totp_config,
+            )?;
+            self.store
+                .update_totp_last_step(user.user_id, matched_step)?;
+        }
+
+        let token = self.issue_identity_token(&user, now_ms)?;
+        Ok(AuthenticatedSession {
+            token,
+            encrypted_umk: Some(cred.encrypted_umk),
+            credential_version: cred.credential_version,
+        })
+    }
+
+    /// Client-side helper: unwraps the [`UserMasterKey`] released by [`Self::finish_password_login`].
+    pub fn unwrap_session_master_key(
+        session: &AuthenticatedSession,
+        vault_kek: &EpochKey,
+    ) -> Result<UserMasterKey, ClefError> {
+        let blob = session
+            .encrypted_umk
+            .as_deref()
+            .ok_or(ClefError::AuthenticationFailed)?;
+        let ctx = umk_envelope_context(
+            session.token.claims.opus_id,
+            session.token.claims.octave_id,
+            session.token.claims.user_id,
+            session.credential_version,
+        );
+        let raw = VaultEnvelope::open_with_epoch(&ctx, blob, vault_kek)?;
+        Ok(UserMasterKey::from_bytes(SecretBytes::from_vec(raw))?)
+    }
+
+    /// Begins TOTP enrollment for `user_id`, returning the secret for QR/authenticator provisioning.
+    ///
+    /// TOTP is not enforced on login until [`Self::confirm_totp`] succeeds with a valid code.
+    pub fn enroll_totp(&self, user_id: UserId) -> Result<TotpSecret, ClefError> {
+        let user = self.store.get_user(user_id)?.ok_or(ClefError::NotFound)?;
+        let secret = TotpSecret::generate()?;
+        let encrypted_secret = self.seal_totp_secret(&user, &secret)?;
+
+        let rec = TotpCredentialRecord {
+            user_id,
+            encrypted_secret,
+            last_used_step: None,
+            enabled: false,
+        };
+        self.store.save_totp_credential(&rec)?;
+        Ok(secret)
+    }
+
+    /// Confirms and activates a previously enrolled TOTP factor after verifying a live code.
+    pub fn confirm_totp(
+        &self,
+        user_id: UserId,
+        code: u32,
+        unix_secs: u64,
+    ) -> Result<(), ClefError> {
+        let user = self.store.get_user(user_id)?.ok_or(ClefError::NotFound)?;
+        let mut rec = self
+            .store
+            .get_totp_credential(user_id)?
+            .ok_or(ClefError::NotFound)?;
+        let secret = self.unseal_totp_secret(&user, &rec)?;
+        let matched_step =
+            secret.verify_code(code, unix_secs, rec.last_used_step, self.totp_config)?;
+        rec.last_used_step = Some(matched_step);
+        rec.enabled = true;
+        self.store.save_totp_credential(&rec)
+    }
+
+    /// Registers a WebAuthn / Passkey credential (with optional PRF-wrapped `UserMasterKey`).
+    pub fn register_passkey(&self, passkey: &PasskeyCredentialRecord) -> Result<(), ClefError> {
+        if self.store.get_user(passkey.user_id)?.is_none() {
+            return Err(ClefError::NotFound);
+        }
+        self.store.save_passkey(passkey)
+    }
+
+    /// Completes passwordless Passkey login, validating monotonic `sign_count` and releasing any
+    /// PRF-wrapped `UserMasterKey`.
+    pub fn finish_passkey_login(
+        &self,
+        assertion: &PasskeyAssertion,
+        now_ms: u64,
+    ) -> Result<AuthenticatedSession, ClefError> {
+        let challenge = self
+            .store
+            .take_challenge(&assertion.challenge_id)?
+            .ok_or(ClefError::PasskeyInvalid)?;
+        if now_ms >= challenge.expires_at_ms {
+            return Err(ClefError::PasskeyInvalid);
+        }
+
+        let passkey = self
+            .store
+            .get_passkey(&assertion.credential_id)?
+            .ok_or(ClefError::PasskeyInvalid)?;
+        if passkey.user_id != challenge.user_id {
+            return Err(ClefError::PasskeyInvalid);
+        }
+        if assertion.sign_count <= passkey.sign_count {
+            return Err(ClefError::PasskeyInvalid);
+        }
+
+        let transcript = build_passkey_transcript(
+            &passkey.rp_id,
+            &challenge,
+            &assertion.client_nonce,
+            assertion.sign_count,
+        )?;
+        passkey
+            .public_key
+            .verify(&transcript, &assertion.signature)
+            .map_err(|_| ClefError::PasskeyInvalid)?;
+
+        let user = self
+            .store
+            .get_user(passkey.user_id)?
+            .ok_or(ClefError::NotFound)?;
+        if user.disabled {
+            return Err(ClefError::Unauthorized);
+        }
+
+        self.store
+            .update_passkey_sign_count(&passkey.credential_id, assertion.sign_count)?;
+        let token = self.issue_identity_token(&user, now_ms)?;
+
+        Ok(AuthenticatedSession {
+            token,
+            encrypted_umk: passkey.prf_wrapped_umk,
+            credential_version: 0,
+        })
+    }
+
+    /// Offline account recovery: unwraps the user's `UserMasterKey` using their Personal
+    /// [`RecoveryKit`], validates `new_password`, and rotates the zero-knowledge password verifier.
+    pub fn recover_account_with_kit(
+        &self,
+        user_id: UserId,
+        recovery_kit: &RecoveryKit,
+        new_password: &str,
+        username_hint: Option<&Username>,
+    ) -> Result<UserMasterKey, ClefError> {
+        self.password_policy
+            .validate(new_password, username_hint)
+            .map_err(ClefError::PasswordPolicyViolation)?;
+
+        let user = self.store.get_user(user_id)?.ok_or(ClefError::NotFound)?;
+        let current_cred = self
+            .store
+            .get_password_credential(user_id)?
+            .ok_or(ClefError::NotFound)?;
+
+        let umk = recovery_kit.unwrap_master_key(&user.recovery_wrapped_umk)?;
+        let new_version = current_cred.credential_version.saturating_add(1);
+        let new_salt = random_array::<16>()?;
+        let derived = derive_client_password_material(
+            new_password.as_bytes(),
+            &new_salt,
+            self.argon2_params,
+        )?;
+
+        let ctx = umk_envelope_context(user.opus_id, user.octave_id, user.user_id, new_version);
+        let encrypted_umk = VaultEnvelope::seal(
+            &ctx,
+            umk.as_bytes(),
+            &[VaultRecipient::Epoch(&derived.vault_kek)],
+            PaddingProfile::Bucket256,
+        )?;
+
+        let updated = PasswordCredentialRecord {
+            user_id,
+            pw_salt: new_salt,
+            argon2_params: self.argon2_params,
+            auth_verifying_key: derived.auth_keypair.verifying_key(),
+            encrypted_umk,
+            credential_version: new_version,
+        };
+        self.store.update_password_credential(&updated)?;
+        Ok(umk)
+    }
+
+    /// Creates a new `Group`, mints `epoch = 1`, wraps it via Hybrid PQ for every initial member
+    /// (plus the `Octave` Admin Escrow key if enabled), and commits the `seq = 1` Admin-signed event.
+    pub fn create_group(
+        &self,
+        req: &CreateGroupRequest<'_>,
+        now_ms: u64,
+    ) -> Result<CreatedGroup, ClefError> {
+        let octave = self
+            .store
+            .get_octave(req.octave_id)?
+            .ok_or(ClefError::NotFound)?;
+        if octave.opus_id != req.opus_id {
+            return Err(ClefError::NotFound);
+        }
+
+        let group_id = GroupId::from_bytes(random_array::<16>()?);
+        let epoch_key = EpochKey::generate(1)?;
+        let grants = self.wrap_epoch_for_members_and_escrow(
+            req.opus_id,
+            req.octave_id,
+            group_id,
+            req.initial_members,
+            octave.escrow_public_key.as_ref(),
+            &epoch_key,
+        )?;
+
+        let event = SignedRosterEvent::create_signed(
+            group_id,
+            req.opus_id,
+            req.octave_id,
+            1,
+            [0u8; 32],
+            req.admin_user_id,
+            now_ms,
+            RosterEventKind::GroupCreated {
+                initial_epoch: 1,
+                grants,
+            },
+            req.admin_signing_keypair,
+        )?;
+
+        let group = GroupRecord {
+            group_id,
+            opus_id: req.opus_id,
+            octave_id: req.octave_id,
+            admin_verifying_key: req.admin_signing_keypair.verifying_key(),
+            current_epoch: 1,
+            encrypted_metadata: req.encrypted_metadata.clone(),
+            created_at_ms: now_ms,
+        };
+
+        self.store
+            .save_group_with_event(&group, req.initial_members, &event)?;
+        Ok(CreatedGroup {
+            group,
+            epoch_key,
+            event,
+        })
+    }
+
+    /// Adds a member to an existing group, sealing `current_epoch_key` to their Hybrid PQ public key
+    /// and appending an Admin-signed, hash-chained `MemberAdded` event.
+    pub fn add_group_member(
+        &self,
+        group_id: GroupId,
+        admin_user_id: UserId,
+        admin_signing_keypair: &SigningKeyPair,
+        new_member_id: UserId,
+        current_epoch_key: &EpochKey,
+        now_ms: u64,
+    ) -> Result<SignedRosterEvent, ClefError> {
+        let group = self.store.get_group(group_id)?.ok_or(ClefError::NotFound)?;
+        if group.admin_verifying_key != admin_signing_keypair.verifying_key() {
+            return Err(ClefError::Unauthorized);
+        }
+        if current_epoch_key.epoch() != group.current_epoch {
+            return Err(ClefError::RosterChainInvalid);
+        }
+
+        let new_user = self
+            .store
+            .get_user(new_member_id)?
+            .ok_or(ClefError::NotFound)?;
+        let mut members = self.store.list_group_members(group_id)?;
+        if members.contains(&new_member_id) {
+            return Err(ClefError::AlreadyExists);
+        }
+
+        let events = self.store.list_roster_events(group_id)?;
+        let prev_hash = verify_roster_chain(&events, &group.admin_verifying_key)?;
+        let next_seq = (events.len() as u64) + 1;
+
+        let grant = wrap_epoch_key_for_recipient(
+            group.opus_id,
+            group.octave_id,
+            group_id,
+            new_member_id,
+            &new_user.encryption_public_key,
+            current_epoch_key,
+        )?;
+
+        let event = SignedRosterEvent::create_signed(
+            group_id,
+            group.opus_id,
+            group.octave_id,
+            next_seq,
+            prev_hash,
+            admin_user_id,
+            now_ms,
+            RosterEventKind::MemberAdded {
+                user_id: new_member_id,
+                epoch: group.current_epoch,
+                grant,
+            },
+            admin_signing_keypair,
+        )?;
+
+        members.push(new_member_id);
+        self.store
+            .commit_roster_event(group_id, group.current_epoch, &members, &event)?;
+        Ok(event)
+    }
+
+    /// Revokes `revoked_user_id`, rotates the group to `epoch + 1`, wraps the new [`EpochKey`]
+    /// exclusively for remaining members (and optional Octave Admin Escrow), and appends the signed event.
+    pub fn revoke_group_member_and_rotate(
+        &self,
+        group_id: GroupId,
+        admin_user_id: UserId,
+        admin_signing_keypair: &SigningKeyPair,
+        revoked_user_id: UserId,
+        now_ms: u64,
+    ) -> Result<RotatedGroupEpoch, ClefError> {
+        let group = self.store.get_group(group_id)?.ok_or(ClefError::NotFound)?;
+        if group.admin_verifying_key != admin_signing_keypair.verifying_key() {
+            return Err(ClefError::Unauthorized);
+        }
+        let octave = self
+            .store
+            .get_octave(group.octave_id)?
+            .ok_or(ClefError::NotFound)?;
+
+        let mut members = self.store.list_group_members(group_id)?;
+        let orig_len = members.len();
+        members.retain(|&id| id != revoked_user_id);
+        if members.len() == orig_len {
+            return Err(ClefError::NotFound);
+        }
+
+        let events = self.store.list_roster_events(group_id)?;
+        let prev_hash = verify_roster_chain(&events, &group.admin_verifying_key)?;
+        let next_seq = (events.len() as u64) + 1;
+        let new_epoch = group.current_epoch.saturating_add(1);
+        let new_epoch_key = EpochKey::generate(new_epoch)?;
+
+        let grants = self.wrap_epoch_for_members_and_escrow(
+            group.opus_id,
+            group.octave_id,
+            group_id,
+            &members,
+            octave.escrow_public_key.as_ref(),
+            &new_epoch_key,
+        )?;
+
+        let event = SignedRosterEvent::create_signed(
+            group_id,
+            group.opus_id,
+            group.octave_id,
+            next_seq,
+            prev_hash,
+            admin_user_id,
+            now_ms,
+            RosterEventKind::MemberRevokedAndRotated {
+                revoked_user_id,
+                new_epoch,
+                grants,
+            },
+            admin_signing_keypair,
+        )?;
+
+        self.store
+            .commit_roster_event(group_id, new_epoch, &members, &event)?;
+        Ok(RotatedGroupEpoch {
+            new_epoch_key,
+            event,
+        })
+    }
+
+    /// Verifies the complete `BLAKE3` hash chain and Admin `Ed25519` signatures for `group_id`.
+    pub fn verify_group_roster(
+        &self,
+        group_id: GroupId,
+    ) -> Result<Vec<SignedRosterEvent>, ClefError> {
+        let group = self.store.get_group(group_id)?.ok_or(ClefError::NotFound)?;
+        let events = self.store.list_roster_events(group_id)?;
+        let _ = verify_roster_chain(&events, &group.admin_verifying_key)?;
+        Ok(events)
+    }
+
+    fn issue_identity_token(
+        &self,
+        user: &UserRecord,
+        now_ms: u64,
+    ) -> Result<IdentityToken, ClefError> {
+        let groups = self.store.list_user_groups(user.user_id)?;
+        let claims = IdentityClaims {
+            token_id: random_array::<16>()?,
+            user_id: user.user_id,
+            opus_id: user.opus_id,
+            octave_id: user.octave_id,
+            groups,
+            issued_at_ms: now_ms,
+            expires_at_ms: now_ms.saturating_add(self.token_ttl_ms),
+        };
+        IdentityToken::sign(claims, &self.authority_keypair)
+    }
+
+    fn wrap_epoch_for_members_and_escrow(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        group_id: GroupId,
+        members: &[UserId],
+        escrow_pk: Option<&HybridPublicKey>,
+        epoch_key: &EpochKey,
+    ) -> Result<Vec<WrappedEpochGrant>, ClefError> {
+        let mut grants = Vec::with_capacity(members.len() + usize::from(escrow_pk.is_some()));
+        for &member_id in members {
+            let member = self.store.get_user(member_id)?.ok_or(ClefError::NotFound)?;
+            grants.push(wrap_epoch_key_for_recipient(
+                opus_id,
+                octave_id,
+                group_id,
+                member_id,
+                &member.encryption_public_key,
+                epoch_key,
+            )?);
+        }
+        if let Some(escrow) = escrow_pk {
+            // Nil UserId denotes an Octave Admin Escrow grant.
+            grants.push(wrap_epoch_key_for_recipient(
+                opus_id,
+                octave_id,
+                group_id,
+                UserId::from_bytes([0u8; 16]),
+                escrow,
+                epoch_key,
+            )?);
+        }
+        Ok(grants)
+    }
+
+    fn seal_totp_secret(
+        &self,
+        user: &UserRecord,
+        secret: &TotpSecret,
+    ) -> Result<Vec<u8>, ClefError> {
+        let ctx = EnvelopeContext {
+            opus_id: user.opus_id,
+            octave_id: user.octave_id,
+            record_id: RecordId::from_bytes(*user.user_id.as_bytes()),
+            version: 0,
+        };
+        Ok(VaultEnvelope::seal(
+            &ctx,
+            secret.as_bytes(),
+            &[VaultRecipient::Epoch(&self.totp_seal_key)],
+            PaddingProfile::Bucket256,
+        )?)
+    }
+
+    fn unseal_totp_secret(
+        &self,
+        user: &UserRecord,
+        rec: &TotpCredentialRecord,
+    ) -> Result<TotpSecret, ClefError> {
+        let ctx = EnvelopeContext {
+            opus_id: user.opus_id,
+            octave_id: user.octave_id,
+            record_id: RecordId::from_bytes(*user.user_id.as_bytes()),
+            version: 0,
+        };
+        let raw = VaultEnvelope::open_with_epoch(&ctx, &rec.encrypted_secret, &self.totp_seal_key)?;
+        TotpSecret::from_bytes(SecretBytes::from_vec(raw))
+    }
+}

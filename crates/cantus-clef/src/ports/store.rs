@@ -1,0 +1,107 @@
+//! Storage-agnostic persistence port (`ClefStore`) implemented by `memory`, `sqlite`, and future `postgres` adapters.
+
+use cantus_core::{GroupId, OctaveId, OpusId, UserId};
+
+use crate::domain::auth::{
+    LoginChallenge, PasskeyCredentialRecord, PasswordCredentialRecord, TotpCredentialRecord,
+};
+use crate::domain::entities::{GroupRecord, OctaveRecord, OpusRecord, UserRecord};
+use crate::domain::roster::SignedRosterEvent;
+use crate::error::ClefError;
+
+/// Domain-oriented persistence port for `cantus-clef`.
+///
+/// Implementations guarantee atomicity on aggregate-level operations (`create_user_with_password`,
+/// `take_challenge`, `save_group_with_event`, `commit_roster_event`) without exposing SQL or ORM
+/// details to the domain or service layers.
+pub trait ClefStore {
+    /// Inserts or updates an `Opus` record.
+    fn save_opus(&self, opus: &OpusRecord) -> Result<(), ClefError>;
+    /// Retrieves an `Opus` by ID.
+    fn get_opus(&self, opus_id: OpusId) -> Result<Option<OpusRecord>, ClefError>;
+    /// Lists all `Opus` records in this store.
+    fn list_opuses(&self) -> Result<Vec<OpusRecord>, ClefError>;
+
+    /// Inserts or updates an `Octave` record.
+    fn save_octave(&self, octave: &OctaveRecord) -> Result<(), ClefError>;
+    /// Retrieves an `Octave` by ID.
+    fn get_octave(&self, octave_id: OctaveId) -> Result<Option<OctaveRecord>, ClefError>;
+    /// Lists all `Octave` records belonging to `opus_id`.
+    fn list_octaves(&self, opus_id: OpusId) -> Result<Vec<OctaveRecord>, ClefError>;
+
+    /// Atomically persists a new [`UserRecord`] alongside its initial [`PasswordCredentialRecord`].
+    fn create_user_with_password(
+        &self,
+        user: &UserRecord,
+        cred: &PasswordCredentialRecord,
+    ) -> Result<(), ClefError>;
+    /// Retrieves a user by opaque `UserId`.
+    fn get_user(&self, user_id: UserId) -> Result<Option<UserRecord>, ClefError>;
+    /// Retrieves a user by `(opus_id, blinded_username_lookup_hash)`.
+    fn find_user_by_lookup_hash(
+        &self,
+        opus_id: OpusId,
+        lookup_hash: &[u8; 32],
+    ) -> Result<Option<UserRecord>, ClefError>;
+
+    /// Retrieves a user's zero-knowledge password credential.
+    fn get_password_credential(
+        &self,
+        user_id: UserId,
+    ) -> Result<Option<PasswordCredentialRecord>, ClefError>;
+    /// Atomically replaces a user's password credential (used after password rotation or recovery).
+    fn update_password_credential(&self, cred: &PasswordCredentialRecord) -> Result<(), ClefError>;
+
+    /// Persists or updates a user's TOTP credential record.
+    fn save_totp_credential(&self, totp: &TotpCredentialRecord) -> Result<(), ClefError>;
+    /// Retrieves a user's TOTP credential record.
+    fn get_totp_credential(
+        &self,
+        user_id: UserId,
+    ) -> Result<Option<TotpCredentialRecord>, ClefError>;
+    /// Updates the highest verified TOTP time step for replay prevention.
+    fn update_totp_last_step(&self, user_id: UserId, step: u64) -> Result<(), ClefError>;
+
+    /// Persists a Passkey / WebAuthn credential.
+    fn save_passkey(&self, passkey: &PasskeyCredentialRecord) -> Result<(), ClefError>;
+    /// Retrieves a Passkey credential by its authenticator credential ID.
+    fn get_passkey(
+        &self,
+        credential_id: &[u8],
+    ) -> Result<Option<PasskeyCredentialRecord>, ClefError>;
+    /// Updates the monotonic signature counter for a Passkey credential.
+    fn update_passkey_sign_count(
+        &self,
+        credential_id: &[u8],
+        new_count: u32,
+    ) -> Result<(), ClefError>;
+
+    /// Stores a short-lived one-time login challenge.
+    fn save_challenge(&self, challenge: &LoginChallenge) -> Result<(), ClefError>;
+    /// Atomically removes and returns a one-time login challenge (preventing replay).
+    fn take_challenge(&self, challenge_id: &[u8; 16]) -> Result<Option<LoginChallenge>, ClefError>;
+
+    /// Atomically creates a group, its initial member list, and its `seq = 1` signed roster event.
+    fn save_group_with_event(
+        &self,
+        group: &GroupRecord,
+        members: &[UserId],
+        event: &SignedRosterEvent,
+    ) -> Result<(), ClefError>;
+    /// Retrieves a group by ID.
+    fn get_group(&self, group_id: GroupId) -> Result<Option<GroupRecord>, ClefError>;
+    /// Lists all groups a user belongs to.
+    fn list_user_groups(&self, user_id: UserId) -> Result<Vec<GroupId>, ClefError>;
+    /// Lists all current members of a group.
+    fn list_group_members(&self, group_id: GroupId) -> Result<Vec<UserId>, ClefError>;
+    /// Atomically updates a group's epoch & member set and appends the next signed roster event.
+    fn commit_roster_event(
+        &self,
+        group_id: GroupId,
+        new_epoch: u32,
+        members: &[UserId],
+        event: &SignedRosterEvent,
+    ) -> Result<(), ClefError>;
+    /// Returns all signed roster events for `group_id` ordered strictly by `seq ASC`.
+    fn list_roster_events(&self, group_id: GroupId) -> Result<Vec<SignedRosterEvent>, ClefError>;
+}

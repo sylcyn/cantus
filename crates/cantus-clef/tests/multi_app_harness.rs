@@ -1,0 +1,475 @@
+//! Milestone 2 verification harness: two independent apps ("todo" and "contacts") sharing one
+//! zero-knowledge `Clef` account offline via `LocalIdentityBroker`, plus TOTP MFA, Passkey PRF,
+//! Admin-signed Group Epoch rotation, Octave Admin Escrow, Personal Recovery Kits, and SQLite.
+
+use cantus_clef::{
+    AttributeValue, ClefError, ClefService, ClefStore, CreateGroupRequest, LocalIdentityBroker,
+    MemoryClefStore, OctaveId, OpusId, PasskeyAssertion, PasskeyCredentialRecord, PasswordPolicy,
+    RegisterUserRequest, RosterEventKind, TotpConfig, UserId, UserProfile, Username,
+    build_passkey_transcript, prove_password_login, unwrap_epoch_key_grant,
+    unwrap_umk_with_passkey_prf, wrap_umk_with_passkey_prf,
+};
+use cantus_core::RecordId;
+use cantus_fermata::{
+    Argon2Params, EnvelopeContext, EpochKey, FermataError, HybridKeyPair, PaddingProfile,
+    RecoveryKit, SigningKeyPair, VaultEnvelope, VaultRecipient, random_array,
+};
+
+const FAST_ARGON2: Argon2Params = Argon2Params {
+    memory_kib: 1_024,
+    iterations: 1,
+    lanes: 1,
+};
+
+fn build_service<S: ClefStore>(store: S) -> Result<ClefService<S>, ClefError> {
+    let authority = SigningKeyPair::generate()?;
+    let totp_seal_key = EpochKey::generate(1)?;
+    let svc = ClefService::new(store, authority, totp_seal_key)
+        .with_password_policy(PasswordPolicy::enterprise())
+        .with_argon2_params(FAST_ARGON2);
+    svc.bootstrap_default_workspace(1_765_800_000_000)?;
+    Ok(svc)
+}
+
+/// Runs the full multi-app To-do + Contacts + TOTP + Passkey + Escrow + Recovery scenario
+/// against any `ClefStore` adapter (`MemoryClefStore` or `SqliteClefStore`).
+#[allow(clippy::too_many_lines)]
+fn run_full_multi_app_scenario<S: ClefStore>(store: S) -> Result<(), ClefError> {
+    let svc = build_service(store)?;
+    let now_ms: u64 = 1_765_800_000_000;
+
+    // 1. Register Alice with custom optional attributes (email is optional, not hardcoded)
+    let alice_name = Username::parse("alice")?;
+    let mut alice_profile = UserProfile::new(&alice_name);
+    alice_profile.set_attribute("email", AttributeValue::Text("alice@sylva.home".to_owned()));
+    alice_profile.set_attribute("role_label", AttributeValue::Text("Founder".to_owned()));
+
+    // Weak password must be rejected by enterprise policy
+    assert!(matches!(
+        svc.register_user(
+            &RegisterUserRequest {
+                opus_id: OpusId::DEFAULT,
+                octave_id: OctaveId::DEFAULT,
+                username: alice_name.clone(),
+                password: "alice123".to_owned(),
+                profile: alice_profile.clone(),
+            },
+            now_ms,
+        ),
+        Err(ClefError::PasswordPolicyViolation(_))
+    ));
+
+    let alice_pw = "Sovereign-Piano-42!";
+    let alice = svc.register_user(
+        &RegisterUserRequest {
+            opus_id: OpusId::DEFAULT,
+            octave_id: OctaveId::DEFAULT,
+            username: alice_name.clone(),
+            password: alice_pw.to_owned(),
+            profile: alice_profile.clone(),
+        },
+        now_ms,
+    )?;
+
+    // Verify stored profile decrypts identically on client and server DB never holds plaintext email
+    let decrypted_profile = svc.decrypt_user_profile(alice.user_id, &alice.master_key)?;
+    assert_eq!(decrypted_profile, alice_profile);
+    let stored_user = svc
+        .store()
+        .get_user(alice.user_id)?
+        .ok_or(ClefError::NotFound)?;
+    assert!(
+        !stored_user
+            .encrypted_profile
+            .windows(b"alice@sylva.home".len())
+            .any(|w| w == b"alice@sylva.home")
+    );
+
+    // 2. Enroll & confirm TOTP MFA on Alice's account
+    let totp_secret = svc.enroll_totp(alice.user_id)?;
+    let enroll_code = totp_secret.generate_code(now_ms / 1_000, TotpConfig::default());
+    svc.confirm_totp(alice.user_id, enroll_code, now_ms / 1_000)?;
+
+    // 3. Zero-knowledge password login (password never sent to ClefService)
+    let login_time_ms = now_ms + 30_000; // Next 30s TOTP step
+    let ch1 = svc.begin_login(OpusId::DEFAULT, &alice_name, login_time_ms)?;
+    let (proof_no_totp, _kek1) = prove_password_login(&ch1, alice_pw.as_bytes(), None)?;
+    assert_eq!(
+        svc.finish_password_login(&proof_no_totp, login_time_ms),
+        Err(ClefError::TotpRequired)
+    );
+
+    // Replay of consumed challenge must fail
+    assert_eq!(
+        svc.finish_password_login(&proof_no_totp, login_time_ms),
+        Err(ClefError::AuthenticationFailed)
+    );
+
+    // Fresh challenge with valid TOTP code succeeds and releases encrypted UMK
+    let ch2 = svc.begin_login(OpusId::DEFAULT, &alice_name, login_time_ms)?;
+    let login_totp = totp_secret.generate_code(login_time_ms / 1_000, TotpConfig::default());
+    let (proof_ok, vault_kek) = prove_password_login(&ch2, alice_pw.as_bytes(), Some(login_totp))?;
+    let session = svc.finish_password_login(&proof_ok, login_time_ms)?;
+    let unlocked_umk = ClefService::<S>::unwrap_session_master_key(&session, &vault_kek)?;
+
+    // 4. Mode 2 Multi-App Sharing: unlock LocalIdentityBroker ONCE, serve BOTH "todo" and "contacts" offline
+    let mut broker = LocalIdentityBroker::new(svc.authority_verifying_key());
+    broker.unlock(session.token, unlocked_umk, login_time_ms)?;
+
+    let todo_grant = broker.request_app_session("todo", login_time_ms + 5_000)?;
+    let contacts_grant = broker.request_app_session("contacts", login_time_ms + 5_000)?;
+
+    // Both independent apps verify the exact same identity offline
+    todo_grant
+        .token
+        .verify(&broker.authority_verifying_key(), login_time_ms + 5_000)?;
+    contacts_grant
+        .token
+        .verify(&broker.authority_verifying_key(), login_time_ms + 5_000)?;
+    assert_eq!(todo_grant.token.claims.user_id, alice.user_id);
+    assert_eq!(contacts_grant.token.claims.user_id, alice.user_id);
+
+    // Cross-app HKDF key isolation: To-do app CANNOT decrypt Contacts records!
+    let contact_ctx = EnvelopeContext {
+        opus_id: OpusId::DEFAULT,
+        octave_id: OctaveId::DEFAULT,
+        record_id: RecordId::from_bytes([0x55; 16]),
+        version: 1,
+    };
+    let sealed_contact = VaultEnvelope::seal_for_app(
+        &contact_ctx,
+        b"Jane Doe: 555-0199",
+        &contacts_grant.app_key,
+        PaddingProfile::Bucket4K,
+    )?;
+    assert_eq!(
+        VaultEnvelope::open_with_app(&contact_ctx, &sealed_contact, &contacts_grant.app_key)?,
+        b"Jane Doe: 555-0199"
+    );
+    assert_eq!(
+        VaultEnvelope::open_with_app(&contact_ctx, &sealed_contact, &todo_grant.app_key),
+        Err(FermataError::RecipientNotFound)
+    );
+
+    // 5. Passkey + PRF passwordless login unlocks the exact same UserMasterKey
+    let passkey_kp = SigningKeyPair::generate()?;
+    let prf_output = random_array::<32>()?;
+    let prf_wrapped = wrap_umk_with_passkey_prf(
+        OpusId::DEFAULT,
+        OctaveId::DEFAULT,
+        alice.user_id,
+        &alice.master_key,
+        &prf_output,
+    )?;
+    let cred_id = b"yubikey-cred-01".to_vec();
+    svc.register_passkey(&PasskeyCredentialRecord {
+        credential_id: cred_id.clone(),
+        user_id: alice.user_id,
+        rp_id: "cantus.local".to_owned(),
+        public_key: passkey_kp.verifying_key(),
+        sign_count: 1,
+        prf_wrapped_umk: Some(prf_wrapped),
+        created_at_ms: login_time_ms,
+    })?;
+
+    let pk_ch = svc.begin_login(OpusId::DEFAULT, &alice_name, login_time_ms + 1_000)?;
+    let pk_nonce = random_array::<32>()?;
+    let pk_transcript = build_passkey_transcript("cantus.local", &pk_ch, &pk_nonce, 2)?;
+    let pk_sig = passkey_kp.sign(&pk_transcript)?;
+    let pk_session = svc.finish_passkey_login(
+        &PasskeyAssertion {
+            credential_id: cred_id,
+            challenge_id: pk_ch.challenge_id,
+            client_nonce: pk_nonce,
+            sign_count: 2,
+            signature: pk_sig,
+        },
+        login_time_ms + 1_000,
+    )?;
+    let prf_blob = pk_session
+        .encrypted_umk
+        .as_deref()
+        .ok_or(ClefError::PasskeyInvalid)?;
+    let pk_umk = unwrap_umk_with_passkey_prf(
+        OpusId::DEFAULT,
+        OctaveId::DEFAULT,
+        alice.user_id,
+        prf_blob,
+        &prf_output,
+    )?;
+    assert_eq!(
+        pk_umk
+            .derive_app_key(OpusId::DEFAULT, OctaveId::DEFAULT, "contacts")?
+            .key_id(),
+        contacts_grant.app_key.key_id()
+    );
+
+    // 6. Multi-Octave Enterprise Company Setup + Octave Admin Escrow + Signed Group Epoch Rotation
+    let company_opus = svc.create_opus(b"encrypted-acme-meta".to_vec(), login_time_ms)?;
+    let escrow_admin_kp = HybridKeyPair::generate()?;
+    let seattle_octave = svc.create_octave(
+        company_opus.opus_id,
+        Some(escrow_admin_kp.public_key().clone()),
+        b"encrypted-seattle-meta".to_vec(),
+        login_time_ms,
+    )?;
+
+    let bob_name = Username::parse("bob")?;
+    let bob = svc.register_user(
+        &RegisterUserRequest {
+            opus_id: company_opus.opus_id,
+            octave_id: seattle_octave.octave_id,
+            username: bob_name.clone(),
+            password: "Violin-Sonata-99!".to_owned(),
+            profile: UserProfile::new(&bob_name),
+        },
+        login_time_ms,
+    )?;
+
+    let carol_name = Username::parse("carol")?;
+    let carol = svc.register_user(
+        &RegisterUserRequest {
+            opus_id: company_opus.opus_id,
+            octave_id: seattle_octave.octave_id,
+            username: carol_name.clone(),
+            password: "Cello-Cadence-88!".to_owned(),
+            profile: UserProfile::new(&carol_name),
+        },
+        login_time_ms,
+    )?;
+
+    // Bob creates Engineering group (epoch 1) and adds Carol
+    let eng = svc.create_group(
+        &CreateGroupRequest {
+            opus_id: company_opus.opus_id,
+            octave_id: seattle_octave.octave_id,
+            admin_user_id: bob.user_id,
+            admin_signing_keypair: &bob.signing_keypair,
+            initial_members: &[bob.user_id],
+            encrypted_metadata: b"encrypted-eng-name".to_vec(),
+        },
+        login_time_ms,
+    )?;
+    let _added = svc.add_group_member(
+        eng.group.group_id,
+        bob.user_id,
+        &bob.signing_keypair,
+        carol.user_id,
+        &eng.epoch_key,
+        login_time_ms + 10,
+    )?;
+
+    // Revoke Carol -> rotates to epoch 2, wrapping ONLY for Bob + Seattle Octave Admin Escrow
+    let rotated = svc.revoke_group_member_and_rotate(
+        eng.group.group_id,
+        bob.user_id,
+        &bob.signing_keypair,
+        carol.user_id,
+        login_time_ms + 20,
+    )?;
+    assert_eq!(rotated.new_epoch_key.epoch(), 2);
+
+    // Verify entire hash-chained roster passes Admin Ed25519 signature verification
+    let chain = svc.verify_group_roster(eng.group.group_id)?;
+    assert_eq!(chain.len(), 3);
+
+    // Company Escrow Admin can recover epoch 2 key from the signed event (while cloud host remains blind)
+    let RosterEventKind::MemberRevokedAndRotated { grants, .. } = &chain[2].kind else {
+        return Err(ClefError::RosterChainInvalid);
+    };
+    assert!(!grants.iter().any(|g| g.recipient_user_id == carol.user_id));
+    let escrow_grant = grants
+        .iter()
+        .find(|g| g.recipient_user_id == UserId::from_bytes([0u8; 16]))
+        .ok_or(ClefError::EscrowNotEnabled)?;
+    let escrowed_epoch2 = unwrap_epoch_key_grant(
+        company_opus.opus_id,
+        seattle_octave.octave_id,
+        eng.group.group_id,
+        escrow_grant,
+        &escrow_admin_kp,
+    )?;
+
+    let doc_ctx = EnvelopeContext {
+        opus_id: company_opus.opus_id,
+        octave_id: seattle_octave.octave_id,
+        record_id: RecordId::from_bytes([0xee; 16]),
+        version: 2,
+    };
+    let sealed_doc = VaultEnvelope::seal(
+        &doc_ctx,
+        b"post-revocation roadmap",
+        &[VaultRecipient::Epoch(&rotated.new_epoch_key)],
+        PaddingProfile::Bucket256,
+    )?;
+    assert_eq!(
+        VaultEnvelope::open_with_epoch(&doc_ctx, &sealed_doc, &escrowed_epoch2)?,
+        b"post-revocation roadmap"
+    );
+    // Carol's old epoch 1 key cannot decrypt epoch 2 writes
+    assert_eq!(
+        VaultEnvelope::open_with_epoch(&doc_ctx, &sealed_doc, &eng.epoch_key),
+        Err(FermataError::RecipientNotFound)
+    );
+
+    // 7. Offline Account Recovery with Personal Recovery Kit
+    let printable_kit = alice.recovery_kit.to_printable();
+    let parsed_kit = RecoveryKit::from_printable(&printable_kit)?;
+    let new_pw = "Recovered-Symphony-77!";
+    let recovered_umk =
+        svc.recover_account_with_kit(alice.user_id, &parsed_kit, new_pw, Some(&alice_name))?;
+    assert_eq!(
+        recovered_umk
+            .derive_app_key(OpusId::DEFAULT, OctaveId::DEFAULT, "contacts")?
+            .key_id(),
+        contacts_grant.app_key.key_id()
+    );
+
+    // Login with the new password succeeds (next TOTP step)
+    let recovery_login_ms = login_time_ms + 60_000;
+    let ch3 = svc.begin_login(OpusId::DEFAULT, &alice_name, recovery_login_ms)?;
+    let totp3 = totp_secret.generate_code(recovery_login_ms / 1_000, TotpConfig::default());
+    let (proof3, kek3) = prove_password_login(&ch3, new_pw.as_bytes(), Some(totp3))?;
+    let session3 = svc.finish_password_login(&proof3, recovery_login_ms)?;
+    let umk3 = ClefService::<S>::unwrap_session_master_key(&session3, &kek3)?;
+    assert_eq!(
+        umk3.derive_app_key(OpusId::DEFAULT, OctaveId::DEFAULT, "contacts")?
+            .key_id(),
+        contacts_grant.app_key.key_id()
+    );
+
+    broker.lock();
+    assert!(!broker.is_unlocked());
+    assert!(matches!(
+        broker.request_app_session("todo", recovery_login_ms),
+        Err(ClefError::Unauthorized)
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn multi_app_harness_over_memory_store() -> Result<(), ClefError> {
+    run_full_multi_app_scenario(MemoryClefStore::new())
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn multi_app_harness_over_sqlite_store() -> Result<(), ClefError> {
+    let store = cantus_clef::SqliteClefStore::open_in_memory()?;
+    run_full_multi_app_scenario(store)
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn sqlite_persistent_file_migrations_are_idempotent() -> Result<(), ClefError> {
+    let suffix = random_array::<8>()?;
+    let mut hex = String::with_capacity(16);
+    for b in suffix {
+        use core::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    let db_path = std::env::temp_dir().join(format!("cantus_clef_test_{hex}.sqlite"));
+
+    {
+        let store = cantus_clef::SqliteClefStore::open_file(&db_path)?;
+        let svc = build_service(store)?;
+        assert_eq!(svc.store().list_opuses()?.len(), 1);
+        assert_eq!(svc.store().list_octaves(OpusId::DEFAULT)?.len(), 1);
+    }
+
+    // Re-opening the same SQLite file verifies migration checksums and preserves existing Opus/Octave
+    {
+        let reopened = cantus_clef::SqliteClefStore::open_file(&db_path)?;
+        assert_eq!(reopened.list_opuses()?.len(), 1);
+        assert_eq!(reopened.list_octaves(OpusId::DEFAULT)?.len(), 1);
+    }
+
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(db_path.with_extension("sqlite-wal"));
+    let _ = std::fs::remove_file(db_path.with_extension("sqlite-shm"));
+    Ok(())
+}
+
+#[test]
+fn clef_pure_rust_migrations_render_both_sqlite_and_postgres() -> Result<(), ClefError> {
+    let sqlite_sql =
+        cantus_clef::adapters::migrations::preview_full_sql(cantus_core::SqlDialect::Sqlite)?;
+    let pg_sql =
+        cantus_clef::adapters::migrations::preview_full_sql(cantus_core::SqlDialect::Postgres)?;
+
+    assert!(sqlite_sql.contains("CREATE TABLE IF NOT EXISTS clef_users"));
+    assert!(sqlite_sql.contains("disabled INTEGER NOT NULL DEFAULT 0"));
+    assert!(pg_sql.contains("CREATE TABLE IF NOT EXISTS clef_users"));
+    assert!(pg_sql.contains("user_id BYTEA PRIMARY KEY NOT NULL"));
+    assert!(pg_sql.contains("disabled BOOLEAN NOT NULL DEFAULT FALSE"));
+    assert!(pg_sql.contains("created_at_ms BIGINT NOT NULL"));
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn shared_sqlite_db_coexists_with_app_migrations_and_supports_rollback() -> Result<(), ClefError> {
+    use cantus_core::{MigrationBuilder, MigrationSpec};
+
+    fn todo_up(m: &mut MigrationBuilder) {
+        // Downstream app even uses a generic `users` table name with zero collision against `clef_users`!
+        m.create_table("users", |t| {
+            t.blob("id").primary_key();
+            t.text("nickname").not_null();
+        });
+        m.create_table("todo_items", |t| {
+            t.blob("item_id").primary_key();
+            t.text("title").not_null();
+            t.bool("done").not_null().default_bool(false);
+        });
+    }
+
+    fn todo_down(m: &mut MigrationBuilder) {
+        m.drop_table("todo_items");
+        m.drop_table("users");
+    }
+
+    const APP_TODO_SPECS: &[MigrationSpec] = &[MigrationSpec {
+        version: 1,
+        name: "m0001_todo_init",
+        up: todo_up,
+        down: Some(todo_down),
+    }];
+    const TAMPERED_SPECS: &[MigrationSpec] = &[MigrationSpec {
+        version: 1,
+        name: "m0001_todo_init",
+        up: |m| {
+            m.create_table("users", |t| {
+                t.blob("id").primary_key();
+            });
+        },
+        down: Some(todo_down),
+    }];
+
+    let store = cantus_clef::SqliteClefStore::open_in_memory()?;
+    // Both `cantus-clef` v1 and `app-todo` v1 coexist cleanly in `_cantus_migrations(component, version)`
+    store.apply_component_migrations("app-todo", APP_TODO_SPECS)?;
+
+    // Checksum tampering on an already-applied migration must be rejected immediately
+    assert!(matches!(
+        store.apply_component_migrations("app-todo", TAMPERED_SPECS),
+        Err(ClefError::MigrationFailed(_))
+    ));
+
+    // Roll back `cantus-clef` v1 cleanly via `down()` and re-apply `up()` without error
+    let rolled = store.rollback_last_component_migration(
+        cantus_clef::adapters::migrations::MIGRATION_COMPONENT,
+        cantus_clef::adapters::migrations::MIGRATIONS,
+    )?;
+    assert_eq!(rolled, Some(1));
+    store.apply_component_migrations(
+        cantus_clef::adapters::migrations::MIGRATION_COMPONENT,
+        cantus_clef::adapters::migrations::MIGRATIONS,
+    )?;
+
+    // Verify Clef still operates normally after down -> up cycle
+    let svc = build_service(store)?;
+    assert_eq!(svc.store().list_opuses()?.len(), 1);
+    Ok(())
+}

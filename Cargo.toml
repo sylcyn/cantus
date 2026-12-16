@@ -32,6 +32,9 @@ ed25519-compact = { version = "2.6.1", default-features = false, features = ["x2
 getrandom = { version = "0.4.4", default-features = false }
 ml-kem = { version = "0.3.8", default-features = false, features = ["alloc", "zeroize"] }
 
+# Optional storage adapters (strictly behind feature flags)
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"
