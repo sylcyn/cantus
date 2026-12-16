@@ -230,3 +230,257 @@ namespace Cantus.Keysig
         public void Dispose() => _handle.Dispose();
     }
 }
+
+namespace Cantus.Fermata
+{
+    /// <summary>Continuous forward-secret Hybrid PQ Stream (0x02) ratcheting session.</summary>
+    public sealed class StreamSession : IDisposable
+    {
+        private readonly StreamSessionHandle _handle;
+
+        private StreamSession(ulong raw) => _handle = new StreamSessionHandle(raw);
+
+        public static (StreamSession Leaf0, StreamSession Leaf1) CreatePair(
+            byte[] opusId16,
+            byte[] octaveId16,
+            byte[] groupId16)
+        {
+            NativeMethods.EnsureAbiCompatible();
+            NativeMethods.CheckStatus(NativeMethods.cantus_stream_create_pair(
+                opusId16, octaveId16, groupId16, out ulong h0, out ulong h1));
+            return (new StreamSession(h0), new StreamSession(h1));
+        }
+
+        public byte[] Seal(byte[] plaintext, PaddingProfile padding = PaddingProfile.Bucket256)
+        {
+            CantusBuffer outEnv = default;
+            NativeMethods.CheckStatus(NativeMethods.cantus_stream_seal(
+                _handle.RawId, plaintext, (nuint)plaintext.Length, (byte)padding, ref outEnv));
+            return NativeMethods.TakeAndFree(ref outEnv);
+        }
+
+        public byte[] Open(byte[] envelope)
+        {
+            CantusBuffer outPt = default;
+            NativeMethods.CheckStatus(NativeMethods.cantus_stream_open(
+                _handle.RawId, envelope, (nuint)envelope.Length, ref outPt));
+            return NativeMethods.TakeAndFree(ref outPt);
+        }
+
+        public void Dispose() => _handle.Dispose();
+    }
+}
+
+namespace Cantus.Clef
+{
+    public sealed record RegisteredAccount(byte[] UserId, MasterKeyHandle MasterKey, string RecoveryKit) : IDisposable
+    {
+        public void Dispose() => MasterKey.Dispose();
+    }
+
+    public sealed record LoginResult(byte[] IdentityTokenBytes, MasterKeyHandle MasterKey) : IDisposable
+    {
+        public void Dispose() => MasterKey.Dispose();
+    }
+
+    /// <summary>Zero-knowledge Clef identity service backed by Rust Memory or SQLite stores.</summary>
+    public sealed class ClefClient : IDisposable
+    {
+        public static readonly byte[] DefaultId = [0, 0, 0, 0, 0, 0, 0x40, 0, 0x80, 0, 0, 0, 0, 0, 0, 1];
+        private readonly ClefHandle _handle;
+
+        private ClefClient(ulong raw) => _handle = new ClefHandle(raw);
+
+        public static ClefClient CreateInMemory(bool fastTestKdf = false)
+        {
+            NativeMethods.EnsureAbiCompatible();
+            NativeMethods.CheckStatus(NativeMethods.cantus_clef_new_memory(
+                fastTestKdf ? (byte)1 : (byte)0, out ulong h));
+            return new ClefClient(h);
+        }
+
+        public static ClefClient OpenSqlite(string dbPath, bool fastTestKdf = false)
+        {
+            NativeMethods.EnsureAbiCompatible();
+            byte[] pathBytes = Encoding.UTF8.GetBytes(dbPath);
+            NativeMethods.CheckStatus(NativeMethods.cantus_clef_open_sqlite(
+                pathBytes, (nuint)pathBytes.Length, fastTestKdf ? (byte)1 : (byte)0, out ulong h));
+            return new ClefClient(h);
+        }
+
+        public RegisteredAccount RegisterUser(
+            byte[] opusId16,
+            byte[] octaveId16,
+            string username,
+            string password,
+            ulong nowMs)
+        {
+            byte[] uBytes = Encoding.UTF8.GetBytes(username);
+            byte[] pBytes = Encoding.UTF8.GetBytes(password);
+            byte[] userId = new byte[16];
+            CantusBuffer kitBuf = default;
+            NativeMethods.CheckStatus(NativeMethods.cantus_clef_register_user(
+                _handle.RawId, opusId16, octaveId16, uBytes, (nuint)uBytes.Length,
+                pBytes, (nuint)pBytes.Length, nowMs, userId, out ulong mkHandle, ref kitBuf));
+            string kit = Encoding.UTF8.GetString(NativeMethods.TakeAndFree(ref kitBuf));
+            return new RegisteredAccount(userId, new MasterKeyHandle(mkHandle), kit);
+        }
+
+        public LoginResult LoginPassword(
+            byte[] opusId16,
+            string username,
+            string password,
+            ulong nowMs,
+            uint? totpCode = null)
+        {
+            byte[] uBytes = Encoding.UTF8.GetBytes(username);
+            byte[] pBytes = Encoding.UTF8.GetBytes(password);
+            CantusBuffer tokBuf = default;
+            long totpArg = totpCode.HasValue ? totpCode.Value : -1;
+            NativeMethods.CheckStatus(NativeMethods.cantus_clef_login_password(
+                _handle.RawId, opusId16, uBytes, (nuint)uBytes.Length,
+                pBytes, (nuint)pBytes.Length, totpArg, nowMs, ref tokBuf, out ulong mkHandle));
+            byte[] tok = NativeMethods.TakeAndFree(ref tokBuf);
+            return new LoginResult(tok, new MasterKeyHandle(mkHandle));
+        }
+
+        public byte[] VerifyToken(byte[] tokenBytes, ulong nowMs)
+        {
+            byte[] userId = new byte[16];
+            NativeMethods.CheckStatus(NativeMethods.cantus_clef_verify_token(
+                _handle.RawId, tokenBytes, (nuint)tokenBytes.Length, nowMs, userId));
+            return userId;
+        }
+
+        public void Dispose() => _handle.Dispose();
+    }
+}
+
+namespace Cantus.Cadence
+{
+    public enum RecordLifecycleStatus : byte
+    {
+        Missing = 0,
+        Active = 1,
+        Trashed = 2,
+        Shredded = 3,
+    }
+
+    public sealed record SyncStats(ulong PushedOps, ulong AppliedRemoteOps);
+
+    /// <summary>Blind relay hub for zero-knowledge multi-engine Cadence sync.</summary>
+    public sealed class BlindRelay : IDisposable
+    {
+        internal readonly BlindRelayHandle Handle;
+
+        public BlindRelay()
+        {
+            NativeMethods.EnsureAbiCompatible();
+            NativeMethods.CheckStatus(NativeMethods.cantus_cadence_relay_new(out ulong h));
+            Handle = new BlindRelayHandle(h);
+        }
+
+        public void Dispose() => Handle.Dispose();
+    }
+
+    /// <summary>Offline-first CRDT field &amp; collaborative text engine backed by Rust.</summary>
+    public sealed class CadenceClient : IDisposable
+    {
+        private readonly CadenceHandle _handle;
+
+        private CadenceClient(ulong raw) => _handle = new CadenceHandle(raw);
+
+        public static CadenceClient CreateInMemory(
+            byte[] opusId16,
+            byte[] octaveId16,
+            byte[] deviceId16,
+            ulong nowMs)
+        {
+            NativeMethods.EnsureAbiCompatible();
+            NativeMethods.CheckStatus(NativeMethods.cantus_cadence_new_memory(
+                opusId16, octaveId16, deviceId16, nowMs, out ulong h));
+            return new CadenceClient(h);
+        }
+
+        public void SetTextField(
+            AppKeyHandle appKey,
+            byte[] recordId16,
+            string collection,
+            string field,
+            string value,
+            ulong nowMs)
+        {
+            byte[] col = Encoding.UTF8.GetBytes(collection);
+            byte[] fld = Encoding.UTF8.GetBytes(field);
+            byte[] val = Encoding.UTF8.GetBytes(value);
+            NativeMethods.CheckStatus(NativeMethods.cantus_cadence_set_text_field(
+                _handle.RawId, appKey.RawId, recordId16, col, (nuint)col.Length,
+                fld, (nuint)fld.Length, val, (nuint)val.Length, nowMs));
+        }
+
+        public string GetTextField(AppKeyHandle appKey, byte[] recordId16, string field)
+        {
+            byte[] fld = Encoding.UTF8.GetBytes(field);
+            CantusBuffer outBuf = default;
+            NativeMethods.CheckStatus(NativeMethods.cantus_cadence_get_text_field(
+                _handle.RawId, appKey.RawId, recordId16, fld, (nuint)fld.Length, ref outBuf));
+            return Encoding.UTF8.GetString(NativeMethods.TakeAndFree(ref outBuf));
+        }
+
+        public void InsertCollabText(
+            AppKeyHandle appKey,
+            byte[] recordId16,
+            string collection,
+            string field,
+            int visiblePos,
+            string text,
+            ulong nowMs)
+        {
+            byte[] col = Encoding.UTF8.GetBytes(collection);
+            byte[] fld = Encoding.UTF8.GetBytes(field);
+            byte[] txt = Encoding.UTF8.GetBytes(text);
+            NativeMethods.CheckStatus(NativeMethods.cantus_cadence_insert_collab_text(
+                _handle.RawId, appKey.RawId, recordId16, col, (nuint)col.Length,
+                fld, (nuint)fld.Length, (nuint)visiblePos, txt, (nuint)txt.Length, nowMs));
+        }
+
+        public void SoftDelete(AppKeyHandle appKey, byte[] recordId16, string collection, ulong nowMs)
+        {
+            byte[] col = Encoding.UTF8.GetBytes(collection);
+            NativeMethods.CheckStatus(NativeMethods.cantus_cadence_soft_delete(
+                _handle.RawId, appKey.RawId, recordId16, col, (nuint)col.Length, nowMs));
+        }
+
+        public void Restore(AppKeyHandle appKey, byte[] recordId16, string collection, ulong nowMs)
+        {
+            byte[] col = Encoding.UTF8.GetBytes(collection);
+            NativeMethods.CheckStatus(NativeMethods.cantus_cadence_restore(
+                _handle.RawId, appKey.RawId, recordId16, col, (nuint)col.Length, nowMs));
+        }
+
+        public void Shred(AppKeyHandle appKey, byte[] recordId16, string collection, ulong nowMs)
+        {
+            byte[] col = Encoding.UTF8.GetBytes(collection);
+            NativeMethods.CheckStatus(NativeMethods.cantus_cadence_shred(
+                _handle.RawId, appKey.RawId, recordId16, col, (nuint)col.Length, nowMs));
+        }
+
+        public RecordLifecycleStatus GetRecordStatus(AppKeyHandle appKey, byte[] recordId16)
+        {
+            NativeMethods.CheckStatus(NativeMethods.cantus_cadence_record_status(
+                _handle.RawId, appKey.RawId, recordId16, out byte code));
+            return (RecordLifecycleStatus)code;
+        }
+
+        public SyncStats SyncWith(BlindRelay relay, string cursorKey, AppKeyHandle appKey, ulong nowMs)
+        {
+            byte[] cur = Encoding.UTF8.GetBytes(cursorKey);
+            NativeMethods.CheckStatus(NativeMethods.cantus_cadence_sync_with_relay(
+                _handle.RawId, relay.Handle.RawId, cur, (nuint)cur.Length,
+                appKey.RawId, nowMs, out ulong pushed, out ulong applied));
+            return new SyncStats(pushed, applied);
+        }
+
+        public void Dispose() => _handle.Dispose();
+    }
+}

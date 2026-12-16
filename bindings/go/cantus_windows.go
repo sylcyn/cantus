@@ -68,6 +68,23 @@ var (
 	procKeysigRevokeRole  *syscall.LazyProc
 	procKeysigAddPolicy   *syscall.LazyProc
 	procKeysigEvaluate    *syscall.LazyProc
+	procStreamCreatePair  *syscall.LazyProc
+	procStreamSeal        *syscall.LazyProc
+	procStreamOpen        *syscall.LazyProc
+	procClefNewMemory     *syscall.LazyProc
+	procClefRegisterUser  *syscall.LazyProc
+	procClefLoginPassword *syscall.LazyProc
+	procClefVerifyToken   *syscall.LazyProc
+	procCadenceNewMemory  *syscall.LazyProc
+	procCadenceRelayNew   *syscall.LazyProc
+	procCadenceSetText    *syscall.LazyProc
+	procCadenceGetText    *syscall.LazyProc
+	procCadenceInsertText *syscall.LazyProc
+	procCadenceSoftDelete *syscall.LazyProc
+	procCadenceRestore    *syscall.LazyProc
+	procCadenceShred      *syscall.LazyProc
+	procCadenceStatus     *syscall.LazyProc
+	procCadenceSync       *syscall.LazyProc
 )
 
 func ensureLoaded() error {
@@ -98,6 +115,23 @@ func ensureLoaded() error {
 		procKeysigRevokeRole = dll.NewProc("cantus_keysig_revoke_user_role")
 		procKeysigAddPolicy = dll.NewProc("cantus_keysig_add_role_policy")
 		procKeysigEvaluate = dll.NewProc("cantus_keysig_evaluate")
+		procStreamCreatePair = dll.NewProc("cantus_stream_create_pair")
+		procStreamSeal = dll.NewProc("cantus_stream_seal")
+		procStreamOpen = dll.NewProc("cantus_stream_open")
+		procClefNewMemory = dll.NewProc("cantus_clef_new_memory")
+		procClefRegisterUser = dll.NewProc("cantus_clef_register_user")
+		procClefLoginPassword = dll.NewProc("cantus_clef_login_password")
+		procClefVerifyToken = dll.NewProc("cantus_clef_verify_token")
+		procCadenceNewMemory = dll.NewProc("cantus_cadence_new_memory")
+		procCadenceRelayNew = dll.NewProc("cantus_cadence_relay_new")
+		procCadenceSetText = dll.NewProc("cantus_cadence_set_text_field")
+		procCadenceGetText = dll.NewProc("cantus_cadence_get_text_field")
+		procCadenceInsertText = dll.NewProc("cantus_cadence_insert_collab_text")
+		procCadenceSoftDelete = dll.NewProc("cantus_cadence_soft_delete")
+		procCadenceRestore = dll.NewProc("cantus_cadence_restore")
+		procCadenceShred = dll.NewProc("cantus_cadence_shred")
+		procCadenceStatus = dll.NewProc("cantus_cadence_record_status")
+		procCadenceSync = dll.NewProc("cantus_cadence_sync_with_relay")
 
 		abi, _, _ := procAbiVersion.Call()
 		if uint32(abi) != ExpectedABIVersion {
@@ -371,4 +405,286 @@ func (p *PolicyEngine) Evaluate(userID, opusID, principalOctave [16]byte, action
 		return false, err
 	}
 	return out != 0, nil
+}
+
+// DefaultID matches OpusId::DEFAULT and OctaveId::DEFAULT.
+var DefaultID = [16]byte{0, 0, 0, 0, 0, 0, 0x40, 0, 0x80, 0, 0, 0, 0, 0, 0, 1}
+
+type StreamSession struct{ handle uint64 }
+
+func CreateStreamPair(opusID, octaveID, groupID [16]byte) (*StreamSession, *StreamSession, error) {
+	if err := ensureLoaded(); err != nil {
+		return nil, nil, err
+	}
+	var h0, h1 uint64
+	r, _, _ := procStreamCreatePair.Call(
+		uintptr(unsafe.Pointer(&opusID[0])),
+		uintptr(unsafe.Pointer(&octaveID[0])),
+		uintptr(unsafe.Pointer(&groupID[0])),
+		uintptr(unsafe.Pointer(&h0)),
+		uintptr(unsafe.Pointer(&h1)),
+	)
+	if err := checkStatus(r); err != nil {
+		return nil, nil, err
+	}
+	return &StreamSession{handle: h0}, &StreamSession{handle: h1}, nil
+}
+
+func (s *StreamSession) Close() error {
+	if s == nil || s.handle == 0 {
+		return nil
+	}
+	h := s.handle
+	s.handle = 0
+	r, _, _ := procHandleFree.Call(uintptr(h))
+	return checkStatus(r)
+}
+
+func (s *StreamSession) Seal(plaintext []byte, padding PaddingProfile) ([]byte, error) {
+	var out cantusBuffer
+	r, _, _ := procStreamSeal.Call(
+		uintptr(s.handle),
+		slicePtr(plaintext), uintptr(len(plaintext)),
+		uintptr(padding),
+		uintptr(unsafe.Pointer(&out)),
+	)
+	if err := checkStatus(r); err != nil {
+		return nil, err
+	}
+	return takeAndFree(&out), nil
+}
+
+func (s *StreamSession) Open(envelope []byte) ([]byte, error) {
+	var out cantusBuffer
+	r, _, _ := procStreamOpen.Call(
+		uintptr(s.handle),
+		slicePtr(envelope), uintptr(len(envelope)),
+		uintptr(unsafe.Pointer(&out)),
+	)
+	if err := checkStatus(r); err != nil {
+		return nil, err
+	}
+	return takeAndFree(&out), nil
+}
+
+type ClefService struct{ handle uint64 }
+
+func NewClefMemory(fastTestKdf bool) (*ClefService, error) {
+	if err := ensureLoaded(); err != nil {
+		return nil, err
+	}
+	var fast uintptr
+	if fastTestKdf {
+		fast = 1
+	}
+	var h uint64
+	r, _, _ := procClefNewMemory.Call(fast, uintptr(unsafe.Pointer(&h)))
+	if err := checkStatus(r); err != nil {
+		return nil, err
+	}
+	return &ClefService{handle: h}, nil
+}
+
+func (c *ClefService) Close() error {
+	if c == nil || c.handle == 0 {
+		return nil
+	}
+	h := c.handle
+	c.handle = 0
+	r, _, _ := procHandleFree.Call(uintptr(h))
+	return checkStatus(r)
+}
+
+func (c *ClefService) RegisterUser(opusID, octaveID [16]byte, username, password string, nowMs uint64) ([16]byte, *MasterKey, string, error) {
+	ub, pb := []byte(username), []byte(password)
+	var uid [16]byte
+	var mk uint64
+	var kitBuf cantusBuffer
+	r, _, _ := procClefRegisterUser.Call(
+		uintptr(c.handle),
+		uintptr(unsafe.Pointer(&opusID[0])),
+		uintptr(unsafe.Pointer(&octaveID[0])),
+		slicePtr(ub), uintptr(len(ub)),
+		slicePtr(pb), uintptr(len(pb)),
+		uintptr(nowMs),
+		uintptr(unsafe.Pointer(&uid[0])),
+		uintptr(unsafe.Pointer(&mk)),
+		uintptr(unsafe.Pointer(&kitBuf)),
+	)
+	if err := checkStatus(r); err != nil {
+		return uid, nil, "", err
+	}
+	return uid, &MasterKey{handle: mk}, string(takeAndFree(&kitBuf)), nil
+}
+
+func (c *ClefService) LoginPassword(opusID [16]byte, username, password string, nowMs uint64) ([]byte, *MasterKey, error) {
+	ub, pb := []byte(username), []byte(password)
+	var tokBuf cantusBuffer
+	var mk uint64
+	negOne := int64(-1)
+	r, _, _ := procClefLoginPassword.Call(
+		uintptr(c.handle),
+		uintptr(unsafe.Pointer(&opusID[0])),
+		slicePtr(ub), uintptr(len(ub)),
+		slicePtr(pb), uintptr(len(pb)),
+		uintptr(negOne),
+		uintptr(nowMs),
+		uintptr(unsafe.Pointer(&tokBuf)),
+		uintptr(unsafe.Pointer(&mk)),
+	)
+	if err := checkStatus(r); err != nil {
+		return nil, nil, err
+	}
+	return takeAndFree(&tokBuf), &MasterKey{handle: mk}, nil
+}
+
+func (c *ClefService) VerifyToken(token []byte, nowMs uint64) ([16]byte, error) {
+	var uid [16]byte
+	r, _, _ := procClefVerifyToken.Call(
+		uintptr(c.handle),
+		slicePtr(token), uintptr(len(token)),
+		uintptr(nowMs),
+		uintptr(unsafe.Pointer(&uid[0])),
+	)
+	return uid, checkStatus(r)
+}
+
+type BlindRelay struct{ handle uint64 }
+
+func NewBlindRelay() (*BlindRelay, error) {
+	if err := ensureLoaded(); err != nil {
+		return nil, err
+	}
+	var h uint64
+	r, _, _ := procCadenceRelayNew.Call(uintptr(unsafe.Pointer(&h)))
+	if err := checkStatus(r); err != nil {
+		return nil, err
+	}
+	return &BlindRelay{handle: h}, nil
+}
+
+func (b *BlindRelay) Close() error {
+	if b == nil || b.handle == 0 {
+		return nil
+	}
+	h := b.handle
+	b.handle = 0
+	r, _, _ := procHandleFree.Call(uintptr(h))
+	return checkStatus(r)
+}
+
+type CadenceEngine struct{ handle uint64 }
+
+func NewCadenceMemory(opusID, octaveID, deviceID [16]byte, nowMs uint64) (*CadenceEngine, error) {
+	if err := ensureLoaded(); err != nil {
+		return nil, err
+	}
+	var h uint64
+	r, _, _ := procCadenceNewMemory.Call(
+		uintptr(unsafe.Pointer(&opusID[0])),
+		uintptr(unsafe.Pointer(&octaveID[0])),
+		uintptr(unsafe.Pointer(&deviceID[0])),
+		uintptr(nowMs),
+		uintptr(unsafe.Pointer(&h)),
+	)
+	if err := checkStatus(r); err != nil {
+		return nil, err
+	}
+	return &CadenceEngine{handle: h}, nil
+}
+
+func (e *CadenceEngine) Close() error {
+	if e == nil || e.handle == 0 {
+		return nil
+	}
+	h := e.handle
+	e.handle = 0
+	r, _, _ := procHandleFree.Call(uintptr(h))
+	return checkStatus(r)
+}
+
+func (e *CadenceEngine) SetTextField(ak *AppKey, recID [16]byte, col, field, val string, nowMs uint64) error {
+	cb, fb, vb := []byte(col), []byte(field), []byte(val)
+	r, _, _ := procCadenceSetText.Call(
+		uintptr(e.handle), uintptr(ak.handle), uintptr(unsafe.Pointer(&recID[0])),
+		slicePtr(cb), uintptr(len(cb)),
+		slicePtr(fb), uintptr(len(fb)),
+		slicePtr(vb), uintptr(len(vb)),
+		uintptr(nowMs),
+	)
+	return checkStatus(r)
+}
+
+func (e *CadenceEngine) GetTextField(ak *AppKey, recID [16]byte, field string) (string, error) {
+	fb := []byte(field)
+	var out cantusBuffer
+	r, _, _ := procCadenceGetText.Call(
+		uintptr(e.handle), uintptr(ak.handle), uintptr(unsafe.Pointer(&recID[0])),
+		slicePtr(fb), uintptr(len(fb)), uintptr(unsafe.Pointer(&out)),
+	)
+	if err := checkStatus(r); err != nil {
+		return "", err
+	}
+	return string(takeAndFree(&out)), nil
+}
+
+func (e *CadenceEngine) InsertCollabText(ak *AppKey, recID [16]byte, col, field string, pos uint, text string, nowMs uint64) error {
+	cb, fb, tb := []byte(col), []byte(field), []byte(text)
+	r, _, _ := procCadenceInsertText.Call(
+		uintptr(e.handle), uintptr(ak.handle), uintptr(unsafe.Pointer(&recID[0])),
+		slicePtr(cb), uintptr(len(cb)),
+		slicePtr(fb), uintptr(len(fb)),
+		uintptr(pos),
+		slicePtr(tb), uintptr(len(tb)),
+		uintptr(nowMs),
+	)
+	return checkStatus(r)
+}
+
+func (e *CadenceEngine) SoftDelete(ak *AppKey, recID [16]byte, col string, nowMs uint64) error {
+	cb := []byte(col)
+	r, _, _ := procCadenceSoftDelete.Call(
+		uintptr(e.handle), uintptr(ak.handle), uintptr(unsafe.Pointer(&recID[0])),
+		slicePtr(cb), uintptr(len(cb)), uintptr(nowMs),
+	)
+	return checkStatus(r)
+}
+
+func (e *CadenceEngine) Restore(ak *AppKey, recID [16]byte, col string, nowMs uint64) error {
+	cb := []byte(col)
+	r, _, _ := procCadenceRestore.Call(
+		uintptr(e.handle), uintptr(ak.handle), uintptr(unsafe.Pointer(&recID[0])),
+		slicePtr(cb), uintptr(len(cb)), uintptr(nowMs),
+	)
+	return checkStatus(r)
+}
+
+func (e *CadenceEngine) Shred(ak *AppKey, recID [16]byte, col string, nowMs uint64) error {
+	cb := []byte(col)
+	r, _, _ := procCadenceShred.Call(
+		uintptr(e.handle), uintptr(ak.handle), uintptr(unsafe.Pointer(&recID[0])),
+		slicePtr(cb), uintptr(len(cb)), uintptr(nowMs),
+	)
+	return checkStatus(r)
+}
+
+func (e *CadenceEngine) RecordStatus(ak *AppKey, recID [16]byte) (uint8, error) {
+	var st byte
+	r, _, _ := procCadenceStatus.Call(
+		uintptr(e.handle), uintptr(ak.handle), uintptr(unsafe.Pointer(&recID[0])),
+		uintptr(unsafe.Pointer(&st)),
+	)
+	return st, checkStatus(r)
+}
+
+func (e *CadenceEngine) SyncWith(relay *BlindRelay, cursor string, ak *AppKey, nowMs uint64) (uint64, uint64, error) {
+	cb := []byte(cursor)
+	var pushed, applied uint64
+	r, _, _ := procCadenceSync.Call(
+		uintptr(e.handle), uintptr(relay.handle),
+		slicePtr(cb), uintptr(len(cb)),
+		uintptr(ak.handle), uintptr(nowMs),
+		uintptr(unsafe.Pointer(&pushed)), uintptr(unsafe.Pointer(&applied)),
+	)
+	return pushed, applied, checkStatus(r)
 }

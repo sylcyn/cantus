@@ -199,4 +199,177 @@ internal static class NativeMethods
         nuint resourceIdLen,
         byte[] resourceOctave16,
         out byte outAllowed);
+
+    // Fermata Stream (0x02) Hybrid PQ Continuous Ratchet
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_stream_create_pair(
+        byte[] opusId16,
+        byte[] octaveId16,
+        byte[] groupId16,
+        out ulong outLeaf0Handle,
+        out ulong outLeaf1Handle);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_stream_seal(
+        ulong streamHandle,
+        byte[] plaintext,
+        nuint plaintextLen,
+        byte paddingProfile,
+        ref CantusBuffer outEnvelope);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_stream_open(
+        ulong streamHandle,
+        byte[] envelope,
+        nuint envelopeLen,
+        ref CantusBuffer outPlaintext);
+
+    // Clef Zero-Knowledge Identity
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_clef_new_memory(byte fastTestKdf, out ulong outClefHandle);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_clef_open_sqlite(
+        byte[] dbPathUtf8,
+        nuint dbPathLen,
+        byte fastTestKdf,
+        out ulong outClefHandle);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_clef_register_user(
+        ulong clefHandle,
+        byte[] opusId16,
+        byte[] octaveId16,
+        byte[] usernameUtf8,
+        nuint usernameLen,
+        byte[] passwordUtf8,
+        nuint passwordLen,
+        ulong nowMs,
+        byte[] outUserId16,
+        out ulong outMasterHandle,
+        ref CantusBuffer outRecoveryKitUtf8);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_clef_login_password(
+        ulong clefHandle,
+        byte[] opusId16,
+        byte[] usernameUtf8,
+        nuint usernameLen,
+        byte[] passwordUtf8,
+        nuint passwordLen,
+        long totpCodeI64,
+        ulong nowMs,
+        ref CantusBuffer outTokenBytes,
+        out ulong outMasterHandle);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_clef_verify_token(
+        ulong clefHandle,
+        byte[] tokenBytes,
+        nuint tokenLen,
+        ulong nowMs,
+        byte[] outUserId16);
+
+    // Cadence Offline-First CRDT Sync Engine
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_cadence_new_memory(
+        byte[] opusId16,
+        byte[] octaveId16,
+        byte[] deviceId16,
+        ulong nowMs,
+        out ulong outCadenceHandle);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_cadence_open_sqlite(
+        byte[] dbPathUtf8,
+        nuint dbPathLen,
+        byte[] opusId16,
+        byte[] octaveId16,
+        byte[] deviceId16,
+        ulong nowMs,
+        out ulong outCadenceHandle);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_cadence_relay_new(out ulong outRelayHandle);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_cadence_set_text_field(
+        ulong cadenceHandle,
+        ulong appKeyHandle,
+        byte[] recordId16,
+        byte[] collectionUtf8,
+        nuint collectionLen,
+        byte[] fieldUtf8,
+        nuint fieldLen,
+        byte[] valueUtf8,
+        nuint valueLen,
+        ulong nowMs);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_cadence_get_text_field(
+        ulong cadenceHandle,
+        ulong appKeyHandle,
+        byte[] recordId16,
+        byte[] fieldUtf8,
+        nuint fieldLen,
+        ref CantusBuffer outValueUtf8);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_cadence_insert_collab_text(
+        ulong cadenceHandle,
+        ulong appKeyHandle,
+        byte[] recordId16,
+        byte[] collectionUtf8,
+        nuint collectionLen,
+        byte[] fieldUtf8,
+        nuint fieldLen,
+        nuint visiblePos,
+        byte[] textUtf8,
+        nuint textLen,
+        ulong nowMs);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_cadence_soft_delete(
+        ulong cadenceHandle,
+        ulong appKeyHandle,
+        byte[] recordId16,
+        byte[] collectionUtf8,
+        nuint collectionLen,
+        ulong nowMs);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_cadence_restore(
+        ulong cadenceHandle,
+        ulong appKeyHandle,
+        byte[] recordId16,
+        byte[] collectionUtf8,
+        nuint collectionLen,
+        ulong nowMs);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_cadence_shred(
+        ulong cadenceHandle,
+        ulong appKeyHandle,
+        byte[] recordId16,
+        byte[] collectionUtf8,
+        nuint collectionLen,
+        ulong nowMs);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_cadence_record_status(
+        ulong cadenceHandle,
+        ulong appKeyHandle,
+        byte[] recordId16,
+        out byte outStatus);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_cadence_sync_with_relay(
+        ulong cadenceHandle,
+        ulong relayHandle,
+        byte[] cursorUtf8,
+        nuint cursorLen,
+        ulong appKeyHandle,
+        ulong nowMs,
+        out ulong outPushed,
+        out ulong outApplied);
 }

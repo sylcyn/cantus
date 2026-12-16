@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./wasm": "./src/wasm_bridge.ts",
     "./fermata": "./src/fermata.ts",
     "./keysig": "./src/keysig.ts",
     "./clef": "./src/clef.ts",

@@ -291,6 +291,58 @@ fn dispatch_broker_bytes(state: &BrokerSharedState, req_bytes: &[u8]) -> BrokerR
                 Err(e) => BrokerResponse::Error(e.to_string()),
             }
         }
+        BrokerRequest::RegisterBlindUser(payload) => {
+            match state.clef.commit_blind_registration(&payload) {
+                Ok(()) => BrokerResponse::OkEmpty,
+                Err(e) => BrokerResponse::Error(e.to_string()),
+            }
+        }
+        BrokerRequest::RegisterPasskey(passkey) => match state.clef.register_passkey(&passkey) {
+            Ok(()) => BrokerResponse::OkEmpty,
+            Err(e) => BrokerResponse::Error(e.to_string()),
+        },
+        BrokerRequest::BeginPasskeyLogin {
+            credential_id,
+            now_ms,
+        } => match state.clef.begin_passkey_login(&credential_id, now_ms) {
+            Ok(ch) => BrokerResponse::LoginChallenge(ch),
+            Err(e) => BrokerResponse::Error(e.to_string()),
+        },
+        BrokerRequest::FinishPasskeyLogin { assertion, now_ms } => {
+            match state.clef.finish_passkey_login(&assertion, now_ms) {
+                Ok(session) => BrokerResponse::AuthenticatedSession(session),
+                Err(e) => BrokerResponse::Error(e.to_string()),
+            }
+        }
+        BrokerRequest::CommitGroupCreate {
+            group,
+            members,
+            event,
+        } => match state
+            .clef
+            .commit_signed_group_create(&group, &members, &event)
+        {
+            Ok(()) => BrokerResponse::OkEmpty,
+            Err(e) => BrokerResponse::Error(e.to_string()),
+        },
+        BrokerRequest::CommitRosterUpdate {
+            group_id,
+            new_epoch,
+            members,
+            event,
+        } => match state
+            .clef
+            .commit_signed_roster_update(group_id, new_epoch, &members, &event)
+        {
+            Ok(()) => BrokerResponse::OkEmpty,
+            Err(e) => BrokerResponse::Error(e.to_string()),
+        },
+        BrokerRequest::ListGroupRoster { group_id } => {
+            match state.clef.verify_group_roster(group_id) {
+                Ok(events) => BrokerResponse::GroupRoster(events),
+                Err(e) => BrokerResponse::Error(e.to_string()),
+            }
+        }
     }
 }
 

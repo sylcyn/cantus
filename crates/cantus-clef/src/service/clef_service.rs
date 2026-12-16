@@ -43,6 +43,104 @@ pub struct RegisterUserRequest {
     pub profile: UserProfile,
 }
 
+/// Zero-knowledge registration payload constructed strictly client-side for Mode 3 network nodes.
+///
+/// Contains only blinded username hashes, public keys, and `Fermata`-encrypted envelopes—never
+/// plaintext usernames, emails, passwords, or master keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlindRegistrationPayload {
+    /// Blind user identity record.
+    pub user: UserRecord,
+    /// Zero-knowledge split-key password verifier record.
+    pub credential: PasswordCredentialRecord,
+}
+
+/// Client-side Mode 3 helper: validates password policy, runs `Argon2id`, generates all client
+/// keys and Personal Recovery Kit, seals the profile and `UserMasterKey`, and returns a zero-knowledge
+/// [`BlindRegistrationPayload`] ready to transmit to `cantus-broker`.
+pub fn prepare_blind_registration(
+    req: &RegisterUserRequest,
+    password_policy: &PasswordPolicy,
+    argon2_params: Argon2Params,
+    now_ms: u64,
+) -> Result<(BlindRegistrationPayload, RegisteredUser), ClefError> {
+    password_policy
+        .validate(&req.password, Some(&req.username))
+        .map_err(ClefError::PasswordPolicyViolation)?;
+
+    let lookup_hash = req.username.lookup_hash(req.opus_id);
+    let user_id = UserId::from_bytes(random_array::<16>()?);
+    let master_key = UserMasterKey::generate()?;
+    let recovery_kit = RecoveryKit::generate()?;
+    let encryption_keypair = HybridKeyPair::generate()?;
+    let signing_keypair = SigningKeyPair::generate()?;
+
+    let pw_salt = random_array::<16>()?;
+    let derived =
+        derive_client_password_material(req.password.as_bytes(), &pw_salt, argon2_params)?;
+
+    let umk_ctx = umk_envelope_context(req.opus_id, req.octave_id, user_id, 1);
+    let encrypted_umk = VaultEnvelope::seal(
+        &umk_ctx,
+        master_key.as_bytes(),
+        &[VaultRecipient::Epoch(&derived.vault_kek)],
+        PaddingProfile::Bucket256,
+    )?;
+
+    let recovery_wrapped_umk = recovery_kit.wrap_master_key(&master_key)?;
+
+    let profile_app_key =
+        master_key.derive_app_key(req.opus_id, req.octave_id, "cantus.clef.profile")?;
+    let profile_ctx = EnvelopeContext {
+        opus_id: req.opus_id,
+        octave_id: req.octave_id,
+        record_id: RecordId::from_bytes(*user_id.as_bytes()),
+        version: 1,
+    };
+    let mut profile_bytes = req.profile.to_canonical_bytes()?;
+    let encrypted_profile = VaultEnvelope::seal_for_app(
+        &profile_ctx,
+        &profile_bytes,
+        &profile_app_key,
+        PaddingProfile::Bucket256,
+    );
+    cantus_core::secret::zeroize_slice(&mut profile_bytes);
+    let encrypted_profile = encrypted_profile?;
+
+    let user = UserRecord {
+        user_id,
+        opus_id: req.opus_id,
+        octave_id: req.octave_id,
+        username_lookup_hash: lookup_hash,
+        encryption_public_key: encryption_keypair.public_key().clone(),
+        signing_verifying_key: signing_keypair.verifying_key(),
+        encrypted_profile,
+        recovery_wrapped_umk,
+        disabled: false,
+        created_at_ms: now_ms,
+    };
+
+    let credential = PasswordCredentialRecord {
+        user_id,
+        pw_salt,
+        argon2_params,
+        auth_verifying_key: derived.auth_keypair.verifying_key(),
+        encrypted_umk,
+        credential_version: 1,
+    };
+
+    Ok((
+        BlindRegistrationPayload { user, credential },
+        RegisteredUser {
+            user_id,
+            master_key,
+            recovery_kit,
+            encryption_keypair,
+            signing_keypair,
+        },
+    ))
+}
+
 /// Client-side output from user registration, containing secrets that stay strictly on the client.
 pub struct RegisteredUser {
     /// Newly assigned opaque 128-bit user ID.
@@ -245,97 +343,37 @@ impl<S: ClefStore> ClefService<S> {
         req: &RegisterUserRequest,
         now_ms: u64,
     ) -> Result<RegisteredUser, ClefError> {
+        let (payload, registered) =
+            prepare_blind_registration(req, &self.password_policy, self.argon2_params, now_ms)?;
+        self.commit_blind_registration(&payload)?;
+        Ok(registered)
+    }
+
+    /// Blind Mode 3 server-side counterpart to [`prepare_blind_registration`]: validates scope
+    /// existence and uniqueness, then atomically persists the encrypted user + password verifier.
+    pub fn commit_blind_registration(
+        &self,
+        payload: &BlindRegistrationPayload,
+    ) -> Result<(), ClefError> {
         let octave = self
             .store
-            .get_octave(req.octave_id)?
+            .get_octave(payload.user.octave_id)?
             .ok_or(ClefError::NotFound)?;
-        if octave.opus_id != req.opus_id {
+        if octave.opus_id != payload.user.opus_id {
             return Err(ClefError::NotFound);
         }
-
-        self.password_policy
-            .validate(&req.password, Some(&req.username))
-            .map_err(ClefError::PasswordPolicyViolation)?;
-
-        let lookup_hash = req.username.lookup_hash(req.opus_id);
+        if payload.credential.user_id != payload.user.user_id {
+            return Err(ClefError::Unauthorized);
+        }
         if self
             .store
-            .find_user_by_lookup_hash(req.opus_id, &lookup_hash)?
+            .find_user_by_lookup_hash(payload.user.opus_id, &payload.user.username_lookup_hash)?
             .is_some()
         {
             return Err(ClefError::AlreadyExists);
         }
-
-        let user_id = UserId::from_bytes(random_array::<16>()?);
-        let master_key = UserMasterKey::generate()?;
-        let recovery_kit = RecoveryKit::generate()?;
-        let encryption_keypair = HybridKeyPair::generate()?;
-        let signing_keypair = SigningKeyPair::generate()?;
-
-        let pw_salt = random_array::<16>()?;
-        let derived =
-            derive_client_password_material(req.password.as_bytes(), &pw_salt, self.argon2_params)?;
-
-        let umk_ctx = umk_envelope_context(req.opus_id, req.octave_id, user_id, 1);
-        let encrypted_umk = VaultEnvelope::seal(
-            &umk_ctx,
-            master_key.as_bytes(),
-            &[VaultRecipient::Epoch(&derived.vault_kek)],
-            PaddingProfile::Bucket256,
-        )?;
-
-        let recovery_wrapped_umk = recovery_kit.wrap_master_key(&master_key)?;
-
-        // Seal profile (username + optional custom attributes) under an isolated profile AppKey.
-        let profile_app_key =
-            master_key.derive_app_key(req.opus_id, req.octave_id, "cantus.clef.profile")?;
-        let profile_ctx = EnvelopeContext {
-            opus_id: req.opus_id,
-            octave_id: req.octave_id,
-            record_id: RecordId::from_bytes(*user_id.as_bytes()),
-            version: 1,
-        };
-        let mut profile_bytes = req.profile.to_canonical_bytes()?;
-        let encrypted_profile = VaultEnvelope::seal_for_app(
-            &profile_ctx,
-            &profile_bytes,
-            &profile_app_key,
-            PaddingProfile::Bucket256,
-        );
-        cantus_core::secret::zeroize_slice(&mut profile_bytes);
-        let encrypted_profile = encrypted_profile?;
-
-        let user = UserRecord {
-            user_id,
-            opus_id: req.opus_id,
-            octave_id: req.octave_id,
-            username_lookup_hash: lookup_hash,
-            encryption_public_key: encryption_keypair.public_key().clone(),
-            signing_verifying_key: signing_keypair.verifying_key(),
-            encrypted_profile,
-            recovery_wrapped_umk,
-            disabled: false,
-            created_at_ms: now_ms,
-        };
-
-        let cred = PasswordCredentialRecord {
-            user_id,
-            pw_salt,
-            argon2_params: self.argon2_params,
-            auth_verifying_key: derived.auth_keypair.verifying_key(),
-            encrypted_umk,
-            credential_version: 1,
-        };
-
-        self.store.create_user_with_password(&user, &cred)?;
-
-        Ok(RegisteredUser {
-            user_id,
-            master_key,
-            recovery_kit,
-            encryption_keypair,
-            signing_keypair,
-        })
+        self.store
+            .create_user_with_password(&payload.user, &payload.credential)
     }
 
     /// Decrypts a user's encrypted profile (display username + optional custom attributes) client-side.
@@ -522,6 +560,38 @@ impl<S: ClefStore> ClefService<S> {
             return Err(ClefError::NotFound);
         }
         self.store.save_passkey(passkey)
+    }
+
+    /// Issues a one-time [`LoginChallenge`] directly from a Passkey `credential_id` for
+    /// passwordless discoverable login without supplying a username.
+    pub fn begin_passkey_login(
+        &self,
+        credential_id: &[u8],
+        now_ms: u64,
+    ) -> Result<LoginChallenge, ClefError> {
+        let passkey = self
+            .store
+            .get_passkey(credential_id)?
+            .ok_or(ClefError::PasskeyInvalid)?;
+        let user = self
+            .store
+            .get_user(passkey.user_id)?
+            .ok_or(ClefError::NotFound)?;
+        if user.disabled {
+            return Err(ClefError::Unauthorized);
+        }
+        let challenge = LoginChallenge {
+            challenge_id: random_array::<16>()?,
+            user_id: user.user_id,
+            opus_id: user.opus_id,
+            octave_id: user.octave_id,
+            pw_salt: [0u8; 16],
+            argon2_params: self.argon2_params,
+            server_nonce: random_array::<32>()?,
+            expires_at_ms: now_ms.saturating_add(DEFAULT_CHALLENGE_TTL_MS),
+        };
+        self.store.save_challenge(&challenge)?;
+        Ok(challenge)
     }
 
     /// Completes passwordless Passkey login, validating monotonic `sign_count` and releasing any
@@ -825,6 +895,45 @@ impl<S: ClefStore> ClefService<S> {
         let events = self.store.list_roster_events(group_id)?;
         let _ = verify_roster_chain(&events, &group.admin_verifying_key)?;
         Ok(events)
+    }
+
+    /// Blind Mode 3 group creation: verifies the client-signed `seq == 1` Admin roster event
+    /// before storing `group` and its initial encrypted grants.
+    pub fn commit_signed_group_create(
+        &self,
+        group: &GroupRecord,
+        members: &[UserId],
+        event: &SignedRosterEvent,
+    ) -> Result<(), ClefError> {
+        let octave = self
+            .store
+            .get_octave(group.octave_id)?
+            .ok_or(ClefError::NotFound)?;
+        if octave.opus_id != group.opus_id || event.group_id != group.group_id || event.seq != 1 {
+            return Err(ClefError::RosterChainInvalid);
+        }
+        let _ = verify_roster_chain(std::slice::from_ref(event), &group.admin_verifying_key)?;
+        self.store.save_group_with_event(group, members, event)
+    }
+
+    /// Blind Mode 3 roster update: verifies that appending `event` maintains a valid `BLAKE3`
+    /// hash chain and Admin `Ed25519` signature before committing.
+    pub fn commit_signed_roster_update(
+        &self,
+        group_id: GroupId,
+        new_epoch: u32,
+        members: &[UserId],
+        event: &SignedRosterEvent,
+    ) -> Result<(), ClefError> {
+        let group = self.store.get_group(group_id)?.ok_or(ClefError::NotFound)?;
+        if event.group_id != group_id {
+            return Err(ClefError::RosterChainInvalid);
+        }
+        let mut chain = self.store.list_roster_events(group_id)?;
+        chain.push(event.clone());
+        let _ = verify_roster_chain(&chain, &group.admin_verifying_key)?;
+        self.store
+            .commit_roster_event(group_id, new_epoch, members, event)
     }
 
     /// Issues an offline-verifiable [`IdentityToken`] for an active user already authenticated

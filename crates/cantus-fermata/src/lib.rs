@@ -17,6 +17,7 @@ pub mod keys;
 pub mod padding;
 pub(crate) mod prim;
 pub mod recovery;
+pub mod stream;
 
 pub use cantus_core::{OctaveId, OpusId, RecordId, SecretBytes};
 pub use channel::{
@@ -33,6 +34,10 @@ pub use keys::{
 pub use padding::PaddingProfile;
 pub use prim::Argon2Params;
 pub use recovery::{RecoveryKit, unwrap_master_key_with_password, wrap_master_key_with_password};
+pub use stream::{
+    DEFAULT_MAX_SKIP, StreamCommit, StreamCommitKind, StreamEnvelopeHeader, StreamMember,
+    StreamSession, WrappedStreamSecret,
+};
 
 /// Fills `dest` with cryptographically secure random bytes from the OS CSPRNG.
 pub fn random_bytes(dest: &mut [u8]) -> Result<(), FermataError> {

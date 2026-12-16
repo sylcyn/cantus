@@ -1,14 +1,39 @@
-//! Thread-safe opaque handle arena keeping all secret keys strictly inside Rust memory.
+//! Thread-safe opaque handle arena keeping all secret keys and stateful engines strictly
+//! inside Rust memory.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 
-use cantus_fermata::{AppKey, UserMasterKey};
+#[cfg(not(target_arch = "wasm32"))]
+use cantus_cadence::SqliteCadenceStore;
+use cantus_cadence::{BlindRelayHub, CadenceEngine, MemoryCadenceStore};
+#[cfg(not(target_arch = "wasm32"))]
+use cantus_clef::SqliteClefStore;
+use cantus_clef::{ClefService, MemoryClefStore};
+use cantus_fermata::{AppKey, StreamSession, UserMasterKey};
 use cantus_keysig::PolicyEngine;
 
 /// Opaque numeric handle handed across FFI boundaries (0 is always invalid/null).
 pub type CantusHandle = u64;
+
+/// Unified enum wrapping either in-memory or SQLite-backed `ClefService`.
+pub enum ClefHandleState {
+    /// Pure in-memory `ClefService` (works on native and `wasm32`).
+    Memory(Box<ClefService<MemoryClefStore>>),
+    /// Persistent SQLite-backed `ClefService` (native targets only).
+    #[cfg(not(target_arch = "wasm32"))]
+    Sqlite(ClefService<SqliteClefStore>),
+}
+
+/// Unified enum wrapping either in-memory or SQLite-backed `CadenceEngine`.
+pub enum CadenceHandleState {
+    /// Pure in-memory `CadenceEngine` (works on native and `wasm32`).
+    Memory(CadenceEngine<MemoryCadenceStore>),
+    /// Persistent SQLite-backed `CadenceEngine` (native targets only).
+    #[cfg(not(target_arch = "wasm32"))]
+    Sqlite(CadenceEngine<SqliteCadenceStore>),
+}
 
 /// Managed object trapped inside Rust memory behind an opaque handle.
 pub enum ManagedObject {
@@ -16,8 +41,16 @@ pub enum ManagedObject {
     MasterKey(UserMasterKey),
     /// Per-app HKDF-isolated `AppKey`.
     AppKey(AppKey),
+    /// Continuous forward-secret Hybrid PQ `Stream` (`0x02`) session.
+    StreamSession(StreamSession),
     /// Offline dynamic RBAC/ABAC/`ReBAC` policy engine.
     PolicyEngine(PolicyEngine),
+    /// `Clef` identity service (`Memory` or `SQLite`).
+    ClefService(Box<ClefHandleState>),
+    /// `Cadence` offline-first CRDT sync engine (`Memory` or `SQLite`).
+    CadenceEngine(Box<CadenceHandleState>),
+    /// Blind in-memory `Cadence` relay hub.
+    BlindRelay(BlindRelayHub),
 }
 
 struct ArenaState {
@@ -93,6 +126,21 @@ pub fn with_app_key<R>(
     }
 }
 
+/// Borrows a mutable reference to a [`StreamSession`] behind `handle`.
+pub fn with_stream_mut<R>(
+    handle: CantusHandle,
+    f: impl FnOnce(&mut StreamSession) -> R,
+) -> Result<R, &'static str> {
+    let mut map = arena()
+        .objects
+        .write()
+        .map_err(|_| "handle arena lock poisoned")?;
+    match map.get_mut(&handle) {
+        Some(ManagedObject::StreamSession(sess)) => Ok(f(sess)),
+        _ => Err("invalid or wrong-type StreamSession handle"),
+    }
+}
+
 /// Borrows an immutable reference to a [`PolicyEngine`] behind `handle`.
 pub fn with_policy_engine<R>(
     handle: CantusHandle,
@@ -121,4 +169,105 @@ pub fn with_policy_engine_mut<R>(
         Some(ManagedObject::PolicyEngine(eng)) => Ok(f(eng)),
         _ => Err("invalid or wrong-type PolicyEngine handle"),
     }
+}
+
+/// Borrows an immutable reference to a [`ClefHandleState`] behind `handle`.
+pub fn with_clef<R>(
+    handle: CantusHandle,
+    f: impl FnOnce(&ClefHandleState) -> R,
+) -> Result<R, &'static str> {
+    let map = arena()
+        .objects
+        .read()
+        .map_err(|_| "handle arena lock poisoned")?;
+    match map.get(&handle) {
+        Some(ManagedObject::ClefService(svc)) => Ok(f(svc)),
+        _ => Err("invalid or wrong-type ClefService handle"),
+    }
+}
+
+/// Borrows a mutable reference to a [`CadenceHandleState`] behind `handle`.
+pub fn with_cadence_mut<R>(
+    handle: CantusHandle,
+    f: impl FnOnce(&mut CadenceHandleState) -> R,
+) -> Result<R, &'static str> {
+    let mut map = arena()
+        .objects
+        .write()
+        .map_err(|_| "handle arena lock poisoned")?;
+    match map.get_mut(&handle) {
+        Some(ManagedObject::CadenceEngine(eng)) => Ok(f(eng)),
+        _ => Err("invalid or wrong-type CadenceEngine handle"),
+    }
+}
+
+/// Borrows a mutable `CadenceHandleState` AND an immutable `AppKey` simultaneously from the arena.
+pub fn with_cadence_and_app_key<R>(
+    cadence_handle: CantusHandle,
+    app_key_handle: CantusHandle,
+    f: impl FnOnce(&mut CadenceHandleState, &AppKey) -> R,
+) -> Result<R, &'static str> {
+    if cadence_handle == app_key_handle {
+        return Err("cadence_handle and app_key_handle must be distinct");
+    }
+    let mut map = arena()
+        .objects
+        .write()
+        .map_err(|_| "handle arena lock poisoned")?;
+    // Clone EpochKey via AppKey? Even cleaner: take cadence temporarily or split borrow via remove/reinsert.
+    let Some(ManagedObject::AppKey(ak)) = map.get(&app_key_handle) else {
+        return Err("invalid or wrong-type AppKey handle");
+    };
+    let app_key_copy = cantus_fermata::AppKey::from_bytes(
+        ak.key_id(),
+        ak.opus_id(),
+        ak.octave_id(),
+        cantus_core::SecretBytes::from_vec(ak.as_bytes().to_vec()),
+    )
+    .map_err(|_| "invalid AppKey bytes")?;
+    match map.get_mut(&cadence_handle) {
+        Some(ManagedObject::CadenceEngine(eng)) => Ok(f(eng, &app_key_copy)),
+        _ => Err("invalid or wrong-type CadenceEngine handle"),
+    }
+}
+
+/// Runs a `CadenceEngine::sync_with` call borrowing `cadence`, `relay`, and `app_key` safely.
+pub fn with_cadence_relay_and_app_key<R>(
+    cadence_handle: CantusHandle,
+    relay_handle: CantusHandle,
+    app_key_handle: CantusHandle,
+    f: impl FnOnce(&mut CadenceHandleState, &BlindRelayHub, &AppKey) -> R,
+) -> Result<R, &'static str> {
+    if cadence_handle == relay_handle || cadence_handle == app_key_handle {
+        return Err("handles must be distinct");
+    }
+    let mut map = arena()
+        .objects
+        .write()
+        .map_err(|_| "handle arena lock poisoned")?;
+    let Some(ManagedObject::AppKey(ak)) = map.get(&app_key_handle) else {
+        return Err("invalid or wrong-type AppKey handle");
+    };
+    let app_key_copy = cantus_fermata::AppKey::from_bytes(
+        ak.key_id(),
+        ak.opus_id(),
+        ak.octave_id(),
+        cantus_core::SecretBytes::from_vec(ak.as_bytes().to_vec()),
+    )
+    .map_err(|_| "invalid AppKey bytes")?;
+
+    // Temporarily take the CadenceEngine out of the map so we can borrow `BlindRelayHub` immutably
+    // without any unsafe code, then unconditionally reinsert it before returning.
+    let Some(mut cadence_obj) = map.remove(&cadence_handle) else {
+        return Err("invalid CadenceEngine handle");
+    };
+    let result = match (&mut cadence_obj, map.get(&relay_handle)) {
+        (ManagedObject::CadenceEngine(eng), Some(ManagedObject::BlindRelay(relay))) => {
+            Ok(f(eng, relay, &app_key_copy))
+        }
+        (ManagedObject::CadenceEngine(_), _) => Err("invalid or wrong-type BlindRelay handle"),
+        _ => Err("invalid or wrong-type CadenceEngine handle"),
+    };
+    map.insert(cadence_handle, cadence_obj);
+    result
 }

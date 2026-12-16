@@ -12,8 +12,11 @@ use cantus_cadence::{
     CadenceError, EncryptedBlobChunk, EncryptedOpEnvelope, EncryptedPresenceFrame, OpId,
     SyncTransport, SyncWireRequest, SyncWireResponse, read_length_prefixed, write_length_prefixed,
 };
-use cantus_clef::{AuthenticatedSession, LoginChallenge, LoginProof, Username};
-use cantus_core::{DeviceId, OctaveId, OpusId};
+use cantus_clef::{
+    AuthenticatedSession, BlindRegistrationPayload, GroupRecord, LoginChallenge, LoginProof,
+    PasskeyAssertion, PasskeyCredentialRecord, SignedRosterEvent, Username,
+};
+use cantus_core::{DeviceId, GroupId, OctaveId, OpusId, UserId};
 use cantus_fermata::{ChannelInitiator, SigningKeyPair, TransportSession, VerifyingKey};
 
 use crate::error::BrokerError;
@@ -227,6 +230,117 @@ impl BrokerClient {
             BrokerResponse::AuthenticatedSession(sess) => Ok(sess),
             _ => Err(BrokerError::Protocol(
                 "unexpected FinishPasswordLogin response".to_owned(),
+            )),
+        }
+    }
+
+    /// Blind Mode 3 remote user registration: transmits a pre-sealed [`BlindRegistrationPayload`]
+    /// created strictly on the client via `cantus_clef::prepare_blind_registration`.
+    pub fn register_blind_user(
+        &self,
+        payload: &BlindRegistrationPayload,
+    ) -> Result<(), BrokerError> {
+        match self.rpc(&BrokerRequest::RegisterBlindUser(payload.clone()))? {
+            BrokerResponse::OkEmpty => Ok(()),
+            _ => Err(BrokerError::Protocol(
+                "unexpected RegisterBlindUser response".to_owned(),
+            )),
+        }
+    }
+
+    /// Registers a WebAuthn / Passkey public credential over encrypted TCP.
+    pub fn register_passkey(&self, passkey: &PasskeyCredentialRecord) -> Result<(), BrokerError> {
+        match self.rpc(&BrokerRequest::RegisterPasskey(passkey.clone()))? {
+            BrokerResponse::OkEmpty => Ok(()),
+            _ => Err(BrokerError::Protocol(
+                "unexpected RegisterPasskey response".to_owned(),
+            )),
+        }
+    }
+
+    /// Begins passwordless discoverable Passkey login over encrypted TCP.
+    pub fn begin_passkey_login(
+        &self,
+        credential_id: &[u8],
+        now_ms: u64,
+    ) -> Result<LoginChallenge, BrokerError> {
+        match self.rpc(&BrokerRequest::BeginPasskeyLogin {
+            credential_id: credential_id.to_vec(),
+            now_ms,
+        })? {
+            BrokerResponse::LoginChallenge(ch) => Ok(ch),
+            _ => Err(BrokerError::Protocol(
+                "unexpected BeginPasskeyLogin response".to_owned(),
+            )),
+        }
+    }
+
+    /// Completes passwordless Passkey login over encrypted TCP.
+    pub fn finish_passkey_login(
+        &self,
+        assertion: &PasskeyAssertion,
+        now_ms: u64,
+    ) -> Result<AuthenticatedSession, BrokerError> {
+        match self.rpc(&BrokerRequest::FinishPasskeyLogin {
+            assertion: assertion.clone(),
+            now_ms,
+        })? {
+            BrokerResponse::AuthenticatedSession(sess) => Ok(sess),
+            _ => Err(BrokerError::Protocol(
+                "unexpected FinishPasskeyLogin response".to_owned(),
+            )),
+        }
+    }
+
+    /// Commits a client-signed `seq == 1` cryptographic group creation event over encrypted TCP.
+    pub fn commit_group_create(
+        &self,
+        group: &GroupRecord,
+        members: &[UserId],
+        event: &SignedRosterEvent,
+    ) -> Result<(), BrokerError> {
+        match self.rpc(&BrokerRequest::CommitGroupCreate {
+            group: group.clone(),
+            members: members.to_vec(),
+            event: event.clone(),
+        })? {
+            BrokerResponse::OkEmpty => Ok(()),
+            _ => Err(BrokerError::Protocol(
+                "unexpected CommitGroupCreate response".to_owned(),
+            )),
+        }
+    }
+
+    /// Commits a client-signed hash-chained group roster update or rotation over encrypted TCP.
+    pub fn commit_roster_update(
+        &self,
+        group_id: GroupId,
+        new_epoch: u32,
+        members: &[UserId],
+        event: &SignedRosterEvent,
+    ) -> Result<(), BrokerError> {
+        match self.rpc(&BrokerRequest::CommitRosterUpdate {
+            group_id,
+            new_epoch,
+            members: members.to_vec(),
+            event: event.clone(),
+        })? {
+            BrokerResponse::OkEmpty => Ok(()),
+            _ => Err(BrokerError::Protocol(
+                "unexpected CommitRosterUpdate response".to_owned(),
+            )),
+        }
+    }
+
+    /// Fetches the Admin-signed hash-chained group roster events over encrypted TCP.
+    pub fn list_group_roster(
+        &self,
+        group_id: GroupId,
+    ) -> Result<Vec<SignedRosterEvent>, BrokerError> {
+        match self.rpc(&BrokerRequest::ListGroupRoster { group_id })? {
+            BrokerResponse::GroupRoster(events) => Ok(events),
+            _ => Err(BrokerError::Protocol(
+                "unexpected ListGroupRoster response".to_owned(),
             )),
         }
     }

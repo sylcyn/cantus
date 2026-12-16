@@ -73,6 +73,54 @@ public final class CantusSmokeTest {
             check(!eng.evaluate(alice, opus, octHome, "docs:write", "document", "d1", octHome), "revoked role denies");
         }
 
-        System.out.println("[Java " + Runtime.version().feature() + " FFM OK] Cantus " + CantusNative.versionInfoString() + " verified.");
+        // Stream (0x02) Hybrid PQ continuous ratchet + replay rejection
+        byte[] groupId = fill16((byte) 0x33);
+        CantusNative.StreamPair pair = CantusNative.StreamSession.createPair(opus, octHome, groupId);
+        try (CantusNative.StreamSession s0 = pair.leaf0();
+             CantusNative.StreamSession s1 = pair.leaf1()) {
+            byte[] m0 = s0.seal("java-0".getBytes(StandardCharsets.UTF_8), CantusNative.PADDING_BUCKET_256);
+            byte[] m1 = s0.seal("java-1".getBytes(StandardCharsets.UTF_8), CantusNative.PADDING_BUCKET_256);
+            check("java-1".equals(new String(s1.open(m1), StandardCharsets.UTF_8)), "out-of-order 1");
+            check("java-0".equals(new String(s1.open(m0), StandardCharsets.UTF_8)), "out-of-order 0");
+            boolean replayBlocked = false;
+            try { s1.open(m1); } catch (CantusNative.CantusException ex) {
+                replayBlocked = ex.status() == CantusNative.STATUS_DECRYPTION_FAILED;
+            }
+            check(replayBlocked, "replay must fail closed");
+        }
+
+        // Clef ZK identity + Cadence CRDT sync + Trash/Shred lifecycle
+        long t0 = 1_766_000_000_000L;
+        try (CantusNative.ClefService clef = CantusNative.ClefService.createInMemory(true);
+             CantusNative.RegisteredUser reg = clef.registerUser(
+                 CantusNative.DEFAULT_ID, CantusNative.DEFAULT_ID, "java_alice", "Strong!Pass99#Java", t0);
+             CantusNative.LoginSession login = clef.loginPassword(
+                 CantusNative.DEFAULT_ID, "java_alice", "Strong!Pass99#Java", t0 + 50);
+             CantusNative.AppKey ak = login.masterKey().deriveAppKey(
+                 CantusNative.DEFAULT_ID, CantusNative.DEFAULT_ID, "notes");
+             CantusNative.BlindRelay relay = CantusNative.BlindRelay.create();
+             CantusNative.CadenceEngine c1 = CantusNative.CadenceEngine.createInMemory(
+                 CantusNative.DEFAULT_ID, CantusNative.DEFAULT_ID, fill16((byte) 0x01), t0);
+             CantusNative.CadenceEngine c2 = CantusNative.CadenceEngine.createInMemory(
+                 CantusNative.DEFAULT_ID, CantusNative.DEFAULT_ID, fill16((byte) 0x02), t0)) {
+            check(Arrays.equals(clef.verifyToken(login.tokenBytes(), t0 + 80), reg.userId()), "token verify");
+            c1.setTextField(ak, rec, "notes", "title", "Java Note", t0 + 100);
+            c1.insertCollabText(ak, rec, "notes", "body", 0, "Hi ", t0 + 110);
+            c1.syncWith(relay, "c1", ak, t0 + 120);
+            c2.syncWith(relay, "c2", ak, t0 + 130);
+            c2.insertCollabText(ak, rec, "notes", "body", 3, "Java!", t0 + 140);
+            c2.syncWith(relay, "c2", ak, t0 + 150);
+            c1.syncWith(relay, "c1", ak, t0 + 160);
+            check("Java Note".equals(c1.getTextField(ak, rec, "title")), "field sync");
+            check("Hi Java!".equals(c1.getTextField(ak, rec, "body")), "collab sync");
+            c1.softDelete(ak, rec, "notes", t0 + 170);
+            check(c1.recordStatus(ak, rec) == 2, "trashed status");
+            c1.restore(ak, rec, "notes", t0 + 180);
+            check(c1.recordStatus(ak, rec) == 1, "active status");
+            c1.shred(ak, rec, "notes", t0 + 190);
+            check(c1.recordStatus(ak, rec) == 3, "shredded status");
+        }
+
+        System.out.println("[Java " + Runtime.version().feature() + " FFM OK] Cantus " + CantusNative.versionInfoString() + " verified (Vault, Stream 0x02, Clef, Keysig, Cadence).");
     }
 }

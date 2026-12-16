@@ -290,3 +290,159 @@ fn broker_explicit_plaintext_dev_mode_works_when_opted_in() -> Result<(), Broker
     broker.shutdown();
     Ok(())
 }
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn live_mode3_remote_blind_registration_passkey_and_signed_roster_rpcs() -> Result<(), BrokerError>
+{
+    use cantus_clef::{
+        GroupRecord, PasskeyAssertion, PasskeyCredentialRecord, PasswordPolicy, RosterEventKind,
+        SignedRosterEvent, build_passkey_transcript, prepare_blind_registration,
+        unwrap_umk_with_passkey_prf, verify_roster_chain, wrap_umk_with_passkey_prf,
+    };
+    use cantus_core::GroupId;
+
+    let mut broker = BrokerServer::builder()
+        .bind("127.0.0.1:0")
+        .with_sqlite_in_memory()
+        .with_argon2_params(FAST_ARGON2)
+        .start()?;
+    let opus = OpusId::DEFAULT;
+    let octave = OctaveId::DEFAULT;
+    let t0: u64 = 1_766_000_000_000;
+    broker.clef().bootstrap_default_workspace(t0)?;
+
+    let client = BrokerClient::builder()
+        .connect_to(broker.local_addr())
+        .expect_server_key(broker.node_verifying_key())
+        .connect()?;
+    let info = client.server_info()?;
+
+    // 1. Client prepares 100% blind registration locally and submits over encrypted TCP!
+    let username = Username::parse("remote_bob")?;
+    let mut profile = UserProfile::new(&username);
+    profile.set_attribute("email", AttributeValue::Text("bob@remote.local".to_owned()));
+    let (payload, registered) = prepare_blind_registration(
+        &RegisterUserRequest {
+            opus_id: opus,
+            octave_id: octave,
+            username,
+            password: "Remote!Password99#Valid".to_owned(),
+            profile,
+        },
+        &PasswordPolicy::standard(),
+        FAST_ARGON2,
+        t0,
+    )?;
+    client.register_blind_user(&payload)?;
+
+    // 2. Register a Passkey with WebAuthn PRF vault unlock over TCP, then perform passwordless login!
+    let pk_kp = SigningKeyPair::generate()?;
+    let prf_output = random_array::<32>()?;
+    let prf_wrapped = wrap_umk_with_passkey_prf(
+        opus,
+        octave,
+        registered.user_id,
+        &registered.master_key,
+        &prf_output,
+    )?;
+    let cred_id = b"yubikey-bob-001".to_vec();
+    client.register_passkey(&PasskeyCredentialRecord {
+        credential_id: cred_id.clone(),
+        user_id: registered.user_id,
+        rp_id: "cantus.home".to_owned(),
+        public_key: pk_kp.verifying_key(),
+        sign_count: 1,
+        prf_wrapped_umk: Some(prf_wrapped),
+        created_at_ms: t0 + 10,
+    })?;
+
+    let pk_ch = client.begin_passkey_login(&cred_id, t0 + 20)?;
+    let client_nonce = random_array::<32>()?;
+    let transcript = build_passkey_transcript("cantus.home", &pk_ch, &client_nonce, 2)?;
+    let sig = pk_kp.sign(&transcript)?;
+    let pk_sess = client.finish_passkey_login(
+        &PasskeyAssertion {
+            credential_id: cred_id,
+            challenge_id: pk_ch.challenge_id,
+            client_nonce,
+            sign_count: 2,
+            signature: sig,
+        },
+        t0 + 30,
+    )?;
+    pk_sess
+        .token
+        .verify(&info.authority_verifying_key, t0 + 35)?;
+    let enc_umk = pk_sess
+        .encrypted_umk
+        .ok_or_else(|| BrokerError::Protocol("missing prf_wrapped_umk".to_owned()))?;
+    let unlocked =
+        unwrap_umk_with_passkey_prf(opus, octave, registered.user_id, &enc_umk, &prf_output)?;
+    assert_eq!(
+        unlocked.derive_app_key(opus, octave, "notes")?.key_id(),
+        registered
+            .master_key
+            .derive_app_key(opus, octave, "notes")?
+            .key_id()
+    );
+
+    // 3. Remote Admin-signed Group Creation & Roster Fetch over encrypted TCP!
+    let group_id = GroupId::from_bytes(random_array::<16>()?);
+    let group_rec = GroupRecord {
+        group_id,
+        opus_id: opus,
+        octave_id: octave,
+        admin_verifying_key: registered.signing_keypair.verifying_key(),
+        current_epoch: 1,
+        encrypted_metadata: b"enc-family-group".to_vec(),
+        created_at_ms: t0 + 50,
+    };
+    let ev1 = SignedRosterEvent::create_signed(
+        group_id,
+        opus,
+        octave,
+        1,
+        [0u8; 32],
+        registered.user_id,
+        t0 + 50,
+        RosterEventKind::GroupCreated {
+            initial_epoch: 1,
+            grants: Vec::new(),
+        },
+        &registered.signing_keypair,
+    )?;
+    client.commit_group_create(&group_rec, &[registered.user_id], &ev1)?;
+
+    // Forged event signed by a rogue key must be rejected by the broker!
+    let rogue_kp = SigningKeyPair::generate()?;
+    let forged = SignedRosterEvent::create_signed(
+        group_id,
+        opus,
+        octave,
+        2,
+        ev1.event_hash()?,
+        registered.user_id,
+        t0 + 60,
+        RosterEventKind::MemberRevokedAndRotated {
+            revoked_user_id: registered.user_id,
+            new_epoch: 2,
+            grants: Vec::new(),
+        },
+        &rogue_kp,
+    )?;
+    assert!(
+        client
+            .commit_roster_update(group_id, 2, &[], &forged)
+            .is_err()
+    );
+
+    // Client pulls full roster over TCP and verifies Ed25519 + BLAKE3 chain offline!
+    let fetched = client.list_group_roster(group_id)?;
+    assert_eq!(fetched.len(), 1);
+    let _ = verify_roster_chain(&fetched, &registered.signing_keypair.verifying_key())?;
+
+    drop(client);
+    broker.shutdown();
+    Ok(())
+}

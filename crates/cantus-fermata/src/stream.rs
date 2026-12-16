@@ -1,0 +1,890 @@
+//! Continuous forward-secret, post-compromise-secure `Stream` mode (`EnvelopeMode::Stream = 0x02`).
+//!
+//! Built cleanly on `cantus-fermata::prim` with zero additional dependencies:
+//! * **Hybrid PQ Group Key Schedule (`StreamSession` & `StreamCommit`):** Every group membership
+//!   change (`Add`, `Remove`, `Update`) injects fresh CSPRNG entropy, mixes it with the transcript
+//!   hash, wraps the new epoch secret to each authorized member via `X25519 + ML-KEM-768`, and
+//!   signs the commit with `Ed25519`—providing quantum-resistant Post-Compromise Security (PCS).
+//! * **Per-Sender Symmetric Ratchet:** Each `(epoch, sender_leaf)` derives an independent one-way
+//!   `BLAKE3` hash chain yielding single-use `XChaCha20-Poly1305` message keys/nonces that are
+//!   zeroized immediately upon encryption or decryption (Forward Secrecy).
+//! * **Out-of-Order & Replay Protection:** Bounded skipped-key cache (`DEFAULT_MAX_SKIP = 256`)
+//!   tolerates reordered network packets while rejecting replays and generation-jump `DoS` attacks.
+
+use std::collections::BTreeMap;
+
+use cantus_core::codec::{WireDecoder, WireEncoder};
+use cantus_core::secret::zeroize_slice;
+use cantus_core::{OctaveId, OpusId, SecretBytes};
+
+use crate::error::FermataError;
+use crate::keys::{HybridKeyPair, HybridPublicKey, SigningKeyPair, VerifyingKey};
+use crate::padding::{PaddingProfile, pad, unpad};
+use crate::prim::{self, AEAD_NONCE_LEN, ED25519_SIG_LEN, HASH_LEN, SYMMETRIC_KEY_LEN};
+use crate::{CipherSuite, ENVELOPE_VERSION, EnvelopeMode};
+
+/// Default maximum out-of-order generation gap buffered per sender chain.
+pub const DEFAULT_MAX_SKIP: u32 = 256;
+
+const STREAM_MAGIC: &[u8; 4] = b"FMST";
+const CTX_EPOCH_SECRET: &str = "cantus.fermata.stream.v1.epoch-secret";
+const CTX_SENDER_CHAIN: &str = "cantus.fermata.stream.v1.sender-chain";
+const CTX_MSG_KEY: &str = "cantus.fermata.stream.v1.msg-key";
+const CTX_MSG_NONCE: &str = "cantus.fermata.stream.v1.msg-nonce";
+const CTX_CHAIN_STEP: &str = "cantus.fermata.stream.v1.chain-step";
+const CTX_GRANT_WRAP_KEY: &str = "cantus.fermata.stream.v1.grant-wrap-key";
+const CTX_GRANT_WRAP_NONCE: &str = "cantus.fermata.stream.v1.grant-wrap-nonce";
+const STREAM_COMMIT_DOMAIN: &[u8] = b"cantus.fermata.stream.v1.commit";
+const STREAM_AAD_DOMAIN: &[u8] = b"cantus.fermata.stream.v1.aad";
+
+/// Public roster entry describing one participant leaf in a [`StreamSession`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamMember {
+    /// Stable monotonically assigned leaf index inside the group tree.
+    pub leaf_index: u32,
+    /// Member's hybrid post-quantum public key (`X25519 + ML-KEM-768`) for receiving epoch updates.
+    pub encryption_key: HybridPublicKey,
+    /// Member's `Ed25519` public key verifying signed [`StreamCommit`]s authored by this member.
+    pub signing_key: VerifyingKey,
+}
+
+/// Reason for advancing a [`StreamSession`] to `epoch + 1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamCommitKind {
+    /// Adds a new participant leaf and rotates keys for PCS.
+    AddMember(StreamMember),
+    /// Removes `leaf_index` and rotates keys so the removed member cannot decrypt future epochs.
+    RemoveMember {
+        /// Leaf index permanently evicted from `epoch + 1` onward.
+        leaf_index: u32,
+    },
+    /// Rotates the committing leaf's public key and injects fresh entropy for PCS recovery.
+    UpdateSelf {
+        /// Replacement hybrid PQ public key for the committing leaf.
+        new_encryption_key: HybridPublicKey,
+    },
+}
+
+/// Hybrid `X25519 + ML-KEM-768` wrapped epoch secret addressed to one active leaf.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrappedStreamSecret {
+    /// Target authorized leaf index.
+    pub leaf_index: u32,
+    /// Ephemeral `X25519` public key.
+    pub ephemeral_x25519_pk: [u8; 32],
+    /// FIPS 203 `ML-KEM-768` ciphertext (1088 bytes).
+    pub mlkem_ciphertext: Vec<u8>,
+    /// `XChaCha20-Poly1305` ciphertext sealing the 32-byte `new_epoch_secret`.
+    pub wrapped_secret: Vec<u8>,
+}
+
+/// Signed epoch transition commit advancing every authorized member from `epoch - 1` to `epoch`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamCommit {
+    /// Owning `Opus` identifier.
+    pub opus_id: OpusId,
+    /// Owning `Octave` identifier.
+    pub octave_id: OctaveId,
+    /// Unique 16-byte stream group identifier.
+    pub group_id: [u8; 16],
+    /// Newly created epoch number (`prev_epoch + 1`).
+    pub new_epoch: u32,
+    /// Leaf index of the member signing this commit.
+    pub committer_leaf: u32,
+    /// `BLAKE3` transcript hash of the preceding epoch (chains history tamper-evidently).
+    pub prev_transcript_hash: [u8; HASH_LEN],
+    /// Complete ordered active member roster for `new_epoch`.
+    pub roster: Vec<StreamMember>,
+    /// Per-member hybrid PQ wrapped epoch secrets (strictly excluding removed leaves).
+    pub grants: Vec<WrappedStreamSecret>,
+    /// `Ed25519` signature by `committer_leaf` over the canonical commit transcript.
+    pub signature: [u8; ED25519_SIG_LEN],
+}
+
+impl StreamCommit {
+    fn canonical_unsigned_bytes(&self) -> Result<Vec<u8>, FermataError> {
+        let mut enc = WireEncoder::new();
+        enc.write_bytes(STREAM_COMMIT_DOMAIN)?;
+        enc.write_id16(self.opus_id.as_bytes());
+        enc.write_id16(self.octave_id.as_bytes());
+        enc.write_id16(&self.group_id);
+        enc.write_u32(self.new_epoch);
+        enc.write_u32(self.committer_leaf);
+        enc.write_bytes(&self.prev_transcript_hash)?;
+
+        let roster_len =
+            u32::try_from(self.roster.len()).map_err(|_| FermataError::InvalidEnvelope)?;
+        enc.write_array_header(roster_len);
+        for m in &self.roster {
+            enc.write_u32(m.leaf_index);
+            enc.write_bytes(m.encryption_key.x25519_bytes())?;
+            enc.write_bytes(m.encryption_key.mlkem_bytes())?;
+            enc.write_bytes(m.signing_key.as_bytes())?;
+        }
+
+        let grant_len =
+            u32::try_from(self.grants.len()).map_err(|_| FermataError::InvalidEnvelope)?;
+        enc.write_array_header(grant_len);
+        for g in &self.grants {
+            enc.write_u32(g.leaf_index);
+            enc.write_bytes(&g.ephemeral_x25519_pk)?;
+            enc.write_bytes(&g.mlkem_ciphertext)?;
+            enc.write_bytes(&g.wrapped_secret)?;
+        }
+        Ok(enc.finish())
+    }
+
+    /// Computes the deterministic `BLAKE3` transcript hash binding this signed commit.
+    pub fn transcript_hash(&self) -> Result<[u8; HASH_LEN], FermataError> {
+        let mut raw = self.canonical_unsigned_bytes()?;
+        raw.extend_from_slice(&self.signature);
+        Ok(prim::hash(&raw))
+    }
+}
+
+/// Parsed unencrypted header of a `Stream` (`0x02`) wire envelope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamEnvelopeHeader {
+    /// Envelope format version (`1`).
+    pub version: u8,
+    /// Envelope mode (`EnvelopeMode::Stream = 0x02`).
+    pub mode: EnvelopeMode,
+    /// Cipher suite (`0x0001`).
+    pub cipher_suite: CipherSuite,
+    /// Stream group identifier.
+    pub group_id: [u8; 16],
+    /// Epoch under which this message was ratcheted.
+    pub epoch: u32,
+    /// Leaf index of the sender.
+    pub sender_leaf: u32,
+    /// Monotonic generation counter within `(epoch, sender_leaf)`.
+    pub generation: u32,
+}
+
+impl StreamEnvelopeHeader {
+    fn encode(&self) -> Result<Vec<u8>, FermataError> {
+        let mut enc = WireEncoder::with_capacity(64);
+        enc.write_bytes(STREAM_MAGIC)?;
+        enc.write_u8(self.version);
+        enc.write_u8(self.mode as u8);
+        enc.write_u16(self.cipher_suite as u16);
+        enc.write_id16(&self.group_id);
+        enc.write_u32(self.epoch);
+        enc.write_u32(self.sender_leaf);
+        enc.write_u32(self.generation);
+        Ok(enc.finish())
+    }
+
+    fn decode(dec: &mut WireDecoder<'_>) -> Result<Self, FermataError> {
+        if dec.read_bytes()? != STREAM_MAGIC {
+            return Err(FermataError::InvalidEnvelope);
+        }
+        let version = dec.read_u8()?;
+        if version != ENVELOPE_VERSION {
+            return Err(FermataError::UnsupportedVersion(version));
+        }
+        let mode_byte = dec.read_u8()?;
+        let mode =
+            EnvelopeMode::from_u8(mode_byte).ok_or(FermataError::UnsupportedMode(mode_byte))?;
+        if mode != EnvelopeMode::Stream {
+            return Err(FermataError::UnsupportedMode(mode_byte));
+        }
+        let suite_code = dec.read_u16()?;
+        let cipher_suite = CipherSuite::from_u16(suite_code)
+            .ok_or(FermataError::UnsupportedCipherSuite(suite_code))?;
+        let group_id = dec.read_id16()?;
+        let epoch = dec.read_u32()?;
+        let sender_leaf = dec.read_u32()?;
+        let generation = dec.read_u32()?;
+        Ok(Self {
+            version,
+            mode,
+            cipher_suite,
+            group_id,
+            epoch,
+            sender_leaf,
+            generation,
+        })
+    }
+}
+
+/// Forward-secret per-sender symmetric hash chain with bounded out-of-order skipped key buffer.
+struct SenderChainState {
+    chain_key: SecretBytes,
+    next_generation: u32,
+    skipped: BTreeMap<u32, (SecretBytes, [u8; AEAD_NONCE_LEN])>,
+}
+
+impl SenderChainState {
+    fn from_epoch_secret(epoch_secret: &SecretBytes, sender_leaf: u32) -> Self {
+        let mut mat = Vec::with_capacity(epoch_secret.len() + 4);
+        mat.extend_from_slice(epoch_secret.as_slice());
+        mat.extend_from_slice(&sender_leaf.to_be_bytes());
+        let mut initial = prim::kdf_derive_key(CTX_SENDER_CHAIN, &mat);
+        zeroize_slice(&mut mat);
+        let chain_key = SecretBytes::from_vec(initial.to_vec());
+        zeroize_slice(&mut initial);
+        Self {
+            chain_key,
+            next_generation: 0,
+            skipped: BTreeMap::new(),
+        }
+    }
+
+    fn derive_and_advance(
+        &mut self,
+    ) -> Result<(u32, SecretBytes, [u8; AEAD_NONCE_LEN]), FermataError> {
+        let generation = self.next_generation;
+        let next_gen = generation
+            .checked_add(1)
+            .ok_or(FermataError::NonceExhausted)?;
+
+        let mut msg_mat = Vec::with_capacity(self.chain_key.len() + 4);
+        msg_mat.extend_from_slice(self.chain_key.as_slice());
+        msg_mat.extend_from_slice(&generation.to_be_bytes());
+
+        let mut msg_key = prim::kdf_derive_key(CTX_MSG_KEY, &msg_mat);
+        let mut nonce_full = prim::kdf_derive_key(CTX_MSG_NONCE, &msg_mat);
+        let mut next_chain = prim::kdf_derive_key(CTX_CHAIN_STEP, self.chain_key.as_slice());
+        zeroize_slice(&mut msg_mat);
+
+        let mut nonce = [0u8; AEAD_NONCE_LEN];
+        nonce.copy_from_slice(&nonce_full[..AEAD_NONCE_LEN]);
+        zeroize_slice(&mut nonce_full);
+
+        let key_secret = SecretBytes::from_vec(msg_key.to_vec());
+        zeroize_slice(&mut msg_key);
+
+        // Immediately overwrite chain_key to preserve one-way forward secrecy.
+        self.chain_key = SecretBytes::from_vec(next_chain.to_vec());
+        zeroize_slice(&mut next_chain);
+        self.next_generation = next_gen;
+
+        Ok((generation, key_secret, nonce))
+    }
+
+    fn take_key_for_generation(
+        &mut self,
+        target_gen: u32,
+        max_skip: u32,
+    ) -> Result<(SecretBytes, [u8; AEAD_NONCE_LEN]), FermataError> {
+        if let Some(found) = self.skipped.remove(&target_gen) {
+            return Ok(found);
+        }
+        if target_gen < self.next_generation {
+            // Replayed or already-consumed generation -> fail closed.
+            return Err(FermataError::DecryptionFailed);
+        }
+        let skip_count = target_gen.saturating_sub(self.next_generation);
+        if skip_count > max_skip {
+            return Err(FermataError::DecryptionFailed);
+        }
+        while self.next_generation < target_gen {
+            let (g, k, n) = self.derive_and_advance()?;
+            self.skipped.insert(g, (k, n));
+        }
+        let (_g, k, n) = self.derive_and_advance()?;
+        Ok((k, n))
+    }
+}
+
+/// Stateful client-side `Stream` (`0x02`) ratcheting group session.
+///
+/// Every encrypted message advances the sender's one-way chain and zeroizes used message keys;
+/// every membership change rotates the epoch via hybrid `X25519 + ML-KEM-768` for PCS.
+pub struct StreamSession {
+    opus_id: OpusId,
+    octave_id: OctaveId,
+    group_id: [u8; 16],
+    epoch: u32,
+    own_leaf: u32,
+    transcript_hash: [u8; HASH_LEN],
+    epoch_secret: SecretBytes,
+    roster: BTreeMap<u32, StreamMember>,
+    chains: BTreeMap<u32, SenderChainState>,
+    max_skip: u32,
+}
+
+impl StreamSession {
+    /// Creates a brand-new `epoch = 1` [`StreamSession`] and initial signed [`StreamCommit`]
+    /// for `initial_members` (with `creator_leaf` signing the genesis commit).
+    pub fn create(
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        group_id: [u8; 16],
+        creator_leaf: u32,
+        creator_signing_key: &SigningKeyPair,
+        initial_members: Vec<StreamMember>,
+    ) -> Result<(Self, StreamCommit), FermataError> {
+        if initial_members.is_empty() {
+            return Err(FermataError::NoRecipients);
+        }
+        let creator_present = initial_members.iter().any(|m| {
+            m.leaf_index == creator_leaf && m.signing_key == creator_signing_key.verifying_key()
+        });
+        if !creator_present {
+            return Err(FermataError::InvalidKeyMaterial);
+        }
+
+        let mut raw_secret = prim::random_array::<32>()?;
+        let epoch_secret = SecretBytes::from_vec(raw_secret.to_vec());
+        zeroize_slice(&mut raw_secret);
+
+        let genesis_prev = [0u8; HASH_LEN];
+        let commit = build_signed_commit(
+            opus_id,
+            octave_id,
+            group_id,
+            1,
+            creator_leaf,
+            creator_signing_key,
+            genesis_prev,
+            initial_members,
+            &epoch_secret,
+        )?;
+        let transcript_hash = commit.transcript_hash()?;
+        let session = Self::install_epoch(
+            opus_id,
+            octave_id,
+            group_id,
+            1,
+            creator_leaf,
+            transcript_hash,
+            epoch_secret,
+            &commit.roster,
+            DEFAULT_MAX_SKIP,
+        );
+        Ok((session, commit))
+    }
+
+    /// Joins an existing `Stream` group from a signed [`StreamCommit`] using `own_leaf`'s
+    /// hybrid PQ private keypair (`X25519 + ML-KEM-768`).
+    pub fn join_from_commit(
+        commit: &StreamCommit,
+        own_leaf: u32,
+        own_encryption_keypair: &HybridKeyPair,
+    ) -> Result<Self, FermataError> {
+        verify_commit_signature(commit, &commit.roster)?;
+        let epoch_secret = unwrap_epoch_secret_for_leaf(commit, own_leaf, own_encryption_keypair)?;
+        let transcript_hash = commit.transcript_hash()?;
+        Ok(Self::install_epoch(
+            commit.opus_id,
+            commit.octave_id,
+            commit.group_id,
+            commit.new_epoch,
+            own_leaf,
+            transcript_hash,
+            epoch_secret,
+            &commit.roster,
+            DEFAULT_MAX_SKIP,
+        ))
+    }
+
+    /// Configures the maximum out-of-order generation skip window per sender.
+    #[must_use]
+    pub const fn with_max_skip(mut self, max_skip: u32) -> Self {
+        self.max_skip = max_skip;
+        self
+    }
+
+    /// Returns the active group epoch number.
+    pub const fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
+    /// Returns this participant's leaf index.
+    pub const fn own_leaf(&self) -> u32 {
+        self.own_leaf
+    }
+
+    /// Returns the 16-byte stream group identifier.
+    pub const fn group_id(&self) -> &[u8; 16] {
+        &self.group_id
+    }
+
+    /// Returns the current epoch's `BLAKE3` transcript hash.
+    pub const fn transcript_hash(&self) -> &[u8; HASH_LEN] {
+        &self.transcript_hash
+    }
+
+    /// Returns the number of active leaves in the current epoch.
+    pub fn member_count(&self) -> usize {
+        self.roster.len()
+    }
+
+    /// Authors a signed [`StreamCommit`] (`AddMember`, `RemoveMember`, or `UpdateSelf`),
+    /// injects fresh post-compromise entropy, wraps the new epoch secret via `X25519 + ML-KEM-768`
+    /// exclusively for authorized members, and transitions `self` to `epoch + 1`.
+    pub fn commit(
+        &mut self,
+        kind: StreamCommitKind,
+        own_signing_key: &SigningKeyPair,
+    ) -> Result<StreamCommit, FermataError> {
+        let Some(me) = self.roster.get(&self.own_leaf) else {
+            return Err(FermataError::RecipientNotFound);
+        };
+        if me.signing_key != own_signing_key.verifying_key() {
+            return Err(FermataError::SignatureInvalid);
+        }
+
+        let mut next_roster = self.roster.clone();
+        match kind {
+            StreamCommitKind::AddMember(member) => {
+                if next_roster.contains_key(&member.leaf_index) {
+                    return Err(FermataError::InvalidKeyMaterial);
+                }
+                next_roster.insert(member.leaf_index, member);
+            }
+            StreamCommitKind::RemoveMember { leaf_index } => {
+                if leaf_index == self.own_leaf || next_roster.remove(&leaf_index).is_none() {
+                    return Err(FermataError::RecipientNotFound);
+                }
+            }
+            StreamCommitKind::UpdateSelf { new_encryption_key } => {
+                if let Some(entry) = next_roster.get_mut(&self.own_leaf) {
+                    entry.encryption_key = new_encryption_key;
+                }
+            }
+        }
+
+        let new_epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(FermataError::NonceExhausted)?;
+        let fresh_entropy = prim::random_array::<32>()?;
+        let new_epoch_secret = derive_next_epoch_secret(
+            &self.epoch_secret,
+            &self.transcript_hash,
+            &fresh_entropy,
+            new_epoch,
+        );
+
+        let roster_vec: Vec<StreamMember> = next_roster.values().cloned().collect();
+        let commit = build_signed_commit(
+            self.opus_id,
+            self.octave_id,
+            self.group_id,
+            new_epoch,
+            self.own_leaf,
+            own_signing_key,
+            self.transcript_hash,
+            roster_vec,
+            &new_epoch_secret,
+        )?;
+        let next_transcript = commit.transcript_hash()?;
+        *self = Self::install_epoch(
+            self.opus_id,
+            self.octave_id,
+            self.group_id,
+            new_epoch,
+            self.own_leaf,
+            next_transcript,
+            new_epoch_secret,
+            &commit.roster,
+            self.max_skip,
+        );
+        Ok(commit)
+    }
+
+    /// Verifies and applies a peer's signed [`StreamCommit`], advancing to `epoch + 1`.
+    ///
+    /// Fails closed if the commit breaks hash chaining, has an invalid `Ed25519` signature,
+    /// or excludes `own_leaf` (revocation).
+    pub fn apply_commit(
+        &mut self,
+        commit: &StreamCommit,
+        own_encryption_keypair: &HybridKeyPair,
+    ) -> Result<(), FermataError> {
+        if commit.opus_id != self.opus_id
+            || commit.octave_id != self.octave_id
+            || commit.group_id != self.group_id
+            || commit.new_epoch != self.epoch.saturating_add(1)
+            || commit.prev_transcript_hash != self.transcript_hash
+        {
+            return Err(FermataError::InvalidEnvelope);
+        }
+
+        // Committer must be an existing member from the previous epoch.
+        let prev_roster: Vec<StreamMember> = self.roster.values().cloned().collect();
+        verify_commit_signature(commit, &prev_roster)?;
+
+        let new_epoch_secret =
+            unwrap_epoch_secret_for_leaf(commit, self.own_leaf, own_encryption_keypair)?;
+        let next_transcript = commit.transcript_hash()?;
+
+        *self = Self::install_epoch(
+            self.opus_id,
+            self.octave_id,
+            self.group_id,
+            commit.new_epoch,
+            self.own_leaf,
+            next_transcript,
+            new_epoch_secret,
+            &commit.roster,
+            self.max_skip,
+        );
+        Ok(())
+    }
+
+    /// Encrypts `plaintext` into a padded `Stream` (`0x02`) wire envelope using the next single-use
+    /// ratcheted message key, immediately advancing and zeroizing the sender's chain state.
+    pub fn seal_message(
+        &mut self,
+        plaintext: &[u8],
+        padding: PaddingProfile,
+    ) -> Result<Vec<u8>, FermataError> {
+        let Some(chain) = self.chains.get_mut(&self.own_leaf) else {
+            return Err(FermataError::RecipientNotFound);
+        };
+        let (generation, msg_key, msg_nonce) = chain.derive_and_advance()?;
+
+        let header = StreamEnvelopeHeader {
+            version: ENVELOPE_VERSION,
+            mode: EnvelopeMode::Stream,
+            cipher_suite: CipherSuite::XChaCha20Poly1305X25519MlKem768Blake3,
+            group_id: self.group_id,
+            epoch: self.epoch,
+            sender_leaf: self.own_leaf,
+            generation,
+        };
+        let header_bytes = header.encode()?;
+        let aad = build_stream_aad(self.opus_id, self.octave_id, &header_bytes)?;
+        let mut padded = pad(plaintext, padding)?;
+
+        let mut key_arr: [u8; SYMMETRIC_KEY_LEN] = msg_key
+            .as_slice()
+            .try_into()
+            .map_err(|_| FermataError::InvalidKeyMaterial)?;
+        let ciphertext = prim::aead_seal(&key_arr, &msg_nonce, &aad, &padded);
+        zeroize_slice(&mut key_arr);
+        zeroize_slice(&mut padded);
+        let ciphertext = ciphertext?;
+
+        let mut out = WireEncoder::with_capacity(header_bytes.len() + ciphertext.len() + 16);
+        out.write_bytes(&header_bytes)?;
+        out.write_bytes(&ciphertext)?;
+        Ok(out.finish())
+    }
+
+    /// Decrypts and authenticates a `Stream` (`0x02`) wire envelope from any member in the current
+    /// epoch, supporting bounded out-of-order delivery while rejecting replays or epoch mismatches.
+    pub fn open_message(
+        &mut self,
+        envelope_bytes: &[u8],
+    ) -> Result<(StreamEnvelopeHeader, Vec<u8>), FermataError> {
+        let mut dec = WireDecoder::new(envelope_bytes);
+        let header_bytes = dec.read_bytes()?;
+        let ciphertext = dec.read_bytes()?;
+        dec.finish()?;
+
+        let mut h_dec = WireDecoder::new(header_bytes);
+        let header = StreamEnvelopeHeader::decode(&mut h_dec)?;
+        h_dec.finish()?;
+
+        if header.group_id != self.group_id || header.epoch != self.epoch {
+            return Err(FermataError::DecryptionFailed);
+        }
+        let Some(chain) = self.chains.get_mut(&header.sender_leaf) else {
+            return Err(FermataError::RecipientNotFound);
+        };
+
+        let (msg_key, msg_nonce) =
+            chain.take_key_for_generation(header.generation, self.max_skip)?;
+        let aad = build_stream_aad(self.opus_id, self.octave_id, header_bytes)?;
+
+        let mut key_arr: [u8; SYMMETRIC_KEY_LEN] = msg_key
+            .as_slice()
+            .try_into()
+            .map_err(|_| FermataError::InvalidKeyMaterial)?;
+        let padded = prim::aead_open(&key_arr, &msg_nonce, &aad, ciphertext);
+        zeroize_slice(&mut key_arr);
+        let plaintext = unpad(padded?)?;
+        Ok((header, plaintext))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn install_epoch(
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        group_id: [u8; 16],
+        epoch: u32,
+        own_leaf: u32,
+        transcript_hash: [u8; HASH_LEN],
+        epoch_secret: SecretBytes,
+        members: &[StreamMember],
+        max_skip: u32,
+    ) -> Self {
+        let mut roster = BTreeMap::new();
+        let mut chains = BTreeMap::new();
+        for m in members {
+            roster.insert(m.leaf_index, m.clone());
+            chains.insert(
+                m.leaf_index,
+                SenderChainState::from_epoch_secret(&epoch_secret, m.leaf_index),
+            );
+        }
+        Self {
+            opus_id,
+            octave_id,
+            group_id,
+            epoch,
+            own_leaf,
+            transcript_hash,
+            epoch_secret,
+            roster,
+            chains,
+            max_skip,
+        }
+    }
+}
+
+fn derive_next_epoch_secret(
+    prev_secret: &SecretBytes,
+    prev_transcript: &[u8; HASH_LEN],
+    fresh_entropy: &[u8; 32],
+    new_epoch: u32,
+) -> SecretBytes {
+    let mut mat = Vec::with_capacity(prev_secret.len() + HASH_LEN + 32 + 4);
+    mat.extend_from_slice(prev_secret.as_slice());
+    mat.extend_from_slice(prev_transcript);
+    mat.extend_from_slice(fresh_entropy);
+    mat.extend_from_slice(&new_epoch.to_be_bytes());
+    let mut derived = prim::kdf_derive_key(CTX_EPOCH_SECRET, &mat);
+    zeroize_slice(&mut mat);
+    let out = SecretBytes::from_vec(derived.to_vec());
+    zeroize_slice(&mut derived);
+    out
+}
+
+fn build_stream_aad(
+    opus_id: OpusId,
+    octave_id: OctaveId,
+    header_bytes: &[u8],
+) -> Result<Vec<u8>, FermataError> {
+    let mut enc = WireEncoder::with_capacity(64 + header_bytes.len());
+    enc.write_bytes(STREAM_AAD_DOMAIN)?;
+    enc.write_id16(opus_id.as_bytes());
+    enc.write_id16(octave_id.as_bytes());
+    enc.write_bytes(header_bytes)?;
+    Ok(enc.finish())
+}
+
+fn grant_aad(
+    opus_id: OpusId,
+    octave_id: OctaveId,
+    group_id: &[u8; 16],
+    epoch: u32,
+    leaf_index: u32,
+) -> [u8; 16 + 16 + 16 + 4 + 4] {
+    let mut out = [0u8; 56];
+    out[..16].copy_from_slice(opus_id.as_bytes());
+    out[16..32].copy_from_slice(octave_id.as_bytes());
+    out[32..48].copy_from_slice(group_id);
+    out[48..52].copy_from_slice(&epoch.to_be_bytes());
+    out[52..56].copy_from_slice(&leaf_index.to_be_bytes());
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_signed_commit(
+    opus_id: OpusId,
+    octave_id: OctaveId,
+    group_id: [u8; 16],
+    new_epoch: u32,
+    committer_leaf: u32,
+    committer_signing_key: &SigningKeyPair,
+    prev_transcript_hash: [u8; HASH_LEN],
+    mut roster: Vec<StreamMember>,
+    new_epoch_secret: &SecretBytes,
+) -> Result<StreamCommit, FermataError> {
+    roster.sort_by_key(|m| m.leaf_index);
+    let mut grants = Vec::with_capacity(roster.len());
+    for member in &roster {
+        let encap = prim::hybrid_kem_encap(
+            member.encryption_key.x25519_bytes(),
+            member.encryption_key.mlkem_bytes(),
+        )?;
+        let mut wrap_key = prim::kdf_derive_key(CTX_GRANT_WRAP_KEY, encap.shared_secret.as_slice());
+        let mut nonce_full =
+            prim::kdf_derive_key(CTX_GRANT_WRAP_NONCE, encap.shared_secret.as_slice());
+        let mut wrap_nonce = [0u8; AEAD_NONCE_LEN];
+        wrap_nonce.copy_from_slice(&nonce_full[..AEAD_NONCE_LEN]);
+        zeroize_slice(&mut nonce_full);
+
+        let aad = grant_aad(opus_id, octave_id, &group_id, new_epoch, member.leaf_index);
+        let wrapped_secret =
+            prim::aead_seal(&wrap_key, &wrap_nonce, &aad, new_epoch_secret.as_slice());
+        zeroize_slice(&mut wrap_key);
+        grants.push(WrappedStreamSecret {
+            leaf_index: member.leaf_index,
+            ephemeral_x25519_pk: encap.ephemeral_x25519_pk,
+            mlkem_ciphertext: encap.mlkem_ciphertext,
+            wrapped_secret: wrapped_secret?,
+        });
+    }
+
+    let mut commit = StreamCommit {
+        opus_id,
+        octave_id,
+        group_id,
+        new_epoch,
+        committer_leaf,
+        prev_transcript_hash,
+        roster,
+        grants,
+        signature: [0u8; ED25519_SIG_LEN],
+    };
+    let unsigned = commit.canonical_unsigned_bytes()?;
+    commit.signature = committer_signing_key.sign(&unsigned)?;
+    Ok(commit)
+}
+
+fn verify_commit_signature(
+    commit: &StreamCommit,
+    authorizing_roster: &[StreamMember],
+) -> Result<(), FermataError> {
+    let committer = authorizing_roster
+        .iter()
+        .find(|m| m.leaf_index == commit.committer_leaf)
+        .ok_or(FermataError::SignatureInvalid)?;
+    let unsigned = commit.canonical_unsigned_bytes()?;
+    committer.signing_key.verify(&unsigned, &commit.signature)
+}
+
+fn unwrap_epoch_secret_for_leaf(
+    commit: &StreamCommit,
+    own_leaf: u32,
+    own_encryption_keypair: &HybridKeyPair,
+) -> Result<SecretBytes, FermataError> {
+    let grant = commit
+        .grants
+        .iter()
+        .find(|g| g.leaf_index == own_leaf)
+        .ok_or(FermataError::RecipientNotFound)?;
+
+    let shared = prim::hybrid_kem_decap(
+        own_encryption_keypair.x25519_sk(),
+        own_encryption_keypair.public_key().x25519_bytes(),
+        own_encryption_keypair.mlkem_seed(),
+        own_encryption_keypair.public_key().mlkem_bytes(),
+        &grant.ephemeral_x25519_pk,
+        &grant.mlkem_ciphertext,
+    )?;
+    let mut wrap_key = prim::kdf_derive_key(CTX_GRANT_WRAP_KEY, shared.as_slice());
+    let mut nonce_full = prim::kdf_derive_key(CTX_GRANT_WRAP_NONCE, shared.as_slice());
+    let mut wrap_nonce = [0u8; AEAD_NONCE_LEN];
+    wrap_nonce.copy_from_slice(&nonce_full[..AEAD_NONCE_LEN]);
+    zeroize_slice(&mut nonce_full);
+
+    let aad = grant_aad(
+        commit.opus_id,
+        commit.octave_id,
+        &commit.group_id,
+        commit.new_epoch,
+        own_leaf,
+    );
+    let mut raw = prim::aead_open(&wrap_key, &wrap_nonce, &aad, &grant.wrapped_secret);
+    zeroize_slice(&mut wrap_key);
+    let raw = raw.as_mut().map_err(|e| e.clone())?;
+    let secret = SecretBytes::from_vec(raw.clone());
+    zeroize_slice(raw);
+    Ok(secret)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_0x02_ratchet_out_of_order_replay_and_pq_pcs_revocation() -> Result<(), FermataError> {
+        let opus = OpusId::DEFAULT;
+        let octave = OctaveId::DEFAULT;
+        let group_id = [0x42u8; 16];
+
+        let alice_enc = HybridKeyPair::generate()?;
+        let alice_sig = SigningKeyPair::generate()?;
+        let bob_enc = HybridKeyPair::generate()?;
+        let bob_sig = SigningKeyPair::generate()?;
+        let carol_enc = HybridKeyPair::generate()?;
+        let carol_sig = SigningKeyPair::generate()?;
+
+        let m_alice = StreamMember {
+            leaf_index: 0,
+            encryption_key: alice_enc.public_key().clone(),
+            signing_key: alice_sig.verifying_key(),
+        };
+        let m_bob = StreamMember {
+            leaf_index: 1,
+            encryption_key: bob_enc.public_key().clone(),
+            signing_key: bob_sig.verifying_key(),
+        };
+        let m_carol = StreamMember {
+            leaf_index: 2,
+            encryption_key: carol_enc.public_key().clone(),
+            signing_key: carol_sig.verifying_key(),
+        };
+
+        // 1. Alice creates epoch 1 with Alice + Bob.
+        let (mut alice_sess, genesis) =
+            StreamSession::create(opus, octave, group_id, 0, &alice_sig, vec![m_alice, m_bob])?;
+        let mut bob_sess = StreamSession::join_from_commit(&genesis, 1, &bob_enc)?;
+        assert_eq!(alice_sess.epoch(), 1);
+        assert_eq!(bob_sess.epoch(), 1);
+
+        // 2. Out-of-order forward-secret delivery (gen 0, 1, 2 delivered as 2, 0, 1).
+        let env0 = alice_sess.seal_message(b"msg-zero", PaddingProfile::Bucket256)?;
+        let env1 = alice_sess.seal_message(b"msg-one", PaddingProfile::Bucket256)?;
+        let env2 = alice_sess.seal_message(b"msg-two", PaddingProfile::Bucket256)?;
+
+        let (h2, p2) = bob_sess.open_message(&env2)?;
+        assert_eq!(h2.mode, EnvelopeMode::Stream);
+        assert_eq!(h2.generation, 2);
+        assert_eq!(p2, b"msg-two");
+
+        let (h0, p0) = bob_sess.open_message(&env0)?;
+        assert_eq!(h0.generation, 0);
+        assert_eq!(p0, b"msg-zero");
+
+        let (h1, p1) = bob_sess.open_message(&env1)?;
+        assert_eq!(h1.generation, 1);
+        assert_eq!(p1, b"msg-one");
+
+        // Replaying an already-consumed message fails closed (key destroyed on use!).
+        assert_eq!(
+            bob_sess.open_message(&env1),
+            Err(FermataError::DecryptionFailed)
+        );
+
+        // 3. Alice adds Carol -> epoch 2 (PCS via Hybrid X25519 + ML-KEM-768).
+        let add_commit = alice_sess.commit(StreamCommitKind::AddMember(m_carol), &alice_sig)?;
+        bob_sess.apply_commit(&add_commit, &bob_enc)?;
+        let mut carol_sess = StreamSession::join_from_commit(&add_commit, 2, &carol_enc)?;
+        assert_eq!(carol_sess.epoch(), 2);
+
+        let e2_msg = carol_sess.seal_message(b"hello from carol", PaddingProfile::Exact)?;
+        assert_eq!(alice_sess.open_message(&e2_msg)?.1, b"hello from carol");
+        assert_eq!(bob_sess.open_message(&e2_msg)?.1, b"hello from carol");
+
+        // 4. Alice revokes Bob -> epoch 3; Bob cannot apply commit or decrypt epoch 3 messages!
+        let revoke_commit =
+            alice_sess.commit(StreamCommitKind::RemoveMember { leaf_index: 1 }, &alice_sig)?;
+        carol_sess.apply_commit(&revoke_commit, &carol_enc)?;
+        assert_eq!(
+            bob_sess.apply_commit(&revoke_commit, &bob_enc),
+            Err(FermataError::RecipientNotFound)
+        );
+
+        let e3_secret =
+            alice_sess.seal_message(b"post-revocation secret", PaddingProfile::Bucket256)?;
+        assert_eq!(
+            carol_sess.open_message(&e3_secret)?.1,
+            b"post-revocation secret"
+        );
+        assert_eq!(
+            bob_sess.open_message(&e3_secret),
+            Err(FermataError::DecryptionFailed)
+        );
+
+        Ok(())
+    }
+}

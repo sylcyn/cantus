@@ -127,4 +127,125 @@ func TestCantusFfiEndToEnd(t *testing.T) {
 	if err != nil || ok {
 		t.Fatalf("expected deny after role revocation, got %v err=%v", ok, err)
 	}
+
+	// Fermata Stream (0x02) Hybrid PQ ratchet + out-of-order + replay rejection
+	s0, s1, err := CreateStreamPair(opus, octHome, fill16(0x33))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s0.Close()
+	defer s1.Close()
+
+	m0, err := s0.Seal([]byte("go-0"), PaddingBucket256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m1, err := s0.Seal([]byte("go-1"), PaddingBucket256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p1, err := s1.Open(m1); err != nil || string(p1) != "go-1" {
+		t.Fatalf("out-of-order 1 failed: %q %v", p1, err)
+	}
+	if p0, err := s1.Open(m0); err != nil || string(p0) != "go-0" {
+		t.Fatalf("out-of-order 0 failed: %q %v", p0, err)
+	}
+	if _, err := s1.Open(m1); !errors.As(err, &ce) || ce.Status != StatusDecryptionFailed {
+		t.Fatalf("expected StatusDecryptionFailed on replay, got %v", err)
+	}
+
+	// Clef ZK identity + Cadence CRDT sync + Trash/Shred lifecycle
+	const t0 uint64 = 1_766_000_000_000
+	clef, err := NewClefMemory(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clef.Close()
+
+	uid, regMk, _, err := clef.RegisterUser(DefaultID, DefaultID, "go_alice", "Strong!Pass99#Go", t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer regMk.Close()
+
+	tok, loginMk, err := clef.LoginPassword(DefaultID, "go_alice", "Strong!Pass99#Go", t0+50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer loginMk.Close()
+
+	verifiedUid, err := clef.VerifyToken(tok, t0+80)
+	if err != nil || verifiedUid != uid {
+		t.Fatalf("token verify failed: %v", err)
+	}
+
+	ak, err := loginMk.DeriveAppKey(DefaultID, DefaultID, "notes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ak.Close()
+
+	relay, err := NewBlindRelay()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+
+	c1, err := NewCadenceMemory(DefaultID, DefaultID, fill16(0x01), t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+
+	c2, err := NewCadenceMemory(DefaultID, DefaultID, fill16(0x02), t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+
+	if err := c1.SetTextField(ak, rec, "notes", "title", "Go Note", t0+100); err != nil {
+		t.Fatal(err)
+	}
+	if err := c1.InsertCollabText(ak, rec, "notes", "body", 0, "Hi ", t0+110); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c1.SyncWith(relay, "c1", ak, t0+120); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c2.SyncWith(relay, "c2", ak, t0+130); err != nil {
+		t.Fatal(err)
+	}
+	if err := c2.InsertCollabText(ak, rec, "notes", "body", 3, "Go!", t0+140); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c2.SyncWith(relay, "c2", ak, t0+150); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c1.SyncWith(relay, "c1", ak, t0+160); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := c1.GetTextField(ak, rec, "title"); err != nil || got != "Go Note" {
+		t.Fatalf("field sync mismatch: %q %v", got, err)
+	}
+	if got, err := c1.GetTextField(ak, rec, "body"); err != nil || got != "Hi Go!" {
+		t.Fatalf("collab sync mismatch: %q %v", got, err)
+	}
+	if err := c1.SoftDelete(ak, rec, "notes", t0+170); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := c1.RecordStatus(ak, rec); err != nil || st != 2 {
+		t.Fatalf("expected Trashed (2), got %d %v", st, err)
+	}
+	if err := c1.Restore(ak, rec, "notes", t0+180); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := c1.RecordStatus(ak, rec); err != nil || st != 1 {
+		t.Fatalf("expected Active (1), got %d %v", st, err)
+	}
+	if err := c1.Shred(ak, rec, "notes", t0+190); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := c1.RecordStatus(ak, rec); err != nil || st != 3 {
+		t.Fatalf("expected Shredded (3), got %d %v", st, err)
+	}
 }

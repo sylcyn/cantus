@@ -10,6 +10,8 @@
 !/LICENSE
 !/deny.toml
 !/rustfmt.toml
+!/.cargo/
+!/.cargo/config.toml
 
 # Documentation
 !/docs/
@@ -50,3 +52,4 @@ node_modules/
 *.so
 *.dylib
 *.exe
+*.wasm

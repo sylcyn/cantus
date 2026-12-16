@@ -183,6 +183,150 @@ public final class CantusNative {
         )
     );
 
+    // Fermata Stream (0x02) Hybrid PQ Continuous Ratchet
+    private static final MethodHandle FN_STREAM_CREATE_PAIR = downcall(
+        "cantus_stream_create_pair",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+            ValueLayout.ADDRESS, ValueLayout.ADDRESS
+        )
+    );
+    private static final MethodHandle FN_STREAM_SEAL = downcall(
+        "cantus_stream_seal",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+            ValueLayout.JAVA_BYTE, ValueLayout.ADDRESS
+        )
+    );
+    private static final MethodHandle FN_STREAM_OPEN = downcall(
+        "cantus_stream_open",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+            ValueLayout.ADDRESS
+        )
+    );
+
+    // Clef Zero-Knowledge Identity
+    private static final MethodHandle FN_CLEF_NEW_MEMORY = downcall(
+        "cantus_clef_new_memory",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_BYTE, ValueLayout.ADDRESS)
+    );
+    private static final MethodHandle FN_CLEF_REGISTER = downcall(
+        "cantus_clef_register_user",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+            ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+            ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+            ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS
+        )
+    );
+    private static final MethodHandle FN_CLEF_LOGIN = downcall(
+        "cantus_clef_login_password",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_LONG, ValueLayout.ADDRESS,
+            ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+            ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+            ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG,
+            ValueLayout.ADDRESS, ValueLayout.ADDRESS
+        )
+    );
+    private static final MethodHandle FN_CLEF_VERIFY_TOKEN = downcall(
+        "cantus_clef_verify_token",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+            ValueLayout.JAVA_LONG, ValueLayout.ADDRESS
+        )
+    );
+
+    // Cadence Offline-First CRDT Sync Engine
+    private static final MethodHandle FN_CADENCE_NEW_MEMORY = downcall(
+        "cantus_cadence_new_memory",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+            ValueLayout.JAVA_LONG, ValueLayout.ADDRESS
+        )
+    );
+    private static final MethodHandle FN_CADENCE_RELAY_NEW = downcall(
+        "cantus_cadence_relay_new",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS)
+    );
+    private static final MethodHandle FN_CADENCE_SET_TEXT = downcall(
+        "cantus_cadence_set_text_field",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS,
+            ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+            ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+            ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG
+        )
+    );
+    private static final MethodHandle FN_CADENCE_GET_TEXT = downcall(
+        "cantus_cadence_get_text_field",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS,
+            ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS
+        )
+    );
+    private static final MethodHandle FN_CADENCE_INSERT_COLLAB = downcall(
+        "cantus_cadence_insert_collab_text",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS,
+            ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+            ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+            ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG
+        )
+    );
+    private static final MethodHandle FN_CADENCE_SOFT_DELETE = downcall(
+        "cantus_cadence_soft_delete",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS,
+            ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG
+        )
+    );
+    private static final MethodHandle FN_CADENCE_RESTORE = downcall(
+        "cantus_cadence_restore",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS,
+            ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG
+        )
+    );
+    private static final MethodHandle FN_CADENCE_SHRED = downcall(
+        "cantus_cadence_shred",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS,
+            ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG
+        )
+    );
+    private static final MethodHandle FN_CADENCE_STATUS = downcall(
+        "cantus_cadence_record_status",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS
+        )
+    );
+    private static final MethodHandle FN_CADENCE_SYNC = downcall(
+        "cantus_cadence_sync_with_relay",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG,
+            ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+            ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG,
+            ValueLayout.ADDRESS, ValueLayout.ADDRESS
+        )
+    );
+
     static {
         int actual = abiVersion();
         if (actual != EXPECTED_ABI_VERSION) {
@@ -533,6 +677,227 @@ public final class CantusNative {
             } catch (Throwable t) {
                 throw new RuntimeException(t);
             }
+        }
+    }
+
+    public static final byte[] DEFAULT_ID = new byte[] {
+        0, 0, 0, 0, 0, 0, 0x40, 0, (byte) 0x80, 0, 0, 0, 0, 0, 0, 1
+    };
+
+    public record StreamPair(StreamSession leaf0, StreamSession leaf1) {}
+
+    public static final class StreamSession extends ManagedHandle {
+        private StreamSession(long handle) { super(handle); }
+
+        public static StreamPair createPair(byte[] opusId, byte[] octaveId, byte[] groupId) {
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment h0 = arena.allocate(ValueLayout.JAVA_LONG);
+                MemorySegment h1 = arena.allocate(ValueLayout.JAVA_LONG);
+                checkStatus((int) FN_STREAM_CREATE_PAIR.invokeExact(
+                    copyId16(arena, opusId), copyId16(arena, octaveId), copyId16(arena, groupId), h0, h1
+                ));
+                return new StreamPair(
+                    new StreamSession(h0.get(ValueLayout.JAVA_LONG, 0)),
+                    new StreamSession(h1.get(ValueLayout.JAVA_LONG, 0))
+                );
+            } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+        }
+
+        public byte[] seal(byte[] plaintext, byte padding) {
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment outBuf = arena.allocate(BUFFER_LAYOUT);
+                checkStatus((int) FN_STREAM_SEAL.invokeExact(
+                    raw(), copyBytes(arena, plaintext), (long) plaintext.length, padding, outBuf
+                ));
+                return takeAndFree(outBuf);
+            } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+        }
+
+        public byte[] open(byte[] envelope) {
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment outBuf = arena.allocate(BUFFER_LAYOUT);
+                checkStatus((int) FN_STREAM_OPEN.invokeExact(
+                    raw(), copyBytes(arena, envelope), (long) envelope.length, outBuf
+                ));
+                return takeAndFree(outBuf);
+            } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+        }
+    }
+
+    public record RegisteredUser(byte[] userId, MasterKey masterKey, String recoveryKit) implements AutoCloseable {
+        @Override public void close() { masterKey.close(); }
+    }
+
+    public record LoginSession(byte[] tokenBytes, MasterKey masterKey) implements AutoCloseable {
+        @Override public void close() { masterKey.close(); }
+    }
+
+    public static final class ClefService extends ManagedHandle {
+        private ClefService(long handle) { super(handle); }
+
+        public static ClefService createInMemory(boolean fastTestKdf) {
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment out = arena.allocate(ValueLayout.JAVA_LONG);
+                checkStatus((int) FN_CLEF_NEW_MEMORY.invokeExact(fastTestKdf ? (byte) 1 : (byte) 0, out));
+                return new ClefService(out.get(ValueLayout.JAVA_LONG, 0));
+            } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+        }
+
+        public RegisteredUser registerUser(byte[] opusId, byte[] octaveId, String username, String password, long nowMs) {
+            try (Arena arena = Arena.ofConfined()) {
+                byte[] ub = username.getBytes(StandardCharsets.UTF_8);
+                byte[] pb = password.getBytes(StandardCharsets.UTF_8);
+                MemorySegment uidOut = arena.allocate(16);
+                MemorySegment mkOut = arena.allocate(ValueLayout.JAVA_LONG);
+                MemorySegment kitBuf = arena.allocate(BUFFER_LAYOUT);
+                checkStatus((int) FN_CLEF_REGISTER.invokeExact(
+                    raw(), copyId16(arena, opusId), copyId16(arena, octaveId),
+                    copyBytes(arena, ub), (long) ub.length,
+                    copyBytes(arena, pb), (long) pb.length,
+                    nowMs, uidOut, mkOut, kitBuf
+                ));
+                byte[] uid = uidOut.toArray(ValueLayout.JAVA_BYTE);
+                String kit = new String(takeAndFree(kitBuf), StandardCharsets.UTF_8);
+                return new RegisteredUser(uid, new MasterKey(mkOut.get(ValueLayout.JAVA_LONG, 0)), kit);
+            } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+        }
+
+        public LoginSession loginPassword(byte[] opusId, String username, String password, long nowMs) {
+            try (Arena arena = Arena.ofConfined()) {
+                byte[] ub = username.getBytes(StandardCharsets.UTF_8);
+                byte[] pb = password.getBytes(StandardCharsets.UTF_8);
+                MemorySegment tokBuf = arena.allocate(BUFFER_LAYOUT);
+                MemorySegment mkOut = arena.allocate(ValueLayout.JAVA_LONG);
+                checkStatus((int) FN_CLEF_LOGIN.invokeExact(
+                    raw(), copyId16(arena, opusId),
+                    copyBytes(arena, ub), (long) ub.length,
+                    copyBytes(arena, pb), (long) pb.length,
+                    -1L, nowMs, tokBuf, mkOut
+                ));
+                return new LoginSession(takeAndFree(tokBuf), new MasterKey(mkOut.get(ValueLayout.JAVA_LONG, 0)));
+            } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+        }
+
+        public byte[] verifyToken(byte[] tokenBytes, long nowMs) {
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment uidOut = arena.allocate(16);
+                checkStatus((int) FN_CLEF_VERIFY_TOKEN.invokeExact(
+                    raw(), copyBytes(arena, tokenBytes), (long) tokenBytes.length, nowMs, uidOut
+                ));
+                return uidOut.toArray(ValueLayout.JAVA_BYTE);
+            } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+        }
+    }
+
+    public static final class BlindRelay extends ManagedHandle {
+        private BlindRelay(long handle) { super(handle); }
+
+        public static BlindRelay create() {
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment out = arena.allocate(ValueLayout.JAVA_LONG);
+                checkStatus((int) FN_CADENCE_RELAY_NEW.invokeExact(out));
+                return new BlindRelay(out.get(ValueLayout.JAVA_LONG, 0));
+            } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+        }
+    }
+
+    public static final class CadenceEngine extends ManagedHandle {
+        private CadenceEngine(long handle) { super(handle); }
+
+        public static CadenceEngine createInMemory(byte[] opusId, byte[] octaveId, byte[] deviceId, long nowMs) {
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment out = arena.allocate(ValueLayout.JAVA_LONG);
+                checkStatus((int) FN_CADENCE_NEW_MEMORY.invokeExact(
+                    copyId16(arena, opusId), copyId16(arena, octaveId), copyId16(arena, deviceId), nowMs, out
+                ));
+                return new CadenceEngine(out.get(ValueLayout.JAVA_LONG, 0));
+            } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+        }
+
+        public void setTextField(AppKey ak, byte[] recId, String col, String field, String val, long nowMs) {
+            try (Arena arena = Arena.ofConfined()) {
+                byte[] cb = col.getBytes(StandardCharsets.UTF_8);
+                byte[] fb = field.getBytes(StandardCharsets.UTF_8);
+                byte[] vb = val.getBytes(StandardCharsets.UTF_8);
+                checkStatus((int) FN_CADENCE_SET_TEXT.invokeExact(
+                    raw(), ak.raw(), copyId16(arena, recId),
+                    copyBytes(arena, cb), (long) cb.length,
+                    copyBytes(arena, fb), (long) fb.length,
+                    copyBytes(arena, vb), (long) vb.length, nowMs
+                ));
+            } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+        }
+
+        public String getTextField(AppKey ak, byte[] recId, String field) {
+            try (Arena arena = Arena.ofConfined()) {
+                byte[] fb = field.getBytes(StandardCharsets.UTF_8);
+                MemorySegment outBuf = arena.allocate(BUFFER_LAYOUT);
+                checkStatus((int) FN_CADENCE_GET_TEXT.invokeExact(
+                    raw(), ak.raw(), copyId16(arena, recId),
+                    copyBytes(arena, fb), (long) fb.length, outBuf
+                ));
+                return new String(takeAndFree(outBuf), StandardCharsets.UTF_8);
+            } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+        }
+
+        public void insertCollabText(AppKey ak, byte[] recId, String col, String field, long pos, String text, long nowMs) {
+            try (Arena arena = Arena.ofConfined()) {
+                byte[] cb = col.getBytes(StandardCharsets.UTF_8);
+                byte[] fb = field.getBytes(StandardCharsets.UTF_8);
+                byte[] tb = text.getBytes(StandardCharsets.UTF_8);
+                checkStatus((int) FN_CADENCE_INSERT_COLLAB.invokeExact(
+                    raw(), ak.raw(), copyId16(arena, recId),
+                    copyBytes(arena, cb), (long) cb.length,
+                    copyBytes(arena, fb), (long) fb.length,
+                    pos, copyBytes(arena, tb), (long) tb.length, nowMs
+                ));
+            } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+        }
+
+        public void softDelete(AppKey ak, byte[] recId, String col, long nowMs) {
+            try (Arena arena = Arena.ofConfined()) {
+                byte[] cb = col.getBytes(StandardCharsets.UTF_8);
+                checkStatus((int) FN_CADENCE_SOFT_DELETE.invokeExact(
+                    raw(), ak.raw(), copyId16(arena, recId), copyBytes(arena, cb), (long) cb.length, nowMs
+                ));
+            } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+        }
+
+        public void restore(AppKey ak, byte[] recId, String col, long nowMs) {
+            try (Arena arena = Arena.ofConfined()) {
+                byte[] cb = col.getBytes(StandardCharsets.UTF_8);
+                checkStatus((int) FN_CADENCE_RESTORE.invokeExact(
+                    raw(), ak.raw(), copyId16(arena, recId), copyBytes(arena, cb), (long) cb.length, nowMs
+                ));
+            } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+        }
+
+        public void shred(AppKey ak, byte[] recId, String col, long nowMs) {
+            try (Arena arena = Arena.ofConfined()) {
+                byte[] cb = col.getBytes(StandardCharsets.UTF_8);
+                checkStatus((int) FN_CADENCE_SHRED.invokeExact(
+                    raw(), ak.raw(), copyId16(arena, recId), copyBytes(arena, cb), (long) cb.length, nowMs
+                ));
+            } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+        }
+
+        public int recordStatus(AppKey ak, byte[] recId) {
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment out = arena.allocate(ValueLayout.JAVA_BYTE);
+                checkStatus((int) FN_CADENCE_STATUS.invokeExact(raw(), ak.raw(), copyId16(arena, recId), out));
+                return Byte.toUnsignedInt(out.get(ValueLayout.JAVA_BYTE, 0));
+            } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+        }
+
+        public void syncWith(BlindRelay relay, String cursor, AppKey ak, long nowMs) {
+            try (Arena arena = Arena.ofConfined()) {
+                byte[] cb = cursor.getBytes(StandardCharsets.UTF_8);
+                MemorySegment pushed = arena.allocate(ValueLayout.JAVA_LONG);
+                MemorySegment applied = arena.allocate(ValueLayout.JAVA_LONG);
+                checkStatus((int) FN_CADENCE_SYNC.invokeExact(
+                    raw(), relay.raw(), copyBytes(arena, cb), (long) cb.length, ak.raw(), nowMs, pushed, applied
+                ));
+            } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
         }
     }
 }

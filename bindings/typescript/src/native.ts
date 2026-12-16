@@ -84,7 +84,86 @@ export interface CantusNativeBridge {
     resourceId: string,
     resourceOctave16: Uint8Array,
   ): boolean;
+
+  streamCreatePair(opusId16: Uint8Array, octaveId16: Uint8Array, groupId16: Uint8Array): [bigint, bigint];
+  streamSeal(streamHandle: bigint, plaintext: Uint8Array, padding: PaddingProfileCode): Uint8Array;
+  streamOpen(streamHandle: bigint, envelope: Uint8Array): Uint8Array;
+
+  clefNewMemory(fastTestKdf: boolean): bigint;
+  clefRegisterUser(
+    clefHandle: bigint,
+    opusId16: Uint8Array,
+    octaveId16: Uint8Array,
+    username: string,
+    password: string,
+    nowMs: bigint,
+  ): { userId: Uint8Array; masterHandle: bigint; recoveryKit: string };
+  clefLoginPassword(
+    clefHandle: bigint,
+    opusId16: Uint8Array,
+    username: string,
+    password: string,
+    nowMs: bigint,
+    totpCode?: number,
+  ): { tokenBytes: Uint8Array; masterHandle: bigint };
+  clefVerifyToken(clefHandle: bigint, tokenBytes: Uint8Array, nowMs: bigint): Uint8Array;
+
+  cadenceNewMemory(opusId16: Uint8Array, octaveId16: Uint8Array, deviceId16: Uint8Array, nowMs: bigint): bigint;
+  cadenceRelayNew(): bigint;
+  cadenceSetTextField(
+    cadenceHandle: bigint,
+    appKeyHandle: bigint,
+    recordId16: Uint8Array,
+    collection: string,
+    field: string,
+    value: string,
+    nowMs: bigint,
+  ): void;
+  cadenceGetTextField(cadenceHandle: bigint, appKeyHandle: bigint, recordId16: Uint8Array, field: string): string;
+  cadenceInsertCollabText(
+    cadenceHandle: bigint,
+    appKeyHandle: bigint,
+    recordId16: Uint8Array,
+    collection: string,
+    field: string,
+    visiblePos: number,
+    text: string,
+    nowMs: bigint,
+  ): void;
+  cadenceSoftDelete(
+    cadenceHandle: bigint,
+    appKeyHandle: bigint,
+    recordId16: Uint8Array,
+    collection: string,
+    nowMs: bigint,
+  ): void;
+  cadenceRestore(
+    cadenceHandle: bigint,
+    appKeyHandle: bigint,
+    recordId16: Uint8Array,
+    collection: string,
+    nowMs: bigint,
+  ): void;
+  cadenceShred(
+    cadenceHandle: bigint,
+    appKeyHandle: bigint,
+    recordId16: Uint8Array,
+    collection: string,
+    nowMs: bigint,
+  ): void;
+  cadenceRecordStatus(cadenceHandle: bigint, appKeyHandle: bigint, recordId16: Uint8Array): number;
+  cadenceSyncWithRelay(
+    cadenceHandle: bigint,
+    relayHandle: bigint,
+    cursor: string,
+    appKeyHandle: bigint,
+    nowMs: bigint,
+  ): { pushedOps: bigint; appliedRemoteOps: bigint };
 }
+
+export const DEFAULT_ID: Uint8Array = new Uint8Array([
+  0, 0, 0, 0, 0, 0, 0x40, 0, 0x80, 0, 0, 0, 0, 0, 0, 1,
+]);
 
 export function assertAbiCompatible(bridge: CantusNativeBridge): void {
   const actual = bridge.abiVersion();

@@ -152,6 +152,30 @@ impl AppKey {
         self.octave_id
     }
 
+    /// Reconstructs an [`AppKey`] from its scoped metadata and 32-byte secret material
+    /// (used for authenticated local IPC app-session handoff).
+    pub fn from_bytes(
+        key_id: KeyId,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        secret: SecretBytes,
+    ) -> Result<Self, FermataError> {
+        if secret.len() != SYMMETRIC_KEY_LEN {
+            return Err(FermataError::InvalidKeyMaterial);
+        }
+        Ok(Self {
+            key_id,
+            opus_id,
+            octave_id,
+            secret,
+        })
+    }
+
+    /// Exposes the raw 32-byte key material solely for authenticated encrypted IPC handoff.
+    pub fn as_bytes(&self) -> &[u8] {
+        self.secret.as_slice()
+    }
+
     /// Converts this `AppKey` view into an `EpochKey` (epoch 0) for sealing single-user app records.
     pub fn as_epoch_key(&self) -> Result<EpochKey, FermataError> {
         Ok(EpochKey {

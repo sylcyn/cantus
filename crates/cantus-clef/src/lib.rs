@@ -19,6 +19,10 @@ pub mod ports;
 pub mod service;
 
 pub use adapters::ipc::{AppSessionGrant, LocalIdentityBroker};
+#[cfg(not(target_arch = "wasm32"))]
+pub use adapters::ipc::{
+    LocalIpcClient, LocalIpcDescriptor, LocalIpcServer, LocalIpcServerBuilder,
+};
 pub use adapters::memory::MemoryClefStore;
 #[cfg(feature = "sqlite")]
 pub use adapters::sqlite::{SharedSqliteConnection, SqliteClefStore};
@@ -46,8 +50,8 @@ pub use federation::{
 };
 pub use ports::store::ClefStore;
 pub use service::clef_service::{
-    AuthenticatedSession, ClefService, CreateGroupRequest, CreatedGroup, RegisterUserRequest,
-    RegisteredUser, RotatedGroupEpoch,
+    AuthenticatedSession, BlindRegistrationPayload, ClefService, CreateGroupRequest, CreatedGroup,
+    RegisterUserRequest, RegisteredUser, RotatedGroupEpoch, prepare_blind_registration,
 };
 
 /// Operating mode for the `Clef` identity provider.

@@ -134,6 +134,161 @@ int32_t cantus_keysig_evaluate(
     uint8_t *out_allowed
 );
 
+/* Fermata Stream (0x02) Hybrid PQ Continuous Ratchet */
+int32_t cantus_stream_create_pair(
+    const uint8_t *opus_id_16,
+    const uint8_t *octave_id_16,
+    const uint8_t *group_id_16,
+    uint64_t *out_leaf0_handle,
+    uint64_t *out_leaf1_handle
+);
+int32_t cantus_stream_seal(
+    uint64_t stream_handle,
+    const uint8_t *plaintext_ptr,
+    size_t plaintext_len,
+    uint8_t padding_profile,
+    CantusBuffer *out_envelope
+);
+int32_t cantus_stream_open(
+    uint64_t stream_handle,
+    const uint8_t *envelope_ptr,
+    size_t envelope_len,
+    CantusBuffer *out_plaintext
+);
+
+/* Clef Zero-Knowledge Identity Service */
+int32_t cantus_clef_new_memory(uint8_t fast_test_kdf, uint64_t *out_clef_handle);
+int32_t cantus_clef_open_sqlite(
+    const uint8_t *db_path_ptr,
+    size_t db_path_len,
+    uint8_t fast_test_kdf,
+    uint64_t *out_clef_handle
+);
+int32_t cantus_clef_register_user(
+    uint64_t clef_handle,
+    const uint8_t *opus_id_16,
+    const uint8_t *octave_id_16,
+    const uint8_t *username_ptr,
+    size_t username_len,
+    const uint8_t *password_ptr,
+    size_t password_len,
+    uint64_t now_ms,
+    uint8_t *out_user_id_16,
+    uint64_t *out_master_handle,
+    CantusBuffer *out_recovery_kit_utf8
+);
+int32_t cantus_clef_login_password(
+    uint64_t clef_handle,
+    const uint8_t *opus_id_16,
+    const uint8_t *username_ptr,
+    size_t username_len,
+    const uint8_t *password_ptr,
+    size_t password_len,
+    int64_t totp_code_i64,
+    uint64_t now_ms,
+    CantusBuffer *out_token_bytes,
+    uint64_t *out_master_handle
+);
+int32_t cantus_clef_verify_token(
+    uint64_t clef_handle,
+    const uint8_t *token_ptr,
+    size_t token_len,
+    uint64_t now_ms,
+    uint8_t *out_user_id_16
+);
+
+/* Cadence Offline-First CRDT Sync Engine */
+int32_t cantus_cadence_new_memory(
+    const uint8_t *opus_id_16,
+    const uint8_t *octave_id_16,
+    const uint8_t *device_id_16,
+    uint64_t now_ms,
+    uint64_t *out_cadence_handle
+);
+int32_t cantus_cadence_open_sqlite(
+    const uint8_t *db_path_ptr,
+    size_t db_path_len,
+    const uint8_t *opus_id_16,
+    const uint8_t *octave_id_16,
+    const uint8_t *device_id_16,
+    uint64_t now_ms,
+    uint64_t *out_cadence_handle
+);
+int32_t cantus_cadence_relay_new(uint64_t *out_relay_handle);
+int32_t cantus_cadence_set_text_field(
+    uint64_t cadence_handle,
+    uint64_t app_key_handle,
+    const uint8_t *record_id_16,
+    const uint8_t *collection_ptr,
+    size_t collection_len,
+    const uint8_t *field_ptr,
+    size_t field_len,
+    const uint8_t *value_ptr,
+    size_t value_len,
+    uint64_t now_ms
+);
+int32_t cantus_cadence_get_text_field(
+    uint64_t cadence_handle,
+    uint64_t app_key_handle,
+    const uint8_t *record_id_16,
+    const uint8_t *field_ptr,
+    size_t field_len,
+    CantusBuffer *out_value_utf8
+);
+int32_t cantus_cadence_insert_collab_text(
+    uint64_t cadence_handle,
+    uint64_t app_key_handle,
+    const uint8_t *record_id_16,
+    const uint8_t *collection_ptr,
+    size_t collection_len,
+    const uint8_t *field_ptr,
+    size_t field_len,
+    size_t visible_pos,
+    const uint8_t *text_ptr,
+    size_t text_len,
+    uint64_t now_ms
+);
+int32_t cantus_cadence_soft_delete(
+    uint64_t cadence_handle,
+    uint64_t app_key_handle,
+    const uint8_t *record_id_16,
+    const uint8_t *collection_ptr,
+    size_t collection_len,
+    uint64_t now_ms
+);
+int32_t cantus_cadence_restore(
+    uint64_t cadence_handle,
+    uint64_t app_key_handle,
+    const uint8_t *record_id_16,
+    const uint8_t *collection_ptr,
+    size_t collection_len,
+    uint64_t now_ms
+);
+int32_t cantus_cadence_shred(
+    uint64_t cadence_handle,
+    uint64_t app_key_handle,
+    const uint8_t *record_id_16,
+    const uint8_t *collection_ptr,
+    size_t collection_len,
+    uint64_t now_ms
+);
+int32_t cantus_cadence_record_status(
+    uint64_t cadence_handle,
+    uint64_t app_key_handle,
+    const uint8_t *record_id_16,
+    uint8_t *out_status
+);
+int32_t cantus_cadence_sync_with_relay(
+    uint64_t cadence_handle,
+    uint64_t relay_handle,
+    const uint8_t *cursor_ptr,
+    size_t cursor_len,
+    uint64_t app_key_handle,
+    uint64_t now_ms,
+    uint64_t *out_pushed,
+    uint64_t *out_applied
+);
+
 #ifdef __cplusplus
 }
 #endif

@@ -20,12 +20,12 @@ Single-`Opus` and single-`Octave` workspaces are assumed by default (`OpusId::DE
 | Crate | Purpose |
 | :--- | :--- |
 | `cantus-core` | Zero-dependency typed IDs, Hybrid Logical Clock (`Hlc`), canonical binary codec, zeroizing `SecretBytes`, 4-part compile-time `VersionInfo`, `RecordFilter`, and pure-Rust dialect migrations. |
-| `cantus-fermata` | End-to-end encrypted `Vault` envelope standard (`XChaCha20-Poly1305` + `X25519 + ML-KEM-768` hybrid PQ KEM + `BLAKE3` + `Argon2id`), reserved `Stream` mode header, Recovery Kits, and mutually authenticated `channel` (Noise-style encrypted transport with zero TLS cert setup). |
-| `cantus-clef` | Three-mode zero-knowledge identity & auth library (split-key password auth, RFC 6238 TOTP, Passkey PRF, Admin-signed roster chains, optional Octave Admin Escrow, SQLite adapter, and optional `federation` feature for OIDC + SAML 2.0 + SCIM 2.0). |
+| `cantus-fermata` | End-to-end encrypted `Vault` (`0x01`) and continuous Hybrid PQ forward-secret `Stream` (`0x02`) envelopes (`XChaCha20-Poly1305` + `X25519 + ML-KEM-768` + `BLAKE3` + `Argon2id`), Recovery Kits, and mutually authenticated `channel` (Noise-style encrypted transport with zero TLS cert setup). |
+| `cantus-clef` | Three-mode zero-knowledge identity & auth library (split-key password auth, RFC 6238 TOTP, Passkey PRF, Admin-signed roster chains, Mode 2 cross-process OS IPC daemon, optional Octave Admin Escrow, SQLite adapter, and optional `federation` feature for OIDC + SAML 2.0 + SCIM 2.0). |
 | `cantus-keysig` | Strictly optional offline RBAC / ABAC / ReBAC policy evaluation engine with explicit-deny precedence and cycle-safe graph traversal. |
 | `cantus-cadence` | Offline-first field CRDT, causal RGA collaborative `TextCrdt`, two-stage Trash/Shred lifecycle, in-memory ephemeral cursor presence, chunked `BLAKE3` attachments, shared canonical wire framing, and optional `lan-p2p` blinded rotating discovery + direct P2P sync. |
-| `cantus-ffi` | Unified C-ABI native binary (`cantus_ffi.dll` / `.so` / `.dylib`) trapping secrets behind opaque `u64` handles, with `include/cantus.h`. |
-| `cantus-broker` | Standalone executable and library (`BrokerServer::builder()`, `BrokerClient::builder()`) hosting blind `Clef` auth and persistent SQLite `Cadence` relay over `cantus-fermata::channel`. |
+| `cantus-ffi` | Unified native (`cantus_ffi.dll` / `.so` / `.dylib`) and WebAssembly (`cantus_ffi.wasm`, ~847 KB) C-ABI binary trapping secrets behind opaque `u64` handles across `Fermata` (`Vault` + `Stream`), `Clef`, `Keysig`, and `Cadence`, with `include/cantus.h`. |
+| `cantus-broker` | Standalone executable and library (`BrokerServer::builder()`, `BrokerClient::builder()`) hosting full blind Mode 3 `Clef` auth/registration/Passkey/roster RPCs and persistent SQLite `Cadence` relay over `cantus-fermata::channel`. |
 
 ## Multi-Language Bindings
 
@@ -36,9 +36,9 @@ All five host-language bindings load the single `cantus-ffi` native binary and e
 | **Rust** | `crates/*` | `rustc 1.100.1+` (Edition 2024) |
 | **.NET** | `bindings/dotnet/Cantus` | `.NET 11` |
 | **Python** | `bindings/python/cantus` | `Python 3.15` (`ctypes`) |
-| **Go** | `bindings/go` | `Go 1.27` (cgo-free) |
+| **Go** | `bindings/go` | `Go 1.27` (Windows cgo-free + Linux/macOS cgo) |
 | **Java** | `bindings/java/dev/cantus` | `OpenJDK 25 LTS` (FFM API) |
-| **TypeScript** | `bindings/typescript` | `TypeScript 7` / `Node 26 LTS` |
+| **TypeScript** | `bindings/typescript` | `TypeScript 7` / `Node 26 LTS` (live `cantus_ffi.wasm`) |
 
 ## Standalone Broker CLI
 

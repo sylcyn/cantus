@@ -1,0 +1,723 @@
+//! Extended `extern "C"` ABI surface for `Fermata::Stream` (`0x02`), `Clef` zero-knowledge
+//! identity, and `Cadence` offline-first CRDT synchronization (native & WebAssembly).
+
+#![allow(unsafe_code)]
+
+#[cfg(not(target_arch = "wasm32"))]
+use cantus_cadence::SqliteCadenceStore;
+use cantus_cadence::{
+    BlindRelayHub, CadenceEngine, CadenceError, CadenceStore, ConflictPolicy, FieldValue,
+    MemoryCadenceStore,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use cantus_clef::SqliteClefStore;
+use cantus_clef::{
+    ClefError, ClefService, ClefStore, IdentityToken, MemoryClefStore, RegisterUserRequest,
+    UserProfile, Username, prove_password_login,
+};
+use cantus_core::{DeviceId, OctaveId, OpusId, RecordId, UserId};
+use cantus_fermata::{
+    Argon2Params, EpochKey, HybridKeyPair, SigningKeyPair, StreamMember, StreamSession,
+};
+
+use crate::arena::{self, CadenceHandleState, CantusHandle, ClefHandleState, ManagedObject};
+use crate::c_api::{
+    CantusBuffer, CantusStatus, decode_padding, map_fermata_err, read_bytes, read_id16, read_str,
+    run_ffi, write_out,
+};
+
+const FAST_TEST_ARGON2: Argon2Params = Argon2Params {
+    memory_kib: 1_024,
+    iterations: 1,
+    lanes: 1,
+};
+
+#[allow(clippy::needless_pass_by_value)]
+fn map_clef_err(err: ClefError) -> (CantusStatus, String) {
+    let status = match err {
+        ClefError::NotFound => CantusStatus::NotFound,
+        ClefError::InvalidUsername | ClefError::PasswordPolicyViolation(_) => {
+            CantusStatus::InvalidArgument
+        }
+        ClefError::AuthenticationFailed
+        | ClefError::TokenInvalid
+        | ClefError::TokenExpired
+        | ClefError::InvalidTotpCode
+        | ClefError::TotpReplayDetected
+        | ClefError::TotpRequired
+        | ClefError::Unauthorized => CantusStatus::DecryptionFailed,
+        _ => CantusStatus::CryptoError,
+    };
+    (status, err.to_string())
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn map_cadence_err(err: CadenceError) -> (CantusStatus, String) {
+    let status = match err {
+        CadenceError::NotFound => CantusStatus::NotFound,
+        CadenceError::Fermata(e) => return map_fermata_err(e),
+        CadenceError::InvalidOperation | CadenceError::FieldTypeMismatch => {
+            CantusStatus::InvalidArgument
+        }
+        _ => CantusStatus::CryptoError,
+    };
+    (status, err.to_string())
+}
+
+fn write_id16(out: *mut u8, id: &[u8; 16]) -> Result<(), (CantusStatus, String)> {
+    if out.is_null() {
+        return Err((
+            CantusStatus::InvalidArgument,
+            "null 16-byte ID output pointer".to_owned(),
+        ));
+    }
+    // SAFETY: Caller guarantees `out` points to 16 writable bytes.
+    unsafe {
+        core::ptr::copy_nonoverlapping(id.as_ptr(), out, 16);
+    }
+    Ok(())
+}
+
+// =========================================================================
+// Fermata Stream (`0x02`) Hybrid PQ Continuous Ratchet
+// =========================================================================
+
+/// Creates a paired `epoch = 1` Hybrid PQ (`X25519 + ML-KEM-768`) ratcheting `StreamSession` pair
+/// (leaf 0 and leaf 1) for immediate forward-secret bidirectional messaging.
+#[unsafe(no_mangle)]
+pub extern "C" fn cantus_stream_create_pair(
+    opus_id_16: *const u8,
+    octave_id_16: *const u8,
+    group_id_16: *const u8,
+    out_leaf0_handle: *mut CantusHandle,
+    out_leaf1_handle: *mut CantusHandle,
+) -> i32 {
+    run_ffi(|| {
+        let opus = OpusId::from_bytes(read_id16(opus_id_16)?);
+        let octave = OctaveId::from_bytes(read_id16(octave_id_16)?);
+        let group_id = read_id16(group_id_16)?;
+
+        let enc0 = HybridKeyPair::generate().map_err(map_fermata_err)?;
+        let sig0 = SigningKeyPair::generate().map_err(map_fermata_err)?;
+        let enc1 = HybridKeyPair::generate().map_err(map_fermata_err)?;
+        let sig1 = SigningKeyPair::generate().map_err(map_fermata_err)?;
+
+        let m0 = StreamMember {
+            leaf_index: 0,
+            encryption_key: enc0.public_key().clone(),
+            signing_key: sig0.verifying_key(),
+        };
+        let m1 = StreamMember {
+            leaf_index: 1,
+            encryption_key: enc1.public_key().clone(),
+            signing_key: sig1.verifying_key(),
+        };
+
+        let (sess0, genesis) =
+            StreamSession::create(opus, octave, group_id, 0, &sig0, vec![m0, m1])
+                .map_err(map_fermata_err)?;
+        let sess1 = StreamSession::join_from_commit(&genesis, 1, &enc1).map_err(map_fermata_err)?;
+
+        let h0 = arena::insert(ManagedObject::StreamSession(sess0))
+            .map_err(|e| (CantusStatus::CryptoError, e.to_owned()))?;
+        let h1 = arena::insert(ManagedObject::StreamSession(sess1))
+            .map_err(|e| (CantusStatus::CryptoError, e.to_owned()))?;
+        write_out(out_leaf0_handle, h0)?;
+        write_out(out_leaf1_handle, h1)
+    })
+}
+
+/// Seals `plaintext` into a forward-secret `Stream` (`0x02`) envelope, advancing the sender ratchet.
+#[unsafe(no_mangle)]
+pub extern "C" fn cantus_stream_seal(
+    stream_handle: CantusHandle,
+    plaintext_ptr: *const u8,
+    plaintext_len: usize,
+    padding_profile: u8,
+    out_envelope: *mut CantusBuffer,
+) -> i32 {
+    run_ffi(|| {
+        write_out(out_envelope, CantusBuffer::empty())?;
+        let plaintext = read_bytes(plaintext_ptr, plaintext_len)?;
+        let padding = decode_padding(padding_profile)?;
+        let env = arena::with_stream_mut(stream_handle, |s| s.seal_message(plaintext, padding))
+            .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))?
+            .map_err(map_fermata_err)?;
+        write_out(out_envelope, CantusBuffer::from_vec(env))
+    })
+}
+
+/// Opens a `Stream` (`0x02`) envelope (supporting out-of-order delivery while rejecting replays).
+#[unsafe(no_mangle)]
+pub extern "C" fn cantus_stream_open(
+    stream_handle: CantusHandle,
+    envelope_ptr: *const u8,
+    envelope_len: usize,
+    out_plaintext: *mut CantusBuffer,
+) -> i32 {
+    run_ffi(|| {
+        write_out(out_plaintext, CantusBuffer::empty())?;
+        let envelope = read_bytes(envelope_ptr, envelope_len)?;
+        let (_hdr, pt) = arena::with_stream_mut(stream_handle, |s| s.open_message(envelope))
+            .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))?
+            .map_err(map_fermata_err)?;
+        write_out(out_plaintext, CantusBuffer::from_vec(pt))
+    })
+}
+
+// =========================================================================
+// Clef Zero-Knowledge Identity Service
+// =========================================================================
+
+fn make_clef_service<S: ClefStore>(
+    store: S,
+    fast_test_kdf: u8,
+) -> Result<ClefService<S>, (CantusStatus, String)> {
+    let auth_kp = SigningKeyPair::generate().map_err(map_fermata_err)?;
+    let totp_key = EpochKey::generate(1).map_err(map_fermata_err)?;
+    let mut svc = ClefService::new(store, auth_kp, totp_key);
+    if fast_test_kdf != 0 {
+        svc = svc.with_argon2_params(FAST_TEST_ARGON2);
+    }
+    svc.bootstrap_default_workspace(0).map_err(map_clef_err)?;
+    Ok(svc)
+}
+
+/// Creates a new in-memory `Clef` identity service handle (bootstrapped with default Opus/Octave).
+#[unsafe(no_mangle)]
+pub extern "C" fn cantus_clef_new_memory(
+    fast_test_kdf: u8,
+    out_clef_handle: *mut CantusHandle,
+) -> i32 {
+    run_ffi(|| {
+        let svc = make_clef_service(MemoryClefStore::new(), fast_test_kdf)?;
+        let h = arena::insert(ManagedObject::ClefService(Box::new(
+            ClefHandleState::Memory(Box::new(svc)),
+        )))
+        .map_err(|e| (CantusStatus::CryptoError, e.to_owned()))?;
+        write_out(out_clef_handle, h)
+    })
+}
+
+/// Opens a persistent SQLite-backed `Clef` identity service handle at `db_path` (native only).
+#[cfg(not(target_arch = "wasm32"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn cantus_clef_open_sqlite(
+    db_path_ptr: *const u8,
+    db_path_len: usize,
+    fast_test_kdf: u8,
+    out_clef_handle: *mut CantusHandle,
+) -> i32 {
+    run_ffi(|| {
+        let path = read_str(db_path_ptr, db_path_len)?;
+        let store = SqliteClefStore::open_file(path).map_err(map_clef_err)?;
+        let svc = make_clef_service(store, fast_test_kdf)?;
+        let h = arena::insert(ManagedObject::ClefService(Box::new(
+            ClefHandleState::Sqlite(svc),
+        )))
+        .map_err(|e| (CantusStatus::CryptoError, e.to_owned()))?;
+        write_out(out_clef_handle, h)
+    })
+}
+
+fn clef_register_impl<S: ClefStore>(
+    svc: &ClefService<S>,
+    opus: OpusId,
+    octave: OctaveId,
+    username_str: &str,
+    password_str: &str,
+    now_ms: u64,
+) -> Result<(UserId, cantus_fermata::UserMasterKey, String), (CantusStatus, String)> {
+    let username = Username::parse(username_str).map_err(map_clef_err)?;
+    let profile = UserProfile::new(&username);
+    let reg = svc
+        .register_user(
+            &RegisterUserRequest {
+                opus_id: opus,
+                octave_id: octave,
+                username,
+                password: password_str.to_owned(),
+                profile,
+            },
+            now_ms,
+        )
+        .map_err(map_clef_err)?;
+    let kit_str = reg.recovery_kit.to_printable();
+    Ok((reg.user_id, reg.master_key, kit_str))
+}
+
+/// Registers a user with password policy enforcement, returning `out_user_id_16`, a trapped
+/// `MasterKey` handle, and the printable Personal Recovery Kit UTF-8 string.
+#[unsafe(no_mangle)]
+pub extern "C" fn cantus_clef_register_user(
+    clef_handle: CantusHandle,
+    opus_id_16: *const u8,
+    octave_id_16: *const u8,
+    username_ptr: *const u8,
+    username_len: usize,
+    password_ptr: *const u8,
+    password_len: usize,
+    now_ms: u64,
+    out_user_id_16: *mut u8,
+    out_master_handle: *mut CantusHandle,
+    out_recovery_kit_utf8: *mut CantusBuffer,
+) -> i32 {
+    run_ffi(|| {
+        write_out(out_recovery_kit_utf8, CantusBuffer::empty())?;
+        let opus = OpusId::from_bytes(read_id16(opus_id_16)?);
+        let octave = OctaveId::from_bytes(read_id16(octave_id_16)?);
+        let username = read_str(username_ptr, username_len)?;
+        let password = read_str(password_ptr, password_len)?;
+
+        let (user_id, master_key, kit) = arena::with_clef(clef_handle, |state| match state {
+            ClefHandleState::Memory(svc) => {
+                clef_register_impl(svc, opus, octave, username, password, now_ms)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            ClefHandleState::Sqlite(svc) => {
+                clef_register_impl(svc, opus, octave, username, password, now_ms)
+            }
+        })
+        .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))??;
+
+        let mk_handle = arena::insert(ManagedObject::MasterKey(master_key))
+            .map_err(|e| (CantusStatus::CryptoError, e.to_owned()))?;
+        write_id16(out_user_id_16, user_id.as_bytes())?;
+        write_out(out_master_handle, mk_handle)?;
+        write_out(
+            out_recovery_kit_utf8,
+            CantusBuffer::from_vec(kit.into_bytes()),
+        )
+    })
+}
+
+fn clef_login_impl<S: ClefStore>(
+    svc: &ClefService<S>,
+    opus: OpusId,
+    username_str: &str,
+    password_str: &str,
+    totp_code: Option<u32>,
+    now_ms: u64,
+) -> Result<(Vec<u8>, cantus_fermata::UserMasterKey), (CantusStatus, String)> {
+    let username = Username::parse(username_str).map_err(map_clef_err)?;
+    let challenge = svc
+        .begin_login(opus, &username, now_ms)
+        .map_err(map_clef_err)?;
+    let (proof, vault_kek) = prove_password_login(&challenge, password_str.as_bytes(), totp_code)
+        .map_err(map_clef_err)?;
+    let session = svc
+        .finish_password_login(&proof, now_ms)
+        .map_err(map_clef_err)?;
+    let umk =
+        ClefService::<S>::unwrap_session_master_key(&session, &vault_kek).map_err(map_clef_err)?;
+    let token_bytes = session.token.to_bytes().map_err(map_clef_err)?;
+    Ok((token_bytes, umk))
+}
+
+/// Runs full two-step zero-knowledge password login (plus optional TOTP if `totp_code_i64 >= 0`),
+/// returning the signed `IdentityToken` bytes and the unlocked `MasterKey` handle.
+#[unsafe(no_mangle)]
+pub extern "C" fn cantus_clef_login_password(
+    clef_handle: CantusHandle,
+    opus_id_16: *const u8,
+    username_ptr: *const u8,
+    username_len: usize,
+    password_ptr: *const u8,
+    password_len: usize,
+    totp_code_i64: i64,
+    now_ms: u64,
+    out_token_bytes: *mut CantusBuffer,
+    out_master_handle: *mut CantusHandle,
+) -> i32 {
+    run_ffi(|| {
+        write_out(out_token_bytes, CantusBuffer::empty())?;
+        let opus = OpusId::from_bytes(read_id16(opus_id_16)?);
+        let username = read_str(username_ptr, username_len)?;
+        let password = read_str(password_ptr, password_len)?;
+        let totp_code = if totp_code_i64 < 0 {
+            None
+        } else {
+            Some(u32::try_from(totp_code_i64).map_err(|_| {
+                (
+                    CantusStatus::InvalidArgument,
+                    "TOTP code out of u32 range".to_owned(),
+                )
+            })?)
+        };
+
+        let (token_bytes, umk) = arena::with_clef(clef_handle, |state| match state {
+            ClefHandleState::Memory(svc) => {
+                clef_login_impl(svc, opus, username, password, totp_code, now_ms)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            ClefHandleState::Sqlite(svc) => {
+                clef_login_impl(svc, opus, username, password, totp_code, now_ms)
+            }
+        })
+        .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))??;
+
+        let mk_handle = arena::insert(ManagedObject::MasterKey(umk))
+            .map_err(|e| (CantusStatus::CryptoError, e.to_owned()))?;
+        write_out(out_token_bytes, CantusBuffer::from_vec(token_bytes))?;
+        write_out(out_master_handle, mk_handle)
+    })
+}
+
+/// Verifies a signed `IdentityToken` offline against `clef_handle`'s authority verifying key
+/// and writes the authenticated `UserId` into `out_user_id_16`.
+#[unsafe(no_mangle)]
+pub extern "C" fn cantus_clef_verify_token(
+    clef_handle: CantusHandle,
+    token_ptr: *const u8,
+    token_len: usize,
+    now_ms: u64,
+    out_user_id_16: *mut u8,
+) -> i32 {
+    run_ffi(|| {
+        let token_raw = read_bytes(token_ptr, token_len)?;
+        let token = IdentityToken::from_bytes(token_raw).map_err(map_clef_err)?;
+        let vk = arena::with_clef(clef_handle, |state| match state {
+            ClefHandleState::Memory(svc) => svc.authority_verifying_key(),
+            #[cfg(not(target_arch = "wasm32"))]
+            ClefHandleState::Sqlite(svc) => svc.authority_verifying_key(),
+        })
+        .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))?;
+        token.verify(&vk, now_ms).map_err(map_clef_err)?;
+        write_id16(out_user_id_16, token.claims.user_id.as_bytes())
+    })
+}
+
+// =========================================================================
+// Cadence Offline-First CRDT Engine & Blind Relay Sync
+// =========================================================================
+
+/// Creates an in-memory `Cadence` offline-first CRDT sync engine handle.
+#[unsafe(no_mangle)]
+pub extern "C" fn cantus_cadence_new_memory(
+    opus_id_16: *const u8,
+    octave_id_16: *const u8,
+    device_id_16: *const u8,
+    now_ms: u64,
+    out_cadence_handle: *mut CantusHandle,
+) -> i32 {
+    run_ffi(|| {
+        let opus = OpusId::from_bytes(read_id16(opus_id_16)?);
+        let octave = OctaveId::from_bytes(read_id16(octave_id_16)?);
+        let device = DeviceId::from_bytes(read_id16(device_id_16)?);
+        let eng = CadenceEngine::new(MemoryCadenceStore::new(), opus, octave, device, now_ms);
+        let h = arena::insert(ManagedObject::CadenceEngine(Box::new(
+            CadenceHandleState::Memory(eng),
+        )))
+        .map_err(|e| (CantusStatus::CryptoError, e.to_owned()))?;
+        write_out(out_cadence_handle, h)
+    })
+}
+
+/// Opens a persistent SQLite-backed `Cadence` CRDT sync engine at `db_path` (native only).
+#[cfg(not(target_arch = "wasm32"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn cantus_cadence_open_sqlite(
+    db_path_ptr: *const u8,
+    db_path_len: usize,
+    opus_id_16: *const u8,
+    octave_id_16: *const u8,
+    device_id_16: *const u8,
+    now_ms: u64,
+    out_cadence_handle: *mut CantusHandle,
+) -> i32 {
+    run_ffi(|| {
+        let path = read_str(db_path_ptr, db_path_len)?;
+        let opus = OpusId::from_bytes(read_id16(opus_id_16)?);
+        let octave = OctaveId::from_bytes(read_id16(octave_id_16)?);
+        let device = DeviceId::from_bytes(read_id16(device_id_16)?);
+        let store = SqliteCadenceStore::open_file(path).map_err(map_cadence_err)?;
+        let eng = CadenceEngine::new(store, opus, octave, device, now_ms);
+        let h = arena::insert(ManagedObject::CadenceEngine(Box::new(
+            CadenceHandleState::Sqlite(eng),
+        )))
+        .map_err(|e| (CantusStatus::CryptoError, e.to_owned()))?;
+        write_out(out_cadence_handle, h)
+    })
+}
+
+/// Creates a new in-memory blind `Cadence` relay hub handle for multi-engine sync across FFI.
+#[unsafe(no_mangle)]
+pub extern "C" fn cantus_cadence_relay_new(out_relay_handle: *mut CantusHandle) -> i32 {
+    run_ffi(|| {
+        let h = arena::insert(ManagedObject::BlindRelay(BlindRelayHub::new()))
+            .map_err(|e| (CantusStatus::CryptoError, e.to_owned()))?;
+        write_out(out_relay_handle, h)
+    })
+}
+
+macro_rules! with_cadence_engine {
+    ($state:expr, |$eng:ident| $body:expr) => {
+        match $state {
+            CadenceHandleState::Memory($eng) => $body,
+            #[cfg(not(target_arch = "wasm32"))]
+            CadenceHandleState::Sqlite($eng) => $body,
+        }
+    };
+}
+
+/// Sets a UTF-8 scalar text field on `record_id_16` encrypted under `app_key_handle`.
+#[unsafe(no_mangle)]
+pub extern "C" fn cantus_cadence_set_text_field(
+    cadence_handle: CantusHandle,
+    app_key_handle: CantusHandle,
+    record_id_16: *const u8,
+    collection_ptr: *const u8,
+    collection_len: usize,
+    field_ptr: *const u8,
+    field_len: usize,
+    value_ptr: *const u8,
+    value_len: usize,
+    now_ms: u64,
+) -> i32 {
+    run_ffi(|| {
+        let rec_id = RecordId::from_bytes(read_id16(record_id_16)?);
+        let collection = read_str(collection_ptr, collection_len)?;
+        let field = read_str(field_ptr, field_len)?;
+        let value = read_str(value_ptr, value_len)?;
+
+        arena::with_cadence_and_app_key(cadence_handle, app_key_handle, |state, ak| {
+            let epoch = ak.as_epoch_key().map_err(map_fermata_err)?;
+            with_cadence_engine!(state, |eng| {
+                eng.set_field(
+                    rec_id,
+                    collection,
+                    field,
+                    FieldValue::Text(value.to_owned()),
+                    ConflictPolicy::LastWriteWins,
+                    &epoch,
+                    now_ms,
+                )
+                .map_err(map_cadence_err)
+            })
+        })
+        .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))??;
+        Ok(())
+    })
+}
+
+fn read_text_field_impl<S: CadenceStore>(
+    eng: &CadenceEngine<S>,
+    rec_id: RecordId,
+    field: &str,
+    epoch: &EpochKey,
+) -> Result<String, (CantusStatus, String)> {
+    let rec = eng
+        .get_record(rec_id, epoch)
+        .map_err(map_cadence_err)?
+        .ok_or_else(|| (CantusStatus::NotFound, "record not found".to_owned()))?;
+    let cell = rec
+        .fields
+        .get(field)
+        .ok_or_else(|| (CantusStatus::NotFound, "field not found".to_owned()))?;
+    match &cell.value {
+        FieldValue::Text(s) => Ok(s.clone()),
+        FieldValue::CollaborativeText(crdt) => Ok(crdt.render_string()),
+        _ => Err((
+            CantusStatus::InvalidArgument,
+            "field is not text or collaborative text".to_owned(),
+        )),
+    }
+}
+
+/// Reads a decrypted UTF-8 scalar or collaborative text field from `record_id_16`.
+#[unsafe(no_mangle)]
+pub extern "C" fn cantus_cadence_get_text_field(
+    cadence_handle: CantusHandle,
+    app_key_handle: CantusHandle,
+    record_id_16: *const u8,
+    field_ptr: *const u8,
+    field_len: usize,
+    out_value_utf8: *mut CantusBuffer,
+) -> i32 {
+    run_ffi(|| {
+        write_out(out_value_utf8, CantusBuffer::empty())?;
+        let rec_id = RecordId::from_bytes(read_id16(record_id_16)?);
+        let field = read_str(field_ptr, field_len)?;
+
+        let text = arena::with_cadence_and_app_key(cadence_handle, app_key_handle, |state, ak| {
+            let epoch = ak.as_epoch_key().map_err(map_fermata_err)?;
+            with_cadence_engine!(state, |eng| {
+                read_text_field_impl(eng, rec_id, field, &epoch)
+            })
+        })
+        .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))??;
+
+        write_out(out_value_utf8, CantusBuffer::from_vec(text.into_bytes()))
+    })
+}
+
+/// Inserts UTF-8 text into a causal RGA collaborative text field at `visible_pos`.
+#[unsafe(no_mangle)]
+pub extern "C" fn cantus_cadence_insert_collab_text(
+    cadence_handle: CantusHandle,
+    app_key_handle: CantusHandle,
+    record_id_16: *const u8,
+    collection_ptr: *const u8,
+    collection_len: usize,
+    field_ptr: *const u8,
+    field_len: usize,
+    visible_pos: usize,
+    text_ptr: *const u8,
+    text_len: usize,
+    now_ms: u64,
+) -> i32 {
+    run_ffi(|| {
+        let rec_id = RecordId::from_bytes(read_id16(record_id_16)?);
+        let collection = read_str(collection_ptr, collection_len)?;
+        let field = read_str(field_ptr, field_len)?;
+        let text = read_str(text_ptr, text_len)?;
+
+        arena::with_cadence_and_app_key(cadence_handle, app_key_handle, |state, ak| {
+            let epoch = ak.as_epoch_key().map_err(map_fermata_err)?;
+            with_cadence_engine!(state, |eng| {
+                eng.insert_text(rec_id, collection, field, visible_pos, text, &epoch, now_ms)
+                    .map_err(map_cadence_err)
+            })
+        })
+        .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))??;
+        Ok(())
+    })
+}
+
+/// Moves `record_id_16` into Trash (soft-delete) while preserving concurrent offline edits.
+#[unsafe(no_mangle)]
+pub extern "C" fn cantus_cadence_soft_delete(
+    cadence_handle: CantusHandle,
+    app_key_handle: CantusHandle,
+    record_id_16: *const u8,
+    collection_ptr: *const u8,
+    collection_len: usize,
+    now_ms: u64,
+) -> i32 {
+    run_ffi(|| {
+        let rec_id = RecordId::from_bytes(read_id16(record_id_16)?);
+        let collection = read_str(collection_ptr, collection_len)?;
+
+        arena::with_cadence_and_app_key(cadence_handle, app_key_handle, |state, ak| {
+            let epoch = ak.as_epoch_key().map_err(map_fermata_err)?;
+            with_cadence_engine!(state, |eng| {
+                eng.soft_delete(rec_id, collection, &epoch, now_ms)
+                    .map_err(map_cadence_err)
+            })
+        })
+        .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))??;
+        Ok(())
+    })
+}
+
+/// Restores a previously soft-deleted record from Trash.
+#[unsafe(no_mangle)]
+pub extern "C" fn cantus_cadence_restore(
+    cadence_handle: CantusHandle,
+    app_key_handle: CantusHandle,
+    record_id_16: *const u8,
+    collection_ptr: *const u8,
+    collection_len: usize,
+    now_ms: u64,
+) -> i32 {
+    run_ffi(|| {
+        let rec_id = RecordId::from_bytes(read_id16(record_id_16)?);
+        let collection = read_str(collection_ptr, collection_len)?;
+
+        arena::with_cadence_and_app_key(cadence_handle, app_key_handle, |state, ak| {
+            let epoch = ak.as_epoch_key().map_err(map_fermata_err)?;
+            with_cadence_engine!(state, |eng| {
+                eng.restore_from_trash(rec_id, collection, &epoch, now_ms)
+                    .map_err(map_cadence_err)
+            })
+        })
+        .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))??;
+        Ok(())
+    })
+}
+
+/// Permanently hard-deletes and crypto-shreds `record_id_16`.
+#[unsafe(no_mangle)]
+pub extern "C" fn cantus_cadence_shred(
+    cadence_handle: CantusHandle,
+    app_key_handle: CantusHandle,
+    record_id_16: *const u8,
+    collection_ptr: *const u8,
+    collection_len: usize,
+    now_ms: u64,
+) -> i32 {
+    run_ffi(|| {
+        let rec_id = RecordId::from_bytes(read_id16(record_id_16)?);
+        let collection = read_str(collection_ptr, collection_len)?;
+
+        arena::with_cadence_and_app_key(cadence_handle, app_key_handle, |state, ak| {
+            let epoch = ak.as_epoch_key().map_err(map_fermata_err)?;
+            with_cadence_engine!(state, |eng| {
+                eng.shred_record(rec_id, collection, &epoch, now_ms)
+                    .map_err(map_cadence_err)
+            })
+        })
+        .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))??;
+        Ok(())
+    })
+}
+
+/// Writes record lifecycle status into `out_status`: `0`=Missing, `1`=Active, `2`=Trashed, `3`=Shredded.
+#[unsafe(no_mangle)]
+pub extern "C" fn cantus_cadence_record_status(
+    cadence_handle: CantusHandle,
+    app_key_handle: CantusHandle,
+    record_id_16: *const u8,
+    out_status: *mut u8,
+) -> i32 {
+    run_ffi(|| {
+        let rec_id = RecordId::from_bytes(read_id16(record_id_16)?);
+        let code = arena::with_cadence_and_app_key(cadence_handle, app_key_handle, |state, ak| {
+            let epoch = ak.as_epoch_key().map_err(map_fermata_err)?;
+            let maybe = with_cadence_engine!(state, |eng| {
+                eng.get_record(rec_id, &epoch).map_err(map_cadence_err)
+            })?;
+            Ok::<u8, (CantusStatus, String)>(match maybe {
+                None => 0,
+                Some(r) if r.is_shredded() => 3,
+                Some(r) if r.is_trashed() => 2,
+                Some(_) => 1,
+            })
+        })
+        .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))??;
+        write_out(out_status, code)
+    })
+}
+
+/// Synchronizes `cadence_handle` with `relay_handle` (pushing local encrypted ops and merging
+/// remote encrypted ops), writing counts into `out_pushed` and `out_applied`.
+#[unsafe(no_mangle)]
+pub extern "C" fn cantus_cadence_sync_with_relay(
+    cadence_handle: CantusHandle,
+    relay_handle: CantusHandle,
+    cursor_ptr: *const u8,
+    cursor_len: usize,
+    app_key_handle: CantusHandle,
+    now_ms: u64,
+    out_pushed: *mut u64,
+    out_applied: *mut u64,
+) -> i32 {
+    run_ffi(|| {
+        let cursor = read_str(cursor_ptr, cursor_len)?;
+        let summary = arena::with_cadence_relay_and_app_key(
+            cadence_handle,
+            relay_handle,
+            app_key_handle,
+            |state, relay, ak| {
+                let epoch = ak.as_epoch_key().map_err(map_fermata_err)?;
+                with_cadence_engine!(state, |eng| {
+                    eng.sync_with(relay, cursor, &epoch, now_ms)
+                        .map_err(map_cadence_err)
+                })
+            },
+        )
+        .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))??;
+        write_out(out_pushed, summary.pushed_ops as u64)?;
+        write_out(out_applied, summary.applied_remote_ops as u64)
+    })
+}

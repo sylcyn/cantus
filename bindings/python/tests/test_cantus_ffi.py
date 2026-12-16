@@ -47,6 +47,50 @@ class TestCantusFfi(unittest.TestCase):
             engine.revoke_user_role(alice, "editor")
             self.assertFalse(engine.evaluate(alice, opus, oct_home, "notes:edit", "note", "n1", oct_home))
 
+        # Stream (0x02) Hybrid PQ ratchet + out-of-order + replay defense
+        group_id = bytes([0x33] * 16)
+        s_alice, s_bob = cantus.StreamSession.create_pair(opus, oct_home, group_id)
+        with s_alice, s_bob:
+            m0 = s_alice.seal(b"py-msg-0")
+            m1 = s_alice.seal(b"py-msg-1")
+            self.assertEqual(s_bob.open(m1), b"py-msg-1")
+            self.assertEqual(s_bob.open(m0), b"py-msg-0")
+            with self.assertRaises(cantus.CantusError) as rctx:
+                s_bob.open(m1)
+            self.assertEqual(rctx.exception.status, cantus.CantusStatus.DECRYPTION_FAILED)
+
+        # Clef ZK register/login/token + Cadence multi-device sync + Trash/Shred
+        t0 = 1_766_000_000_000
+        with cantus.ClefService.create_in_memory(fast_test_kdf=True) as clef:
+            uid, reg_mk, _kit = clef.register_user(
+                cantus.DEFAULT_ID, cantus.DEFAULT_ID, "py_alice", "Strong!Pass99#Py", t0
+            )
+            with reg_mk:
+                tok, login_mk = clef.login_password(
+                    cantus.DEFAULT_ID, "py_alice", "Strong!Pass99#Py", t0 + 50
+                )
+                with login_mk:
+                    self.assertEqual(clef.verify_token(tok, t0 + 100), uid)
+                    with login_mk.derive_app_key(cantus.DEFAULT_ID, cantus.DEFAULT_ID, "notes") as ak, \
+                         cantus.BlindRelay() as relay, \
+                         cantus.CadenceEngine.create_in_memory(cantus.DEFAULT_ID, cantus.DEFAULT_ID, bytes([1]*16), t0) as c1, \
+                         cantus.CadenceEngine.create_in_memory(cantus.DEFAULT_ID, cantus.DEFAULT_ID, bytes([2]*16), t0) as c2:
+                        c1.set_text_field(ak, rec, "notes", "title", "Python Note", t0 + 110)
+                        c1.insert_collab_text(ak, rec, "notes", "body", 0, "Hi ", t0 + 120)
+                        c1.sync_with(relay, "c1", ak, t0 + 130)
+                        c2.sync_with(relay, "c2", ak, t0 + 140)
+                        c2.insert_collab_text(ak, rec, "notes", "body", 3, "Python!", t0 + 150)
+                        c2.sync_with(relay, "c2", ak, t0 + 160)
+                        c1.sync_with(relay, "c1", ak, t0 + 170)
+                        self.assertEqual(c1.get_text_field(ak, rec, "title"), "Python Note")
+                        self.assertEqual(c1.get_text_field(ak, rec, "body"), "Hi Python!")
+                        c1.soft_delete(ak, rec, "notes", t0 + 180)
+                        self.assertEqual(c1.record_status(ak, rec), 2)
+                        c1.restore(ak, rec, "notes", t0 + 190)
+                        self.assertEqual(c1.record_status(ak, rec), 1)
+                        c1.shred(ak, rec, "notes", t0 + 200)
+                        self.assertEqual(c1.record_status(ak, rec), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

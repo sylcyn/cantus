@@ -26,6 +26,11 @@ export class AppKey {
     return this.#handle;
   }
 
+  /** Internal numeric handle for cross-module native calls (Cadence/Clef). */
+  rawHandle(): bigint {
+    return this.#raw();
+  }
+
   seal(
     opusId: Uint8Array,
     octaveId: Uint8Array,
@@ -94,6 +99,10 @@ export class MasterKey {
     return new MasterKey(bridge, bridge.recoveryKitUnwrap(printableKit, wrappedMasterKey));
   }
 
+  static fromHandle(bridge: CantusNativeBridge, handle: bigint): MasterKey {
+    return new MasterKey(bridge, handle);
+  }
+
   #raw(): bigint {
     if (this.#handle === 0n) {
       throw new CantusError(CantusStatus.InvalidHandle, "MasterKey handle already disposed");
@@ -113,6 +122,54 @@ export class MasterKey {
 
   createRecoveryKit(): { printableKit: string; wrappedMasterKey: Uint8Array } {
     return this.#bridge.recoveryKitCreateAndWrap(this.#raw());
+  }
+
+  dispose(): void {
+    if (this.#handle !== 0n) {
+      const h = this.#handle;
+      this.#handle = 0n;
+      this.#bridge.handleFree(h);
+    }
+  }
+}
+
+export class StreamSession {
+  #bridge: CantusNativeBridge;
+  #handle: bigint;
+
+  private constructor(bridge: CantusNativeBridge, handle: bigint) {
+    this.#bridge = bridge;
+    this.#handle = handle;
+  }
+
+  static createPair(
+    bridge: CantusNativeBridge,
+    opusId: Uint8Array,
+    octaveId: Uint8Array,
+    groupId: Uint8Array,
+  ): [StreamSession, StreamSession] {
+    assertAbiCompatible(bridge);
+    const [h0, h1] = bridge.streamCreatePair(
+      assertId16(opusId, "opusId"),
+      assertId16(octaveId, "octaveId"),
+      assertId16(groupId, "groupId"),
+    );
+    return [new StreamSession(bridge, h0), new StreamSession(bridge, h1)];
+  }
+
+  #raw(): bigint {
+    if (this.#handle === 0n) {
+      throw new CantusError(CantusStatus.InvalidHandle, "StreamSession handle already disposed");
+    }
+    return this.#handle;
+  }
+
+  seal(plaintext: Uint8Array, padding: PaddingProfileCode = PaddingProfile.Bucket256): Uint8Array {
+    return this.#bridge.streamSeal(this.#raw(), plaintext, padding);
+  }
+
+  open(envelope: Uint8Array): Uint8Array {
+    return this.#bridge.streamOpen(this.#raw(), envelope);
   }
 
   dispose(): void {

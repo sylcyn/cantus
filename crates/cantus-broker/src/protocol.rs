@@ -1,10 +1,14 @@
 //! Canonical binary RPC wire protocol for `cantus-broker` (Clef blind auth + Cadence relay).
 
 use cantus_cadence::{SyncWireRequest, SyncWireResponse};
-use cantus_clef::{AuthenticatedSession, IdentityToken, LoginChallenge, LoginProof};
+use cantus_clef::{
+    AuthenticatedSession, BlindRegistrationPayload, GroupRecord, IdentityToken, LoginChallenge,
+    LoginProof, PasskeyAssertion, PasskeyCredentialRecord, PasswordCredentialRecord,
+    SignedRosterEvent, UserRecord,
+};
 use cantus_core::codec::{WireDecoder, WireEncoder};
-use cantus_core::{DeviceId, OctaveId, OpusId, UserId};
-use cantus_fermata::{Argon2Params, VerifyingKey};
+use cantus_core::{DeviceId, GroupId, OctaveId, OpusId, UserId};
+use cantus_fermata::{Argon2Params, HybridPublicKey, VerifyingKey};
 
 use crate::error::BrokerError;
 
@@ -16,12 +20,20 @@ const REQ_SYNC: u8 = 0x02;
 const REQ_REGISTER_PRESENCE_PEER: u8 = 0x03;
 const REQ_BEGIN_LOGIN: u8 = 0x10;
 const REQ_FINISH_LOGIN: u8 = 0x11;
+const REQ_REGISTER_BLIND_USER: u8 = 0x12;
+const REQ_REGISTER_PASSKEY: u8 = 0x13;
+const REQ_BEGIN_PASSKEY_LOGIN: u8 = 0x14;
+const REQ_FINISH_PASSKEY_LOGIN: u8 = 0x15;
+const REQ_COMMIT_GROUP_CREATE: u8 = 0x20;
+const REQ_COMMIT_ROSTER_UPDATE: u8 = 0x21;
+const REQ_LIST_GROUP_ROSTER: u8 = 0x22;
 
 const RESP_SERVER_INFO: u8 = 0x81;
 const RESP_SYNC: u8 = 0x82;
 const RESP_OK_EMPTY: u8 = 0x83;
 const RESP_LOGIN_CHALLENGE: u8 = 0x90;
 const RESP_AUTH_SESSION: u8 = 0x91;
+const RESP_GROUP_ROSTER: u8 = 0xa0;
 const RESP_ERROR: u8 = 0xff;
 
 /// Transport security mode between [`crate::BrokerClient`] and [`crate::BrokerServer`].
@@ -69,7 +81,7 @@ pub enum BrokerRequest {
         opus_id: OpusId,
         /// Client-computed `BLAKE3` lookup hash of `(opus_id, lowercase_username)`.
         username_lookup_hash: [u8; 32],
-        /// Client-supplied or broker clock timestamp in Unix milliseconds.
+        /// Timestamp in Unix milliseconds.
         now_ms: u64,
     },
     /// Blind Mode 3 password login Step 2 (verifies zero-knowledge `Ed25519` proof + optional TOTP).
@@ -78,6 +90,49 @@ pub enum BrokerRequest {
         proof: LoginProof,
         /// Timestamp in Unix milliseconds.
         now_ms: u64,
+    },
+    /// Blind Mode 3 user registration carrying zero plaintext username, email, or password.
+    RegisterBlindUser(BlindRegistrationPayload),
+    /// Registers a WebAuthn / Passkey public credential (and optional PRF-wrapped UMK).
+    RegisterPasskey(PasskeyCredentialRecord),
+    /// Passwordless Passkey login Step 1 from `credential_id`.
+    BeginPasskeyLogin {
+        /// Passkey authenticator credential ID.
+        credential_id: Vec<u8>,
+        /// Timestamp in Unix milliseconds.
+        now_ms: u64,
+    },
+    /// Passwordless Passkey login Step 2 verifying signature and monotonic counter.
+    FinishPasskeyLogin {
+        /// Signed Passkey assertion.
+        assertion: PasskeyAssertion,
+        /// Timestamp in Unix milliseconds.
+        now_ms: u64,
+    },
+    /// Commits a client-signed `seq == 1` cryptographic group creation event.
+    CommitGroupCreate {
+        /// Blind group header record.
+        group: GroupRecord,
+        /// Founding member `UserId`s.
+        members: Vec<UserId>,
+        /// Admin-signed `seq = 1` roster event.
+        event: SignedRosterEvent,
+    },
+    /// Commits a client-signed hash-chained roster update or member revocation + epoch rotation.
+    CommitRosterUpdate {
+        /// Target group identifier.
+        group_id: GroupId,
+        /// Resulting group epoch number.
+        new_epoch: u32,
+        /// Resulting active member list.
+        members: Vec<UserId>,
+        /// Admin-signed chained roster event.
+        event: SignedRosterEvent,
+    },
+    /// Retrieves the verified hash-chained Admin-signed roster event history for `group_id`.
+    ListGroupRoster {
+        /// Target group identifier.
+        group_id: GroupId,
     },
 }
 
@@ -94,12 +149,161 @@ pub enum BrokerResponse {
     LoginChallenge(LoginChallenge),
     /// Authenticated session carrying offline-verifiable `IdentityToken` + encrypted UMK envelope.
     AuthenticatedSession(AuthenticatedSession),
+    /// Ordered Admin-signed hash-chained group roster events.
+    GroupRoster(Vec<SignedRosterEvent>),
     /// Structured error string.
     Error(String),
 }
 
+fn encode_blind_registration(
+    enc: &mut WireEncoder,
+    p: &BlindRegistrationPayload,
+) -> Result<(), BrokerError> {
+    enc.write_id16(p.user.user_id.as_bytes());
+    enc.write_id16(p.user.opus_id.as_bytes());
+    enc.write_id16(p.user.octave_id.as_bytes());
+    enc.write_bytes(&p.user.username_lookup_hash)?;
+    enc.write_bytes(p.user.encryption_public_key.x25519_bytes())?;
+    enc.write_bytes(p.user.encryption_public_key.mlkem_bytes())?;
+    enc.write_bytes(p.user.signing_verifying_key.as_bytes())?;
+    enc.write_bytes(&p.user.encrypted_profile)?;
+    enc.write_bytes(&p.user.recovery_wrapped_umk)?;
+    enc.write_bool(p.user.disabled);
+    enc.write_u64(p.user.created_at_ms);
+
+    enc.write_id16(p.credential.user_id.as_bytes());
+    enc.write_bytes(&p.credential.pw_salt)?;
+    enc.write_u32(p.credential.argon2_params.memory_kib);
+    enc.write_u32(p.credential.argon2_params.iterations);
+    enc.write_u32(p.credential.argon2_params.lanes);
+    enc.write_bytes(p.credential.auth_verifying_key.as_bytes())?;
+    enc.write_bytes(&p.credential.encrypted_umk)?;
+    enc.write_u64(p.credential.credential_version);
+    Ok(())
+}
+
+fn decode_blind_registration(
+    dec: &mut WireDecoder<'_>,
+) -> Result<BlindRegistrationPayload, BrokerError> {
+    let user_id = UserId::from_bytes(dec.read_id16()?);
+    let opus_id = OpusId::from_bytes(dec.read_id16()?);
+    let octave_id = OctaveId::from_bytes(dec.read_id16()?);
+    let username_lookup_hash: [u8; 32] = dec
+        .read_bytes()?
+        .try_into()
+        .map_err(|_| BrokerError::Protocol("invalid lookup hash".to_owned()))?;
+    let x25519_pk: [u8; 32] = dec
+        .read_bytes()?
+        .try_into()
+        .map_err(|_| BrokerError::Protocol("invalid x25519 pk".to_owned()))?;
+    let mlkem_ek = dec.read_bytes()?.to_vec();
+    let encryption_public_key = HybridPublicKey::from_parts(x25519_pk, mlkem_ek)?;
+    let sig_pk: [u8; 32] = dec
+        .read_bytes()?
+        .try_into()
+        .map_err(|_| BrokerError::Protocol("invalid signing pk".to_owned()))?;
+    let encrypted_profile = dec.read_bytes()?.to_vec();
+    let recovery_wrapped_umk = dec.read_bytes()?.to_vec();
+    let disabled = dec.read_bool()?;
+    let created_at_ms = dec.read_u64()?;
+
+    let cred_user_id = UserId::from_bytes(dec.read_id16()?);
+    let pw_salt: [u8; 16] = dec
+        .read_bytes()?
+        .try_into()
+        .map_err(|_| BrokerError::Protocol("invalid pw_salt".to_owned()))?;
+    let argon2_params = Argon2Params {
+        memory_kib: dec.read_u32()?,
+        iterations: dec.read_u32()?,
+        lanes: dec.read_u32()?,
+    };
+    let auth_vk: [u8; 32] = dec
+        .read_bytes()?
+        .try_into()
+        .map_err(|_| BrokerError::Protocol("invalid auth vk".to_owned()))?;
+    let encrypted_umk = dec.read_bytes()?.to_vec();
+    let credential_version = dec.read_u64()?;
+
+    Ok(BlindRegistrationPayload {
+        user: UserRecord {
+            user_id,
+            opus_id,
+            octave_id,
+            username_lookup_hash,
+            encryption_public_key,
+            signing_verifying_key: VerifyingKey::from_bytes(sig_pk),
+            encrypted_profile,
+            recovery_wrapped_umk,
+            disabled,
+            created_at_ms,
+        },
+        credential: PasswordCredentialRecord {
+            user_id: cred_user_id,
+            pw_salt,
+            argon2_params,
+            auth_verifying_key: VerifyingKey::from_bytes(auth_vk),
+            encrypted_umk,
+            credential_version,
+        },
+    })
+}
+
+fn encode_group_record(enc: &mut WireEncoder, g: &GroupRecord) -> Result<(), BrokerError> {
+    enc.write_id16(g.group_id.as_bytes());
+    enc.write_id16(g.opus_id.as_bytes());
+    enc.write_id16(g.octave_id.as_bytes());
+    enc.write_bytes(g.admin_verifying_key.as_bytes())?;
+    enc.write_u32(g.current_epoch);
+    enc.write_bytes(&g.encrypted_metadata)?;
+    enc.write_u64(g.created_at_ms);
+    Ok(())
+}
+
+fn decode_group_record(dec: &mut WireDecoder<'_>) -> Result<GroupRecord, BrokerError> {
+    let group_id = GroupId::from_bytes(dec.read_id16()?);
+    let opus_id = OpusId::from_bytes(dec.read_id16()?);
+    let octave_id = OctaveId::from_bytes(dec.read_id16()?);
+    let admin_vk: [u8; 32] = dec
+        .read_bytes()?
+        .try_into()
+        .map_err(|_| BrokerError::Protocol("invalid admin vk".to_owned()))?;
+    let current_epoch = dec.read_u32()?;
+    let encrypted_metadata = dec.read_bytes()?.to_vec();
+    let created_at_ms = dec.read_u64()?;
+    Ok(GroupRecord {
+        group_id,
+        opus_id,
+        octave_id,
+        admin_verifying_key: VerifyingKey::from_bytes(admin_vk),
+        current_epoch,
+        encrypted_metadata,
+        created_at_ms,
+    })
+}
+
+fn encode_member_ids(enc: &mut WireEncoder, members: &[UserId]) -> Result<(), BrokerError> {
+    let count = u32::try_from(members.len())
+        .map_err(|_| BrokerError::Protocol("too many members".to_owned()))?;
+    enc.write_array_header(count);
+    for id in members {
+        enc.write_id16(id.as_bytes());
+    }
+    Ok(())
+}
+
+fn decode_member_ids(dec: &mut WireDecoder<'_>) -> Result<Vec<UserId>, BrokerError> {
+    let count = dec.enter_array()? as usize;
+    let mut members = Vec::with_capacity(count);
+    for _ in 0..count {
+        members.push(UserId::from_bytes(dec.read_id16()?));
+    }
+    dec.exit_array();
+    Ok(members)
+}
+
 impl BrokerRequest {
     /// Encodes this request into canonical binary bytes.
+    #[allow(clippy::too_many_lines)]
     pub fn encode(&self) -> Result<Vec<u8>, BrokerError> {
         let mut enc = WireEncoder::new();
         enc.write_bytes(BROKER_MAGIC)?;
@@ -144,11 +348,75 @@ impl BrokerRequest {
                 }
                 enc.write_u64(*now_ms);
             }
+            Self::RegisterBlindUser(payload) => {
+                enc.write_u8(REQ_REGISTER_BLIND_USER);
+                encode_blind_registration(&mut enc, payload)?;
+            }
+            Self::RegisterPasskey(pk) => {
+                enc.write_u8(REQ_REGISTER_PASSKEY);
+                enc.write_bytes(&pk.credential_id)?;
+                enc.write_id16(pk.user_id.as_bytes());
+                enc.write_str(&pk.rp_id)?;
+                enc.write_bytes(pk.public_key.as_bytes())?;
+                enc.write_u32(pk.sign_count);
+                match &pk.prf_wrapped_umk {
+                    Some(w) => {
+                        enc.write_bool(true);
+                        enc.write_bytes(w)?;
+                    }
+                    None => enc.write_bool(false),
+                }
+                enc.write_u64(pk.created_at_ms);
+            }
+            Self::BeginPasskeyLogin {
+                credential_id,
+                now_ms,
+            } => {
+                enc.write_u8(REQ_BEGIN_PASSKEY_LOGIN);
+                enc.write_bytes(credential_id)?;
+                enc.write_u64(*now_ms);
+            }
+            Self::FinishPasskeyLogin { assertion, now_ms } => {
+                enc.write_u8(REQ_FINISH_PASSKEY_LOGIN);
+                enc.write_bytes(&assertion.credential_id)?;
+                enc.write_bytes(&assertion.challenge_id)?;
+                enc.write_bytes(&assertion.client_nonce)?;
+                enc.write_u32(assertion.sign_count);
+                enc.write_bytes(&assertion.signature)?;
+                enc.write_u64(*now_ms);
+            }
+            Self::CommitGroupCreate {
+                group,
+                members,
+                event,
+            } => {
+                enc.write_u8(REQ_COMMIT_GROUP_CREATE);
+                encode_group_record(&mut enc, group)?;
+                encode_member_ids(&mut enc, members)?;
+                enc.write_bytes(&event.to_bytes()?)?;
+            }
+            Self::CommitRosterUpdate {
+                group_id,
+                new_epoch,
+                members,
+                event,
+            } => {
+                enc.write_u8(REQ_COMMIT_ROSTER_UPDATE);
+                enc.write_id16(group_id.as_bytes());
+                enc.write_u32(*new_epoch);
+                encode_member_ids(&mut enc, members)?;
+                enc.write_bytes(&event.to_bytes()?)?;
+            }
+            Self::ListGroupRoster { group_id } => {
+                enc.write_u8(REQ_LIST_GROUP_ROSTER);
+                enc.write_id16(group_id.as_bytes());
+            }
         }
         Ok(enc.finish())
     }
 
     /// Decodes a canonical binary [`BrokerRequest`].
+    #[allow(clippy::too_many_lines)]
     pub fn decode(bytes: &[u8]) -> Result<Self, BrokerError> {
         let mut dec = WireDecoder::new(bytes);
         if dec.read_bytes()? != BROKER_MAGIC || dec.read_u8()? != BROKER_WIRE_VERSION {
@@ -206,6 +474,79 @@ impl BrokerRequest {
                     now_ms,
                 }
             }
+            REQ_REGISTER_BLIND_USER => {
+                Self::RegisterBlindUser(decode_blind_registration(&mut dec)?)
+            }
+            REQ_REGISTER_PASSKEY => {
+                let credential_id = dec.read_bytes()?.to_vec();
+                let user_id = UserId::from_bytes(dec.read_id16()?);
+                let rp_id = dec.read_str()?.to_owned();
+                let pk_bytes: [u8; 32] = dec
+                    .read_bytes()?
+                    .try_into()
+                    .map_err(|_| BrokerError::Protocol("invalid passkey pk".to_owned()))?;
+                let sign_count = dec.read_u32()?;
+                let prf_wrapped_umk = if dec.read_bool()? {
+                    Some(dec.read_bytes()?.to_vec())
+                } else {
+                    None
+                };
+                let created_at_ms = dec.read_u64()?;
+                Self::RegisterPasskey(PasskeyCredentialRecord {
+                    credential_id,
+                    user_id,
+                    rp_id,
+                    public_key: VerifyingKey::from_bytes(pk_bytes),
+                    sign_count,
+                    prf_wrapped_umk,
+                    created_at_ms,
+                })
+            }
+            REQ_BEGIN_PASSKEY_LOGIN => Self::BeginPasskeyLogin {
+                credential_id: dec.read_bytes()?.to_vec(),
+                now_ms: dec.read_u64()?,
+            },
+            REQ_FINISH_PASSKEY_LOGIN => {
+                let credential_id = dec.read_bytes()?.to_vec();
+                let challenge_id: [u8; 16] = dec
+                    .read_bytes()?
+                    .try_into()
+                    .map_err(|_| BrokerError::Protocol("invalid challenge_id".to_owned()))?;
+                let client_nonce: [u8; 32] = dec
+                    .read_bytes()?
+                    .try_into()
+                    .map_err(|_| BrokerError::Protocol("invalid client_nonce".to_owned()))?;
+                let sign_count = dec.read_u32()?;
+                let signature: [u8; 64] = dec
+                    .read_bytes()?
+                    .try_into()
+                    .map_err(|_| BrokerError::Protocol("invalid passkey sig".to_owned()))?;
+                let now_ms = dec.read_u64()?;
+                Self::FinishPasskeyLogin {
+                    assertion: PasskeyAssertion {
+                        credential_id,
+                        challenge_id,
+                        client_nonce,
+                        sign_count,
+                        signature,
+                    },
+                    now_ms,
+                }
+            }
+            REQ_COMMIT_GROUP_CREATE => Self::CommitGroupCreate {
+                group: decode_group_record(&mut dec)?,
+                members: decode_member_ids(&mut dec)?,
+                event: SignedRosterEvent::from_bytes(dec.read_bytes()?)?,
+            },
+            REQ_COMMIT_ROSTER_UPDATE => Self::CommitRosterUpdate {
+                group_id: GroupId::from_bytes(dec.read_id16()?),
+                new_epoch: dec.read_u32()?,
+                members: decode_member_ids(&mut dec)?,
+                event: SignedRosterEvent::from_bytes(dec.read_bytes()?)?,
+            },
+            REQ_LIST_GROUP_ROSTER => Self::ListGroupRoster {
+                group_id: GroupId::from_bytes(dec.read_id16()?),
+            },
             tag => {
                 return Err(BrokerError::Protocol(format!(
                     "unknown broker request tag 0x{tag:02x}"
@@ -259,6 +600,15 @@ impl BrokerResponse {
                     None => enc.write_bool(false),
                 }
                 enc.write_u64(sess.credential_version);
+            }
+            Self::GroupRoster(events) => {
+                enc.write_u8(RESP_GROUP_ROSTER);
+                let count = u32::try_from(events.len())
+                    .map_err(|_| BrokerError::Protocol("too many roster events".to_owned()))?;
+                enc.write_array_header(count);
+                for ev in events {
+                    enc.write_bytes(&ev.to_bytes()?)?;
+                }
             }
             Self::Error(msg) => {
                 enc.write_u8(RESP_ERROR);
@@ -341,6 +691,15 @@ impl BrokerResponse {
                     encrypted_umk,
                     credential_version,
                 })
+            }
+            RESP_GROUP_ROSTER => {
+                let count = dec.enter_array()? as usize;
+                let mut events = Vec::with_capacity(count);
+                for _ in 0..count {
+                    events.push(SignedRosterEvent::from_bytes(dec.read_bytes()?)?);
+                }
+                dec.exit_array();
+                Self::GroupRoster(events)
             }
             RESP_ERROR => Self::Error(dec.read_str()?.to_owned()),
             tag => {

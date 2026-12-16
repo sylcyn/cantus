@@ -47,7 +47,7 @@ pub struct CantusBuffer {
 }
 
 impl CantusBuffer {
-    const fn empty() -> Self {
+    pub(crate) const fn empty() -> Self {
         Self {
             ptr: core::ptr::null_mut(),
             len: 0,
@@ -55,7 +55,7 @@ impl CantusBuffer {
         }
     }
 
-    fn from_vec(mut vec: Vec<u8>) -> Self {
+    pub(crate) fn from_vec(mut vec: Vec<u8>) -> Self {
         let ptr = vec.as_mut_ptr();
         let len = vec.len();
         let cap = vec.capacity();
@@ -81,7 +81,7 @@ fn clear_last_error() {
     });
 }
 
-fn run_ffi(f: impl FnOnce() -> Result<(), (CantusStatus, String)>) -> i32 {
+pub(crate) fn run_ffi(f: impl FnOnce() -> Result<(), (CantusStatus, String)>) -> i32 {
     clear_last_error();
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(Ok(())) => CantusStatus::Ok as i32,
@@ -97,7 +97,7 @@ fn run_ffi(f: impl FnOnce() -> Result<(), (CantusStatus, String)>) -> i32 {
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn map_fermata_err(err: FermataError) -> (CantusStatus, String) {
+pub(crate) fn map_fermata_err(err: FermataError) -> (CantusStatus, String) {
     let status = match err {
         FermataError::DecryptionFailed => CantusStatus::DecryptionFailed,
         FermataError::RecipientNotFound => CantusStatus::NotFound,
@@ -109,7 +109,10 @@ fn map_fermata_err(err: FermataError) -> (CantusStatus, String) {
     (status, err.to_string())
 }
 
-fn read_bytes<'a>(ptr: *const u8, len: usize) -> Result<&'a [u8], (CantusStatus, String)> {
+pub(crate) fn read_bytes<'a>(
+    ptr: *const u8,
+    len: usize,
+) -> Result<&'a [u8], (CantusStatus, String)> {
     if len == 0 {
         return Ok(&[]);
     }
@@ -123,7 +126,7 @@ fn read_bytes<'a>(ptr: *const u8, len: usize) -> Result<&'a [u8], (CantusStatus,
     Ok(unsafe { slice::from_raw_parts(ptr, len) })
 }
 
-fn read_str<'a>(ptr: *const u8, len: usize) -> Result<&'a str, (CantusStatus, String)> {
+pub(crate) fn read_str<'a>(ptr: *const u8, len: usize) -> Result<&'a str, (CantusStatus, String)> {
     let raw = read_bytes(ptr, len)?;
     core::str::from_utf8(raw).map_err(|_| {
         (
@@ -133,14 +136,14 @@ fn read_str<'a>(ptr: *const u8, len: usize) -> Result<&'a str, (CantusStatus, St
     })
 }
 
-fn read_id16(ptr: *const u8) -> Result<[u8; 16], (CantusStatus, String)> {
+pub(crate) fn read_id16(ptr: *const u8) -> Result<[u8; 16], (CantusStatus, String)> {
     let raw = read_bytes(ptr, 16)?;
     let mut out = [0u8; 16];
     out.copy_from_slice(raw);
     Ok(out)
 }
 
-fn write_out<T>(out: *mut T, value: T) -> Result<(), (CantusStatus, String)> {
+pub(crate) fn write_out<T>(out: *mut T, value: T) -> Result<(), (CantusStatus, String)> {
     if out.is_null() {
         return Err((
             CantusStatus::InvalidArgument,
@@ -154,7 +157,7 @@ fn write_out<T>(out: *mut T, value: T) -> Result<(), (CantusStatus, String)> {
     Ok(())
 }
 
-fn decode_padding(code: u8) -> Result<PaddingProfile, (CantusStatus, String)> {
+pub(crate) fn decode_padding(code: u8) -> Result<PaddingProfile, (CantusStatus, String)> {
     match code {
         0 => Ok(PaddingProfile::Exact),
         1 => Ok(PaddingProfile::Bucket256),

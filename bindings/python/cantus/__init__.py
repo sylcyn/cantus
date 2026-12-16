@@ -128,6 +128,79 @@ class _Native:
         ]
         self.lib.cantus_keysig_evaluate.restype = ctypes.c_int32
 
+        # Stream (0x02) Hybrid PQ continuous ratchet
+        self.lib.cantus_stream_create_pair.argtypes = [u8_p, u8_p, u8_p, u64_p, u64_p]
+        self.lib.cantus_stream_create_pair.restype = ctypes.c_int32
+        self.lib.cantus_stream_seal.argtypes = [
+            ctypes.c_uint64, u8_p, ctypes.c_size_t, ctypes.c_uint8, buf_p,
+        ]
+        self.lib.cantus_stream_seal.restype = ctypes.c_int32
+        self.lib.cantus_stream_open.argtypes = [
+            ctypes.c_uint64, u8_p, ctypes.c_size_t, buf_p,
+        ]
+        self.lib.cantus_stream_open.restype = ctypes.c_int32
+
+        # Clef zero-knowledge identity
+        self.lib.cantus_clef_new_memory.argtypes = [ctypes.c_uint8, u64_p]
+        self.lib.cantus_clef_new_memory.restype = ctypes.c_int32
+        self.lib.cantus_clef_register_user.argtypes = [
+            ctypes.c_uint64, u8_p, u8_p, u8_p, ctypes.c_size_t,
+            u8_p, ctypes.c_size_t, ctypes.c_uint64, u8_p, u64_p, buf_p,
+        ]
+        self.lib.cantus_clef_register_user.restype = ctypes.c_int32
+        self.lib.cantus_clef_login_password.argtypes = [
+            ctypes.c_uint64, u8_p, u8_p, ctypes.c_size_t, u8_p, ctypes.c_size_t,
+            ctypes.c_int64, ctypes.c_uint64, buf_p, u64_p,
+        ]
+        self.lib.cantus_clef_login_password.restype = ctypes.c_int32
+        self.lib.cantus_clef_verify_token.argtypes = [
+            ctypes.c_uint64, u8_p, ctypes.c_size_t, ctypes.c_uint64, u8_p,
+        ]
+        self.lib.cantus_clef_verify_token.restype = ctypes.c_int32
+
+        # Cadence offline-first CRDT engine & blind relay
+        self.lib.cantus_cadence_new_memory.argtypes = [
+            u8_p, u8_p, u8_p, ctypes.c_uint64, u64_p,
+        ]
+        self.lib.cantus_cadence_new_memory.restype = ctypes.c_int32
+        self.lib.cantus_cadence_relay_new.argtypes = [u64_p]
+        self.lib.cantus_cadence_relay_new.restype = ctypes.c_int32
+        self.lib.cantus_cadence_set_text_field.argtypes = [
+            ctypes.c_uint64, ctypes.c_uint64, u8_p, u8_p, ctypes.c_size_t,
+            u8_p, ctypes.c_size_t, u8_p, ctypes.c_size_t, ctypes.c_uint64,
+        ]
+        self.lib.cantus_cadence_set_text_field.restype = ctypes.c_int32
+        self.lib.cantus_cadence_get_text_field.argtypes = [
+            ctypes.c_uint64, ctypes.c_uint64, u8_p, u8_p, ctypes.c_size_t, buf_p,
+        ]
+        self.lib.cantus_cadence_get_text_field.restype = ctypes.c_int32
+        self.lib.cantus_cadence_insert_collab_text.argtypes = [
+            ctypes.c_uint64, ctypes.c_uint64, u8_p, u8_p, ctypes.c_size_t,
+            u8_p, ctypes.c_size_t, ctypes.c_size_t, u8_p, ctypes.c_size_t, ctypes.c_uint64,
+        ]
+        self.lib.cantus_cadence_insert_collab_text.restype = ctypes.c_int32
+        self.lib.cantus_cadence_soft_delete.argtypes = [
+            ctypes.c_uint64, ctypes.c_uint64, u8_p, u8_p, ctypes.c_size_t, ctypes.c_uint64,
+        ]
+        self.lib.cantus_cadence_soft_delete.restype = ctypes.c_int32
+        self.lib.cantus_cadence_restore.argtypes = [
+            ctypes.c_uint64, ctypes.c_uint64, u8_p, u8_p, ctypes.c_size_t, ctypes.c_uint64,
+        ]
+        self.lib.cantus_cadence_restore.restype = ctypes.c_int32
+        self.lib.cantus_cadence_shred.argtypes = [
+            ctypes.c_uint64, ctypes.c_uint64, u8_p, u8_p, ctypes.c_size_t, ctypes.c_uint64,
+        ]
+        self.lib.cantus_cadence_shred.restype = ctypes.c_int32
+        self.lib.cantus_cadence_record_status.argtypes = [
+            ctypes.c_uint64, ctypes.c_uint64, u8_p, ctypes.POINTER(ctypes.c_uint8),
+        ]
+        self.lib.cantus_cadence_record_status.restype = ctypes.c_int32
+        self.lib.cantus_cadence_sync_with_relay.argtypes = [
+            ctypes.c_uint64, ctypes.c_uint64, u8_p, ctypes.c_size_t,
+            ctypes.c_uint64, ctypes.c_uint64, u64_p, u64_p,
+        ]
+        self.lib.cantus_cadence_sync_with_relay.restype = ctypes.c_int32
+
     def take_and_free(self, buf: _CantusBuffer) -> bytes:
         try:
             if not buf.ptr or buf.len == 0:
@@ -393,3 +466,191 @@ class PolicyEngine(_ManagedHandle):
             )
         )
         return out.value != 0
+
+
+DEFAULT_ID = bytes([0, 0, 0, 0, 0, 0, 0x40, 0, 0x80, 0, 0, 0, 0, 0, 0, 1])
+
+
+class StreamSession(_ManagedHandle):
+    """Continuous forward-secret Hybrid PQ Stream (0x02) ratcheting session."""
+
+    @classmethod
+    def create_pair(
+        cls, opus_id: bytes, octave_id: bytes, group_id: bytes
+    ) -> tuple["StreamSession", "StreamSession"]:
+        n = _native()
+        h0, h1 = ctypes.c_uint64(0), ctypes.c_uint64(0)
+        n.check(
+            n.lib.cantus_stream_create_pair(
+                _check_id16(opus_id, "opus_id"),
+                _check_id16(octave_id, "octave_id"),
+                _check_id16(group_id, "group_id"),
+                ctypes.byref(h0),
+                ctypes.byref(h1),
+            )
+        )
+        return cls(h0.value), cls(h1.value)
+
+    def seal(self, plaintext: bytes, padding: PaddingProfile = PaddingProfile.BUCKET_256) -> bytes:
+        n = _native()
+        out = _CantusBuffer()
+        n.check(n.lib.cantus_stream_seal(self.raw, plaintext, len(plaintext), int(padding), ctypes.byref(out)))
+        return n.take_and_free(out)
+
+    def open(self, envelope: bytes) -> bytes:
+        n = _native()
+        out = _CantusBuffer()
+        n.check(n.lib.cantus_stream_open(self.raw, envelope, len(envelope), ctypes.byref(out)))
+        return n.take_and_free(out)
+
+
+class ClefService(_ManagedHandle):
+    """Zero-knowledge Clef identity service backed by Rust."""
+
+    @classmethod
+    def create_in_memory(cls, fast_test_kdf: bool = False) -> "ClefService":
+        n = _native()
+        out = ctypes.c_uint64(0)
+        n.check(n.lib.cantus_clef_new_memory(1 if fast_test_kdf else 0, ctypes.byref(out)))
+        return cls(out.value)
+
+    def register_user(
+        self, opus_id: bytes, octave_id: bytes, username: str, password: str, now_ms: int
+    ) -> tuple[bytes, MasterKey, str]:
+        n = _native()
+        ub, pb = username.encode("utf-8"), password.encode("utf-8")
+        uid_buf = ctypes.create_string_buffer(16)
+        mk_out = ctypes.c_uint64(0)
+        kit_buf = _CantusBuffer()
+        n.check(
+            n.lib.cantus_clef_register_user(
+                self.raw,
+                _check_id16(opus_id, "opus_id"),
+                _check_id16(octave_id, "octave_id"),
+                ub, len(ub), pb, len(pb), now_ms,
+                uid_buf, ctypes.byref(mk_out), ctypes.byref(kit_buf),
+            )
+        )
+        return uid_buf.raw, MasterKey(mk_out.value), n.take_and_free(kit_buf).decode("utf-8")
+
+    def login_password(
+        self, opus_id: bytes, username: str, password: str, now_ms: int, totp_code: Optional[int] = None
+    ) -> tuple[bytes, MasterKey]:
+        n = _native()
+        ub, pb = username.encode("utf-8"), password.encode("utf-8")
+        tok_buf = _CantusBuffer()
+        mk_out = ctypes.c_uint64(0)
+        n.check(
+            n.lib.cantus_clef_login_password(
+                self.raw,
+                _check_id16(opus_id, "opus_id"),
+                ub, len(ub), pb, len(pb),
+                -1 if totp_code is None else totp_code,
+                now_ms, ctypes.byref(tok_buf), ctypes.byref(mk_out),
+            )
+        )
+        return n.take_and_free(tok_buf), MasterKey(mk_out.value)
+
+    def verify_token(self, token_bytes: bytes, now_ms: int) -> bytes:
+        n = _native()
+        uid_buf = ctypes.create_string_buffer(16)
+        n.check(n.lib.cantus_clef_verify_token(self.raw, token_bytes, len(token_bytes), now_ms, uid_buf))
+        return uid_buf.raw
+
+
+class BlindRelay(_ManagedHandle):
+    """In-memory blind Cadence relay hub."""
+
+    def __init__(self) -> None:
+        n = _native()
+        out = ctypes.c_uint64(0)
+        n.check(n.lib.cantus_cadence_relay_new(ctypes.byref(out)))
+        super().__init__(out.value)
+
+
+class CadenceEngine(_ManagedHandle):
+    """Offline-first CRDT field & collaborative text engine."""
+
+    @classmethod
+    def create_in_memory(
+        cls, opus_id: bytes, octave_id: bytes, device_id: bytes, now_ms: int
+    ) -> "CadenceEngine":
+        n = _native()
+        out = ctypes.c_uint64(0)
+        n.check(
+            n.lib.cantus_cadence_new_memory(
+                _check_id16(opus_id, "opus_id"),
+                _check_id16(octave_id, "octave_id"),
+                _check_id16(device_id, "device_id"),
+                now_ms, ctypes.byref(out),
+            )
+        )
+        return cls(out.value)
+
+    def set_text_field(
+        self, app_key: AppKey, record_id: bytes, collection: str, field: str, value: str, now_ms: int
+    ) -> None:
+        n = _native()
+        cb, fb, vb = collection.encode("utf-8"), field.encode("utf-8"), value.encode("utf-8")
+        n.check(
+            n.lib.cantus_cadence_set_text_field(
+                self.raw, app_key.raw, _check_id16(record_id, "record_id"),
+                cb, len(cb), fb, len(fb), vb, len(vb), now_ms,
+            )
+        )
+
+    def get_text_field(self, app_key: AppKey, record_id: bytes, field: str) -> str:
+        n = _native()
+        fb = field.encode("utf-8")
+        out = _CantusBuffer()
+        n.check(
+            n.lib.cantus_cadence_get_text_field(
+                self.raw, app_key.raw, _check_id16(record_id, "record_id"), fb, len(fb), ctypes.byref(out)
+            )
+        )
+        return n.take_and_free(out).decode("utf-8")
+
+    def insert_collab_text(
+        self, app_key: AppKey, record_id: bytes, collection: str, field: str, pos: int, text: str, now_ms: int
+    ) -> None:
+        n = _native()
+        cb, fb, tb = collection.encode("utf-8"), field.encode("utf-8"), text.encode("utf-8")
+        n.check(
+            n.lib.cantus_cadence_insert_collab_text(
+                self.raw, app_key.raw, _check_id16(record_id, "record_id"),
+                cb, len(cb), fb, len(fb), pos, tb, len(tb), now_ms,
+            )
+        )
+
+    def soft_delete(self, app_key: AppKey, record_id: bytes, collection: str, now_ms: int) -> None:
+        n = _native()
+        cb = collection.encode("utf-8")
+        n.check(n.lib.cantus_cadence_soft_delete(self.raw, app_key.raw, _check_id16(record_id, "record_id"), cb, len(cb), now_ms))
+
+    def restore(self, app_key: AppKey, record_id: bytes, collection: str, now_ms: int) -> None:
+        n = _native()
+        cb = collection.encode("utf-8")
+        n.check(n.lib.cantus_cadence_restore(self.raw, app_key.raw, _check_id16(record_id, "record_id"), cb, len(cb), now_ms))
+
+    def shred(self, app_key: AppKey, record_id: bytes, collection: str, now_ms: int) -> None:
+        n = _native()
+        cb = collection.encode("utf-8")
+        n.check(n.lib.cantus_cadence_shred(self.raw, app_key.raw, _check_id16(record_id, "record_id"), cb, len(cb), now_ms))
+
+    def record_status(self, app_key: AppKey, record_id: bytes) -> int:
+        n = _native()
+        out = ctypes.c_uint8(0)
+        n.check(n.lib.cantus_cadence_record_status(self.raw, app_key.raw, _check_id16(record_id, "record_id"), ctypes.byref(out)))
+        return int(out.value)
+
+    def sync_with(self, relay: BlindRelay, cursor: str, app_key: AppKey, now_ms: int) -> tuple[int, int]:
+        n = _native()
+        cb = cursor.encode("utf-8")
+        pushed, applied = ctypes.c_uint64(0), ctypes.c_uint64(0)
+        n.check(
+            n.lib.cantus_cadence_sync_with_relay(
+                self.raw, relay.raw, cb, len(cb), app_key.raw, now_ms,
+                ctypes.byref(pushed), ctypes.byref(applied),
+            )
+        )
+        return int(pushed.value), int(applied.value)

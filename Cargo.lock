@@ -136,6 +136,7 @@ dependencies = [
  "cantus-core",
  "cantus-fermata",
  "cantus-keysig",
+ "getrandom",
 ]
 
 [[package]]
