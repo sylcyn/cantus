@@ -3,7 +3,9 @@
 //! Tracks applied migrations in `_cantus_migrations(component, version, name, checksum)` so
 //! `cantus-clef`, `cantus-cadence`, and downstream app tables coexist cleanly in one database.
 
-use cantus_core::migration::{MigrationSpec, SqlDialect, migration_history_table_sql};
+use cantus_core::migration::{
+    MigrationReport, MigrationSpec, MigrationStatus, SqlDialect, migration_history_table_sql,
+};
 use cantus_fermata::blake3_hash;
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -28,6 +30,68 @@ pub fn ensure_migration_infrastructure(conn: &Connection) -> Result<(), ClefErro
 /// Applies all pending `cantus-clef` migrations to `conn` and verifies `BLAKE3` checksums.
 pub fn run_migrations(conn: &mut Connection) -> Result<(), ClefError> {
     apply_component_migrations(conn, MIGRATION_COMPONENT, MIGRATIONS)
+}
+
+/// Inspects migration status (`Pending`, `Applied`, or `ChecksumMismatch`) for `component`
+/// without mutating the database (mirrors `dotnet ef migrations list`).
+pub fn inspect_component_migrations(
+    conn: &Connection,
+    component: &str,
+    specs: &[MigrationSpec],
+) -> Result<Vec<MigrationReport>, ClefError> {
+    if component.is_empty() {
+        return Err(ClefError::MigrationFailed(
+            "migration component name cannot be empty".to_owned(),
+        ));
+    }
+
+    let table_exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_cantus_migrations'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| ClefError::MigrationFailed(e.to_string()))?;
+
+    let mut reports = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let status = if table_exists.is_none() {
+            MigrationStatus::Pending
+        } else {
+            let rendered_sql = spec
+                .render_up(SqlDialect::Sqlite)
+                .map_err(|e| ClefError::MigrationFailed(format!("{}: {e}", spec.name)))?;
+            let checksum = blake3_hash(rendered_sql.as_bytes());
+            let version = i64::from(spec.version);
+
+            let existing: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT checksum FROM _cantus_migrations WHERE component = ?1 AND version = ?2",
+                    params![component, version],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| ClefError::MigrationFailed(e.to_string()))?;
+
+            match existing {
+                None => MigrationStatus::Pending,
+                Some(stored) if stored.as_slice() == checksum.as_slice() => {
+                    MigrationStatus::Applied
+                }
+                Some(_) => MigrationStatus::ChecksumMismatch,
+            }
+        };
+
+        reports.push(MigrationReport {
+            component: component.to_owned(),
+            version: spec.version,
+            name: spec.name,
+            status,
+        });
+    }
+
+    Ok(reports)
 }
 
 /// Applies pending pure-Rust [`MigrationSpec`]s for any named `component` (reusable by apps

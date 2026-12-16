@@ -17,7 +17,7 @@ pub mod service;
 pub use adapters::ipc::{AppSessionGrant, LocalIdentityBroker};
 pub use adapters::memory::MemoryClefStore;
 #[cfg(feature = "sqlite")]
-pub use adapters::sqlite::SqliteClefStore;
+pub use adapters::sqlite::{SharedSqliteConnection, SqliteClefStore};
 pub use cantus_core::{GroupId, OctaveId, OpusId, UserId};
 pub use cantus_fermata::EnvelopeMode;
 pub use domain::auth::{

@@ -9,13 +9,18 @@ pub mod m0001_init;
 use core::fmt::Write;
 
 use cantus_core::CoreError;
-use cantus_core::migration::{MigrationSpec, SqlDialect};
+use cantus_core::migration::{MigrationSpec, SchemaSnapshot, SqlDialect};
 
 /// Component key recorded in `_cantus_migrations(component, version)`.
 pub const MIGRATION_COMPONENT: &str = "cantus-clef";
 
 /// Ordered list of all `cantus-clef` schema migrations.
 pub const MIGRATIONS: &[MigrationSpec] = &[m0001_init::SPEC];
+
+/// Computes the live [`SchemaSnapshot`] for `cantus-clef` by replaying [`MIGRATIONS`].
+pub fn schema_snapshot() -> Result<SchemaSnapshot, CoreError> {
+    SchemaSnapshot::from_migrations(MIGRATIONS)
+}
 
 /// Renders the complete forward DDL script for `cantus-clef` in `dialect` (dry-run / inspection).
 pub fn preview_full_sql(dialect: SqlDialect) -> Result<String, CoreError> {

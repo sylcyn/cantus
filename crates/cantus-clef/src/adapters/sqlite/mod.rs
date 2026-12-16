@@ -3,12 +3,13 @@
 pub mod migrations;
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use cantus_core::{GroupId, OctaveId, OpusId, UserId};
+use cantus_core::{GroupId, MigrationReport, MigrationSpec, OctaveId, OpusId, UserId};
 use cantus_fermata::{Argon2Params, HybridPublicKey, VerifyingKey};
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::adapters::migrations::{MIGRATION_COMPONENT, MIGRATIONS};
 use crate::domain::auth::{
     LoginChallenge, PasskeyCredentialRecord, PasswordCredentialRecord, TotpCredentialRecord,
 };
@@ -17,9 +18,13 @@ use crate::domain::roster::SignedRosterEvent;
 use crate::error::ClefError;
 use crate::ports::store::ClefStore;
 
+/// Shared handle to a SQLite [`Connection`] reusable across `cantus-clef`, `cantus-cadence`,
+/// and downstream application repositories inside a single database file.
+pub type SharedSqliteConnection = Arc<Mutex<Connection>>;
+
 /// SQLite-backed implementation of [`ClefStore`] (Mode 1 Embedded & Mode 3 single-node server).
 pub struct SqliteClefStore {
-    conn: Mutex<Connection>,
+    conn: SharedSqliteConnection,
 }
 
 impl SqliteClefStore {
@@ -28,7 +33,7 @@ impl SqliteClefStore {
         let mut conn = Connection::open(path).map_err(|e| ClefError::Storage(e.to_string()))?;
         migrations::run_migrations(&mut conn)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: Arc::new(Mutex::new(conn)),
         })
     }
 
@@ -38,8 +43,43 @@ impl SqliteClefStore {
             Connection::open_in_memory().map_err(|e| ClefError::Storage(e.to_string()))?;
         migrations::run_migrations(&mut conn)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    /// Attaches `SqliteClefStore` to an existing shared SQLite connection (e.g., shared with
+    /// `cantus-cadence` and application tables) and ensures `cantus-clef` migrations are applied.
+    pub fn from_shared(conn: SharedSqliteConnection) -> Result<Self, ClefError> {
+        {
+            let mut guard = conn
+                .lock()
+                .map_err(|_| ClefError::Storage("sqlite mutex poisoned".to_owned()))?;
+            migrations::run_migrations(&mut guard)?;
+        }
+        Ok(Self { conn })
+    }
+
+    /// Returns a cloned handle to the underlying [`SharedSqliteConnection`] so sibling libraries
+    /// or application stores can share the same database connection cleanly.
+    pub fn shared_connection(&self) -> SharedSqliteConnection {
+        Arc::clone(&self.conn)
+    }
+
+    /// Inspects `cantus-clef`'s own migration status without mutating the database.
+    pub fn inspect_migrations(&self) -> Result<Vec<MigrationReport>, ClefError> {
+        let conn = self.lock_conn()?;
+        migrations::inspect_component_migrations(&conn, MIGRATION_COMPONENT, MIGRATIONS)
+    }
+
+    /// Inspects migration status (`Pending`, `Applied`, `ChecksumMismatch`) for any component
+    /// without mutating the database.
+    pub fn inspect_component_migrations(
+        &self,
+        component: &str,
+        specs: &[MigrationSpec],
+    ) -> Result<Vec<MigrationReport>, ClefError> {
+        let conn = self.lock_conn()?;
+        migrations::inspect_component_migrations(&conn, component, specs)
     }
 
     /// Runs migrations for an additional component (e.g., `"cantus-cadence"` or `"app-todo"`)
@@ -47,7 +87,7 @@ impl SqliteClefStore {
     pub fn apply_component_migrations(
         &self,
         component: &str,
-        specs: &[cantus_core::MigrationSpec],
+        specs: &[MigrationSpec],
     ) -> Result<(), ClefError> {
         let mut conn = self.lock_conn()?;
         migrations::apply_component_migrations(&mut conn, component, specs)
@@ -57,7 +97,7 @@ impl SqliteClefStore {
     pub fn rollback_last_component_migration(
         &self,
         component: &str,
-        specs: &[cantus_core::MigrationSpec],
+        specs: &[MigrationSpec],
     ) -> Result<Option<u32>, ClefError> {
         let mut conn = self.lock_conn()?;
         migrations::rollback_last_component_migration(&mut conn, component, specs)

@@ -4,7 +4,8 @@
 //! [`SqlDialect::Sqlite`] and [`SqlDialect::Postgres`] with strict identifier validation and
 //! zero external dependencies.
 
-use core::fmt::Write;
+use core::fmt::{self, Write};
+use std::collections::BTreeMap;
 
 use crate::error::CoreError;
 
@@ -480,6 +481,283 @@ impl MigrationSpec {
     }
 }
 
+/// Execution status of a single migration inspected against a live database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MigrationStatus {
+    /// Migration has not yet been applied to the target database.
+    Pending,
+    /// Migration is applied and its stored `BLAKE3` checksum matches the current code.
+    Applied,
+    /// Migration version is recorded in `_cantus_migrations`, but its rendered DDL differs
+    /// from the stored checksum (schema drift / post-commit edit).
+    ChecksumMismatch,
+}
+
+/// Diagnostic status entry returned by read-only migration inspection (`inspect_migrations`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationReport {
+    /// Owning component name (e.g., `"cantus-clef"`, `"cantus-cadence"`, `"app-todo"`).
+    pub component: String,
+    /// Migration version number.
+    pub version: u32,
+    /// Human-readable migration name.
+    pub name: &'static str,
+    /// Observed status against the database.
+    pub status: MigrationStatus,
+}
+
+impl fmt::Display for MigrationReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let tag = match self.status {
+            MigrationStatus::Pending => "PENDING",
+            MigrationStatus::Applied => "APPLIED",
+            MigrationStatus::ChecksumMismatch => "DRIFT",
+        };
+        write!(
+            f,
+            "[{tag}] {} v{} ({})",
+            self.component, self.version, self.name
+        )
+    }
+}
+
+/// Snapshot description of a single table column derived by replaying migrations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnSnapshot {
+    /// Column name.
+    pub name: String,
+    /// Abstract cross-dialect column type.
+    pub col_type: ColumnType,
+    /// Whether this column is a single-column primary key.
+    pub primary_key: bool,
+    /// Whether this column forbids `NULL`.
+    pub not_null: bool,
+    /// Whether this column has a single-column `UNIQUE` constraint.
+    pub unique: bool,
+    /// Foreign-key target `(table, column, on_delete)`, if any.
+    pub references: Option<(String, String, OnDelete)>,
+}
+
+/// Snapshot description of a single table derived by replaying migrations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableSnapshot {
+    /// Table name.
+    pub name: String,
+    /// Ordered columns currently present in the table.
+    pub columns: Vec<ColumnSnapshot>,
+    /// Composite primary key columns (empty when using a single-column primary key).
+    pub composite_pk: Vec<String>,
+    /// Composite unique constraints.
+    pub unique_constraints: Vec<Vec<String>>,
+}
+
+/// Snapshot description of a secondary index derived by replaying migrations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexSnapshot {
+    /// Index name.
+    pub name: String,
+    /// Target table name.
+    pub table: String,
+    /// Indexed columns in order.
+    pub columns: Vec<String>,
+    /// Whether the index enforces uniqueness.
+    pub unique: bool,
+}
+
+/// Lightweight Entity Framework-style `ModelSnapshot` computed directly from pure-Rust
+/// [`MigrationSpec`]s without needing a live database connection.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SchemaSnapshot {
+    tables: BTreeMap<String, TableSnapshot>,
+    indexes: BTreeMap<String, IndexSnapshot>,
+}
+
+impl SchemaSnapshot {
+    /// Replays `specs` in order to produce the exact current table and index schema.
+    pub fn from_migrations(specs: &[MigrationSpec]) -> Result<Self, CoreError> {
+        let mut snapshot = Self::default();
+        for spec in specs {
+            let mut builder = MigrationBuilder::new();
+            (spec.up)(&mut builder);
+            for op in builder.ops {
+                snapshot.apply_op(op)?;
+            }
+        }
+        Ok(snapshot)
+    }
+
+    /// Returns all active tables keyed by table name.
+    pub const fn tables(&self) -> &BTreeMap<String, TableSnapshot> {
+        &self.tables
+    }
+
+    /// Returns all active secondary indexes keyed by index name.
+    pub const fn indexes(&self) -> &BTreeMap<String, IndexSnapshot> {
+        &self.indexes
+    }
+
+    fn apply_create_table(&mut self, name: String, table: TableBuilder) -> Result<(), CoreError> {
+        validate_identifier(&name)?;
+        let mut columns = Vec::with_capacity(table.columns.len());
+        for col in table.columns {
+            validate_identifier(&col.name)?;
+            let fk = match col.references {
+                Some(r) => {
+                    validate_identifier(&r.table)?;
+                    validate_identifier(&r.column)?;
+                    Some((r.table, r.column, r.on_delete))
+                }
+                None => None,
+            };
+            columns.push(ColumnSnapshot {
+                name: col.name,
+                col_type: col.col_type,
+                primary_key: col.primary_key,
+                not_null: col.not_null,
+                unique: col.unique,
+                references: fk,
+            });
+        }
+        self.tables.insert(
+            name.clone(),
+            TableSnapshot {
+                name,
+                columns,
+                composite_pk: table.composite_pk,
+                unique_constraints: table.unique_constraints,
+            },
+        );
+        Ok(())
+    }
+
+    fn apply_op(&mut self, op: MigrationOp) -> Result<(), CoreError> {
+        match op {
+            MigrationOp::CreateTable { name, table } => self.apply_create_table(name, table)?,
+            MigrationOp::DropTable { name } => {
+                validate_identifier(&name)?;
+                self.tables.remove(&name);
+                self.indexes.retain(|_, idx| idx.table != name);
+            }
+            MigrationOp::RenameTable { from, to } => {
+                validate_identifier(&from)?;
+                validate_identifier(&to)?;
+                if let Some(mut tbl) = self.tables.remove(&from) {
+                    tbl.name.clone_from(&to);
+                    self.tables.insert(to.clone(), tbl);
+                }
+                for idx in self.indexes.values_mut() {
+                    if idx.table == from {
+                        idx.table.clone_from(&to);
+                    }
+                }
+            }
+            MigrationOp::AddColumn { table, column } => {
+                validate_identifier(&table)?;
+                validate_identifier(&column.name)?;
+                if let Some(tbl) = self.tables.get_mut(&table) {
+                    let fk = column.references.map(|r| (r.table, r.column, r.on_delete));
+                    tbl.columns.push(ColumnSnapshot {
+                        name: column.name,
+                        col_type: column.col_type,
+                        primary_key: column.primary_key,
+                        not_null: column.not_null,
+                        unique: column.unique,
+                        references: fk,
+                    });
+                }
+            }
+            MigrationOp::DropColumn { table, column } => {
+                validate_identifier(&table)?;
+                validate_identifier(&column)?;
+                if let Some(tbl) = self.tables.get_mut(&table) {
+                    tbl.columns.retain(|c| c.name != column);
+                }
+            }
+            MigrationOp::RenameColumn { table, from, to } => {
+                validate_identifier(&table)?;
+                validate_identifier(&from)?;
+                validate_identifier(&to)?;
+                if let Some(tbl) = self.tables.get_mut(&table) {
+                    for col in &mut tbl.columns {
+                        if col.name == from {
+                            col.name.clone_from(&to);
+                        }
+                    }
+                }
+                for idx in self.indexes.values_mut() {
+                    if idx.table == table {
+                        for c in &mut idx.columns {
+                            if *c == from {
+                                c.clone_from(&to);
+                            }
+                        }
+                    }
+                }
+            }
+            MigrationOp::CreateIndex {
+                name,
+                table,
+                columns,
+                unique,
+            } => {
+                validate_identifier(&name)?;
+                validate_identifier(&table)?;
+                for c in &columns {
+                    validate_identifier(c)?;
+                }
+                self.indexes.insert(
+                    name.clone(),
+                    IndexSnapshot {
+                        name,
+                        table,
+                        columns,
+                        unique,
+                    },
+                );
+            }
+            MigrationOp::DropIndex { name } => {
+                validate_identifier(&name)?;
+                self.indexes.remove(&name);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for SchemaSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for tbl in self.tables.values() {
+            writeln!(f, "TABLE {}", tbl.name)?;
+            for col in &tbl.columns {
+                let nullability = if col.not_null { "NOT NULL" } else { "NULL" };
+                let pk = if col.primary_key { " PK" } else { "" };
+                write!(f, "  - {}: {:?} {nullability}{pk}", col.name, col.col_type)?;
+                if let Some((ref_t, ref_c, on_del)) = &col.references {
+                    write!(f, " -> {ref_t}({ref_c}) [{}]", on_del.render())?;
+                }
+                writeln!(f)?;
+            }
+            if !tbl.composite_pk.is_empty() {
+                writeln!(f, "  PRIMARY KEY ({})", tbl.composite_pk.join(", "))?;
+            }
+            for uniq in &tbl.unique_constraints {
+                writeln!(f, "  UNIQUE ({})", uniq.join(", "))?;
+            }
+        }
+        for idx in self.indexes.values() {
+            let kind = if idx.unique { "UNIQUE INDEX" } else { "INDEX" };
+            writeln!(
+                f,
+                "{kind} {} ON {} ({})",
+                idx.name,
+                idx.table,
+                idx.columns.join(", ")
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// Validates a SQL identifier (`[A-Za-z_][A-Za-z0-9_]*`, max 63 chars) to prevent malformed or
 /// injectable DDL output.
 pub fn validate_identifier(ident: &str) -> Result<(), CoreError> {
@@ -653,5 +931,53 @@ mod tests {
             m.render(SqlDialect::Sqlite),
             Err(CoreError::InvalidIdentifier(_))
         ));
+    }
+
+    #[test]
+    fn schema_snapshot_replays_multi_step_schema_evolution() -> Result<(), CoreError> {
+        const SPECS: &[MigrationSpec] = &[
+            MigrationSpec {
+                version: 1,
+                name: "m0001_init",
+                up: sample_up,
+                down: None,
+            },
+            MigrationSpec {
+                version: 2,
+                name: "m0002_evolve",
+                up: |m| {
+                    m.add_column("app_tasks", "trashed_at_hlc", ColumnType::Blob, |c| {
+                        c.nullable();
+                    });
+                    m.rename_column("app_tasks", "title", "summary");
+                    m.drop_column("app_tasks", "completed");
+                    m.rename_table("app_tasks", "todo_tasks");
+                },
+                down: None,
+            },
+        ];
+
+        let snap = SchemaSnapshot::from_migrations(SPECS)?;
+        assert!(!snap.tables().contains_key("app_tasks"));
+        let tbl = snap
+            .tables()
+            .get("todo_tasks")
+            .ok_or_else(|| CoreError::InvalidIdentifier("todo_tasks".to_owned()))?;
+        let col_names: Vec<&str> = tbl.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            col_names,
+            vec!["task_id", "summary", "updated_at_ms", "trashed_at_hlc"]
+        );
+
+        let idx = snap
+            .indexes()
+            .get("idx_app_tasks_updated")
+            .ok_or_else(|| CoreError::InvalidIdentifier("idx_app_tasks_updated".to_owned()))?;
+        assert_eq!(idx.table, "todo_tasks");
+
+        let rendered = snap.to_string();
+        assert!(rendered.contains("TABLE todo_tasks"));
+        assert!(rendered.contains("trashed_at_hlc: Blob NULL"));
+        Ok(())
     }
 }

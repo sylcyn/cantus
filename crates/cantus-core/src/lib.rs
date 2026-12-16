@@ -11,6 +11,7 @@ pub mod error;
 pub mod hlc;
 pub mod id;
 pub mod migration;
+pub mod query;
 pub mod secret;
 pub mod version;
 
@@ -18,8 +19,10 @@ pub use error::CoreError;
 pub use hlc::Hlc;
 pub use id::{DeviceId, GroupId, OctaveId, OpusId, RecordId, UserId};
 pub use migration::{
-    ColumnBuilder, ColumnType, DefaultValue, MigrationBuilder, MigrationSpec, OnDelete, SqlDialect,
-    TableBuilder,
+    ColumnBuilder, ColumnSnapshot, ColumnType, DefaultValue, IndexSnapshot, MigrationBuilder,
+    MigrationReport, MigrationSpec, MigrationStatus, OnDelete, SchemaSnapshot, SqlDialect,
+    TableBuilder, TableSnapshot,
 };
+pub use query::RecordFilter;
 pub use secret::{SecretBytes, ct_eq};
 pub use version::{VersionInfo, version_info};

@@ -473,3 +473,117 @@ fn shared_sqlite_db_coexists_with_app_migrations_and_supports_rollback() -> Resu
     assert_eq!(svc.store().list_opuses()?.len(), 1);
     Ok(())
 }
+
+#[test]
+fn clef_schema_snapshot_describes_all_tables_and_indexes() -> Result<(), ClefError> {
+    let snap = cantus_clef::adapters::migrations::schema_snapshot()?;
+    assert_eq!(snap.tables().len(), 10);
+    assert_eq!(snap.indexes().len(), 4);
+    assert!(snap.tables().contains_key("clef_opuses"));
+    assert!(snap.tables().contains_key("clef_octaves"));
+    assert!(snap.tables().contains_key("clef_users"));
+    assert!(snap.tables().contains_key("clef_roster_events"));
+
+    let summary = snap.to_string();
+    assert!(summary.contains("TABLE clef_users"));
+    assert!(summary.contains("INDEX idx_clef_octaves_opus ON clef_octaves (opus_id)"));
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn inspect_migrations_and_shared_connection_work_end_to_end() -> Result<(), ClefError> {
+    use cantus_core::{MigrationBuilder, MigrationSpec, MigrationStatus, RecordFilter};
+
+    fn notes_up(m: &mut MigrationBuilder) {
+        m.create_table("app_notes", |t| {
+            t.blob("note_id").primary_key();
+            t.text("body").not_null();
+            t.int64("trashed_at_ms").nullable();
+        });
+    }
+
+    const NOTES_SPECS: &[MigrationSpec] = &[MigrationSpec {
+        version: 1,
+        name: "m0001_notes",
+        up: notes_up,
+        down: None,
+    }];
+    const DRIFTED_SPECS: &[MigrationSpec] = &[MigrationSpec {
+        version: 1,
+        name: "m0001_notes",
+        up: |m| {
+            m.create_table("app_notes", |t| {
+                t.blob("note_id").primary_key();
+            });
+        },
+        down: None,
+    }];
+
+    // 1. Create a SQLite store and inspect both Clef (Applied) and app-notes (Pending)
+    let primary_store = cantus_clef::SqliteClefStore::open_in_memory()?;
+    let clef_reports = primary_store.inspect_migrations()?;
+    assert_eq!(clef_reports.len(), 1);
+    assert_eq!(clef_reports[0].status, MigrationStatus::Applied);
+    assert_eq!(
+        clef_reports[0].to_string(),
+        "[APPLIED] cantus-clef v1 (m0001_init)"
+    );
+
+    let pending_notes = primary_store.inspect_component_migrations("app-notes", NOTES_SPECS)?;
+    assert_eq!(pending_notes[0].status, MigrationStatus::Pending);
+
+    // 2. Share the exact same Arc<Mutex<Connection>> across Clef and an app component
+    let shared_conn = primary_store.shared_connection();
+    let second_clef_handle = cantus_clef::SqliteClefStore::from_shared(shared_conn.clone())?;
+    second_clef_handle.apply_component_migrations("app-notes", NOTES_SPECS)?;
+
+    let applied_notes =
+        second_clef_handle.inspect_component_migrations("app-notes", NOTES_SPECS)?;
+    assert_eq!(applied_notes[0].status, MigrationStatus::Applied);
+
+    let drifted_notes =
+        second_clef_handle.inspect_component_migrations("app-notes", DRIFTED_SPECS)?;
+    assert_eq!(drifted_notes[0].status, MigrationStatus::ChecksumMismatch);
+
+    // 3. Verify RecordFilter global soft-delete SQL predicates work directly on the shared DB
+    let active_pred = RecordFilter::default().sql_predicate("trashed_at_ms")?;
+    let trashed_pred = RecordFilter::Trashed.sql_predicate("trashed_at_ms")?;
+    {
+        let conn = shared_conn
+            .lock()
+            .map_err(|_| ClefError::Storage("lock poisoned".to_owned()))?;
+        conn.execute(
+            "INSERT INTO app_notes (note_id, body, trashed_at_ms) VALUES (X'01', 'active note', NULL)",
+            [],
+        )
+        .map_err(|e| ClefError::Storage(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO app_notes (note_id, body, trashed_at_ms) VALUES (X'02', 'deleted note', 1765800000000)",
+            [],
+        )
+        .map_err(|e| ClefError::Storage(e.to_string()))?;
+
+        let active_count: i64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM app_notes WHERE {active_pred}"),
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| ClefError::Storage(e.to_string()))?;
+        let trashed_count: i64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM app_notes WHERE {trashed_pred}"),
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| ClefError::Storage(e.to_string()))?;
+        assert_eq!(active_count, 1);
+        assert_eq!(trashed_count, 1);
+    }
+
+    // Clef still works cleanly on the exact same shared handle
+    let svc = build_service(second_clef_handle)?;
+    assert_eq!(svc.store().list_opuses()?.len(), 1);
+    Ok(())
+}
