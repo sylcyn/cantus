@@ -1,0 +1,435 @@
+//! Pure-Rust causal RGA collaborative Text CRDT with stable cursor anchors.
+//!
+//! Guarantees Strong Eventual Consistency (commutative, associative, idempotent) under arbitrary
+//! offline reordering, duplication, and simultaneous multi-user edits at the same cursor position.
+
+use std::collections::BTreeSet;
+
+use cantus_core::Hlc;
+use cantus_core::codec::{WireDecoder, WireEncoder};
+
+use crate::error::CadenceError;
+
+const OP_INSERT: u8 = 0x01;
+const OP_DELETE: u8 = 0x02;
+
+/// Globally unique causal identifier for a single character node in a [`TextCrdt`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CharId {
+    /// Hybrid Logical Clock timestamp of the originating edit.
+    pub hlc: Hlc,
+    /// Character offset within a multi-character local insert batch.
+    pub offset: u32,
+}
+
+impl CharId {
+    /// Encodes this `CharId` into `enc`.
+    pub fn encode(&self, enc: &mut WireEncoder) {
+        enc.write_hlc(&self.hlc);
+        enc.write_u32(self.offset);
+    }
+
+    /// Decodes a `CharId` from `dec`.
+    pub fn decode(dec: &mut WireDecoder<'_>) -> Result<Self, CadenceError> {
+        let hlc = dec.read_hlc()?;
+        let offset = dec.read_u32()?;
+        Ok(Self { hlc, offset })
+    }
+}
+
+/// Atomic replicated operation on a [`TextCrdt`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextOp {
+    /// Insert `ch` with causal ID `id` immediately after `origin_left` (`None` = document start).
+    Insert {
+        /// Unique causal identifier for this character.
+        id: CharId,
+        /// Immediate left predecessor at the time of local insertion (`None` = start of text).
+        origin_left: Option<CharId>,
+        /// Inserted Unicode scalar value.
+        ch: char,
+    },
+    /// Tombstone the character identified by `target`.
+    Delete {
+        /// Target character identifier to mark deleted.
+        target: CharId,
+    },
+}
+
+impl TextOp {
+    /// Encodes this text operation into `enc`.
+    pub fn encode(&self, enc: &mut WireEncoder) -> Result<(), CadenceError> {
+        match self {
+            Self::Insert {
+                id,
+                origin_left,
+                ch,
+            } => {
+                enc.write_u8(OP_INSERT);
+                id.encode(enc);
+                match origin_left {
+                    Some(left) => {
+                        enc.write_bool(true);
+                        left.encode(enc);
+                    }
+                    None => enc.write_bool(false),
+                }
+                enc.write_u32(*ch as u32);
+            }
+            Self::Delete { target } => {
+                enc.write_u8(OP_DELETE);
+                target.encode(enc);
+            }
+        }
+        Ok(())
+    }
+
+    /// Decodes a text operation from `dec`.
+    pub fn decode(dec: &mut WireDecoder<'_>) -> Result<Self, CadenceError> {
+        match dec.read_u8()? {
+            OP_INSERT => {
+                let id = CharId::decode(dec)?;
+                let has_left = dec.read_bool()?;
+                let origin_left = if has_left {
+                    Some(CharId::decode(dec)?)
+                } else {
+                    None
+                };
+                let code = dec.read_u32()?;
+                let ch = char::from_u32(code).ok_or(CadenceError::InvalidOperation)?;
+                Ok(Self::Insert {
+                    id,
+                    origin_left,
+                    ch,
+                })
+            }
+            OP_DELETE => {
+                let target = CharId::decode(dec)?;
+                Ok(Self::Delete { target })
+            }
+            _ => Err(CadenceError::InvalidOperation),
+        }
+    }
+}
+
+/// Stable cursor anchor pointing to a specific character node (`None` = start of document).
+///
+/// Survives concurrent edits before the cursor without drifting onto the wrong character.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CursorAnchor {
+    /// Causal ID of the character immediately to the left of the caret (`None` = index `0`).
+    pub after: Option<CharId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RgaNode {
+    id: CharId,
+    origin_left: Option<CharId>,
+    ch: char,
+    deleted: bool,
+}
+
+/// Collaborative character-level RGA Text CRDT.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TextCrdt {
+    nodes: Vec<RgaNode>,
+    pending_inserts: Vec<(CharId, Option<CharId>, char)>,
+    pending_deletes: BTreeSet<CharId>,
+}
+
+impl TextCrdt {
+    /// Creates an empty collaborative text field.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts `text` locally at visible character position `visible_pos`, returning the
+    /// generated replicated [`TextOp`]s.
+    pub fn insert_str(&mut self, visible_pos: usize, text: &str, hlc: Hlc) -> Vec<TextOp> {
+        let mut left = self.anchor_for_visible_pos(visible_pos).after;
+        let mut ops = Vec::with_capacity(text.chars().count());
+
+        for (idx, ch) in text.chars().enumerate() {
+            let offset = u32::try_from(idx).unwrap_or(u32::MAX);
+            let id = CharId { hlc, offset };
+            let op = TextOp::Insert {
+                id,
+                origin_left: left,
+                ch,
+            };
+            self.apply_op(&op);
+            left = Some(id);
+            ops.push(op);
+        }
+        ops
+    }
+
+    /// Deletes `count` visible characters starting at `visible_pos`, returning the generated
+    /// replicated [`TextOp`]s.
+    pub fn delete_range(&mut self, visible_pos: usize, count: usize) -> Vec<TextOp> {
+        let mut ops = Vec::new();
+        let mut seen_visible = 0usize;
+        let mut targets = Vec::new();
+
+        for node in &self.nodes {
+            if node.deleted {
+                continue;
+            }
+            if seen_visible >= visible_pos && targets.len() < count {
+                targets.push(node.id);
+            }
+            seen_visible += 1;
+            if targets.len() >= count {
+                break;
+            }
+        }
+
+        for target in targets {
+            let op = TextOp::Delete { target };
+            self.apply_op(&op);
+            ops.push(op);
+        }
+        ops
+    }
+
+    /// Applies any local or remote [`TextOp`] idempotently and deterministically.
+    pub fn apply_op(&mut self, op: &TextOp) {
+        match *op {
+            TextOp::Insert {
+                id,
+                origin_left,
+                ch,
+            } => {
+                if self.nodes.iter().any(|n| n.id == id) {
+                    return;
+                }
+                if !self.try_insert_node(id, origin_left, ch) {
+                    if !self.pending_inserts.iter().any(|(pid, _, _)| *pid == id) {
+                        self.pending_inserts.push((id, origin_left, ch));
+                    }
+                    return;
+                }
+                self.flush_pending();
+            }
+            TextOp::Delete { target } => {
+                if let Some(node) = self.nodes.iter_mut().find(|n| n.id == target) {
+                    node.deleted = true;
+                } else {
+                    self.pending_deletes.insert(target);
+                }
+            }
+        }
+    }
+
+    /// Applies a slice of operations in sequence.
+    pub fn apply_ops(&mut self, ops: &[TextOp]) {
+        for op in ops {
+            self.apply_op(op);
+        }
+    }
+
+    /// Materializes the current visible UTF-8 text.
+    pub fn render_string(&self) -> String {
+        self.nodes
+            .iter()
+            .filter(|n| !n.deleted)
+            .map(|n| n.ch)
+            .collect()
+    }
+
+    /// Returns the number of visible (non-deleted) Unicode scalar values.
+    pub fn visible_len(&self) -> usize {
+        self.nodes.iter().filter(|n| !n.deleted).count()
+    }
+
+    /// Computes a stable [`CursorAnchor`] for a visible character offset (`0..=visible_len()`).
+    pub fn anchor_for_visible_pos(&self, visible_pos: usize) -> CursorAnchor {
+        if visible_pos == 0 {
+            return CursorAnchor { after: None };
+        }
+        let mut seen = 0usize;
+        let mut last_visible = None;
+        for node in &self.nodes {
+            if !node.deleted {
+                seen += 1;
+                last_visible = Some(node.id);
+                if seen == visible_pos {
+                    return CursorAnchor {
+                        after: last_visible,
+                    };
+                }
+            }
+        }
+        CursorAnchor {
+            after: last_visible,
+        }
+    }
+
+    /// Resolves a remote or local [`CursorAnchor`] to its current visible character index,
+    /// adjusting smoothly if concurrent edits inserted or deleted characters before it.
+    pub fn resolve_anchor(&self, anchor: CursorAnchor) -> usize {
+        let Some(target) = anchor.after else {
+            return 0;
+        };
+        let mut visible_before_or_at = 0usize;
+        for node in &self.nodes {
+            if !node.deleted {
+                visible_before_or_at += 1;
+            }
+            if node.id == target {
+                return visible_before_or_at;
+            }
+        }
+        0
+    }
+
+    /// Encodes the full CRDT state (including tombstones) into canonical binary bytes.
+    pub fn encode_state(&self, enc: &mut WireEncoder) -> Result<(), CadenceError> {
+        let count = u32::try_from(self.nodes.len()).map_err(|_| CadenceError::InvalidOperation)?;
+        enc.write_array_header(count);
+        for node in &self.nodes {
+            node.id.encode(enc);
+            match node.origin_left {
+                Some(left) => {
+                    enc.write_bool(true);
+                    left.encode(enc);
+                }
+                None => enc.write_bool(false),
+            }
+            enc.write_u32(node.ch as u32);
+            enc.write_bool(node.deleted);
+        }
+        Ok(())
+    }
+
+    /// Decodes a previously encoded [`TextCrdt`] state snapshot.
+    pub fn decode_state(dec: &mut WireDecoder<'_>) -> Result<Self, CadenceError> {
+        let count = dec.enter_array()? as usize;
+        let mut nodes = Vec::with_capacity(count);
+        for _ in 0..count {
+            let id = CharId::decode(dec)?;
+            let origin_left = if dec.read_bool()? {
+                Some(CharId::decode(dec)?)
+            } else {
+                None
+            };
+            let code = dec.read_u32()?;
+            let ch = char::from_u32(code).ok_or(CadenceError::InvalidOperation)?;
+            let deleted = dec.read_bool()?;
+            nodes.push(RgaNode {
+                id,
+                origin_left,
+                ch,
+                deleted,
+            });
+        }
+        dec.exit_array();
+        Ok(Self {
+            nodes,
+            pending_inserts: Vec::new(),
+            pending_deletes: BTreeSet::new(),
+        })
+    }
+
+    fn try_insert_node(&mut self, id: CharId, origin_left: Option<CharId>, ch: char) -> bool {
+        let start_idx = match origin_left {
+            None => 0,
+            Some(left_id) => {
+                let Some(pos) = self.nodes.iter().position(|n| n.id == left_id) else {
+                    return false;
+                };
+                pos + 1
+            }
+        };
+
+        // Standard RGA ordering: skip existing siblings/descendants with strictly larger CharId.
+        let mut insert_idx = start_idx;
+        while insert_idx < self.nodes.len() && self.nodes[insert_idx].id > id {
+            insert_idx += 1;
+        }
+
+        let deleted = self.pending_deletes.remove(&id);
+        self.nodes.insert(
+            insert_idx,
+            RgaNode {
+                id,
+                origin_left,
+                ch,
+                deleted,
+            },
+        );
+        true
+    }
+
+    fn flush_pending(&mut self) {
+        loop {
+            let mut progressed = false;
+            let mut remaining = Vec::new();
+            let pending = core::mem::take(&mut self.pending_inserts);
+            for (id, origin_left, ch) in pending {
+                if self.nodes.iter().any(|n| n.id == id) {
+                    continue;
+                }
+                if self.try_insert_node(id, origin_left, ch) {
+                    progressed = true;
+                } else {
+                    remaining.push((id, origin_left, ch));
+                }
+            }
+            self.pending_inserts = remaining;
+            if !progressed {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cantus_core::DeviceId;
+
+    use super::*;
+
+    #[test]
+    fn concurrent_paragraph_edits_converge_under_any_delivery_order() {
+        let dev_a = DeviceId::from_bytes([1u8; 16]);
+        let dev_b = DeviceId::from_bytes([2u8; 16]);
+
+        let mut base = TextCrdt::new();
+        let init_ops = base.insert_str(0, "Hello world", Hlc::new(100, dev_a));
+
+        let mut alice = base.clone();
+        let mut bob = base;
+
+        // Alice inserts " brave" after "Hello" (pos 5) and tracks Bob's cursor at "world" (pos 6)
+        let bob_cursor = bob.anchor_for_visible_pos(6);
+        let alice_ops = alice.insert_str(5, " brave", Hlc::new(200, dev_a));
+
+        // Concurrently offline, Bob inserts "!" at the end (pos 11) and " new" after "Hello" (pos 5)
+        let bob_ops_1 = bob.insert_str(11, "!", Hlc::new(210, dev_b));
+        let bob_ops_2 = bob.insert_str(5, " new", Hlc::new(220, dev_b));
+
+        // Apply in completely different and reversed out-of-order permutations on 3 replicas
+        alice.apply_ops(&bob_ops_2);
+        alice.apply_ops(&bob_ops_1);
+
+        bob.apply_ops(&alice_ops);
+
+        let mut carol = TextCrdt::new();
+        let mut reversed_bob = bob_ops_2.clone();
+        reversed_bob.reverse();
+        carol.apply_ops(&reversed_bob);
+        carol.apply_ops(&alice_ops);
+        carol.apply_ops(&init_ops);
+        carol.apply_ops(&bob_ops_1);
+
+        assert_eq!(alice.render_string(), bob.render_string());
+        assert_eq!(bob.render_string(), carol.render_string());
+        assert_eq!(alice.render_string(), "Hello new brave world!");
+
+        // Bob's cursor anchored right before 'w' in "world" shifted smoothly right across both inserts
+        let shifted_pos = alice.resolve_anchor(bob_cursor);
+        let expected_w_pos = alice.render_string().find("world");
+        assert_eq!(Some(shifted_pos), expected_w_pos);
+    }
+}

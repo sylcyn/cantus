@@ -1,0 +1,91 @@
+//! Storage-agnostic persistence port (`CadenceStore`) for durable ops, encrypted snapshots,
+//! sync cursors, and content-addressed encrypted attachment chunks.
+
+use cantus_core::hlc::HLC_ENCODED_LEN;
+use cantus_core::{OctaveId, OpusId, RecordFilter, RecordId};
+
+use crate::domain::blobs::EncryptedBlobChunk;
+use crate::domain::ops::{EncryptedOpEnvelope, OpId};
+use crate::error::CadenceError;
+
+/// Stored local record row pairing minimal query-index columns with an encrypted `Fermata` snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredRecordRow {
+    /// Target record identifier.
+    pub record_id: RecordId,
+    /// Owning `Opus` identifier.
+    pub opus_id: OpusId,
+    /// Owning `Octave` identifier.
+    pub octave_id: OctaveId,
+    /// Local collection name for client-side filtering.
+    pub collection: String,
+    /// Canonical 28-byte `Hlc` when currently soft-deleted (`None` when active), enabling
+    /// global [`RecordFilter`] SQL queries.
+    pub trashed_at_hlc: Option<[u8; HLC_ENCODED_LEN]>,
+    /// Permanent crypto-shred flag (`true` once hard-deleted).
+    pub shredded: bool,
+    /// Canonical 28-byte highest `Hlc` observed for this record.
+    pub updated_at_hlc: [u8; HLC_ENCODED_LEN],
+    /// `Fermata`-encrypted canonical [`crate::domain::record::RecordState`] snapshot (empty when shredded).
+    pub fermata_snapshot: Vec<u8>,
+}
+
+/// Domain-oriented persistence port implemented by `MemoryCadenceStore`, `SqliteCadenceStore`,
+/// and future `PostgresCadenceStore`.
+pub trait CadenceStore {
+    /// Persists an encrypted op idempotently; returns `true` if inserted, `false` if already stored.
+    fn save_op(&self, op: &EncryptedOpEnvelope) -> Result<bool, CadenceError>;
+    /// Lists local ops not yet acknowledged by a relay (`server_seq IS NULL`), ordered by `Hlc`.
+    fn list_unsynced_ops(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+    ) -> Result<Vec<EncryptedOpEnvelope>, CadenceError>;
+    /// Records the relay-assigned sequence number for a previously local op.
+    fn mark_op_synced(&self, op_id: OpId, server_seq: u64) -> Result<(), CadenceError>;
+    /// Lists all durable ops recorded locally for `record_id`.
+    fn list_record_ops(
+        &self,
+        record_id: RecordId,
+    ) -> Result<Vec<EncryptedOpEnvelope>, CadenceError>;
+    /// Purges prior encrypted ops for `record_id` upon permanent crypto-shredding (keeping only
+    /// the shred tombstone op if newly saved afterward).
+    fn purge_record_ops(&self, record_id: RecordId) -> Result<(), CadenceError>;
+    /// Counts all persisted ops currently stored for `(opus_id, octave_id)` (useful for diagnostics).
+    fn count_ops(&self, opus_id: OpusId, octave_id: OctaveId) -> Result<usize, CadenceError>;
+
+    /// Inserts or replaces the encrypted materialized snapshot row for a record.
+    fn save_record_snapshot(&self, row: &StoredRecordRow) -> Result<(), CadenceError>;
+    /// Retrieves one stored record snapshot row by `record_id`.
+    fn get_record_snapshot(
+        &self,
+        record_id: RecordId,
+    ) -> Result<Option<StoredRecordRow>, CadenceError>;
+    /// Lists non-shredded record rows matching `(opus_id, octave_id, optional collection, filter)`.
+    fn list_record_snapshots(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        collection: Option<&str>,
+        filter: RecordFilter,
+    ) -> Result<Vec<StoredRecordRow>, CadenceError>;
+
+    /// Reads the last pulled relay sequence watermark for `cursor_key` (`0` if never synced).
+    fn get_sync_cursor(&self, cursor_key: &str) -> Result<u64, CadenceError>;
+    /// Advances the stored relay sequence watermark for `cursor_key`.
+    fn set_sync_cursor(
+        &self,
+        cursor_key: &str,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        last_server_seq: u64,
+    ) -> Result<(), CadenceError>;
+
+    /// Persists a content-addressed encrypted attachment chunk idempotently.
+    fn save_blob_chunk(&self, chunk: &EncryptedBlobChunk) -> Result<(), CadenceError>;
+    /// Retrieves a content-addressed encrypted attachment chunk by its `BLAKE3` ciphertext hash.
+    fn get_blob_chunk(
+        &self,
+        chunk_hash: &[u8; 32],
+    ) -> Result<Option<EncryptedBlobChunk>, CadenceError>;
+}

@@ -1,0 +1,225 @@
+//! Blind zero-knowledge relay engine (`BlindRelayHub`) implementing [`SyncTransport`].
+//!
+//! Stores strictly opaque `Fermata` ciphertexts (never receives keys or plaintext), assigns
+//! monotonic per-`(OpusId, OctaveId)` sequence numbers, routes ephemeral presence frames strictly
+//! in memory without persistence, and serves content-addressed encrypted attachment chunks.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::RwLock;
+
+use cantus_core::{DeviceId, OctaveId, OpusId};
+
+use crate::domain::blobs::EncryptedBlobChunk;
+use crate::domain::ops::{EncryptedOpEnvelope, OpId};
+use crate::domain::presence::EncryptedPresenceFrame;
+use crate::error::CadenceError;
+use crate::ports::transport::SyncTransport;
+
+type ScopeKey = (OpusId, OctaveId);
+
+#[derive(Default)]
+struct ScopeLog {
+    next_seq: u64,
+    op_index: BTreeMap<OpId, u64>,
+    ops: Vec<EncryptedOpEnvelope>,
+    subscribed_devices: BTreeSet<DeviceId>,
+    ephemeral_presence: BTreeMap<DeviceId, Vec<EncryptedPresenceFrame>>,
+    blobs: BTreeMap<[u8; 32], EncryptedBlobChunk>,
+}
+
+/// Blind, zero-knowledge relay hub usable both in `cantus-broker` and in-process simulations.
+#[derive(Default)]
+pub struct BlindRelayHub {
+    scopes: RwLock<BTreeMap<ScopeKey, ScopeLog>>,
+}
+
+impl BlindRelayHub {
+    /// Creates an empty blind relay hub.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a connected `device_id` to receive ephemeral live presence broadcasts for a scope.
+    pub fn register_presence_peer(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        device_id: DeviceId,
+    ) -> Result<(), CadenceError> {
+        let mut scopes = self
+            .scopes
+            .write()
+            .map_err(|_| CadenceError::Transport("relay lock poisoned".to_owned()))?;
+        scopes
+            .entry((opus_id, octave_id))
+            .or_default()
+            .subscribed_devices
+            .insert(device_id);
+        Ok(())
+    }
+
+    /// Returns all raw `Fermata` ciphertext bytes stored in the durable log for `(opus_id, octave_id)`
+    /// (useful for zero-knowledge blind-server security assertions).
+    pub fn raw_durable_payloads(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+    ) -> Result<Vec<Vec<u8>>, CadenceError> {
+        let scopes = self
+            .scopes
+            .read()
+            .map_err(|_| CadenceError::Transport("relay lock poisoned".to_owned()))?;
+        Ok(scopes.get(&(opus_id, octave_id)).map_or_default(|log| {
+            log.ops
+                .iter()
+                .map(|op| op.fermata_envelope.clone())
+                .collect()
+        }))
+    }
+
+    /// Tamper helper strictly for verifying content-addressed integrity rejection in tests.
+    pub fn replace_blob_chunk_for_test(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        chunk_hash: [u8; 32],
+        replacement: EncryptedBlobChunk,
+    ) -> Result<(), CadenceError> {
+        let mut scopes = self
+            .scopes
+            .write()
+            .map_err(|_| CadenceError::Transport("relay lock poisoned".to_owned()))?;
+        scopes
+            .entry((opus_id, octave_id))
+            .or_default()
+            .blobs
+            .insert(chunk_hash, replacement);
+        Ok(())
+    }
+}
+
+impl SyncTransport for BlindRelayHub {
+    fn push_ops(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        ops: &[EncryptedOpEnvelope],
+    ) -> Result<Vec<(OpId, u64)>, CadenceError> {
+        let mut scopes = self
+            .scopes
+            .write()
+            .map_err(|_| CadenceError::Transport("relay lock poisoned".to_owned()))?;
+        let log = scopes.entry((opus_id, octave_id)).or_default();
+
+        let mut acks = Vec::with_capacity(ops.len());
+        for op in ops {
+            if op.opus_id != opus_id || op.octave_id != octave_id {
+                return Err(CadenceError::InvalidOperation);
+            }
+            if let Some(&existing_seq) = log.op_index.get(&op.op_id) {
+                acks.push((op.op_id, existing_seq));
+                continue;
+            }
+            log.next_seq = log.next_seq.saturating_add(1);
+            let seq = log.next_seq;
+            let mut stored = op.clone();
+            stored.server_seq = Some(seq);
+            log.op_index.insert(op.op_id, seq);
+            log.ops.push(stored);
+            acks.push((op.op_id, seq));
+        }
+        Ok(acks)
+    }
+
+    fn pull_ops(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        since_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<EncryptedOpEnvelope>, CadenceError> {
+        let scopes = self
+            .scopes
+            .read()
+            .map_err(|_| CadenceError::Transport("relay lock poisoned".to_owned()))?;
+        let Some(log) = scopes.get(&(opus_id, octave_id)) else {
+            return Ok(Vec::new());
+        };
+        Ok(log
+            .ops
+            .iter()
+            .filter(|op| op.server_seq.is_some_and(|s| s > since_seq))
+            .take(limit)
+            .cloned()
+            .collect())
+    }
+
+    fn broadcast_presence(&self, frame: &EncryptedPresenceFrame) -> Result<(), CadenceError> {
+        let mut scopes = self
+            .scopes
+            .write()
+            .map_err(|_| CadenceError::Transport("relay lock poisoned".to_owned()))?;
+        let log = scopes.entry((frame.opus_id, frame.octave_id)).or_default();
+        log.subscribed_devices.insert(frame.sender_device_id);
+        let recipients: Vec<DeviceId> = log
+            .subscribed_devices
+            .iter()
+            .copied()
+            .filter(|&d| d != frame.sender_device_id)
+            .collect();
+        for peer in recipients {
+            log.ephemeral_presence
+                .entry(peer)
+                .or_default()
+                .push(frame.clone());
+        }
+        Ok(())
+    }
+
+    fn poll_presence(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        receiver_device_id: DeviceId,
+    ) -> Result<Vec<EncryptedPresenceFrame>, CadenceError> {
+        let mut scopes = self
+            .scopes
+            .write()
+            .map_err(|_| CadenceError::Transport("relay lock poisoned".to_owned()))?;
+        let Some(log) = scopes.get_mut(&(opus_id, octave_id)) else {
+            return Ok(Vec::new());
+        };
+        Ok(log
+            .ephemeral_presence
+            .remove(&receiver_device_id)
+            .unwrap_or_default())
+    }
+
+    fn put_blob_chunk(&self, chunk: &EncryptedBlobChunk) -> Result<(), CadenceError> {
+        let mut scopes = self
+            .scopes
+            .write()
+            .map_err(|_| CadenceError::Transport("relay lock poisoned".to_owned()))?;
+        scopes
+            .entry((chunk.opus_id, chunk.octave_id))
+            .or_default()
+            .blobs
+            .insert(chunk.chunk_hash, chunk.clone());
+        Ok(())
+    }
+
+    fn fetch_blob_chunk(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        chunk_hash: &[u8; 32],
+    ) -> Result<Option<EncryptedBlobChunk>, CadenceError> {
+        let scopes = self
+            .scopes
+            .read()
+            .map_err(|_| CadenceError::Transport("relay lock poisoned".to_owned()))?;
+        Ok(scopes
+            .get(&(opus_id, octave_id))
+            .and_then(|log| log.blobs.get(chunk_hash).cloned()))
+    }
+}

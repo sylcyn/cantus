@@ -10,10 +10,18 @@ publish.workspace = true
 [dependencies]
 cantus-core = { workspace = true }
 cantus-fermata = { workspace = true }
+rusqlite = { workspace = true, optional = true }
+
+[dev-dependencies]
+cantus-clef = { workspace = true, features = ["sqlite"] }
 
 [features]
-default = []
+default = ["text-crdt"]
 text-crdt = []
+sqlite = ["dep:rusqlite"]
+# Reserved feature flag for post-v1 PostgreSQL adapter.
+postgres = []
+# Reserved feature flag for Phase 5 blinded mDNS + mutual Noise LAN P2P transport.
 lan-p2p = []
 
 [lints]

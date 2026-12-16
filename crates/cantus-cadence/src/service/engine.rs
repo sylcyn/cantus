@@ -1,0 +1,625 @@
+//! `CadenceEngine`: offline-first field & collaborative text CRDT mutations, two-stage soft-delete
+//! / crypto-shred lifecycle, blind delta sync, ephemeral presence, and lazy chunked attachments.
+
+use cantus_core::hlc::DEFAULT_MAX_DRIFT_MS;
+use cantus_core::{DeviceId, Hlc, OctaveId, OpusId, RecordFilter, RecordId};
+use cantus_fermata::{EnvelopeContext, EpochKey, PaddingProfile, VaultEnvelope, VaultRecipient};
+
+use crate::domain::blobs::{BlobManifest, open_blob_chunks, seal_blob_chunks};
+use crate::domain::ops::{EncryptedOpEnvelope, SyncOp, SyncOpKind};
+use crate::domain::presence::{PresenceTracker, PresenceUpdate};
+use crate::domain::record::{ConflictPolicy, FieldValue, RecordState};
+use crate::domain::text_crdt::TextCrdt;
+use crate::error::CadenceError;
+use crate::ports::store::{CadenceStore, StoredRecordRow};
+use crate::ports::transport::SyncTransport;
+
+const SNAPSHOT_AAD_VERSION: u64 = 0x534e_4150; // "SNAP"
+const DEFAULT_PULL_BATCH_LIMIT: usize = 512;
+
+/// Summary counts returned by [`CadenceEngine::sync_with`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SyncSummary {
+    /// Number of local encrypted ops pushed to the blind relay/peer.
+    pub pushed_ops: usize,
+    /// Number of new remote encrypted ops pulled, decrypted, and merged locally.
+    pub applied_remote_ops: usize,
+    /// Updated relay sequence watermark.
+    pub new_cursor: u64,
+}
+
+/// Offline-first, encrypted CRDT synchronization engine bound to one `(OpusId, OctaveId, DeviceId)`.
+pub struct CadenceEngine<S: CadenceStore> {
+    store: S,
+    opus_id: OpusId,
+    octave_id: OctaveId,
+    device_id: DeviceId,
+    clock: Hlc,
+    max_clock_drift_ms: u64,
+    presence: PresenceTracker,
+}
+
+impl<S: CadenceStore> CadenceEngine<S> {
+    /// Creates a new `CadenceEngine` over `store` initialized at `initial_time_ms`.
+    pub fn new(
+        store: S,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        device_id: DeviceId,
+        initial_time_ms: u64,
+    ) -> Self {
+        Self {
+            store,
+            opus_id,
+            octave_id,
+            device_id,
+            clock: Hlc::new(initial_time_ms, device_id),
+            max_clock_drift_ms: DEFAULT_MAX_DRIFT_MS,
+            presence: PresenceTracker::default(),
+        }
+    }
+
+    /// Configures a custom presence expiration TTL in milliseconds.
+    #[must_use]
+    pub fn with_presence_ttl_ms(mut self, ttl_ms: u64) -> Self {
+        self.presence = PresenceTracker::new(ttl_ms);
+        self
+    }
+
+    /// Returns a reference to the underlying storage adapter.
+    pub const fn store(&self) -> &S {
+        &self.store
+    }
+
+    /// Returns this engine's `DeviceId`.
+    pub const fn device_id(&self) -> DeviceId {
+        self.device_id
+    }
+
+    /// Sets a scalar field locally (offline-ready) using `policy` (`LastWriteWins` or `PreserveConflicts`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_field(
+        &mut self,
+        record_id: RecordId,
+        collection: &str,
+        field: &str,
+        value: FieldValue,
+        policy: ConflictPolicy,
+        epoch_key: &EpochKey,
+        now_ms: u64,
+    ) -> Result<EncryptedOpEnvelope, CadenceError> {
+        let hlc = self.clock.tick(now_ms)?;
+        let op = SyncOp {
+            opus_id: self.opus_id,
+            octave_id: self.octave_id,
+            record_id,
+            collection: collection.to_owned(),
+            hlc,
+            kind: SyncOpKind::SetField {
+                field: field.to_owned(),
+                value,
+                policy,
+                resolve_conflicts: false,
+            },
+        };
+        self.record_and_apply_local_op(&op, epoch_key)
+    }
+
+    /// Explicitly resolves retained conflicts on a `PreserveConflicts` field to `winning_value`.
+    pub fn resolve_field_conflict(
+        &mut self,
+        record_id: RecordId,
+        collection: &str,
+        field: &str,
+        winning_value: FieldValue,
+        epoch_key: &EpochKey,
+        now_ms: u64,
+    ) -> Result<EncryptedOpEnvelope, CadenceError> {
+        let hlc = self.clock.tick(now_ms)?;
+        let op = SyncOp {
+            opus_id: self.opus_id,
+            octave_id: self.octave_id,
+            record_id,
+            collection: collection.to_owned(),
+            hlc,
+            kind: SyncOpKind::SetField {
+                field: field.to_owned(),
+                value: winning_value,
+                policy: ConflictPolicy::PreserveConflicts,
+                resolve_conflicts: true,
+            },
+        };
+        self.record_and_apply_local_op(&op, epoch_key)
+    }
+
+    /// Inserts `text` into a collaborative `TextCrdt` field at visible offset `visible_pos`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_text(
+        &mut self,
+        record_id: RecordId,
+        collection: &str,
+        field: &str,
+        visible_pos: usize,
+        text: &str,
+        epoch_key: &EpochKey,
+        now_ms: u64,
+    ) -> Result<EncryptedOpEnvelope, CadenceError> {
+        let hlc = self.clock.tick(now_ms)?;
+        let mut state = self.load_or_init_record(record_id, collection, hlc, epoch_key)?;
+        if state.is_shredded() {
+            return Err(CadenceError::RecordShredded);
+        }
+
+        let text_ops = if let Some(cell) = state.fields.get_mut(field) {
+            match &mut cell.value {
+                FieldValue::CollaborativeText(crdt) => crdt.insert_str(visible_pos, text, hlc),
+                _ => return Err(CadenceError::FieldTypeMismatch),
+            }
+        } else {
+            let mut crdt = TextCrdt::new();
+            crdt.insert_str(visible_pos, text, hlc)
+        };
+
+        let op = SyncOp {
+            opus_id: self.opus_id,
+            octave_id: self.octave_id,
+            record_id,
+            collection: collection.to_owned(),
+            hlc,
+            kind: SyncOpKind::TextDelta {
+                field: field.to_owned(),
+                ops: text_ops,
+            },
+        };
+        self.record_and_apply_local_op(&op, epoch_key)
+    }
+
+    /// Deletes `count` visible characters starting at `visible_pos` from a collaborative `TextCrdt` field.
+    #[allow(clippy::too_many_arguments)]
+    pub fn delete_text(
+        &mut self,
+        record_id: RecordId,
+        collection: &str,
+        field: &str,
+        visible_pos: usize,
+        count: usize,
+        epoch_key: &EpochKey,
+        now_ms: u64,
+    ) -> Result<EncryptedOpEnvelope, CadenceError> {
+        let hlc = self.clock.tick(now_ms)?;
+        let mut state = self.load_or_init_record(record_id, collection, hlc, epoch_key)?;
+        if state.is_shredded() {
+            return Err(CadenceError::RecordShredded);
+        }
+
+        let text_ops = match state.fields.get_mut(field) {
+            Some(cell) => match &mut cell.value {
+                FieldValue::CollaborativeText(crdt) => crdt.delete_range(visible_pos, count),
+                _ => return Err(CadenceError::FieldTypeMismatch),
+            },
+            None => return Err(CadenceError::NotFound),
+        };
+
+        let op = SyncOp {
+            opus_id: self.opus_id,
+            octave_id: self.octave_id,
+            record_id,
+            collection: collection.to_owned(),
+            hlc,
+            kind: SyncOpKind::TextDelta {
+                field: field.to_owned(),
+                ops: text_ops,
+            },
+        };
+        self.record_and_apply_local_op(&op, epoch_key)
+    }
+
+    /// Soft-deletes `record_id` (moves to Trash while preserving field contents & concurrent offline edits).
+    pub fn soft_delete(
+        &mut self,
+        record_id: RecordId,
+        collection: &str,
+        epoch_key: &EpochKey,
+        now_ms: u64,
+    ) -> Result<EncryptedOpEnvelope, CadenceError> {
+        let hlc = self.clock.tick(now_ms)?;
+        let op = SyncOp {
+            opus_id: self.opus_id,
+            octave_id: self.octave_id,
+            record_id,
+            collection: collection.to_owned(),
+            hlc,
+            kind: SyncOpKind::SoftDelete,
+        };
+        self.record_and_apply_local_op(&op, epoch_key)
+    }
+
+    /// Restores a previously soft-deleted record from Trash (unless permanently shredded).
+    pub fn restore_from_trash(
+        &mut self,
+        record_id: RecordId,
+        collection: &str,
+        epoch_key: &EpochKey,
+        now_ms: u64,
+    ) -> Result<EncryptedOpEnvelope, CadenceError> {
+        let hlc = self.clock.tick(now_ms)?;
+        let op = SyncOp {
+            opus_id: self.opus_id,
+            octave_id: self.octave_id,
+            record_id,
+            collection: collection.to_owned(),
+            hlc,
+            kind: SyncOpKind::RestoreFromTrash,
+        };
+        self.record_and_apply_local_op(&op, epoch_key)
+    }
+
+    /// Permanently hard-deletes and crypto-shreds `record_id`, purging prior encrypted ops locally
+    /// and emitting a permanent tombstone that drops all late offline edits forever.
+    pub fn shred_record(
+        &mut self,
+        record_id: RecordId,
+        collection: &str,
+        epoch_key: &EpochKey,
+        now_ms: u64,
+    ) -> Result<EncryptedOpEnvelope, CadenceError> {
+        let hlc = self.clock.tick(now_ms)?;
+        let op = SyncOp {
+            opus_id: self.opus_id,
+            octave_id: self.octave_id,
+            record_id,
+            collection: collection.to_owned(),
+            hlc,
+            kind: SyncOpKind::ShredRecord,
+        };
+        // Purge all historical ciphertext ops for this record before persisting the shred tombstone.
+        self.store.purge_record_ops(record_id)?;
+        self.record_and_apply_local_op(&op, epoch_key)
+    }
+
+    /// Loads and decrypts one materialized record (returns `None` if never created).
+    pub fn get_record(
+        &self,
+        record_id: RecordId,
+        epoch_key: &EpochKey,
+    ) -> Result<Option<RecordState>, CadenceError> {
+        let Some(row) = self.store.get_record_snapshot(record_id)? else {
+            return Ok(None);
+        };
+        Ok(Some(decode_snapshot_row(&row, epoch_key)?))
+    }
+
+    /// Queries records in `collection` using the global soft-delete [`RecordFilter`].
+    ///
+    /// Defaults to [`RecordFilter::Active`] (hiding trashed items); shredded records are never returned.
+    pub fn query_records(
+        &self,
+        collection: Option<&str>,
+        filter: RecordFilter,
+        epoch_key: &EpochKey,
+    ) -> Result<Vec<RecordState>, CadenceError> {
+        let rows =
+            self.store
+                .list_record_snapshots(self.opus_id, self.octave_id, collection, filter)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let state = decode_snapshot_row(&row, epoch_key)?;
+            if state.matches_filter(filter) {
+                out.push(state);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Synchronizes local encrypted ops with any blind [`SyncTransport`] (cloud relay or LAN peer).
+    pub fn sync_with<T: SyncTransport>(
+        &mut self,
+        transport: &T,
+        cursor_key: &str,
+        epoch_key: &EpochKey,
+        now_ms: u64,
+    ) -> Result<SyncSummary, CadenceError> {
+        // 1. Push local unsynced encrypted ops.
+        let unsynced = self.store.list_unsynced_ops(self.opus_id, self.octave_id)?;
+        let mut pushed_ops = 0usize;
+        if !unsynced.is_empty() {
+            let acks = transport.push_ops(self.opus_id, self.octave_id, &unsynced)?;
+            for (op_id, seq) in acks {
+                self.store.mark_op_synced(op_id, seq)?;
+                pushed_ops += 1;
+            }
+        }
+
+        // 2. Pull remote encrypted ops past our cursor and merge deterministically.
+        let mut cursor = self.store.get_sync_cursor(cursor_key)?;
+        let mut applied_remote_ops = 0usize;
+
+        loop {
+            let batch = transport.pull_ops(
+                self.opus_id,
+                self.octave_id,
+                cursor,
+                DEFAULT_PULL_BATCH_LIMIT,
+            )?;
+            if batch.is_empty() {
+                break;
+            }
+            let batch_len = batch.len();
+            for env in batch {
+                if let Some(seq) = env.server_seq
+                    && seq > cursor
+                {
+                    cursor = seq;
+                }
+                if self.ingest_remote_op(&env, epoch_key, now_ms)? {
+                    applied_remote_ops += 1;
+                }
+            }
+            self.store
+                .set_sync_cursor(cursor_key, self.opus_id, self.octave_id, cursor)?;
+            if batch_len < DEFAULT_PULL_BATCH_LIMIT {
+                break;
+            }
+        }
+
+        Ok(SyncSummary {
+            pushed_ops,
+            applied_remote_ops,
+            new_cursor: cursor,
+        })
+    }
+
+    /// Ingests a single remote encrypted op directly (works for push streams, LAN P2P, or USB files).
+    pub fn ingest_remote_op(
+        &mut self,
+        env: &EncryptedOpEnvelope,
+        epoch_key: &EpochKey,
+        now_ms: u64,
+    ) -> Result<bool, CadenceError> {
+        if env.opus_id != self.opus_id || env.octave_id != self.octave_id {
+            return Err(CadenceError::InvalidOperation);
+        }
+
+        let op = env.open(epoch_key)?;
+        let _ = self
+            .clock
+            .receive(op.hlc, now_ms, self.max_clock_drift_ms)?;
+
+        // If record is already shredded locally, ignore non-shred late ops without storing them.
+        if let Some(existing) = self.get_record(op.record_id, epoch_key)?
+            && existing.is_shredded()
+            && !matches!(op.kind, SyncOpKind::ShredRecord)
+        {
+            return Ok(false);
+        }
+
+        if matches!(op.kind, SyncOpKind::ShredRecord) {
+            self.store.purge_record_ops(op.record_id)?;
+        }
+
+        let inserted = self.store.save_op(env)?;
+        if !inserted {
+            return Ok(false);
+        }
+
+        self.apply_op_to_snapshot(&op, epoch_key)?;
+        Ok(true)
+    }
+
+    /// Encrypts and broadcasts an ephemeral cursor/selection update over `SyncChannel::EphemeralPresence`.
+    ///
+    /// Never writes to `CadenceStore` or durable op logs.
+    pub fn publish_presence<T: SyncTransport>(
+        &self,
+        transport: &T,
+        update: &PresenceUpdate,
+        epoch_key: &EpochKey,
+    ) -> Result<(), CadenceError> {
+        let frame = update.seal(epoch_key)?;
+        transport.broadcast_presence(&frame)
+    }
+
+    /// Polls and decrypts incoming ephemeral presence frames, pruning expired cursors.
+    pub fn poll_presence<T: SyncTransport>(
+        &mut self,
+        transport: &T,
+        epoch_key: &EpochKey,
+        now_ms: u64,
+    ) -> Result<usize, CadenceError> {
+        let frames = transport.poll_presence(self.opus_id, self.octave_id, self.device_id)?;
+        let mut received = 0usize;
+        for frame in frames {
+            if let Ok(update) = frame.open(epoch_key) {
+                self.presence.upsert(update);
+                received += 1;
+            }
+        }
+        self.presence.prune_expired(now_ms);
+        Ok(received)
+    }
+
+    /// Returns all currently active (non-expired) remote cursors on `record_id`.
+    pub fn active_cursors(&self, record_id: RecordId, now_ms: u64) -> Vec<&PresenceUpdate> {
+        self.presence.active_for_record(record_id, now_ms)
+    }
+
+    /// Splits and encrypts a binary attachment into content-addressed chunks stored locally.
+    pub fn store_attachment(
+        &self,
+        data: &[u8],
+        epoch_key: &EpochKey,
+        chunk_size: usize,
+    ) -> Result<BlobManifest, CadenceError> {
+        let (manifest, chunks) =
+            seal_blob_chunks(self.opus_id, self.octave_id, data, epoch_key, chunk_size)?;
+        for chunk in chunks {
+            self.store.save_blob_chunk(&chunk)?;
+        }
+        Ok(manifest)
+    }
+
+    /// Uploads all local chunks referenced by `manifest` to a blind [`SyncTransport`].
+    pub fn push_attachment_chunks<T: SyncTransport>(
+        &self,
+        transport: &T,
+        manifest: &BlobManifest,
+    ) -> Result<usize, CadenceError> {
+        let mut uploaded = 0usize;
+        for hash in &manifest.chunk_hashes {
+            let chunk = self
+                .store
+                .get_blob_chunk(hash)?
+                .ok_or(CadenceError::MissingBlobChunk(*hash))?;
+            transport.put_blob_chunk(&chunk)?;
+            uploaded += 1;
+        }
+        Ok(uploaded)
+    }
+
+    /// Reassembles and verifies an encrypted attachment, lazily fetching any missing chunks from
+    /// `transport` and caching them locally for offline reuse.
+    pub fn load_attachment<T: SyncTransport>(
+        &self,
+        transport: Option<&T>,
+        manifest: &BlobManifest,
+        epoch_key: &EpochKey,
+    ) -> Result<Vec<u8>, CadenceError> {
+        open_blob_chunks(self.opus_id, self.octave_id, manifest, epoch_key, |hash| {
+            if let Some(local) = self.store.get_blob_chunk(hash)? {
+                return Ok(Some(local));
+            }
+            let Some(remote) = transport else {
+                return Ok(None);
+            };
+            let fetched = remote.fetch_blob_chunk(self.opus_id, self.octave_id, hash)?;
+            if let Some(chunk) = &fetched {
+                self.store.save_blob_chunk(chunk)?;
+            }
+            Ok(fetched)
+        })
+    }
+
+    fn record_and_apply_local_op(
+        &self,
+        op: &SyncOp,
+        epoch_key: &EpochKey,
+    ) -> Result<EncryptedOpEnvelope, CadenceError> {
+        let env = op.seal(epoch_key, PaddingProfile::Bucket256)?;
+        let _ = self.store.save_op(&env)?;
+        self.apply_op_to_snapshot(op, epoch_key)?;
+        Ok(env)
+    }
+
+    fn load_or_init_record(
+        &self,
+        record_id: RecordId,
+        collection: &str,
+        hlc: Hlc,
+        epoch_key: &EpochKey,
+    ) -> Result<RecordState, CadenceError> {
+        if let Some(existing) = self.get_record(record_id, epoch_key)? {
+            Ok(existing)
+        } else {
+            Ok(RecordState::new(
+                self.opus_id,
+                self.octave_id,
+                record_id,
+                collection,
+                hlc,
+            ))
+        }
+    }
+
+    fn apply_op_to_snapshot(&self, op: &SyncOp, epoch_key: &EpochKey) -> Result<(), CadenceError> {
+        let mut state =
+            self.load_or_init_record(op.record_id, &op.collection, op.hlc, epoch_key)?;
+
+        match &op.kind {
+            SyncOpKind::SetField {
+                field,
+                value,
+                policy,
+                resolve_conflicts,
+            } => state.apply_set_field(field, value.clone(), op.hlc, *policy, *resolve_conflicts),
+            SyncOpKind::TextDelta { field, ops } => state.apply_text_ops(field, ops, op.hlc)?,
+            SyncOpKind::SoftDelete => state.apply_soft_delete(op.hlc),
+            SyncOpKind::RestoreFromTrash => state.apply_restore(op.hlc),
+            SyncOpKind::ShredRecord => state.apply_shred(op.hlc),
+        }
+
+        let row = encode_snapshot_row(&state, epoch_key)?;
+        self.store.save_record_snapshot(&row)
+    }
+}
+
+fn encode_snapshot_row(
+    state: &RecordState,
+    epoch_key: &EpochKey,
+) -> Result<StoredRecordRow, CadenceError> {
+    let fermata_snapshot = if state.is_shredded() {
+        // Permanently shredded records carry no encrypted payload bytes (crypto-shredded).
+        Vec::new()
+    } else {
+        let mut raw = state.to_canonical_bytes()?;
+        let ctx = EnvelopeContext {
+            opus_id: state.opus_id,
+            octave_id: state.octave_id,
+            record_id: state.record_id,
+            version: SNAPSHOT_AAD_VERSION,
+        };
+        let sealed = VaultEnvelope::seal(
+            &ctx,
+            &raw,
+            &[VaultRecipient::Epoch(epoch_key)],
+            PaddingProfile::Bucket256,
+        );
+        cantus_core::secret::zeroize_slice(&mut raw);
+        sealed?
+    };
+
+    let trashed_at_hlc = if state.is_trashed() {
+        state.trashed_at.map(|h| h.to_bytes())
+    } else {
+        None
+    };
+
+    Ok(StoredRecordRow {
+        record_id: state.record_id,
+        opus_id: state.opus_id,
+        octave_id: state.octave_id,
+        collection: state.collection.clone(),
+        trashed_at_hlc,
+        shredded: state.is_shredded(),
+        updated_at_hlc: state.updated_at.to_bytes(),
+        fermata_snapshot,
+    })
+}
+
+fn decode_snapshot_row(
+    row: &StoredRecordRow,
+    epoch_key: &EpochKey,
+) -> Result<RecordState, CadenceError> {
+    let updated_at = Hlc::from_bytes(&row.updated_at_hlc);
+    if row.shredded {
+        let mut tomb = RecordState::new(
+            row.opus_id,
+            row.octave_id,
+            row.record_id,
+            row.collection.clone(),
+            updated_at,
+        );
+        tomb.shredded_at = Some(updated_at);
+        return Ok(tomb);
+    }
+
+    let ctx = EnvelopeContext {
+        opus_id: row.opus_id,
+        octave_id: row.octave_id,
+        record_id: row.record_id,
+        version: SNAPSHOT_AAD_VERSION,
+    };
+    let mut pt = VaultEnvelope::open_with_epoch(&ctx, &row.fermata_snapshot, epoch_key)?;
+    let state = RecordState::from_canonical_bytes(&pt);
+    cantus_core::secret::zeroize_slice(&mut pt);
+    state
+}

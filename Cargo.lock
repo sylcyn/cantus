@@ -93,8 +93,10 @@ dependencies = [
 name = "cantus-cadence"
 version = "0.1.0"
 dependencies = [
+ "cantus-clef",
  "cantus-core",
  "cantus-fermata",
+ "rusqlite",
 ]
 
 [[package]]
