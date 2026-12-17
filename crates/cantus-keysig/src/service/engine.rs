@@ -15,6 +15,71 @@ use crate::error::KeysigError;
 const ENGINE_MAGIC: &[u8; 4] = b"KSIG";
 const ENGINE_VERSION: u8 = 1;
 
+/// Fluent builder for constructing a configured offline [`PolicyEngine`] in one chained expression.
+#[derive(Debug, Default, Clone)]
+pub struct PolicyEngineBuilder {
+    engine: PolicyEngine,
+}
+
+impl PolicyEngineBuilder {
+    /// Adds a [`PolicyStatement`] (`Allow` or `Deny`).
+    #[must_use]
+    pub fn with_policy(mut self, policy: PolicyStatement) -> Self {
+        self.engine.add_policy(policy);
+        self
+    }
+
+    /// Assigns an RBAC role to `user_id`.
+    #[must_use]
+    pub fn with_user_role(mut self, user_id: UserId, role: impl Into<String>) -> Self {
+        self.engine.assign_role_to_user(user_id, role);
+        self
+    }
+
+    /// Assigns an RBAC role to all members of `group_id`.
+    #[must_use]
+    pub fn with_group_role(mut self, group_id: GroupId, role: impl Into<String>) -> Self {
+        self.engine.assign_role_to_group(group_id, role);
+        self
+    }
+
+    /// Maps an `action` to a required `ReBAC` relation.
+    #[must_use]
+    pub fn with_action_relation(
+        mut self,
+        action: impl Into<String>,
+        relation: impl Into<String>,
+    ) -> Self {
+        self.engine.map_action_to_relation(action, relation);
+        self
+    }
+
+    /// Declares a `ReBAC` relation implication (e.g., `"owner"` implies `"editor"`).
+    #[must_use]
+    pub fn with_relation_implication(
+        mut self,
+        higher_relation: impl Into<String>,
+        lower_relation: impl Into<String>,
+    ) -> Self {
+        self.engine
+            .add_relation_implication(higher_relation, lower_relation);
+        self
+    }
+
+    /// Adds a `ReBAC` relationship tuple.
+    #[must_use]
+    pub fn with_tuple(mut self, tuple: RelationshipTuple) -> Self {
+        self.engine.add_tuple(tuple);
+        self
+    }
+
+    /// Finalizes and returns the configured [`PolicyEngine`].
+    #[must_use]
+    pub fn build(self) -> PolicyEngine {
+        self.engine
+    }
+}
+
 /// Dynamic, strictly offline authorization engine combining RBAC, ABAC, and `ReBAC`.
 ///
 /// Evaluation precedence (matching AWS IAM / Cedar):
@@ -41,6 +106,13 @@ impl PolicyEngine {
             group_roles: BTreeMap::new(),
             action_relations: BTreeMap::new(),
             relationships: RelationshipGraph::new(),
+        }
+    }
+
+    /// Starts a fluent [`PolicyEngineBuilder`] mirroring ASP.NET's `AddAuthorization(...)`.
+    pub fn builder() -> PolicyEngineBuilder {
+        PolicyEngineBuilder {
+            engine: Self::new(),
         }
     }
 

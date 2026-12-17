@@ -27,7 +27,7 @@ pub use adapters::memory::MemoryClefStore;
 #[cfg(feature = "sqlite")]
 pub use adapters::sqlite::{SharedSqliteConnection, SqliteClefStore};
 pub use cantus_core::{GroupId, OctaveId, OpusId, UserId};
-pub use cantus_fermata::EnvelopeMode;
+pub use cantus_fermata::{EnvelopeMode, RecoveryCode};
 pub use domain::auth::{
     LoginChallenge, LoginProof, PasskeyAssertion, PasskeyCredentialRecord,
     PasswordCredentialRecord, TotpCredentialRecord, build_passkey_transcript, prove_password_login,

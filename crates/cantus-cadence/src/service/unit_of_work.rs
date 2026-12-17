@@ -159,7 +159,11 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
 
     /// Diffs, encrypts, and commits all queued mutations in **one single atomic storage
     /// transaction**, updates local indexes, and fires registered `on_change` listeners.
-    pub fn save_changes(mut self) -> Result<SaveSummary, CadenceError> {
+    ///
+    /// Takes `&mut self` so callers can chain in a single fluent expression
+    /// (`engine.begin_unit_of_work(&key, now).save(&a).save(&b).save_changes()?`) or commit
+    /// across multiple statements cleanly.
+    pub fn save_changes(&mut self) -> Result<SaveSummary, CadenceError> {
         let mutations = core::mem::take(&mut self.pending);
         if mutations.is_empty() {
             return Ok(SaveSummary::default());

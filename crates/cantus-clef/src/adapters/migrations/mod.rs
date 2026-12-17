@@ -5,6 +5,7 @@
 //! `cantus-cadence` and downstream application tables without naming collisions.
 
 pub mod m0001_init;
+pub mod m0002_lifecycle_and_recovery_codes;
 
 use core::fmt::Write;
 
@@ -15,7 +16,8 @@ use cantus_core::migration::{MigrationSpec, SchemaSnapshot, SqlDialect};
 pub const MIGRATION_COMPONENT: &str = "cantus-clef";
 
 /// Ordered list of all `cantus-clef` schema migrations.
-pub const MIGRATIONS: &[MigrationSpec] = &[m0001_init::SPEC];
+pub const MIGRATIONS: &[MigrationSpec] =
+    &[m0001_init::SPEC, m0002_lifecycle_and_recovery_codes::SPEC];
 
 /// Computes the live [`SchemaSnapshot`] for `cantus-clef` by replaying [`MIGRATIONS`].
 pub fn schema_snapshot() -> Result<SchemaSnapshot, CoreError> {

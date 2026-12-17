@@ -268,6 +268,7 @@ fn decode_blind_registration(
             encrypted_profile,
             recovery_wrapped_umk,
             disabled,
+            min_token_issued_at_ms: 0,
             created_at_ms,
         },
         credential: PasswordCredentialRecord {
@@ -376,6 +377,13 @@ impl BrokerRequest {
                     Some(code) => {
                         enc.write_bool(true);
                         enc.write_u32(code);
+                    }
+                    None => enc.write_bool(false),
+                }
+                match &proof.totp_recovery_code {
+                    Some(rc) => {
+                        enc.write_bool(true);
+                        enc.write_str(rc)?;
                     }
                     None => enc.write_bool(false),
                 }
@@ -517,6 +525,11 @@ impl BrokerRequest {
                 } else {
                     None
                 };
+                let totp_recovery_code = if dec.read_bool()? {
+                    Some(dec.read_str()?.to_owned())
+                } else {
+                    None
+                };
                 let now_ms = dec.read_u64()?;
                 Self::FinishPasswordLogin {
                     proof: LoginProof {
@@ -524,6 +537,7 @@ impl BrokerRequest {
                         client_nonce,
                         signature,
                         totp_code,
+                        totp_recovery_code,
                     },
                     now_ms,
                 }

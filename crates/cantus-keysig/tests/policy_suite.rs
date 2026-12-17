@@ -129,3 +129,51 @@ fn explicit_deny_overrides_both_rbac_allow_and_rebac_inheritance() -> Result<(),
     );
     Ok(())
 }
+
+#[test]
+fn fluent_policy_engine_builder_and_default_workspace_helpers() {
+    let alice = UserId::from_bytes([0xa1; 16]);
+    let bob = UserId::from_bytes([0xb2; 16]);
+
+    let engine = PolicyEngine::builder()
+        .with_user_role(alice, "admin")
+        .with_policy(
+            PolicyStatement::allow("allow-admin")
+                .for_role("admin")
+                .actions(&["vault:*"])
+                .on_resource_type("note"),
+        )
+        .with_policy(
+            PolicyStatement::allow("allow-public-read")
+                .for_any()
+                .actions(&["vault:read"])
+                .on_resource_type("note")
+                .when(Condition::ResourceAttrEquals {
+                    key: "visibility".to_owned(),
+                    value: "public".to_owned(),
+                }),
+        )
+        .build();
+
+    let alice_ctx = PrincipalContext::in_default_workspace(alice, vec![]);
+    let bob_ctx = PrincipalContext::in_default_workspace(bob, vec![]);
+    let public_note =
+        ResourceContext::in_default_workspace("note", "n-1").with_attr("visibility", "public");
+    let private_note = ResourceContext::in_default_workspace("note", "n-2");
+
+    assert!(
+        engine
+            .evaluate(&alice_ctx, "vault:delete", &private_note)
+            .is_allowed()
+    );
+    assert!(
+        engine
+            .evaluate(&bob_ctx, "vault:read", &public_note)
+            .is_allowed()
+    );
+    assert!(
+        !engine
+            .evaluate(&bob_ctx, "vault:read", &private_note)
+            .is_allowed()
+    );
+}

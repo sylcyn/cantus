@@ -534,6 +534,39 @@ impl<S: CadenceStore> CadenceEngine<S> {
         self.record_and_apply_local_op(&op, epoch_key)
     }
 
+    /// Permanently crypto-shreds all `Trashed` records (optionally scoped to `collection` and/or
+    /// `older_than_ms` based on each record's `trashed_at` HLC timestamp) in one atomic batch.
+    ///
+    /// Returns the number of records permanently purged from Trash.
+    pub fn empty_trash(
+        &mut self,
+        collection: Option<&str>,
+        older_than_ms: Option<u64>,
+        epoch_key: &EpochKey,
+        now_ms: u64,
+    ) -> Result<usize, CadenceError> {
+        let trashed = self.query_records(collection, RecordFilter::Trashed, epoch_key)?;
+        let targets: Vec<(RecordId, String)> = trashed
+            .into_iter()
+            .filter(|rec| {
+                older_than_ms.is_none_or(|cutoff| {
+                    rec.trashed_at.is_some_and(|hlc| hlc.physical_ms <= cutoff)
+                })
+            })
+            .map(|rec| (rec.record_id, rec.collection))
+            .collect();
+        let count = targets.len();
+        if count == 0 {
+            return Ok(0);
+        }
+        let mut uow = self.begin_unit_of_work(epoch_key, now_ms);
+        for (id, col) in targets {
+            uow.shred_record(id, &col);
+        }
+        let _ = uow.save_changes()?;
+        Ok(count)
+    }
+
     /// Loads and decrypts one materialized record (returns `None` if never created).
     pub fn get_record(
         &self,

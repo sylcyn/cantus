@@ -128,6 +128,13 @@ impl PolicyStatement {
         }
     }
 
+    /// Scopes this statement to any authenticated principal.
+    #[must_use]
+    pub fn for_any(mut self) -> Self {
+        self.principal = PrincipalMatcher::Any;
+        self
+    }
+
     /// Scopes this statement to a specific `UserId`.
     #[must_use]
     pub fn for_user(mut self, user_id: UserId) -> Self {

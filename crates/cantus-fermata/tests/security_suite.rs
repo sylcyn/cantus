@@ -318,3 +318,52 @@ fn recovery_kit_and_password_wrap_restore_identical_master_keys() -> Result<(), 
 
     Ok(())
 }
+
+#[test]
+fn apple_style_recovery_code_format_checksum_and_typo_normalization() -> Result<(), FermataError> {
+    use cantus_fermata::RecoveryCode;
+
+    let code = RecoveryCode::generate()?;
+    let printable = code.to_printable();
+
+    // Exact Apple-style 28-char format: 7 hyphenated groups of 4 (`XXXX-XXXX-...-XXXX`, len 34).
+    assert_eq!(printable.len(), 34);
+    let groups: Vec<&str> = printable.split('-').collect();
+    assert_eq!(groups.len(), 7);
+    assert!(groups.iter().all(|g| g.len() == 4));
+
+    // Lowercase + whitespace + visual typo substitutions (0->O, 1->l/I) normalize identically.
+    let messy = printable
+        .to_lowercase()
+        .replace('0', "o")
+        .replace('1', "I")
+        .replace('-', " ");
+    let parsed = RecoveryCode::from_printable(&messy)?;
+    assert_eq!(parsed.as_bytes(), code.as_bytes());
+    assert_eq!(RecoveryCode::normalize(&messy)?, printable);
+
+    // Single-character flip fails the 12-bit BLAKE3 checksum immediately.
+    let mut bad = printable.into_bytes();
+    bad[0] = if bad[0] == b'2' { b'3' } else { b'2' };
+    let bad_str = String::from_utf8(bad).map_err(|_| FermataError::InvalidEnvelope)?;
+    assert!(matches!(
+        RecoveryCode::from_printable(&bad_str),
+        Err(FermataError::InvalidRecoveryKit)
+    ));
+
+    // Keyed digest & subkey derivation are deterministic and domain-separated.
+    let key = [0x42u8; 32];
+    assert_eq!(
+        code.keyed_digest(&key, b"ctx-a"),
+        parsed.keyed_digest(&key, b"ctx-a")
+    );
+    assert_ne!(
+        code.keyed_digest(&key, b"ctx-a"),
+        code.keyed_digest(&key, b"ctx-b")
+    );
+    assert_eq!(
+        code.derive_subkey("backup")?.key_id(),
+        parsed.derive_subkey("backup")?.key_id()
+    );
+    Ok(())
+}

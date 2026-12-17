@@ -45,6 +45,11 @@ impl PrincipalContext {
         }
     }
 
+    /// Shorthand for single-org/single-location apps using `OpusId::DEFAULT` and `OctaveId::DEFAULT`.
+    pub const fn in_default_workspace(user_id: UserId, groups: Vec<GroupId>) -> Self {
+        Self::new(user_id, OpusId::DEFAULT, OctaveId::DEFAULT, groups)
+    }
+
     /// Fluent helper attaching an ABAC attribute to this principal.
     #[must_use]
     pub fn with_attr(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
@@ -86,6 +91,19 @@ impl ResourceContext {
             owner_id: None,
             attributes: BTreeMap::new(),
         }
+    }
+
+    /// Shorthand for single-org/single-location apps using `OpusId::DEFAULT` and `OctaveId::DEFAULT`.
+    pub fn in_default_workspace(
+        resource_type: impl Into<String>,
+        resource_id: impl Into<String>,
+    ) -> Self {
+        Self::new(
+            OpusId::DEFAULT,
+            OctaveId::DEFAULT,
+            resource_type,
+            resource_id,
+        )
     }
 
     /// Sets the owning `UserId` on this resource.

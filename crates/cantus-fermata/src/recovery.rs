@@ -15,12 +15,16 @@ use crate::prim::{self, AEAD_NONCE_LEN, Argon2Params, SYMMETRIC_KEY_LEN};
 
 const CROCKFORD_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const RECOVERY_CHECKSUM_CTX: &str = "cantus.fermata.v1.recovery-kit.checksum";
+const RECOVERY_CODE_CHECKSUM_CTX: &str = "cantus.fermata.v1.recovery-code.checksum";
 const RECOVERY_WRAP_CTX: &str = "cantus.fermata.v1.recovery-kit.wrap-key";
 const RECOVERY_WRAP_AAD: &[u8] = b"cantus.fermata.v1.recovery-wrap";
 const PASSWORD_WRAP_AAD: &[u8] = b"cantus.fermata.v1.password-wrap";
 const RECOVERY_RAW_BYTES: usize = 32;
 const RECOVERY_CHECKSUM_BYTES: usize = 2;
 const RECOVERY_TOTAL_BYTES: usize = RECOVERY_RAW_BYTES + RECOVERY_CHECKSUM_BYTES;
+const RECOVERY_CODE_RAW_BYTES: usize = 16;
+const RECOVERY_CODE_CHARS: usize = 28;
+const RECOVERY_GROUP_LEN: usize = 4;
 
 /// 256-bit Personal Recovery Key capable of independently restoring a [`UserMasterKey`].
 pub struct RecoveryKit {
@@ -48,14 +52,7 @@ impl RecoveryKit {
         let encoded = encode_crockford_base32(&payload);
         zeroize_slice(&mut payload);
 
-        let mut grouped = String::with_capacity(encoded.len() + encoded.len() / 4);
-        for (i, ch) in encoded.chars().enumerate() {
-            if i > 0 && i % 4 == 0 {
-                grouped.push('-');
-            }
-            grouped.push(ch);
-        }
-        grouped
+        format_hyphenated_groups(&encoded, RECOVERY_GROUP_LEN)
     }
 
     /// Parses and checksum-verifies a printable Crockford Base32 recovery kit string.
@@ -130,6 +127,140 @@ impl RecoveryKit {
 impl fmt::Debug for RecoveryKit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("RecoveryKit([REDACTED])")
+    }
+}
+
+/// Apple-style 28-character hyphenated recovery token (`XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`).
+///
+/// Packs 128 bits of OS-CSPRNG entropy plus a 12-bit domain-separated `BLAKE3` checksum
+/// (`140 bits = 28 Crockford Base32 chars = 7 exact 4-character hyphenated groups`) with
+/// zero trailing partial block, case-insensitive input, and visual typo normalization
+/// (`O` -> `0`, `I`/`L` -> `1`).
+pub struct RecoveryCode {
+    secret: SecretBytes,
+}
+
+impl RecoveryCode {
+    /// Generates a new 128-bit Apple-style [`RecoveryCode`] from the OS CSPRNG.
+    pub fn generate() -> Result<Self, FermataError> {
+        let mut raw = prim::random_array::<RECOVERY_CODE_RAW_BYTES>()?;
+        let secret = SecretBytes::from_vec(raw.to_vec());
+        zeroize_slice(&mut raw);
+        Ok(Self { secret })
+    }
+
+    /// Formats the code in Apple's canonical 28-character hyphenated format:
+    /// `XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`.
+    pub fn to_printable(&self) -> String {
+        let mut payload = [0u8; 18];
+        payload[..RECOVERY_CODE_RAW_BYTES].copy_from_slice(self.secret.as_slice());
+        let checksum = recovery_code_checksum(self.secret.as_slice());
+        payload[16] = checksum[0];
+        payload[17] = checksum[1];
+
+        let mut encoded = String::with_capacity(RECOVERY_CODE_CHARS);
+        for i in 0..RECOVERY_CODE_CHARS {
+            let bit_offset = i * 5;
+            let byte_idx = bit_offset / 8;
+            let bit_in_byte = bit_offset % 8;
+            let two_bytes = u16::from_be_bytes([payload[byte_idx], payload[byte_idx + 1]]);
+            let idx = ((two_bytes >> (11 - bit_in_byte)) & 0x1f) as usize;
+            encoded.push(CROCKFORD_ALPHABET[idx] as char);
+        }
+        zeroize_slice(&mut payload);
+
+        format_hyphenated_groups(&encoded, RECOVERY_GROUP_LEN)
+    }
+
+    /// Parses and checksum-verifies an Apple-style 28-character hyphenated recovery token.
+    ///
+    /// Ignores hyphens and whitespace, is case-insensitive, and normalizes `O` -> `0`,
+    /// `I`/`L` -> `1`.
+    pub fn from_printable(input: &str) -> Result<Self, FermataError> {
+        let mut symbols = [0u8; RECOVERY_CODE_CHARS];
+        let mut count = 0usize;
+        for &b in input.as_bytes() {
+            if b == b'-' || b.is_ascii_whitespace() {
+                continue;
+            }
+            if count >= RECOVERY_CODE_CHARS {
+                zeroize_slice(&mut symbols);
+                return Err(FermataError::InvalidRecoveryKit);
+            }
+            let Some(val) = decode_crockford_char(b) else {
+                zeroize_slice(&mut symbols);
+                return Err(FermataError::InvalidRecoveryKit);
+            };
+            symbols[count] = val;
+            count += 1;
+        }
+        if count != RECOVERY_CODE_CHARS {
+            zeroize_slice(&mut symbols);
+            return Err(FermataError::InvalidRecoveryKit);
+        }
+
+        let mut out = [0u8; 18];
+        let mut bit_buf: u32 = 0;
+        let mut bits: u32 = 0;
+        let mut byte_pos = 0usize;
+        for &val in &symbols {
+            bit_buf = (bit_buf << 5) | u32::from(val);
+            bits += 5;
+            if bits >= 8 {
+                bits -= 8;
+                out[byte_pos] = ((bit_buf >> bits) & 0xff) as u8;
+                byte_pos += 1;
+            }
+        }
+        out[17] = ((bit_buf << 4) & 0xf0) as u8;
+        zeroize_slice(&mut symbols);
+
+        let expected = recovery_code_checksum(&out[..RECOVERY_CODE_RAW_BYTES]);
+        if !ct_eq(&expected, &[out[16], out[17]]) {
+            zeroize_slice(&mut out);
+            return Err(FermataError::InvalidRecoveryKit);
+        }
+
+        let secret = SecretBytes::from_vec(out[..RECOVERY_CODE_RAW_BYTES].to_vec());
+        zeroize_slice(&mut out);
+        Ok(Self { secret })
+    }
+
+    /// Parses, verifies, and returns the canonical uppercase hyphenated representation
+    /// (`XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`).
+    pub fn normalize(input: &str) -> Result<String, FermataError> {
+        Ok(Self::from_printable(input)?.to_printable())
+    }
+
+    /// Exposes the raw 16-byte entropy slice.
+    pub fn as_bytes(&self) -> &[u8] {
+        self.secret.as_slice()
+    }
+
+    /// Computes a domain-separated keyed `BLAKE3` digest for blind server-side storage
+    /// (e.g., single-use TOTP recovery code verification without persisting plaintext codes).
+    pub fn keyed_digest(&self, key: &[u8; 32], context: &[u8]) -> [u8; 32] {
+        let mut msg = Vec::with_capacity(context.len() + RECOVERY_CODE_RAW_BYTES);
+        msg.extend_from_slice(context);
+        msg.extend_from_slice(self.secret.as_slice());
+        let digest = prim::keyed_hash(key, &msg);
+        zeroize_slice(&mut msg);
+        digest
+    }
+
+    /// Derives a domain-separated 256-bit [`crate::EpochKey`] (`epoch = 1`) from this code.
+    pub fn derive_subkey(&self, context: &str) -> Result<crate::keys::EpochKey, FermataError> {
+        let mut derived = prim::kdf_derive_key(context, self.secret.as_slice());
+        let key_id = crate::keys::KeyId::derive(context, &derived);
+        let secret = SecretBytes::from_vec(derived.to_vec());
+        zeroize_slice(&mut derived);
+        crate::keys::EpochKey::from_bytes(key_id, 1, secret)
+    }
+}
+
+impl fmt::Debug for RecoveryCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RecoveryCode([REDACTED])")
     }
 }
 
@@ -222,6 +353,22 @@ pub fn unwrap_master_key_with_password(
 fn recovery_checksum(secret: &[u8]) -> [u8; RECOVERY_CHECKSUM_BYTES] {
     let digest = prim::kdf_derive_key(RECOVERY_CHECKSUM_CTX, secret);
     [digest[0], digest[1]]
+}
+
+fn recovery_code_checksum(secret: &[u8]) -> [u8; 2] {
+    let digest = prim::kdf_derive_key(RECOVERY_CODE_CHECKSUM_CTX, secret);
+    [digest[0], digest[1] & 0xf0]
+}
+
+fn format_hyphenated_groups(encoded: &str, group_len: usize) -> String {
+    let mut grouped = String::with_capacity(encoded.len() + encoded.len() / group_len);
+    for (i, ch) in encoded.chars().enumerate() {
+        if i > 0 && i % group_len == 0 {
+            grouped.push('-');
+        }
+        grouped.push(ch);
+    }
+    grouped
 }
 
 fn encode_crockford_base32(bytes: &[u8]) -> String {

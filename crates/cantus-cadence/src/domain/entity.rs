@@ -1,7 +1,7 @@
 //! Typed entity mapping (`CantusEntity`), `FieldValue` conversions, and the zero-dependency
 //! [`cantus_entity!`] declarative macro for EF-Core-style `DbSet<T>` ergonomics.
 
-use cantus_core::RecordId;
+use cantus_core::{DeviceId, GroupId, OctaveId, OpusId, RecordId, UserId};
 
 use crate::domain::record::{ConflictPolicy, FieldConflict, FieldValue, RecordState};
 use crate::domain::text_crdt::TextCrdt;
@@ -40,6 +40,60 @@ impl IntoFieldValue for i32 {
 impl IntoFieldValue for u32 {
     fn into_field_value(self) -> FieldValue {
         FieldValue::Int64(i64::from(self))
+    }
+}
+
+impl IntoFieldValue for u64 {
+    fn into_field_value(self) -> FieldValue {
+        FieldValue::Int64(self.min(i64::MAX.cast_unsigned()).cast_signed())
+    }
+}
+
+impl IntoFieldValue for f64 {
+    fn into_field_value(self) -> FieldValue {
+        FieldValue::from_f64(self)
+    }
+}
+
+impl IntoFieldValue for Vec<String> {
+    fn into_field_value(self) -> FieldValue {
+        FieldValue::TextList(self)
+    }
+}
+
+impl IntoFieldValue for RecordId {
+    fn into_field_value(self) -> FieldValue {
+        FieldValue::Bytes(self.as_bytes().to_vec())
+    }
+}
+
+impl IntoFieldValue for UserId {
+    fn into_field_value(self) -> FieldValue {
+        FieldValue::Bytes(self.as_bytes().to_vec())
+    }
+}
+
+impl IntoFieldValue for GroupId {
+    fn into_field_value(self) -> FieldValue {
+        FieldValue::Bytes(self.as_bytes().to_vec())
+    }
+}
+
+impl IntoFieldValue for OpusId {
+    fn into_field_value(self) -> FieldValue {
+        FieldValue::Bytes(self.as_bytes().to_vec())
+    }
+}
+
+impl IntoFieldValue for OctaveId {
+    fn into_field_value(self) -> FieldValue {
+        FieldValue::Bytes(self.as_bytes().to_vec())
+    }
+}
+
+impl IntoFieldValue for DeviceId {
+    fn into_field_value(self) -> FieldValue {
+        FieldValue::Bytes(self.as_bytes().to_vec())
     }
 }
 
@@ -118,6 +172,76 @@ impl FromFieldValue for i32 {
             FieldValue::Int64(v) => Self::try_from(*v).map_err(|_| CadenceError::FieldTypeMismatch),
             _ => Err(CadenceError::FieldTypeMismatch),
         }
+    }
+}
+
+impl FromFieldValue for u64 {
+    fn from_field_value(val: &FieldValue) -> Result<Self, CadenceError> {
+        match val {
+            FieldValue::Int64(v) if *v >= 0 => Ok(v.cast_unsigned()),
+            _ => Err(CadenceError::FieldTypeMismatch),
+        }
+    }
+}
+
+impl FromFieldValue for f64 {
+    fn from_field_value(val: &FieldValue) -> Result<Self, CadenceError> {
+        val.as_f64().ok_or(CadenceError::FieldTypeMismatch)
+    }
+}
+
+impl FromFieldValue for Vec<String> {
+    fn from_field_value(val: &FieldValue) -> Result<Self, CadenceError> {
+        match val {
+            FieldValue::TextList(items) => Ok(items.clone()),
+            _ => Err(CadenceError::FieldTypeMismatch),
+        }
+    }
+}
+
+fn bytes_to_id16(val: &FieldValue) -> Result<[u8; 16], CadenceError> {
+    match val {
+        FieldValue::Bytes(b) => b
+            .as_slice()
+            .try_into()
+            .map_err(|_| CadenceError::FieldTypeMismatch),
+        _ => Err(CadenceError::FieldTypeMismatch),
+    }
+}
+
+impl FromFieldValue for RecordId {
+    fn from_field_value(val: &FieldValue) -> Result<Self, CadenceError> {
+        Ok(Self::from_bytes(bytes_to_id16(val)?))
+    }
+}
+
+impl FromFieldValue for UserId {
+    fn from_field_value(val: &FieldValue) -> Result<Self, CadenceError> {
+        Ok(Self::from_bytes(bytes_to_id16(val)?))
+    }
+}
+
+impl FromFieldValue for GroupId {
+    fn from_field_value(val: &FieldValue) -> Result<Self, CadenceError> {
+        Ok(Self::from_bytes(bytes_to_id16(val)?))
+    }
+}
+
+impl FromFieldValue for OpusId {
+    fn from_field_value(val: &FieldValue) -> Result<Self, CadenceError> {
+        Ok(Self::from_bytes(bytes_to_id16(val)?))
+    }
+}
+
+impl FromFieldValue for OctaveId {
+    fn from_field_value(val: &FieldValue) -> Result<Self, CadenceError> {
+        Ok(Self::from_bytes(bytes_to_id16(val)?))
+    }
+}
+
+impl FromFieldValue for DeviceId {
+    fn from_field_value(val: &FieldValue) -> Result<Self, CadenceError> {
+        Ok(Self::from_bytes(bytes_to_id16(val)?))
     }
 }
 

@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 use cantus_core::{OctaveId, OpusId};
 use cantus_fermata::{EpochKey, SigningKeyPair, VerifyingKey};
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::async_sink::{AsyncAuditSink, BackpressurePolicy};
 use crate::domain::{AuditEvent, AuditSeverity, SignedAuditEntry};
 use crate::error::ScoreError;
 use crate::retention::{RetentionPolicy, RetentionReport, execute_retention};
@@ -25,6 +27,8 @@ pub struct ScoreLoggerBuilder {
     min_severity: AuditSeverity,
     security: PayloadSecurity,
     sinks: Vec<Arc<dyn AuditSink>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    async_sinks: Vec<Arc<AsyncAuditSink>>,
     retention: RetentionPolicy,
     initial_tip: (u64, [u8; 32]),
 }
@@ -55,6 +59,23 @@ impl ScoreLoggerBuilder {
     #[must_use]
     pub fn write_to(mut self, sink: Arc<dyn AuditSink>) -> Self {
         self.sinks.push(sink);
+        self
+    }
+
+    /// Wraps `sink` in a non-blocking [`AsyncAuditSink`] inline inside the fluent pipeline
+    /// (mirroring Serilog's `WriteTo.Async(...)`), automatically tracked by [`ScoreLogger::flush`]
+    /// and [`ScoreLogger::close_and_flush`].
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn write_to_async(
+        mut self,
+        sink: Arc<dyn AuditSink>,
+        capacity: usize,
+        policy: BackpressurePolicy,
+    ) -> Self {
+        let wrapped = Arc::new(AsyncAuditSink::new(sink, capacity, policy));
+        self.sinks.push(Arc::clone(&wrapped) as Arc<dyn AuditSink>);
+        self.async_sinks.push(wrapped);
         self
     }
 
@@ -90,6 +111,8 @@ impl ScoreLoggerBuilder {
             min_severity: self.min_severity,
             encrypt_key,
             sinks: self.sinks,
+            #[cfg(not(target_arch = "wasm32"))]
+            async_sinks: self.async_sinks,
             retention: self.retention,
             tip: Mutex::new(self.initial_tip),
         })
@@ -104,6 +127,8 @@ pub struct ScoreLogger {
     min_severity: AuditSeverity,
     encrypt_key: Option<EpochKey>,
     sinks: Vec<Arc<dyn AuditSink>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    async_sinks: Vec<Arc<AsyncAuditSink>>,
     retention: RetentionPolicy,
     tip: Mutex<(u64, [u8; 32])>,
 }
@@ -122,6 +147,8 @@ impl ScoreLogger {
             min_severity: AuditSeverity::Info,
             security: PayloadSecurity::Unconfigured,
             sinks: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            async_sinks: Vec::new(),
             retention: RetentionPolicy::default(),
             initial_tip: (0, [0u8; 32]),
         }
@@ -146,6 +173,70 @@ impl ScoreLogger {
         now_ms: u64,
     ) -> Result<Option<SignedAuditEntry>, ScoreError> {
         self.log_signed_by(event, &self.default_signer, now_ms)
+    }
+
+    /// Shorthand logging a `Debug`-level audit action.
+    pub fn debug(
+        &self,
+        action: impl Into<String>,
+        now_ms: u64,
+    ) -> Result<Option<SignedAuditEntry>, ScoreError> {
+        self.log(&AuditEvent::new(AuditSeverity::Debug, action), now_ms)
+    }
+
+    /// Shorthand logging an `Info`-level audit action.
+    pub fn info(
+        &self,
+        action: impl Into<String>,
+        now_ms: u64,
+    ) -> Result<Option<SignedAuditEntry>, ScoreError> {
+        self.log(&AuditEvent::new(AuditSeverity::Info, action), now_ms)
+    }
+
+    /// Shorthand logging a `Notice`-level audit action.
+    pub fn notice(
+        &self,
+        action: impl Into<String>,
+        now_ms: u64,
+    ) -> Result<Option<SignedAuditEntry>, ScoreError> {
+        self.log(&AuditEvent::new(AuditSeverity::Notice, action), now_ms)
+    }
+
+    /// Shorthand logging a `Warning`-level audit action.
+    pub fn warn(
+        &self,
+        action: impl Into<String>,
+        now_ms: u64,
+    ) -> Result<Option<SignedAuditEntry>, ScoreError> {
+        self.log(&AuditEvent::new(AuditSeverity::Warning, action), now_ms)
+    }
+
+    /// Shorthand logging a `Critical`-level audit action.
+    pub fn critical(
+        &self,
+        action: impl Into<String>,
+        now_ms: u64,
+    ) -> Result<Option<SignedAuditEntry>, ScoreError> {
+        self.log(&AuditEvent::new(AuditSeverity::Critical, action), now_ms)
+    }
+
+    /// Flushes all background sinks registered via [`ScoreLoggerBuilder::write_to_async`].
+    pub fn flush(&self) -> Result<(), ScoreError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        for sink in &self.async_sinks {
+            sink.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Flushes and cleanly shuts down all background sinks registered via
+    /// [`ScoreLoggerBuilder::write_to_async`] (mirroring Serilog's `CloseAndFlush`).
+    pub fn close_and_flush(&self) -> Result<(), ScoreError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        for sink in &self.async_sinks {
+            sink.close_and_flush()?;
+        }
+        Ok(())
     }
 
     /// Logs an [`AuditEvent`] signed directly by an acting user or admin's own [`SigningKeyPair`]

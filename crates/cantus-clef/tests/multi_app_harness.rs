@@ -457,12 +457,12 @@ fn shared_sqlite_db_coexists_with_app_migrations_and_supports_rollback() -> Resu
         Err(ClefError::MigrationFailed(_))
     ));
 
-    // Roll back `cantus-clef` v1 cleanly via `down()` and re-apply `up()` without error
+    // Roll back `cantus-clef` latest migration (v2) cleanly via `down()` and re-apply `up()` without error
     let rolled = store.rollback_last_component_migration(
         cantus_clef::adapters::migrations::MIGRATION_COMPONENT,
         cantus_clef::adapters::migrations::MIGRATIONS,
     )?;
-    assert_eq!(rolled, Some(1));
+    assert_eq!(rolled, Some(2));
     store.apply_component_migrations(
         cantus_clef::adapters::migrations::MIGRATION_COMPONENT,
         cantus_clef::adapters::migrations::MIGRATIONS,
@@ -477,11 +477,12 @@ fn shared_sqlite_db_coexists_with_app_migrations_and_supports_rollback() -> Resu
 #[test]
 fn clef_schema_snapshot_describes_all_tables_and_indexes() -> Result<(), ClefError> {
     let snap = cantus_clef::adapters::migrations::schema_snapshot()?;
-    assert_eq!(snap.tables().len(), 10);
+    assert_eq!(snap.tables().len(), 11);
     assert_eq!(snap.indexes().len(), 4);
     assert!(snap.tables().contains_key("clef_opuses"));
     assert!(snap.tables().contains_key("clef_octaves"));
     assert!(snap.tables().contains_key("clef_users"));
+    assert!(snap.tables().contains_key("clef_totp_recovery_codes"));
     assert!(snap.tables().contains_key("clef_roster_events"));
 
     let summary = snap.to_string();
@@ -523,11 +524,16 @@ fn inspect_migrations_and_shared_connection_work_end_to_end() -> Result<(), Clef
     // 1. Create a SQLite store and inspect both Clef (Applied) and app-notes (Pending)
     let primary_store = cantus_clef::SqliteClefStore::open_in_memory()?;
     let clef_reports = primary_store.inspect_migrations()?;
-    assert_eq!(clef_reports.len(), 1);
+    assert_eq!(clef_reports.len(), 2);
     assert_eq!(clef_reports[0].status, MigrationStatus::Applied);
+    assert_eq!(clef_reports[1].status, MigrationStatus::Applied);
     assert_eq!(
         clef_reports[0].to_string(),
         "[APPLIED] cantus-clef v1 (m0001_init)"
+    );
+    assert_eq!(
+        clef_reports[1].to_string(),
+        "[APPLIED] cantus-clef v2 (m0002_lifecycle_and_recovery_codes)"
     );
 
     let pending_notes = primary_store.inspect_component_migrations("app-notes", NOTES_SPECS)?;
@@ -585,5 +591,161 @@ fn inspect_migrations_and_shared_connection_work_end_to_end() -> Result<(), Clef
     // Clef still works cleanly on the exact same shared handle
     let svc = build_service(second_clef_handle)?;
     assert_eq!(svc.store().list_opuses()?.len(), 1);
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_day2_lifecycle_suite<S: ClefStore>(svc: &ClefService<S>) -> Result<(), ClefError> {
+    let t0 = 1_767_000_000_000_u64;
+
+    // 1. Fluent PasswordPolicy + fluent RegisterUserRequest!
+    let custom_policy = PasswordPolicy::standard()
+        .min_length(14)
+        .require_symbol(true)
+        .forbid_substring("cantus");
+    assert!(custom_policy.validate("cantus!Strong99", None).is_err());
+    assert!(custom_policy.validate("Sovereign!Vault99", None).is_ok());
+
+    let username = Username::parse("lifecycle_user")?;
+    let req = RegisterUserRequest::new(username.clone(), "Initial!Pass99#Ok")
+        .with_email("old@home.local")
+        .with_attr("role", AttributeValue::Text("owner".to_owned()));
+    let reg = svc.register_user(&req, t0)?;
+
+    // 2. Update encrypted profile & verify decryption reflects updated email.
+    let updated_profile = UserProfile::new(&username).with_email("new@home.local");
+    svc.update_user_profile(reg.user_id, &reg.master_key, &updated_profile)?;
+    let decrypted = svc.decrypt_user_profile(reg.user_id, &reg.master_key)?;
+    assert_eq!(
+        decrypted.attributes.get("email"),
+        Some(&AttributeValue::Text("new@home.local".to_owned()))
+    );
+
+    // 3. Change password -> old password fails, new password unwraps identical UMK!
+    assert!(matches!(
+        svc.change_password(
+            reg.user_id,
+            "Wrong!Current99#",
+            "Rotated!Pass88#Ok",
+            Some(&username)
+        ),
+        Err(ClefError::AuthenticationFailed)
+    ));
+    let umk_after_pw = svc.change_password(
+        reg.user_id,
+        "Initial!Pass99#Ok",
+        "Rotated!Pass88#Ok",
+        Some(&username),
+    )?;
+    assert_eq!(
+        umk_after_pw
+            .derive_app_key(OpusId::DEFAULT, OctaveId::DEFAULT, "notes")?
+            .key_id(),
+        reg.master_key
+            .derive_app_key(OpusId::DEFAULT, OctaveId::DEFAULT, "notes")?
+            .key_id()
+    );
+
+    // 4. Rotate Personal Recovery Kit -> old kit fails, new kit recovers identical UMK!
+    let new_kit = svc.rotate_recovery_kit(reg.user_id, &reg.master_key)?;
+    assert!(
+        svc.recover_account_with_kit(
+            reg.user_id,
+            &reg.recovery_kit,
+            "Another!Pass77#Ok",
+            Some(&username)
+        )
+        .is_err()
+    );
+    let recovered_umk =
+        svc.recover_account_with_kit(reg.user_id, &new_kit, "Final!Pass77#Ok", Some(&username))?;
+    assert_eq!(
+        recovered_umk
+            .derive_app_key(OpusId::DEFAULT, OctaveId::DEFAULT, "notes")?
+            .key_id(),
+        reg.master_key
+            .derive_app_key(OpusId::DEFAULT, OctaveId::DEFAULT, "notes")?
+            .key_id()
+    );
+
+    // 5. Enroll & confirm TOTP with Apple-style 28-char hyphenated recovery codes!
+    let totp_secret = svc.enroll_totp(reg.user_id)?;
+    let live_code = totp_secret.generate_code(t0 / 1_000, cantus_clef::TotpConfig::default());
+    let recovery_codes =
+        svc.confirm_totp_with_recovery_codes(reg.user_id, live_code, t0 / 1_000, 4)?;
+    assert_eq!(recovery_codes.len(), 4);
+    assert_eq!(svc.remaining_totp_recovery_codes(reg.user_id)?, 4);
+    for rc in &recovery_codes {
+        assert_eq!(rc.len(), 34);
+        assert_eq!(rc.split('-').count(), 7);
+    }
+
+    // Login using a lowercase/space-formatted Apple-style recovery code (no authenticator needed!).
+    let ch1 = svc.begin_login(OpusId::DEFAULT, &username, t0 + 1_000)?;
+    let (proof1, _) = prove_password_login(&ch1, b"Final!Pass77#Ok", None)?;
+    let messy_rc = recovery_codes[0].to_lowercase().replace('-', " ");
+    let sess1 = svc.finish_password_login(&proof1.with_recovery_code(messy_rc), t0 + 1_100)?;
+    assert_eq!(svc.remaining_totp_recovery_codes(reg.user_id)?, 3);
+
+    // Replaying the exact same burned single-use recovery code MUST fail!
+    let ch2 = svc.begin_login(OpusId::DEFAULT, &username, t0 + 2_000)?;
+    let (proof2, _) = prove_password_login(&ch2, b"Final!Pass77#Ok", None)?;
+    assert_eq!(
+        svc.finish_password_login(&proof2.with_recovery_code(&recovery_codes[0]), t0 + 2_100),
+        Err(ClefError::InvalidTotpCode)
+    );
+
+    // 6. Stateless session revocation & account disable/re-enable!
+    svc.verify_session_token(&sess1.token, t0 + 1_200)?;
+    svc.revoke_user_sessions(reg.user_id, t0 + 3_000)?;
+    assert_eq!(
+        svc.verify_session_token(&sess1.token, t0 + 3_100),
+        Err(ClefError::Unauthorized)
+    );
+
+    // Disable TOTP, re-login cleanly -> fresh token passes verify_session_token!
+    assert!(svc.disable_totp(reg.user_id)?);
+    assert_eq!(svc.remaining_totp_recovery_codes(reg.user_id)?, 0);
+    let ch3 = svc.begin_login(OpusId::DEFAULT, &username, t0 + 3_200)?;
+    let (proof3, _) = prove_password_login(&ch3, b"Final!Pass77#Ok", None)?;
+    let sess3 = svc.finish_password_login(&proof3, t0 + 3_300)?;
+    svc.verify_session_token(&sess3.token, t0 + 3_400)?;
+
+    // Disable user -> blocks verify_session_token and login; re-enable restores access.
+    svc.set_user_disabled(reg.user_id, true)?;
+    assert_eq!(
+        svc.verify_session_token(&sess3.token, t0 + 3_500),
+        Err(ClefError::Unauthorized)
+    );
+    svc.set_user_disabled(reg.user_id, false)?;
+    svc.verify_session_token(&sess3.token, t0 + 3_600)?;
+
+    // 7. Passkey list + remove!
+    let pk_kp = SigningKeyPair::generate()?;
+    svc.register_passkey(&PasskeyCredentialRecord {
+        credential_id: b"pk-remove-me".to_vec(),
+        user_id: reg.user_id,
+        rp_id: "cantus.local".to_owned(),
+        public_key: pk_kp.verifying_key(),
+        sign_count: 1,
+        prf_wrapped_umk: None,
+        created_at_ms: t0,
+    })?;
+    assert_eq!(svc.list_passkeys(reg.user_id)?.len(), 1);
+    assert!(svc.remove_passkey(reg.user_id, b"pk-remove-me")?);
+    assert_eq!(svc.list_passkeys(reg.user_id)?.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn day2_lifecycle_and_apple_recovery_codes_memory_and_sqlite() -> Result<(), ClefError> {
+    let mem_svc = build_service(MemoryClefStore::new())?;
+    run_day2_lifecycle_suite(&mem_svc)?;
+
+    #[cfg(feature = "sqlite")]
+    {
+        let sql_svc = build_service(cantus_clef::SqliteClefStore::open_in_memory()?)?;
+        run_day2_lifecycle_suite(&sql_svc)?;
+    }
     Ok(())
 }

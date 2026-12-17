@@ -26,13 +26,67 @@ pub enum SortDirection {
     Desc,
 }
 
+/// Paginated query result returned by [`RecordQuery::page`] and [`TypedQuery::page`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page<T> {
+    /// Items belonging to this 1-indexed page.
+    pub items: Vec<T>,
+    /// 1-indexed page number returned (`>= 1`).
+    pub page: usize,
+    /// Maximum items per page (`>= 1`).
+    pub page_size: usize,
+    /// Total number of matching records across all pages.
+    pub total_count: usize,
+    /// Total number of pages (`0` when `total_count == 0`).
+    pub total_pages: usize,
+    /// `true` if a subsequent page exists.
+    pub has_next: bool,
+    /// `true` if a preceding page exists (`page > 1 && total_pages > 0`).
+    pub has_prev: bool,
+}
+
+fn build_page<T>(all_items: Vec<T>, page_number: usize, page_size: usize) -> Page<T> {
+    let page = page_number.max(1);
+    let size = page_size.max(1);
+    let total_count = all_items.len();
+    let total_pages = total_count.div_ceil(size);
+    let skip = (page - 1).saturating_mul(size);
+    let items: Vec<T> = all_items.into_iter().skip(skip).take(size).collect();
+    Page {
+        items,
+        page,
+        page_size: size,
+        total_count,
+        total_pages,
+        has_next: page < total_pages,
+        has_prev: page > 1 && total_pages > 0,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct OrderedF64(u64);
+
+impl PartialOrd for OrderedF64 {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OrderedF64 {
+    fn cmp(&self, other: &Self) -> Ordering {
+        f64::from_bits(self.0).total_cmp(&f64::from_bits(other.0))
+    }
+}
+
 /// Ordered canonical key used inside [`LocalFieldIndex`] and multi-key sorting.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum ComparableValue {
     Null,
     Bool(bool),
     Int64(i64),
+    Float(OrderedF64),
     Text(String),
+    TextList(Vec<String>),
     Bytes(Vec<u8>),
 }
 
@@ -42,7 +96,9 @@ impl ComparableValue {
             FieldValue::Null => Self::Null,
             FieldValue::Bool(b) => Self::Bool(*b),
             FieldValue::Int64(n) => Self::Int64(*n),
+            FieldValue::Float64Bits(bits) => Self::Float(OrderedF64(*bits)),
             FieldValue::Text(s) => Self::Text(s.clone()),
+            FieldValue::TextList(items) => Self::TextList(items.clone()),
             FieldValue::Bytes(b) => Self::Bytes(b.clone()),
             FieldValue::CollaborativeText(crdt) => Self::Text(crdt.render_string()),
         }
@@ -137,12 +193,15 @@ enum FieldPredicate {
     Gte(String, FieldValue),
     Lt(String, FieldValue),
     Lte(String, FieldValue),
+    Between(String, FieldValue, FieldValue),
     Contains(String, String),
     ContainsCi(String, String),
     StartsWith(String, String),
+    EndsWith(String, String),
     IsNull(String),
     IsNotNull(String),
     In(String, Vec<FieldValue>),
+    NotIn(String, Vec<FieldValue>),
 }
 
 impl FieldPredicate {
@@ -154,12 +213,35 @@ impl FieldPredicate {
             Self::Gte(f, target) => field_comparable(rec, f) >= ComparableValue::from_field(target),
             Self::Lt(f, target) => field_comparable(rec, f) < ComparableValue::from_field(target),
             Self::Lte(f, target) => field_comparable(rec, f) <= ComparableValue::from_field(target),
-            Self::Contains(f, sub) => field_text(rec, f).is_some_and(|s| s.contains(sub.as_str())),
-            Self::ContainsCi(f, sub_lower) => {
-                field_text(rec, f).is_some_and(|s| s.to_lowercase().contains(sub_lower.as_str()))
+            Self::Between(f, low, high) => {
+                let actual = field_comparable(rec, f);
+                actual >= ComparableValue::from_field(low)
+                    && actual <= ComparableValue::from_field(high)
             }
+            Self::Contains(f, sub) => match rec.fields.get(f).map(|c| &c.value) {
+                Some(FieldValue::Text(s)) => s.contains(sub.as_str()),
+                Some(FieldValue::CollaborativeText(crdt)) => {
+                    crdt.render_string().contains(sub.as_str())
+                }
+                Some(FieldValue::TextList(items)) => items.iter().any(|s| s.contains(sub.as_str())),
+                _ => false,
+            },
+            Self::ContainsCi(f, sub_lower) => match rec.fields.get(f).map(|c| &c.value) {
+                Some(FieldValue::Text(s)) => s.to_lowercase().contains(sub_lower.as_str()),
+                Some(FieldValue::CollaborativeText(crdt)) => crdt
+                    .render_string()
+                    .to_lowercase()
+                    .contains(sub_lower.as_str()),
+                Some(FieldValue::TextList(items)) => items
+                    .iter()
+                    .any(|s| s.to_lowercase().contains(sub_lower.as_str())),
+                _ => false,
+            },
             Self::StartsWith(f, prefix) => {
                 field_text(rec, f).is_some_and(|s| s.starts_with(prefix.as_str()))
+            }
+            Self::EndsWith(f, suffix) => {
+                field_text(rec, f).is_some_and(|s| s.ends_with(suffix.as_str()))
             }
             Self::IsNull(f) => matches!(
                 rec.fields.get(f).map(|c| &c.value),
@@ -172,6 +254,12 @@ impl FieldPredicate {
             Self::In(f, targets) => {
                 let actual = field_comparable(rec, f);
                 targets
+                    .iter()
+                    .any(|t| ComparableValue::from_field(t) == actual)
+            }
+            Self::NotIn(f, targets) => {
+                let actual = field_comparable(rec, f);
+                !targets
                     .iter()
                     .any(|t| ComparableValue::from_field(t) == actual)
             }
@@ -316,7 +404,23 @@ impl<'a, S: CadenceStore> RecordQuery<'a, S> {
         self
     }
 
-    /// Case-sensitive substring match on `Text` or `CollaborativeText` fields.
+    /// Filters records where `min_inclusive <= field <= max_inclusive`.
+    #[must_use]
+    pub fn where_between(
+        mut self,
+        field: &str,
+        min_inclusive: impl IntoFieldValue,
+        max_inclusive: impl IntoFieldValue,
+    ) -> Self {
+        self.predicates.push(FieldPredicate::Between(
+            field.to_owned(),
+            min_inclusive.into_field_value(),
+            max_inclusive.into_field_value(),
+        ));
+        self
+    }
+
+    /// Case-sensitive substring match on `Text`, `CollaborativeText`, or `TextList` fields.
     #[must_use]
     pub fn where_contains(mut self, field: &str, substr: &str) -> Self {
         self.predicates.push(FieldPredicate::Contains(
@@ -326,7 +430,7 @@ impl<'a, S: CadenceStore> RecordQuery<'a, S> {
         self
     }
 
-    /// Case-insensitive substring match on `Text` or `CollaborativeText` fields.
+    /// Case-insensitive substring match on `Text`, `CollaborativeText`, or `TextList` fields.
     #[must_use]
     pub fn where_contains_ci(mut self, field: &str, substr: &str) -> Self {
         self.predicates.push(FieldPredicate::ContainsCi(
@@ -342,6 +446,16 @@ impl<'a, S: CadenceStore> RecordQuery<'a, S> {
         self.predicates.push(FieldPredicate::StartsWith(
             field.to_owned(),
             prefix.to_owned(),
+        ));
+        self
+    }
+
+    /// Suffix match on `Text` or `CollaborativeText` fields.
+    #[must_use]
+    pub fn where_ends_with(mut self, field: &str, suffix: &str) -> Self {
+        self.predicates.push(FieldPredicate::EndsWith(
+            field.to_owned(),
+            suffix.to_owned(),
         ));
         self
     }
@@ -375,6 +489,22 @@ impl<'a, S: CadenceStore> RecordQuery<'a, S> {
             .collect();
         self.predicates
             .push(FieldPredicate::In(field.to_owned(), converted));
+        self
+    }
+
+    /// Filters records where `field` does not equal any value in `values`.
+    #[must_use]
+    pub fn where_not_in<V: IntoFieldValue>(
+        mut self,
+        field: &str,
+        values: impl IntoIterator<Item = V>,
+    ) -> Self {
+        let converted = values
+            .into_iter()
+            .map(IntoFieldValue::into_field_value)
+            .collect();
+        self.predicates
+            .push(FieldPredicate::NotIn(field.to_owned(), converted));
         self
     }
 
@@ -526,6 +656,87 @@ impl<'a, S: CadenceStore> RecordQuery<'a, S> {
     pub fn any(self) -> Result<bool, CadenceError> {
         Ok(self.first_or_default()?.is_some())
     }
+
+    /// Returns `true` if every matching record satisfies `predicate` (mirrors LINQ `All`).
+    pub fn all<F>(self, predicate: F) -> Result<bool, CadenceError>
+    where
+        F: Fn(&RecordState) -> bool,
+    {
+        Ok(self.to_vec()?.iter().all(predicate))
+    }
+
+    /// Returns the last matching record after sorting/paging, or `Ok(None)` (mirrors LINQ `LastOrDefault`).
+    pub fn last_or_default(self) -> Result<Option<RecordState>, CadenceError> {
+        Ok(self.to_vec()?.pop())
+    }
+
+    /// Projects each matching record into `R` (mirrors LINQ `.Select(r => ...)`).
+    pub fn select<R, F>(self, projector: F) -> Result<Vec<R>, CadenceError>
+    where
+        F: FnMut(RecordState) -> R,
+    {
+        Ok(self.to_vec()?.into_iter().map(projector).collect())
+    }
+
+    /// Groups matching records by a deterministic key `K` (mirrors LINQ `.GroupBy(...)`).
+    pub fn group_by<K, F>(self, key_fn: F) -> Result<BTreeMap<K, Vec<RecordState>>, CadenceError>
+    where
+        K: Ord,
+        F: Fn(&RecordState) -> K,
+    {
+        let mut groups: BTreeMap<K, Vec<RecordState>> = BTreeMap::new();
+        for rec in self.to_vec()? {
+            let key = key_fn(&rec);
+            groups.entry(key).or_default().push(rec);
+        }
+        Ok(groups)
+    }
+
+    /// Deduplicates matching records preserving the first record per key `K` (mirrors LINQ `.DistinctBy(...)`).
+    pub fn distinct_by<K, F>(self, key_fn: F) -> Result<Vec<RecordState>, CadenceError>
+    where
+        K: Ord,
+        F: Fn(&RecordState) -> K,
+    {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for rec in self.to_vec()? {
+            if seen.insert(key_fn(&rec)) {
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns the matching record minimizing `key_fn` (mirrors LINQ `.MinBy(...)`).
+    pub fn min_by_key<K, F>(self, key_fn: F) -> Result<Option<RecordState>, CadenceError>
+    where
+        K: Ord,
+        F: Fn(&RecordState) -> K,
+    {
+        Ok(self.to_vec()?.into_iter().min_by_key(key_fn))
+    }
+
+    /// Returns the matching record maximizing `key_fn` (mirrors LINQ `.MaxBy(...)`).
+    pub fn max_by_key<K, F>(self, key_fn: F) -> Result<Option<RecordState>, CadenceError>
+    where
+        K: Ord,
+        F: Fn(&RecordState) -> K,
+    {
+        Ok(self.to_vec()?.into_iter().max_by_key(key_fn))
+    }
+
+    /// Executes the query and returns a 1-indexed paginated [`Page<RecordState>`] with total counts.
+    pub fn page(
+        mut self,
+        page_number: usize,
+        page_size: usize,
+    ) -> Result<Page<RecordState>, CadenceError> {
+        self.skip = 0;
+        self.take = None;
+        let all = self.to_vec()?;
+        Ok(build_page(all, page_number, page_size))
+    }
 }
 
 fn compare_records(a: &RecordState, b: &RecordState, sorts: &[SortKey]) -> Ordering {
@@ -636,14 +847,28 @@ impl<'a, S: CadenceStore, T: CantusEntity> TypedQuery<'a, S, T> {
         self
     }
 
-    /// Case-sensitive substring match on `Text` or `CollaborativeText`.
+    /// Filters where `min_inclusive <= field <= max_inclusive`.
+    #[must_use]
+    pub fn where_between(
+        mut self,
+        field: &str,
+        min_inclusive: impl IntoFieldValue,
+        max_inclusive: impl IntoFieldValue,
+    ) -> Self {
+        self.inner = self
+            .inner
+            .where_between(field, min_inclusive, max_inclusive);
+        self
+    }
+
+    /// Case-sensitive substring match on `Text`, `CollaborativeText`, or `TextList`.
     #[must_use]
     pub fn where_contains(mut self, field: &str, substr: &str) -> Self {
         self.inner = self.inner.where_contains(field, substr);
         self
     }
 
-    /// Case-insensitive substring match on `Text` or `CollaborativeText`.
+    /// Case-insensitive substring match on `Text`, `CollaborativeText`, or `TextList`.
     #[must_use]
     pub fn where_contains_ci(mut self, field: &str, substr: &str) -> Self {
         self.inner = self.inner.where_contains_ci(field, substr);
@@ -654,6 +879,13 @@ impl<'a, S: CadenceStore, T: CantusEntity> TypedQuery<'a, S, T> {
     #[must_use]
     pub fn where_starts_with(mut self, field: &str, prefix: &str) -> Self {
         self.inner = self.inner.where_starts_with(field, prefix);
+        self
+    }
+
+    /// Suffix match on `Text` or `CollaborativeText`.
+    #[must_use]
+    pub fn where_ends_with(mut self, field: &str, suffix: &str) -> Self {
+        self.inner = self.inner.where_ends_with(field, suffix);
         self
     }
 
@@ -679,6 +911,17 @@ impl<'a, S: CadenceStore, T: CantusEntity> TypedQuery<'a, S, T> {
         values: impl IntoIterator<Item = V>,
     ) -> Self {
         self.inner = self.inner.where_in(field, values);
+        self
+    }
+
+    /// Filters where `field` does not equal any value in `values`.
+    #[must_use]
+    pub fn where_not_in<V: IntoFieldValue>(
+        mut self,
+        field: &str,
+        values: impl IntoIterator<Item = V>,
+    ) -> Self {
+        self.inner = self.inner.where_not_in(field, values);
         self
     }
 
@@ -804,6 +1047,83 @@ impl<'a, S: CadenceStore, T: CantusEntity> TypedQuery<'a, S, T> {
     pub fn any(self) -> Result<bool, CadenceError> {
         Ok(self.first_or_default()?.is_some())
     }
+
+    /// Returns `true` if every matching entity satisfies `predicate` (mirrors LINQ `All`).
+    pub fn all<F>(self, predicate: F) -> Result<bool, CadenceError>
+    where
+        F: Fn(&T) -> bool,
+    {
+        Ok(self.to_vec()?.iter().all(predicate))
+    }
+
+    /// Returns the last matching entity, or `Ok(None)` (mirrors LINQ `LastOrDefault`).
+    pub fn last_or_default(self) -> Result<Option<T>, CadenceError> {
+        Ok(self.to_vec()?.pop())
+    }
+
+    /// Projects each matching entity `T` into `R` (mirrors LINQ `.Select(x => ...)`).
+    pub fn select<R, F>(self, projector: F) -> Result<Vec<R>, CadenceError>
+    where
+        F: FnMut(T) -> R,
+    {
+        Ok(self.to_vec()?.into_iter().map(projector).collect())
+    }
+
+    /// Groups matching entities by a deterministic key `K` (mirrors LINQ `.GroupBy(...)`).
+    pub fn group_by<K, F>(self, key_fn: F) -> Result<BTreeMap<K, Vec<T>>, CadenceError>
+    where
+        K: Ord,
+        F: Fn(&T) -> K,
+    {
+        let mut groups: BTreeMap<K, Vec<T>> = BTreeMap::new();
+        for item in self.to_vec()? {
+            let key = key_fn(&item);
+            groups.entry(key).or_default().push(item);
+        }
+        Ok(groups)
+    }
+
+    /// Deduplicates matching entities preserving the first entity per key `K` (mirrors LINQ `.DistinctBy(...)`).
+    pub fn distinct_by<K, F>(self, key_fn: F) -> Result<Vec<T>, CadenceError>
+    where
+        K: Ord,
+        F: Fn(&T) -> K,
+    {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for item in self.to_vec()? {
+            if seen.insert(key_fn(&item)) {
+                out.push(item);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns the matching entity minimizing `key_fn` (mirrors LINQ `.MinBy(...)`).
+    pub fn min_by_key<K, F>(self, key_fn: F) -> Result<Option<T>, CadenceError>
+    where
+        K: Ord,
+        F: Fn(&T) -> K,
+    {
+        Ok(self.to_vec()?.into_iter().min_by_key(key_fn))
+    }
+
+    /// Returns the matching entity maximizing `key_fn` (mirrors LINQ `.MaxBy(...)`).
+    pub fn max_by_key<K, F>(self, key_fn: F) -> Result<Option<T>, CadenceError>
+    where
+        K: Ord,
+        F: Fn(&T) -> K,
+    {
+        Ok(self.to_vec()?.into_iter().max_by_key(key_fn))
+    }
+
+    /// Executes the query and returns a 1-indexed paginated [`Page<T>`] with total counts.
+    pub fn page(mut self, page_number: usize, page_size: usize) -> Result<Page<T>, CadenceError> {
+        self.inner.skip = 0;
+        self.inner.take = None;
+        let all = self.to_vec()?;
+        Ok(build_page(all, page_number, page_size))
+    }
 }
 
 /// Read-only EF-Core `DbSet<T>` view over one typed [`CantusEntity`] collection.
@@ -885,9 +1205,40 @@ impl<'a, S: CadenceStore, T: CantusEntity> TypedCollectionMut<'a, S, T> {
         self.engine.get_entity::<T>(id, self.epoch_key)
     }
 
+    /// Fetches one entity by [`RecordId`] using an explicit [`RecordFilter`].
+    pub fn find_with_filter(
+        &self,
+        id: RecordId,
+        filter: RecordFilter,
+    ) -> Result<Option<T>, CadenceError> {
+        self.engine
+            .get_entity_with_filter::<T>(id, filter, self.epoch_key)
+    }
+
     /// Starts a fluent LINQ-like [`TypedQuery`] over `T::COLLECTION`.
     pub fn query(&self) -> TypedQuery<'_, S, T> {
         TypedQuery::new(self.engine, self.epoch_key)
+    }
+
+    /// Lists all active entities in this collection.
+    pub fn list_active(&self) -> Result<Vec<T>, CadenceError> {
+        self.query().to_vec()
+    }
+
+    /// Counts all active entities in this collection.
+    pub fn count_active(&self) -> Result<usize, CadenceError> {
+        self.query().count()
+    }
+
+    /// Searches indexed text & collaborative text fields of `T` (exact + prefix ranked).
+    pub fn search(
+        &self,
+        query: &str,
+        mode: SearchMode,
+        limit: usize,
+    ) -> Result<Vec<(T, SearchHit)>, CadenceError> {
+        self.engine
+            .search_entities::<T>(query, mode, limit, self.epoch_key)
     }
 
     /// Saves `entity` using dirty-field diffing in a single atomic storage batch.

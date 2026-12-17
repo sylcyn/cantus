@@ -123,8 +123,27 @@ pub struct LoginProof {
     pub client_nonce: [u8; 32],
     /// `Ed25519` signature produced by the client's password-derived `auth_keypair`.
     pub signature: [u8; 64],
-    /// Optional 6-digit TOTP MFA code (required if TOTP is enrolled on the account).
+    /// Optional 6-digit TOTP MFA code (required if TOTP is enrolled and no recovery code is supplied).
     pub totp_code: Option<u32>,
+    /// Optional single-use Apple-style hyphenated TOTP recovery code
+    /// (`XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`) used when an authenticator device is unavailable.
+    pub totp_recovery_code: Option<String>,
+}
+
+impl LoginProof {
+    /// Fluent helper attaching a 6-digit TOTP authenticator code to this login proof.
+    #[must_use]
+    pub const fn with_totp_code(mut self, code: u32) -> Self {
+        self.totp_code = Some(code);
+        self
+    }
+
+    /// Fluent helper attaching a single-use Apple-style TOTP recovery code to this login proof.
+    #[must_use]
+    pub fn with_recovery_code(mut self, recovery_code: impl Into<String>) -> Self {
+        self.totp_recovery_code = Some(recovery_code.into());
+        self
+    }
 }
 
 /// Builds the canonical transcript bytes signed during zero-knowledge password login.
@@ -161,6 +180,7 @@ pub fn prove_password_login(
             client_nonce,
             signature,
             totp_code,
+            totp_recovery_code: None,
         },
         derived.vault_kek,
     ))

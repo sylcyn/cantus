@@ -54,7 +54,7 @@ pub use service::archive::{
 pub use service::engine::{CadenceEngine, SyncSummary};
 pub use service::hooks::{ChangeEvent, ChangeKind, ChangeListenerId, ChangeSource};
 pub use service::query::{
-    RecordQuery, SortDirection, TypedCollection, TypedCollectionMut, TypedQuery,
+    Page, RecordQuery, SortDirection, TypedCollection, TypedCollectionMut, TypedQuery,
 };
 pub use service::search::{SearchHit, SearchMode};
 pub use service::unit_of_work::{SaveSummary, UnitOfWork};

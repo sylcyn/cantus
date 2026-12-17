@@ -15,6 +15,8 @@ const VAL_INT64: u8 = 0x02;
 const VAL_TEXT: u8 = 0x03;
 const VAL_BYTES: u8 = 0x04;
 const VAL_COLLAB_TEXT: u8 = 0x05;
+const VAL_TEXT_LIST: u8 = 0x06;
+const VAL_FLOAT64: u8 = 0x07;
 
 const POLICY_LWW: u8 = 0x01;
 const POLICY_PRESERVE_CONFLICTS: u8 = 0x02;
@@ -61,9 +63,34 @@ pub enum FieldValue {
     Bytes(Vec<u8>),
     /// Character-level collaborative free-form text CRDT.
     CollaborativeText(TextCrdt),
+    /// Ordered list of UTF-8 strings (e.g., tags, labels, categories).
+    TextList(Vec<String>),
+    /// Canonical IEEE-754 64-bit float bit representation (`-0.0` normalized to `+0.0`,
+    /// preserving `Eq` across `RecordState`). Construct via [`Self::from_f64`].
+    Float64Bits(u64),
 }
 
 impl FieldValue {
+    /// Constructs a canonical [`FieldValue::Float64Bits`] from an `f64`.
+    pub fn from_f64(v: f64) -> Self {
+        let normalized = if v == 0.0 {
+            0.0_f64
+        } else if v.is_nan() {
+            f64::NAN
+        } else {
+            v
+        };
+        Self::Float64Bits(normalized.to_bits())
+    }
+
+    /// Returns the decoded `f64` if this value is [`Self::Float64Bits`].
+    pub const fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Float64Bits(bits) => Some(f64::from_bits(*bits)),
+            _ => None,
+        }
+    }
+
     /// Encodes this value into canonical binary bytes.
     pub fn encode(&self, enc: &mut WireEncoder) -> Result<(), CadenceError> {
         match self {
@@ -88,6 +115,19 @@ impl FieldValue {
                 enc.write_u8(VAL_COLLAB_TEXT);
                 crdt.encode_state(enc)?;
             }
+            Self::TextList(items) => {
+                let count =
+                    u32::try_from(items.len()).map_err(|_| CadenceError::InvalidOperation)?;
+                enc.write_u8(VAL_TEXT_LIST);
+                enc.write_array_header(count);
+                for s in items {
+                    enc.write_str(s)?;
+                }
+            }
+            Self::Float64Bits(bits) => {
+                enc.write_u8(VAL_FLOAT64);
+                enc.write_u64(*bits);
+            }
         }
         Ok(())
     }
@@ -101,6 +141,16 @@ impl FieldValue {
             VAL_TEXT => Ok(Self::Text(dec.read_str()?.to_owned())),
             VAL_BYTES => Ok(Self::Bytes(dec.read_bytes()?.to_vec())),
             VAL_COLLAB_TEXT => Ok(Self::CollaborativeText(TextCrdt::decode_state(dec)?)),
+            VAL_TEXT_LIST => {
+                let count = dec.enter_array()? as usize;
+                let mut items = Vec::with_capacity(count);
+                for _ in 0..count {
+                    items.push(dec.read_str()?.to_owned());
+                }
+                dec.exit_array();
+                Ok(Self::TextList(items))
+            }
+            VAL_FLOAT64 => Ok(Self::Float64Bits(dec.read_u64()?)),
             _ => Err(CadenceError::InvalidOperation),
         }
     }

@@ -102,4 +102,42 @@ impl ScoreRegistry {
         })?;
         logger.log(event, now_ms)
     }
+
+    /// Flushes async sinks on the default logger and every registered named logger.
+    pub fn flush_all() -> Result<(), ScoreError> {
+        let loggers = {
+            let guard = registry()
+                .read()
+                .map_err(|_| ScoreError::Storage("score registry lock poisoned".to_owned()))?;
+            let mut list: Vec<Arc<ScoreLogger>> = guard.named.values().cloned().collect();
+            if let Some(ref def) = guard.default {
+                list.push(Arc::clone(def));
+            }
+            list
+        };
+        for logger in loggers {
+            logger.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Flushes and cleanly shuts down all registered loggers and clears the registry
+    /// (mirroring Serilog's process-wide `Log.CloseAndFlush()`).
+    pub fn close_and_flush_all() -> Result<(), ScoreError> {
+        let loggers = {
+            let mut guard = registry()
+                .write()
+                .map_err(|_| ScoreError::Storage("score registry lock poisoned".to_owned()))?;
+            let mut list: Vec<Arc<ScoreLogger>> = guard.named.values().cloned().collect();
+            guard.named.clear();
+            if let Some(def) = guard.default.take() {
+                list.push(def);
+            }
+            list
+        };
+        for logger in loggers {
+            logger.close_and_flush()?;
+        }
+        Ok(())
+    }
 }

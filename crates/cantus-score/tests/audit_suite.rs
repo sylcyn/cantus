@@ -483,3 +483,89 @@ fn async_audit_sink_drop_newest_sheds_load_without_blocking() -> Result<(), Scor
     assert_eq!(async_sink.written_count() + async_sink.dropped_count(), 20);
     Ok(())
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn file_cold_bundle_store_audit_query_write_to_async_and_level_shorthands() -> Result<(), ScoreError>
+{
+    use cantus_score::{AuditQuery, FileColdBundleStore};
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let opus = OpusId::DEFAULT;
+    let octave = OctaveId::DEFAULT;
+    let audit_key = EpochKey::generate(1)?;
+    let suffix = u64::from_be_bytes(cantus_fermata::random_array::<8>()?);
+    let cold_dir = std::env::temp_dir().join(format!("cantus_score_cold_{suffix:016x}"));
+    let _guard = TempDirGuard(cold_dir.clone());
+
+    let hot = Arc::new(MemoryAuditSink::new());
+    let cold = FileColdBundleStore::open_dir(&cold_dir)?;
+    let alice = UserId::from_bytes([0x42; 16]);
+
+    // Fluent inline `write_to_async(...)` + level shorthands!
+    let logger = ScoreLogger::builder(opus, octave, SigningKeyPair::generate()?)
+        .minimum_severity(AuditSeverity::Info)
+        .encrypted_with(EpochKey::from_bytes(
+            audit_key.key_id(),
+            audit_key.epoch(),
+            cantus_core::SecretBytes::from_vec(audit_key.as_bytes().to_vec()),
+        )?)
+        .write_to_async(
+            Arc::clone(&hot) as Arc<dyn AuditSink>,
+            32,
+            BackpressurePolicy::Block,
+        )
+        .with_retention(
+            RetentionPolicy::builder()
+                .min_hot_age_days(30)
+                .bundle_window_days(7)
+                .max_retention_days(365)
+                .build(),
+        )
+        .build()?;
+
+    let _ = logger.info("clef.auth.login_ok", 10 * DAY_MS)?;
+    let _ = logger.warn("clef.auth.login_failed", 40 * DAY_MS)?;
+    let _ = logger.log(
+        &AuditEvent::new(AuditSeverity::Critical, "clef.escrow.unwrapped").with_actor_user(alice),
+        45 * DAY_MS,
+    )?;
+    let _ = logger.notice("billing.invoice.exported", 46 * DAY_MS)?;
+    logger.flush()?;
+
+    // Fluent AuditQuery filtering encrypted records by severity, action prefix, actor, & desc order!
+    let auth_hits = AuditQuery::new(hot.as_ref(), opus, octave)
+        .with_decryption_key(&audit_key)
+        .where_action_prefix("clef.")
+        .min_severity(AuditSeverity::Warning)
+        .order_desc()
+        .to_vec()?;
+    assert_eq!(auth_hits.len(), 2);
+    assert_eq!(
+        auth_hits[0].event.as_ref().map(|e| e.action.as_str()),
+        Some("clef.escrow.unwrapped")
+    );
+
+    let alice_hits = AuditQuery::new(hot.as_ref(), opus, octave)
+        .with_decryption_key(&audit_key)
+        .where_actor_user(alice)
+        .count()?;
+    assert_eq!(alice_hits, 1);
+
+    // Compact into disk-backed FileColdBundleStore -> persists .scbd files & deletes cleanly!
+    let rep = logger.compact_and_prune(hot.as_ref(), &cold, 50 * DAY_MS)?;
+    assert_eq!(rep.bundled_entries, 1);
+    let disk_bundles = cold.list_bundles(opus, octave)?;
+    assert_eq!(disk_bundles.len(), 1);
+    assert!(cold.delete_bundle(disk_bundles[0].bundle_hash)?);
+    assert_eq!(cold.list_bundles(opus, octave)?.len(), 0);
+
+    logger.close_and_flush()?;
+    Ok(())
+}

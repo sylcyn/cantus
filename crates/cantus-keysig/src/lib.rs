@@ -14,4 +14,4 @@ pub use domain::request::{
     Decision, EvaluationReason, EvaluationReport, PrincipalContext, ResourceContext,
 };
 pub use error::KeysigError;
-pub use service::engine::PolicyEngine;
+pub use service::engine::{PolicyEngine, PolicyEngineBuilder};

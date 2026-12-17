@@ -84,6 +84,62 @@ impl PasswordPolicy {
         }
     }
 
+    /// Sets the minimum required password length in Unicode scalar values.
+    #[must_use]
+    pub const fn min_length(mut self, len: usize) -> Self {
+        self.min_length = len;
+        self
+    }
+
+    /// Sets the maximum allowed password length in Unicode scalar values.
+    #[must_use]
+    pub const fn max_length(mut self, len: usize) -> Self {
+        self.max_length = len;
+        self
+    }
+
+    /// Sets whether at least one uppercase letter is required.
+    #[must_use]
+    pub const fn require_uppercase(mut self, required: bool) -> Self {
+        self.require_uppercase = required;
+        self
+    }
+
+    /// Sets whether at least one lowercase letter is required.
+    #[must_use]
+    pub const fn require_lowercase(mut self, required: bool) -> Self {
+        self.require_lowercase = required;
+        self
+    }
+
+    /// Sets whether at least one ASCII digit is required.
+    #[must_use]
+    pub const fn require_digit(mut self, required: bool) -> Self {
+        self.require_digit = required;
+        self
+    }
+
+    /// Sets whether at least one symbol character is required.
+    #[must_use]
+    pub const fn require_symbol(mut self, required: bool) -> Self {
+        self.require_symbol = required;
+        self
+    }
+
+    /// Sets whether passwords containing the user's username are rejected.
+    #[must_use]
+    pub const fn forbid_username(mut self, forbid: bool) -> Self {
+        self.forbid_username = forbid;
+        self
+    }
+
+    /// Appends a forbidden case-insensitive substring (e.g., organization name or breached term).
+    #[must_use]
+    pub fn forbid_substring(mut self, term: impl Into<String>) -> Self {
+        self.forbidden_substrings.push(term.into());
+        self
+    }
+
     /// Validates `password` against all enabled policy rules, returning every violation found.
     pub fn validate(
         &self,

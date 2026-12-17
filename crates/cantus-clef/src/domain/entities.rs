@@ -83,6 +83,19 @@ impl UserProfile {
         self.attributes.insert(key.into(), value);
     }
 
+    /// Fluent helper attaching an optional typed attribute to this profile.
+    #[must_use]
+    pub fn with_attr(mut self, key: impl Into<String>, value: AttributeValue) -> Self {
+        self.set_attribute(key, value);
+        self
+    }
+
+    /// Fluent helper attaching an optional `"email"` text attribute to this profile.
+    #[must_use]
+    pub fn with_email(self, email: impl Into<String>) -> Self {
+        self.with_attr("email", AttributeValue::Text(email.into()))
+    }
+
     /// Encodes the profile into canonical binary bytes ready for `Fermata` sealing.
     pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, ClefError> {
         let count = u32::try_from(self.attributes.len())
@@ -219,6 +232,9 @@ pub struct UserRecord {
     pub recovery_wrapped_umk: Vec<u8>,
     /// Whether login is administratively disabled.
     pub disabled: bool,
+    /// Minimum `issued_at_ms` required for session tokens to remain valid (supports instant
+    /// stateless device/session revocation without persisting server-side session tables).
+    pub min_token_issued_at_ms: u64,
     /// Creation timestamp in Unix milliseconds.
     pub created_at_ms: u64,
 }

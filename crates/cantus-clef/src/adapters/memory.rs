@@ -21,6 +21,7 @@ struct InnerState {
     username_index: BTreeMap<(OpusId, [u8; 32]), UserId>,
     passwords: BTreeMap<UserId, PasswordCredentialRecord>,
     totp: BTreeMap<UserId, TotpCredentialRecord>,
+    totp_recovery_codes: BTreeMap<UserId, Vec<[u8; 32]>>,
     passkeys: BTreeMap<Vec<u8>, PasskeyCredentialRecord>,
     challenges: BTreeMap<[u8; 16], LoginChallenge>,
     groups: BTreeMap<GroupId, GroupRecord>,
@@ -106,6 +107,15 @@ impl ClefStore for MemoryClefStore {
         Ok(())
     }
 
+    fn update_user(&self, user: &UserRecord) -> Result<(), ClefError> {
+        let mut s = self.write_state()?;
+        if !s.users.contains_key(&user.user_id) {
+            return Err(ClefError::NotFound);
+        }
+        s.users.insert(user.user_id, user.clone());
+        Ok(())
+    }
+
     fn get_user(&self, user_id: UserId) -> Result<Option<UserRecord>, ClefError> {
         Ok(self.read_state()?.users.get(&user_id).cloned())
     }
@@ -157,6 +167,57 @@ impl ClefStore for MemoryClefStore {
         Ok(())
     }
 
+    fn delete_totp_credential(&self, user_id: UserId) -> Result<bool, ClefError> {
+        let mut s = self.write_state()?;
+        let existed = s.totp.remove(&user_id).is_some();
+        let had_codes = s.totp_recovery_codes.remove(&user_id).is_some();
+        Ok(existed || had_codes)
+    }
+
+    fn replace_totp_recovery_codes(
+        &self,
+        user_id: UserId,
+        code_hashes: &[[u8; 32]],
+    ) -> Result<(), ClefError> {
+        let mut s = self.write_state()?;
+        if !s.users.contains_key(&user_id) {
+            return Err(ClefError::NotFound);
+        }
+        s.totp_recovery_codes.insert(user_id, code_hashes.to_vec());
+        Ok(())
+    }
+
+    fn count_totp_recovery_codes(&self, user_id: UserId) -> Result<usize, ClefError> {
+        Ok(self
+            .read_state()?
+            .totp_recovery_codes
+            .get(&user_id)
+            .map_or(0, Vec::len))
+    }
+
+    fn consume_totp_recovery_code(
+        &self,
+        user_id: UserId,
+        code_hash: &[u8; 32],
+    ) -> Result<bool, ClefError> {
+        let mut s = self.write_state()?;
+        let Some(hashes) = s.totp_recovery_codes.get_mut(&user_id) else {
+            return Ok(false);
+        };
+        let mut matched_idx = None;
+        for (idx, stored) in hashes.iter().enumerate() {
+            if cantus_core::ct_eq(stored, code_hash) {
+                matched_idx = Some(idx);
+            }
+        }
+        if let Some(idx) = matched_idx {
+            hashes.swap_remove(idx);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     fn save_passkey(&self, passkey: &PasskeyCredentialRecord) -> Result<(), ClefError> {
         self.write_state()?
             .passkeys
@@ -171,6 +232,19 @@ impl ClefStore for MemoryClefStore {
         Ok(self.read_state()?.passkeys.get(credential_id).cloned())
     }
 
+    fn list_user_passkeys(
+        &self,
+        user_id: UserId,
+    ) -> Result<Vec<PasskeyCredentialRecord>, ClefError> {
+        Ok(self
+            .read_state()?
+            .passkeys
+            .values()
+            .filter(|pk| pk.user_id == user_id)
+            .cloned()
+            .collect())
+    }
+
     fn update_passkey_sign_count(
         &self,
         credential_id: &[u8],
@@ -183,6 +257,19 @@ impl ClefStore for MemoryClefStore {
             .ok_or(ClefError::NotFound)?;
         rec.sign_count = new_count;
         Ok(())
+    }
+
+    fn delete_passkey(&self, user_id: UserId, credential_id: &[u8]) -> Result<bool, ClefError> {
+        let mut s = self.write_state()?;
+        if s.passkeys
+            .get(credential_id)
+            .is_some_and(|pk| pk.user_id == user_id)
+        {
+            s.passkeys.remove(credential_id);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     fn save_challenge(&self, challenge: &LoginChallenge) -> Result<(), ClefError> {

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use cantus_core::{OctaveId, OpusId, UserId};
 use cantus_fermata::{EpochKey, SigningKeyPair};
 use cantus_score::{
-    AsyncAuditSink, AuditEvent, AuditSeverity, AuditSink, BackpressurePolicy, ColdBundleStore,
+    AuditEvent, AuditQuery, AuditSeverity, AuditSink, BackpressurePolicy, ColdBundleStore,
     ConsoleAuditSink, HotAuditStore, MemoryAuditSink, MemoryColdBundleStore, RetentionPolicy,
     ScoreError, ScoreLogger, ScoreRegistry, verify_audit_chain,
 };
@@ -24,14 +24,9 @@ fn main() -> Result<(), ScoreError> {
     let audit_key = EpochKey::generate(1)?;
 
     let hot = Arc::new(MemoryAuditSink::new());
-    let async_hot = Arc::new(AsyncAuditSink::new(
-        Arc::clone(&hot) as Arc<dyn AuditSink>,
-        64,
-        BackpressurePolicy::Block,
-    ));
     let cold = MemoryColdBundleStore::new();
 
-    // 1. Configure Serilog-style async multi-sink encrypted audit pipeline + tiered retention.
+    // 1. Configure Serilog-style fluent async multi-sink encrypted pipeline + tiered retention.
     let logger = Arc::new(
         ScoreLogger::builder(opus, octave, authority_kp)
             .minimum_severity(AuditSeverity::Info)
@@ -40,7 +35,11 @@ fn main() -> Result<(), ScoreError> {
                 audit_key.epoch(),
                 cantus_core::SecretBytes::from_vec(audit_key.as_bytes().to_vec()),
             )?)
-            .write_to(Arc::clone(&async_hot) as Arc<dyn AuditSink>)
+            .write_to_async(
+                Arc::clone(&hot) as Arc<dyn AuditSink>,
+                64,
+                BackpressurePolicy::Block,
+            )
             .write_to(Arc::new(ConsoleAuditSink::stdout()))
             .with_retention(
                 RetentionPolicy::builder()
@@ -53,7 +52,7 @@ fn main() -> Result<(), ScoreError> {
     );
     ScoreRegistry::register("ops", Arc::clone(&logger))?;
 
-    // 2. Log via ambient ScoreRegistry and admin-signed calls without blocking the main thread.
+    // 2. Log via ambient ScoreRegistry, level shorthands, and admin-signed calls asynchronously.
     let _ = ScoreRegistry::log_named(
         "ops",
         &AuditEvent::new(AuditSeverity::Warning, "clef.auth.login_failed")
@@ -67,13 +66,8 @@ fn main() -> Result<(), ScoreError> {
         &admin_kp,
         12 * DAY_MS,
     )?;
-    let _ = ScoreRegistry::log_named(
-        "ops",
-        &AuditEvent::new(AuditSeverity::Notice, "billing.invoice.exported")
-            .with_target("invoice", "inv-2026-04"),
-        55 * DAY_MS,
-    )?;
-    async_hot.flush()?;
+    let _ = logger.notice("billing.invoice.exported", 55 * DAY_MS)?;
+    ScoreRegistry::flush_all()?;
 
     // 3. Compact at day 56: entries older than 30 days move to immutable weekly cold bundles.
     let report = logger.compact_and_prune(hot.as_ref(), &cold, 56 * DAY_MS)?;
@@ -84,7 +78,11 @@ fn main() -> Result<(), ScoreError> {
         hot.list_entries(opus, octave)?.len()
     );
 
-    // 4. Verify hot chain from the signed compaction checkpoint and decrypt inner event.
+    // 4. Query with fluent AuditQuery and verify hot chain from the signed compaction checkpoint.
+    let latest = AuditQuery::new(hot.as_ref(), opus, octave)
+        .with_decryption_key(&audit_key)
+        .order_desc()
+        .first_or_default()?;
     let auth_vk = logger.verifying_key();
     let admin_vk = admin_kp.verifying_key();
     let entries = hot.list_entries(opus, octave)?;
@@ -98,12 +96,11 @@ fn main() -> Result<(), ScoreError> {
             None
         }
     })?;
-    let opened = entries[0].open_event(Some(&audit_key))?;
     println!(
-        "Verified hot chain through seq {} and decrypted latest event: {:?}",
-        tip.tip_seq, opened.action
+        "Verified hot chain through seq {} and queried latest event: {:?}",
+        tip.tip_seq,
+        latest.and_then(|r| r.event).map(|e| e.action)
     );
-    let _ = ScoreRegistry::unregister("ops")?;
-    async_hot.close_and_flush()?;
+    ScoreRegistry::close_and_flush_all()?;
     Ok(())
 }

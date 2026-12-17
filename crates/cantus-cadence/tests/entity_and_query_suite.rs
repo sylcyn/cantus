@@ -439,3 +439,199 @@ fn sqlite_unit_of_work_commits_atomically_and_rolls_back_on_error() -> Result<()
     assert!(engine.get_entity::<TodoItem>(id_n(13), &key)?.is_none());
     Ok(())
 }
+
+#[derive(Debug, Clone, PartialEq)]
+struct ExpenseRecord {
+    id: RecordId,
+    project_id: RecordId,
+    owner: cantus_core::UserId,
+    label: String,
+    amount: f64,
+    recorded_ms: u64,
+    tags: Vec<String>,
+}
+
+cantus_entity! {
+    ExpenseRecord, collection = "expenses", id = id {
+        project_id: RecordId,
+        owner: cantus_core::UserId,
+        label: String,
+        amount: f64,
+        recorded_ms: u64,
+        tags: Vec<String>,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn extended_entity_types_full_linq_operators_fluent_uow_and_empty_trash() -> Result<(), CadenceError>
+{
+    use cantus_cadence::ArchiveExportOptions;
+    use cantus_core::UserId;
+
+    let opus = OpusId::DEFAULT;
+    let octave = OctaveId::DEFAULT;
+    let dev = DeviceId::from_bytes([0x77; 16]);
+    let key = EpochKey::generate(1)?;
+    let t0 = 1_767_100_000_000_u64;
+
+    let proj_a = id_n(100);
+    let proj_b = id_n(200);
+    let alice = UserId::from_bytes([0xaa; 16]);
+
+    let mut engine = CadenceEngine::new(MemoryCadenceStore::new(), opus, octave, dev, t0);
+    engine.index_field("expenses", "project_id", &key)?;
+    engine.index_full_text("expenses", &["label", "tags"], &key)?;
+
+    let e1 = ExpenseRecord {
+        id: id_n(1),
+        project_id: proj_a,
+        owner: alice,
+        label: "Server hosting.pdf".to_owned(),
+        amount: 49.50,
+        recorded_ms: t0 + 10,
+        tags: vec!["infra".to_owned(), "monthly".to_owned()],
+    };
+    let e2 = ExpenseRecord {
+        id: id_n(2),
+        project_id: proj_a,
+        owner: alice,
+        label: "Domain renewal.pdf".to_owned(),
+        amount: 14.00,
+        recorded_ms: t0 + 20,
+        tags: vec!["infra".to_owned(), "annual".to_owned()],
+    };
+    let e3 = ExpenseRecord {
+        id: id_n(3),
+        project_id: proj_b,
+        owner: alice,
+        label: "Office desk.png".to_owned(),
+        amount: 320.00,
+        recorded_ms: t0 + 30,
+        tags: vec!["hardware".to_owned()],
+    };
+    let e4 = ExpenseRecord {
+        id: id_n(4),
+        project_id: proj_b,
+        owner: alice,
+        label: "Old draft.tmp".to_owned(),
+        amount: 5.00,
+        recorded_ms: t0 + 40,
+        tags: vec!["temp".to_owned()],
+    };
+
+    // Single-expression fluent UnitOfWork chaining (no `let mut uow` boilerplate required!).
+    let saved = engine
+        .begin_unit_of_work(&key, t0 + 50)
+        .save(&e1)
+        .save(&e2)
+        .save(&e3)
+        .save(&e4)
+        .save_changes()?;
+    assert_eq!(saved.affected_records, 4);
+
+    // Full LINQ operator suite: where_eq on RecordId (O(1) indexed), where_between on f64,
+    // where_ends_with, where_not_in, where_contains on Vec<String> tags, select, group_by,
+    // distinct_by, all, last_or_default, min_by_key, max_by_key, and Page<T>!
+    let col = engine.collection::<ExpenseRecord>(&key);
+    assert_eq!(col.query().where_eq("project_id", proj_a).count()?, 2);
+    assert_eq!(
+        col.query()
+            .where_between("amount", 10.0_f64, 100.0_f64)
+            .count()?,
+        2
+    );
+    assert_eq!(col.query().where_ends_with("label", ".pdf").count()?, 2);
+    assert_eq!(col.query().where_not_in("project_id", [proj_b]).count()?, 2);
+    assert_eq!(col.query().where_contains("tags", "infra").count()?, 2);
+
+    // Tag full-text search works seamlessly via LocalSearchIndex!
+    let hits = col.search("hardware", cantus_cadence::SearchMode::MatchAll, 5)?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].0.id, id_n(3));
+
+    let labels: Vec<String> = col.query().order_by_asc("amount").select(|e| e.label)?;
+    assert_eq!(
+        labels,
+        vec![
+            "Old draft.tmp",
+            "Domain renewal.pdf",
+            "Server hosting.pdf",
+            "Office desk.png"
+        ]
+    );
+
+    let grouped = col.query().group_by(|e| e.project_id)?;
+    assert_eq!(grouped[&proj_a].len(), 2);
+    assert_eq!(grouped[&proj_b].len(), 2);
+
+    let distinct = col
+        .query()
+        .order_by_asc("amount")
+        .distinct_by(|e| e.project_id)?;
+    assert_eq!(distinct.len(), 2);
+    assert!(col.query().all(|e| e.owner == alice)?);
+    assert_eq!(
+        col.query()
+            .order_by_asc("amount")
+            .last_or_default()?
+            .map(|e| e.id),
+        Some(id_n(3))
+    );
+    assert_eq!(
+        col.query().min_by_key(|e| e.recorded_ms)?.map(|e| e.id),
+        Some(id_n(1))
+    );
+    assert_eq!(
+        col.query().max_by_key(|e| e.recorded_ms)?.map(|e| e.id),
+        Some(id_n(4))
+    );
+
+    let p1 = col.query().order_by_asc("amount").page(1, 2)?;
+    assert_eq!(p1.total_count, 4);
+    assert_eq!(p1.total_pages, 2);
+    assert!(p1.has_next);
+    assert!(!p1.has_prev);
+    assert_eq!(p1.items.len(), 2);
+
+    let p2 = col.query().order_by_asc("amount").page(2, 2)?;
+    assert!(!p2.has_next);
+    assert!(p2.has_prev);
+    assert_eq!(p2.items.len(), 2);
+
+    // JSON export renders Vec<String> as JSON array and f64 as JSON number, and fluent
+    // ArchiveExportOptions presets build cleanly.
+    let json = engine.export_octave_json(&key, cantus_cadence::RecordFilter::Active, t0 + 60)?;
+    assert!(json.contains("[\"infra\",\"monthly\"]"));
+    assert!(json.contains("49.5"));
+    let _opts = ArchiveExportOptions::compact_snapshot().include_blobs(false);
+
+    // TypedCollectionMut parity + empty_trash(older_than_ms)
+    {
+        let mut mut_col = engine.collection_mut::<ExpenseRecord>(&key);
+        assert_eq!(mut_col.count_active()?, 4);
+        mut_col.soft_delete(id_n(4), t0 + 100)?;
+        mut_col.soft_delete(id_n(2), t0 + 500)?;
+        assert_eq!(mut_col.count_active()?, 2);
+        assert!(
+            mut_col
+                .find_with_filter(id_n(4), cantus_cadence::RecordFilter::Trashed)?
+                .is_some()
+        );
+    }
+
+    // Empty trash items older than t0 + 200 -> shreds ONLY id_n(4), keeping newer id_n(2) in Trash!
+    let purged = engine.empty_trash(Some("expenses"), Some(t0 + 200), &key, t0 + 600)?;
+    assert_eq!(purged, 1);
+    assert!(
+        engine
+            .get_record(id_n(4), &key)?
+            .is_some_and(|r| r.is_shredded())
+    );
+    assert!(
+        engine
+            .get_record(id_n(2), &key)?
+            .is_some_and(|r| r.is_trashed())
+    );
+    Ok(())
+}

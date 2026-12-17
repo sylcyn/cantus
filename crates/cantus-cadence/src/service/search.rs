@@ -111,19 +111,25 @@ impl LocalSearchIndex {
             {
                 continue;
             }
-            let text_opt = match &cell.value {
-                FieldValue::Text(s) => Some(s.as_str()),
-                FieldValue::CollaborativeText(_) => None,
-                _ => continue,
-            };
-            if let Some(s) = text_opt {
-                for tok in tokenize_terms(s) {
-                    *counts.entry(tok).or_insert(0) += 1;
+            match &cell.value {
+                FieldValue::Text(s) => {
+                    for tok in tokenize_terms(s) {
+                        *counts.entry(tok).or_insert(0) += 1;
+                    }
                 }
-            } else if let FieldValue::CollaborativeText(crdt) = &cell.value {
-                for tok in tokenize_terms(&crdt.render_string()) {
-                    *counts.entry(tok).or_insert(0) += 1;
+                FieldValue::CollaborativeText(crdt) => {
+                    for tok in tokenize_terms(&crdt.render_string()) {
+                        *counts.entry(tok).or_insert(0) += 1;
+                    }
                 }
+                FieldValue::TextList(items) => {
+                    for item in items {
+                        for tok in tokenize_terms(item) {
+                            *counts.entry(tok).or_insert(0) += 1;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
 

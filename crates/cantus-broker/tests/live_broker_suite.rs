@@ -61,8 +61,9 @@ fn live_tcp_broker_blind_auth_sync_presence_blobs_and_zero_plaintext_on_disk()
 
     // Inspect EF-style pure-Rust migrations for both components.
     let (clef_migs, broker_migs) = broker.inspect_migrations()?;
-    assert_eq!(clef_migs.len(), 1);
+    assert_eq!(clef_migs.len(), 2);
     assert_eq!(clef_migs[0].status, MigrationStatus::Applied);
+    assert_eq!(clef_migs[1].status, MigrationStatus::Applied);
     assert_eq!(broker_migs.len(), 1);
     assert_eq!(broker_migs[0].status, MigrationStatus::Applied);
 

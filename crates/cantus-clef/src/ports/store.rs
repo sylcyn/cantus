@@ -35,6 +35,9 @@ pub trait ClefStore {
         user: &UserRecord,
         cred: &PasswordCredentialRecord,
     ) -> Result<(), ClefError>;
+    /// Updates mutable fields of an existing [`UserRecord`] (encrypted profile, recovery kit,
+    /// `disabled`, `min_token_issued_at_ms`).
+    fn update_user(&self, user: &UserRecord) -> Result<(), ClefError>;
     /// Retrieves a user by opaque `UserId`.
     fn get_user(&self, user_id: UserId) -> Result<Option<UserRecord>, ClefError>;
     /// Retrieves a user by `(opus_id, blinded_username_lookup_hash)`.
@@ -61,6 +64,22 @@ pub trait ClefStore {
     ) -> Result<Option<TotpCredentialRecord>, ClefError>;
     /// Updates the highest verified TOTP time step for replay prevention.
     fn update_totp_last_step(&self, user_id: UserId, step: u64) -> Result<(), ClefError>;
+    /// Deletes a user's TOTP credential and all associated single-use recovery code hashes.
+    fn delete_totp_credential(&self, user_id: UserId) -> Result<bool, ClefError>;
+    /// Atomically replaces all unused keyed-hash TOTP recovery codes for `user_id`.
+    fn replace_totp_recovery_codes(
+        &self,
+        user_id: UserId,
+        code_hashes: &[[u8; 32]],
+    ) -> Result<(), ClefError>;
+    /// Returns the number of remaining unused TOTP recovery codes for `user_id`.
+    fn count_totp_recovery_codes(&self, user_id: UserId) -> Result<usize, ClefError>;
+    /// Atomically burns one matching TOTP recovery code hash, returning `true` if consumed.
+    fn consume_totp_recovery_code(
+        &self,
+        user_id: UserId,
+        code_hash: &[u8; 32],
+    ) -> Result<bool, ClefError>;
 
     /// Persists a Passkey / WebAuthn credential.
     fn save_passkey(&self, passkey: &PasskeyCredentialRecord) -> Result<(), ClefError>;
@@ -69,12 +88,19 @@ pub trait ClefStore {
         &self,
         credential_id: &[u8],
     ) -> Result<Option<PasskeyCredentialRecord>, ClefError>;
+    /// Lists all Passkey credentials registered for `user_id`.
+    fn list_user_passkeys(
+        &self,
+        user_id: UserId,
+    ) -> Result<Vec<PasskeyCredentialRecord>, ClefError>;
     /// Updates the monotonic signature counter for a Passkey credential.
     fn update_passkey_sign_count(
         &self,
         credential_id: &[u8],
         new_count: u32,
     ) -> Result<(), ClefError>;
+    /// Removes a Passkey credential owned by `user_id`, returning `true` if deleted.
+    fn delete_passkey(&self, user_id: UserId, credential_id: &[u8]) -> Result<bool, ClefError>;
 
     /// Stores a short-lived one-time login challenge.
     fn save_challenge(&self, challenge: &LoginChallenge) -> Result<(), ClefError>;

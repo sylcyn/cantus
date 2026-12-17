@@ -7,6 +7,7 @@ pub mod async_sink;
 pub mod domain;
 pub mod error;
 pub mod logger;
+pub mod query;
 pub mod registry;
 pub mod retention;
 pub mod sinks;
@@ -19,8 +20,11 @@ pub use domain::{
 };
 pub use error::ScoreError;
 pub use logger::{ScoreLogger, ScoreLoggerBuilder};
+pub use query::{AuditQuery, AuditRecord};
 pub use registry::ScoreRegistry;
 pub use retention::{RetentionPolicy, RetentionPolicyBuilder, RetentionReport, execute_retention};
+#[cfg(not(target_arch = "wasm32"))]
+pub use sinks::FileColdBundleStore;
 #[cfg(feature = "sqlite")]
 pub use sinks::sqlite::{MIGRATIONS as SCORE_MIGRATIONS, SharedSqliteConnection, SqliteAuditSink};
 pub use sinks::{

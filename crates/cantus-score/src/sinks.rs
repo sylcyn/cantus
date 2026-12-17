@@ -261,6 +261,89 @@ impl ColdBundleStore for MemoryColdBundleStore {
     }
 }
 
+/// Disk-backed [`ColdBundleStore`] writing immutable canonical `.scbd` archive files atomically
+/// (write temporary file + rename) into a dedicated local directory.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct FileColdBundleStore {
+    dir: std::path::PathBuf,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FileColdBundleStore {
+    /// Opens or creates a cold-bundle archive directory at `dir`.
+    pub fn open_dir(dir: impl AsRef<std::path::Path>) -> Result<Self, ScoreError> {
+        let path = dir.as_ref().to_path_buf();
+        std::fs::create_dir_all(&path)
+            .map_err(|e| ScoreError::Storage(format!("create cold bundle dir failed: {e}")))?;
+        Ok(Self { dir: path })
+    }
+
+    /// Returns the root archive directory path.
+    pub fn directory(&self) -> &std::path::Path {
+        &self.dir
+    }
+
+    fn bundle_path(&self, bundle_hash: &[u8; 32]) -> std::path::PathBuf {
+        let mut hex = String::with_capacity(64);
+        for b in bundle_hash {
+            use core::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        self.dir.join(format!("bundle_{hex}.scbd"))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ColdBundleStore for FileColdBundleStore {
+    fn put_bundle(&self, bundle: &AuditBundle) -> Result<(), ScoreError> {
+        let bytes = bundle.to_canonical_bytes()?;
+        let final_path = self.bundle_path(&bundle.bundle_hash);
+        let tmp_path = final_path.with_extension("scbd.tmp");
+        std::fs::write(&tmp_path, &bytes)
+            .map_err(|e| ScoreError::Storage(format!("write cold bundle temp file failed: {e}")))?;
+        std::fs::rename(&tmp_path, &final_path)
+            .map_err(|e| ScoreError::Storage(format!("commit cold bundle file failed: {e}")))?;
+        Ok(())
+    }
+
+    fn list_bundles(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+    ) -> Result<Vec<AuditBundle>, ScoreError> {
+        let entries = std::fs::read_dir(&self.dir)
+            .map_err(|e| ScoreError::Storage(format!("read cold bundle dir failed: {e}")))?;
+        let mut out = Vec::new();
+        for entry in entries {
+            let entry = entry
+                .map_err(|e| ScoreError::Storage(format!("iterate cold bundle dir failed: {e}")))?;
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("scbd") {
+                continue;
+            }
+            let bytes = std::fs::read(&path)
+                .map_err(|e| ScoreError::Storage(format!("read cold bundle file failed: {e}")))?;
+            let bundle = AuditBundle::from_canonical_bytes(&bytes)?;
+            if bundle.opus_id == opus_id && bundle.octave_id == octave_id {
+                out.push(bundle);
+            }
+        }
+        out.sort_by_key(|b| b.from_seq);
+        Ok(out)
+    }
+
+    fn delete_bundle(&self, bundle_hash: [u8; 32]) -> Result<bool, ScoreError> {
+        let path = self.bundle_path(&bundle_hash);
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(ScoreError::Storage(format!(
+                "delete cold bundle file failed: {e}"
+            ))),
+        }
+    }
+}
+
 /// Serilog-style formatted console/line sink that automatically redacts encrypted payloads and
 /// prints decoded action names when operating in explicit plaintext opt-in mode.
 pub struct ConsoleAuditSink {

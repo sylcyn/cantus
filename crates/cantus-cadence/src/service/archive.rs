@@ -83,6 +83,38 @@ impl Default for ArchiveExportOptions {
     }
 }
 
+impl ArchiveExportOptions {
+    /// Fluent preset exporting records, full CRDT op history, and blobs (`FullReplicable`).
+    pub const fn full_replicable() -> Self {
+        Self {
+            scope: ArchiveScope::FullReplicable,
+            include_blobs: true,
+        }
+    }
+
+    /// Fluent preset exporting materialized record state without historical ops (`CompactSnapshot`).
+    pub const fn compact_snapshot() -> Self {
+        Self {
+            scope: ArchiveScope::CompactSnapshot,
+            include_blobs: true,
+        }
+    }
+
+    /// Sets the [`ArchiveScope`].
+    #[must_use]
+    pub const fn with_scope(mut self, scope: ArchiveScope) -> Self {
+        self.scope = scope;
+        self
+    }
+
+    /// Configures whether deduplicated encrypted attachment blobs are bundled.
+    #[must_use]
+    pub const fn include_blobs(mut self, include: bool) -> Self {
+        self.include_blobs = include;
+        self
+    }
+}
+
 /// Key material used to seal or open an [`OctaveArchive`].
 pub enum ArchiveKey<'a> {
     /// Seal/open directly under a workspace `EpochKey` (or `AppKey::as_epoch_key()`).
@@ -777,6 +809,24 @@ fn push_json_field_value(out: &mut String, val: &FieldValue) {
                 let _ = write!(out, "{b:02x}");
             }
             out.push_str("\"}");
+        }
+        FieldValue::TextList(items) => {
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                push_json_str(out, item);
+            }
+            out.push(']');
+        }
+        FieldValue::Float64Bits(bits) => {
+            let v = f64::from_bits(*bits);
+            if v.is_finite() {
+                let _ = write!(out, "{v}");
+            } else {
+                out.push_str("null");
+            }
         }
     }
 }

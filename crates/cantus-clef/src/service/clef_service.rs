@@ -1,11 +1,12 @@
 //! Core `ClefService` orchestrating registration, zero-knowledge login, MFA, Passkeys,
 //! signed group epoch rotation, Octave Admin Escrow, and offline recovery.
 
+use cantus_core::secret::ct_eq;
 use cantus_core::{GroupId, OctaveId, OpusId, RecordId, SecretBytes, UserId};
 use cantus_fermata::{
     Argon2Params, EnvelopeContext, EpochKey, HybridKeyPair, HybridPublicKey, PaddingProfile,
-    RecoveryKit, SigningKeyPair, UserMasterKey, VaultEnvelope, VaultRecipient, VerifyingKey,
-    random_array,
+    RecoveryCode, RecoveryKit, SigningKeyPair, UserMasterKey, VaultEnvelope, VaultRecipient,
+    VerifyingKey, random_array,
 };
 
 use crate::domain::auth::{
@@ -28,6 +29,7 @@ use crate::ports::store::ClefStore;
 
 const DEFAULT_TOKEN_TTL_MS: u64 = 60 * 60 * 1_000; // 1 hour
 const DEFAULT_CHALLENGE_TTL_MS: u64 = 2 * 60 * 1_000; // 2 minutes
+const TOTP_RECOVERY_CODE_CTX: &[u8] = b"cantus.clef.v1.totp-recovery-code\0";
 
 /// Input parameters for registering a new user account.
 pub struct RegisterUserRequest {
@@ -41,6 +43,63 @@ pub struct RegisterUserRequest {
     pub password: String,
     /// Optional profile carrying custom attributes (e.g., `email`, `department`).
     pub profile: UserProfile,
+}
+
+impl RegisterUserRequest {
+    /// Starts a fluent registration request defaulting to the single-org (`OpusId::DEFAULT`) and
+    /// single-location (`OctaveId::DEFAULT`) workspace.
+    pub fn new(username: Username, password: impl Into<String>) -> Self {
+        let profile = UserProfile::new(&username);
+        Self {
+            opus_id: OpusId::DEFAULT,
+            octave_id: OctaveId::DEFAULT,
+            username,
+            password: password.into(),
+            profile,
+        }
+    }
+
+    /// Targets a specific `Opus` (organization).
+    #[must_use]
+    pub const fn in_opus(mut self, opus_id: OpusId) -> Self {
+        self.opus_id = opus_id;
+        self
+    }
+
+    /// Targets a specific `Octave` (location / tenant).
+    #[must_use]
+    pub const fn in_octave(mut self, octave_id: OctaveId) -> Self {
+        self.octave_id = octave_id;
+        self
+    }
+
+    /// Replaces the encrypted [`UserProfile`].
+    #[must_use]
+    pub fn with_profile(mut self, profile: UserProfile) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    /// Attaches a custom encrypted profile attribute (e.g., `"department"`).
+    #[must_use]
+    pub fn with_attr(
+        mut self,
+        key: impl Into<String>,
+        value: crate::domain::entities::AttributeValue,
+    ) -> Self {
+        self.profile.set_attribute(key, value);
+        self
+    }
+
+    /// Attaches an optional encrypted `"email"` profile attribute.
+    #[must_use]
+    pub fn with_email(mut self, email: impl Into<String>) -> Self {
+        self.profile.set_attribute(
+            "email",
+            crate::domain::entities::AttributeValue::Text(email.into()),
+        );
+        self
+    }
 }
 
 /// Zero-knowledge registration payload constructed strictly client-side for Mode 3 network nodes.
@@ -117,6 +176,7 @@ pub fn prepare_blind_registration(
         encrypted_profile,
         recovery_wrapped_umk,
         disabled: false,
+        min_token_issued_at_ms: 0,
         created_at_ms: now_ms,
     };
 
@@ -473,20 +533,33 @@ impl<S: ClefStore> ClefService<S> {
             .verify(&transcript, &proof.signature)
             .map_err(|_| ClefError::AuthenticationFailed)?;
 
-        // Enforce TOTP MFA if enrolled and enabled on this user.
+        // Enforce TOTP MFA (or single-use Apple-style TOTP recovery code) if enabled on this user.
         if let Some(totp_rec) = self.store.get_totp_credential(user.user_id)?
             && totp_rec.enabled
         {
-            let code = proof.totp_code.ok_or(ClefError::TotpRequired)?;
-            let secret = self.unseal_totp_secret(&user, &totp_rec)?;
-            let matched_step = secret.verify_code(
-                code,
-                now_ms / 1_000,
-                totp_rec.last_used_step,
-                self.totp_config,
-            )?;
-            self.store
-                .update_totp_last_step(user.user_id, matched_step)?;
+            if let Some(code) = proof.totp_code {
+                let secret = self.unseal_totp_secret(&user, &totp_rec)?;
+                let matched_step = secret.verify_code(
+                    code,
+                    now_ms / 1_000,
+                    totp_rec.last_used_step,
+                    self.totp_config,
+                )?;
+                self.store
+                    .update_totp_last_step(user.user_id, matched_step)?;
+            } else if let Some(ref raw_recovery_code) = proof.totp_recovery_code {
+                let parsed = RecoveryCode::from_printable(raw_recovery_code)
+                    .map_err(|_| ClefError::InvalidTotpCode)?;
+                let code_hash = self.totp_recovery_code_hash(user.user_id, &parsed)?;
+                if !self
+                    .store
+                    .consume_totp_recovery_code(user.user_id, &code_hash)?
+                {
+                    return Err(ClefError::InvalidTotpCode);
+                }
+            } else {
+                return Err(ClefError::TotpRequired);
+            }
         }
 
         let token = self.issue_identity_token(&user, now_ms)?;
@@ -552,6 +625,227 @@ impl<S: ClefStore> ClefService<S> {
         rec.last_used_step = Some(matched_step);
         rec.enabled = true;
         self.store.save_totp_credential(&rec)
+    }
+
+    /// Confirms and activates TOTP and immediately generates `backup_code_count` single-use
+    /// Apple-style hyphenated recovery codes (`XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`).
+    pub fn confirm_totp_with_recovery_codes(
+        &self,
+        user_id: UserId,
+        code: u32,
+        unix_secs: u64,
+        backup_code_count: usize,
+    ) -> Result<Vec<String>, ClefError> {
+        self.confirm_totp(user_id, code, unix_secs)?;
+        self.generate_totp_recovery_codes(user_id, backup_code_count)
+    }
+
+    /// Generates `count` (clamped to `1..=32`) fresh single-use Apple-style hyphenated TOTP
+    /// recovery codes (`XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`), replacing any prior unused codes.
+    ///
+    /// Only keyed `BLAKE3` hashes are persisted; the plaintext strings are returned once for display.
+    pub fn generate_totp_recovery_codes(
+        &self,
+        user_id: UserId,
+        count: usize,
+    ) -> Result<Vec<String>, ClefError> {
+        if self.store.get_user(user_id)?.is_none() {
+            return Err(ClefError::NotFound);
+        }
+        let n = count.clamp(1, 32);
+        let mut printable = Vec::with_capacity(n);
+        let mut hashes = Vec::with_capacity(n);
+        for _ in 0..n {
+            let code = RecoveryCode::generate()?;
+            hashes.push(self.totp_recovery_code_hash(user_id, &code)?);
+            printable.push(code.to_printable());
+        }
+        self.store.replace_totp_recovery_codes(user_id, &hashes)?;
+        Ok(printable)
+    }
+
+    /// Returns the number of remaining unused single-use TOTP recovery codes for `user_id`.
+    pub fn remaining_totp_recovery_codes(&self, user_id: UserId) -> Result<usize, ClefError> {
+        self.store.count_totp_recovery_codes(user_id)
+    }
+
+    /// Disables TOTP MFA and deletes all associated single-use recovery code hashes for `user_id`.
+    pub fn disable_totp(&self, user_id: UserId) -> Result<bool, ClefError> {
+        self.store.delete_totp_credential(user_id)
+    }
+
+    /// Lists all Passkey credentials registered to `user_id`.
+    pub fn list_passkeys(
+        &self,
+        user_id: UserId,
+    ) -> Result<Vec<PasskeyCredentialRecord>, ClefError> {
+        self.store.list_user_passkeys(user_id)
+    }
+
+    /// Removes a Passkey credential owned by `user_id`, returning `true` if deleted.
+    pub fn remove_passkey(&self, user_id: UserId, credential_id: &[u8]) -> Result<bool, ClefError> {
+        self.store.delete_passkey(user_id, credential_id)
+    }
+
+    /// Changes a user's password after verifying `current_password`, re-wrapping their existing
+    /// [`UserMasterKey`] under a fresh `Argon2id` salt and incremented `credential_version`.
+    pub fn change_password(
+        &self,
+        user_id: UserId,
+        current_password: &str,
+        new_password: &str,
+        username_hint: Option<&Username>,
+    ) -> Result<UserMasterKey, ClefError> {
+        self.password_policy
+            .validate(new_password, username_hint)
+            .map_err(ClefError::PasswordPolicyViolation)?;
+
+        let user = self.store.get_user(user_id)?.ok_or(ClefError::NotFound)?;
+        let current_cred = self
+            .store
+            .get_password_credential(user_id)?
+            .ok_or(ClefError::NotFound)?;
+
+        let current_derived = derive_client_password_material(
+            current_password.as_bytes(),
+            &current_cred.pw_salt,
+            current_cred.argon2_params,
+        )?;
+        if !ct_eq(
+            current_derived.auth_keypair.verifying_key().as_bytes(),
+            current_cred.auth_verifying_key.as_bytes(),
+        ) {
+            return Err(ClefError::AuthenticationFailed);
+        }
+
+        let old_ctx = umk_envelope_context(
+            user.opus_id,
+            user.octave_id,
+            user.user_id,
+            current_cred.credential_version,
+        );
+        let raw_umk = VaultEnvelope::open_with_epoch(
+            &old_ctx,
+            &current_cred.encrypted_umk,
+            &current_derived.vault_kek,
+        )
+        .map_err(|_| ClefError::AuthenticationFailed)?;
+        let umk = UserMasterKey::from_bytes(SecretBytes::from_vec(raw_umk))?;
+
+        let new_version = current_cred.credential_version.saturating_add(1);
+        let new_salt = random_array::<16>()?;
+        let new_derived = derive_client_password_material(
+            new_password.as_bytes(),
+            &new_salt,
+            self.argon2_params,
+        )?;
+        let new_ctx = umk_envelope_context(user.opus_id, user.octave_id, user.user_id, new_version);
+        let encrypted_umk = VaultEnvelope::seal(
+            &new_ctx,
+            umk.as_bytes(),
+            &[VaultRecipient::Epoch(&new_derived.vault_kek)],
+            PaddingProfile::Bucket256,
+        )?;
+
+        let updated = PasswordCredentialRecord {
+            user_id,
+            pw_salt: new_salt,
+            argon2_params: self.argon2_params,
+            auth_verifying_key: new_derived.auth_keypair.verifying_key(),
+            encrypted_umk,
+            credential_version: new_version,
+        };
+        self.store.update_password_credential(&updated)?;
+        Ok(umk)
+    }
+
+    /// Generates a brand-new Personal [`RecoveryKit`], re-wraps `master_key`, and replaces the
+    /// persisted recovery envelope (invalidating the prior recovery kit).
+    pub fn rotate_recovery_kit(
+        &self,
+        user_id: UserId,
+        master_key: &UserMasterKey,
+    ) -> Result<RecoveryKit, ClefError> {
+        let mut user = self.store.get_user(user_id)?.ok_or(ClefError::NotFound)?;
+        let new_kit = RecoveryKit::generate()?;
+        user.recovery_wrapped_umk = new_kit.wrap_master_key(master_key)?;
+        self.store.update_user(&user)?;
+        Ok(new_kit)
+    }
+
+    /// Re-seals and persists an updated [`UserProfile`] (custom attributes such as `email`) under
+    /// the user's isolated `"cantus.clef.profile"` `AppKey`.
+    pub fn update_user_profile(
+        &self,
+        user_id: UserId,
+        master_key: &UserMasterKey,
+        profile: &UserProfile,
+    ) -> Result<(), ClefError> {
+        let mut user = self.store.get_user(user_id)?.ok_or(ClefError::NotFound)?;
+        let profile_app_key =
+            master_key.derive_app_key(user.opus_id, user.octave_id, "cantus.clef.profile")?;
+        let ctx = EnvelopeContext {
+            opus_id: user.opus_id,
+            octave_id: user.octave_id,
+            record_id: RecordId::from_bytes(*user_id.as_bytes()),
+            version: 1,
+        };
+        let mut raw = profile.to_canonical_bytes()?;
+        let sealed =
+            VaultEnvelope::seal_for_app(&ctx, &raw, &profile_app_key, PaddingProfile::Bucket256);
+        cantus_core::secret::zeroize_slice(&mut raw);
+        user.encrypted_profile = sealed?;
+        self.store.update_user(&user)
+    }
+
+    /// Administratively enables or disables a user account (disabled users cannot log in or pass
+    /// [`Self::verify_session_token`]).
+    pub fn set_user_disabled(&self, user_id: UserId, disabled: bool) -> Result<(), ClefError> {
+        let mut user = self.store.get_user(user_id)?.ok_or(ClefError::NotFound)?;
+        user.disabled = disabled;
+        self.store.update_user(&user)
+    }
+
+    /// Immediately invalidates all session tokens issued prior to `now_ms` for `user_id`
+    /// (stateless stolen-device / sign-out-everywhere revocation).
+    pub fn revoke_user_sessions(&self, user_id: UserId, now_ms: u64) -> Result<(), ClefError> {
+        let mut user = self.store.get_user(user_id)?.ok_or(ClefError::NotFound)?;
+        user.min_token_issued_at_ms = user.min_token_issued_at_ms.max(now_ms);
+        self.store.update_user(&user)
+    }
+
+    /// Verifies `token`'s `Ed25519` signature, expiration, account enabled status, and session
+    /// revocation watermark against this authority store.
+    pub fn verify_session_token(
+        &self,
+        token: &IdentityToken,
+        now_ms: u64,
+    ) -> Result<(), ClefError> {
+        token.verify(&self.authority_verifying_key(), now_ms)?;
+        let user = self
+            .store
+            .get_user(token.claims.user_id)?
+            .ok_or(ClefError::Unauthorized)?;
+        if user.disabled || token.claims.issued_at_ms < user.min_token_issued_at_ms {
+            return Err(ClefError::Unauthorized);
+        }
+        Ok(())
+    }
+
+    fn totp_recovery_code_hash(
+        &self,
+        user_id: UserId,
+        code: &RecoveryCode,
+    ) -> Result<[u8; 32], ClefError> {
+        let key: [u8; 32] = self
+            .totp_seal_key
+            .as_bytes()
+            .try_into()
+            .map_err(|_| ClefError::Storage("invalid totp seal key length".to_owned()))?;
+        let mut ctx = Vec::with_capacity(TOTP_RECOVERY_CODE_CTX.len() + 16);
+        ctx.extend_from_slice(TOTP_RECOVERY_CODE_CTX);
+        ctx.extend_from_slice(user_id.as_bytes());
+        Ok(code.keyed_digest(&key, &ctx))
     }
 
     /// Registers a WebAuthn / Passkey credential (with optional PRF-wrapped `UserMasterKey`).
