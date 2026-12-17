@@ -34,6 +34,9 @@ pub use cantus_fermata::EnvelopeMode;
 pub use domain::blobs::{
     BlobManifest, DEFAULT_BLOB_CHUNK_BYTES, EncryptedBlobChunk, open_blob_chunks, seal_blob_chunks,
 };
+pub use domain::entity::{
+    CantusEntity, EntityFieldWrite, EntityReader, EntityWriter, FromFieldValue, IntoFieldValue,
+};
 pub use domain::ops::{EncryptedOpEnvelope, OpId, SyncOp, SyncOpKind};
 pub use domain::presence::{
     DEFAULT_PRESENCE_TTL_MS, EncryptedPresenceFrame, PresenceTracker, PresenceUpdate,
@@ -44,6 +47,11 @@ pub use error::CadenceError;
 pub use ports::store::{CadenceStore, StoredRecordRow};
 pub use ports::transport::SyncTransport;
 pub use service::engine::{CadenceEngine, SyncSummary};
+pub use service::hooks::{ChangeEvent, ChangeKind, ChangeListenerId, ChangeSource};
+pub use service::query::{
+    RecordQuery, SortDirection, TypedCollection, TypedCollectionMut, TypedQuery,
+};
+pub use service::unit_of_work::{SaveSummary, UnitOfWork};
 
 /// Logical sub-channel over a `SyncTransport` connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

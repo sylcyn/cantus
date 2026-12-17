@@ -6,6 +6,7 @@ use cantus_core::{DeviceId, Hlc, OctaveId, OpusId, RecordFilter, RecordId};
 use cantus_fermata::{EnvelopeContext, EpochKey, PaddingProfile, VaultEnvelope, VaultRecipient};
 
 use crate::domain::blobs::{BlobManifest, open_blob_chunks, seal_blob_chunks};
+use crate::domain::entity::{CantusEntity, EntityReader};
 use crate::domain::ops::{EncryptedOpEnvelope, SyncOp, SyncOpKind};
 use crate::domain::presence::{PresenceTracker, PresenceUpdate};
 use crate::domain::record::{ConflictPolicy, FieldValue, RecordState};
@@ -13,6 +14,9 @@ use crate::domain::text_crdt::TextCrdt;
 use crate::error::CadenceError;
 use crate::ports::store::{CadenceStore, StoredRecordRow};
 use crate::ports::transport::SyncTransport;
+use crate::service::hooks::{ChangeEvent, ChangeHub, ChangeKind, ChangeListenerId, ChangeSource};
+use crate::service::query::{LocalFieldIndex, RecordQuery, TypedCollection, TypedCollectionMut};
+use crate::service::unit_of_work::{SaveSummary, UnitOfWork};
 
 const SNAPSHOT_AAD_VERSION: u64 = 0x534e_4150; // "SNAP"
 const DEFAULT_PULL_BATCH_LIMIT: usize = 512;
@@ -37,6 +41,8 @@ pub struct CadenceEngine<S: CadenceStore> {
     clock: Hlc,
     max_clock_drift_ms: u64,
     presence: PresenceTracker,
+    index: LocalFieldIndex,
+    hooks: ChangeHub,
 }
 
 impl<S: CadenceStore> CadenceEngine<S> {
@@ -56,6 +62,8 @@ impl<S: CadenceStore> CadenceEngine<S> {
             clock: Hlc::new(initial_time_ms, device_id),
             max_clock_drift_ms: DEFAULT_MAX_DRIFT_MS,
             presence: PresenceTracker::default(),
+            index: LocalFieldIndex::default(),
+            hooks: ChangeHub::default(),
         }
     }
 
@@ -71,9 +79,140 @@ impl<S: CadenceStore> CadenceEngine<S> {
         &self.store
     }
 
+    /// Returns this engine's `OpusId`.
+    pub const fn opus_id(&self) -> OpusId {
+        self.opus_id
+    }
+
+    /// Returns this engine's `OctaveId`.
+    pub const fn octave_id(&self) -> OctaveId {
+        self.octave_id
+    }
+
     /// Returns this engine's `DeviceId`.
     pub const fn device_id(&self) -> DeviceId {
         self.device_id
+    }
+
+    /// Registers a synchronous change listener fired after local commits, `UnitOfWork::save_changes`,
+    /// and remote sync merges.
+    pub fn on_change<F>(&mut self, listener: F) -> ChangeListenerId
+    where
+        F: Fn(&ChangeEvent) + Send + Sync + 'static,
+    {
+        self.hooks.add(listener)
+    }
+
+    /// Unregisters a previously registered change listener.
+    pub fn remove_change_listener(&mut self, id: ChangeListenerId) -> bool {
+        self.hooks.remove(id)
+    }
+
+    /// Registers a device-local $O(1)$ equality index on `(collection, field)` and immediately
+    /// backfills it from existing active records in storage.
+    ///
+    /// Strictly local in memory (never synced to the blind server).
+    pub fn index_field(
+        &mut self,
+        collection: &str,
+        field: &str,
+        epoch_key: &EpochKey,
+    ) -> Result<usize, CadenceError> {
+        self.index.register_field(collection, field);
+        let records = self.query_records(Some(collection), RecordFilter::Active, epoch_key)?;
+        let count = records.len();
+        for rec in &records {
+            self.index.upsert_record(rec);
+        }
+        Ok(count)
+    }
+
+    /// Starts a fluent LINQ-like [`RecordQuery`] over `collection` (defaults to `RecordFilter::Active`).
+    pub fn query<'a>(&'a self, collection: &str, epoch_key: &'a EpochKey) -> RecordQuery<'a, S> {
+        RecordQuery::new(self, Some(collection), epoch_key)
+    }
+
+    /// Returns a read-only EF-style `DbSet<T>` ([`TypedCollection`]) scoped to `T::COLLECTION`.
+    pub const fn collection<'a, T: CantusEntity>(
+        &'a self,
+        epoch_key: &'a EpochKey,
+    ) -> TypedCollection<'a, S, T> {
+        TypedCollection::new(self, epoch_key)
+    }
+
+    /// Returns a mutable EF-style `DbSet<T>` ([`TypedCollectionMut`]) supporting queries and saves.
+    pub const fn collection_mut<'a, T: CantusEntity>(
+        &'a mut self,
+        epoch_key: &'a EpochKey,
+    ) -> TypedCollectionMut<'a, S, T> {
+        TypedCollectionMut::new(self, epoch_key)
+    }
+
+    /// Starts an atomic batched [`UnitOfWork`] (`SaveChanges()` semantics).
+    pub const fn begin_unit_of_work<'a>(
+        &'a mut self,
+        epoch_key: &'a EpochKey,
+        now_ms: u64,
+    ) -> UnitOfWork<'a, S> {
+        UnitOfWork::new(self, epoch_key, now_ms)
+    }
+
+    /// Saves a strongly-typed [`CantusEntity`] atomically using dirty-field diffing.
+    pub fn save_entity<T: CantusEntity>(
+        &mut self,
+        entity: &T,
+        epoch_key: &EpochKey,
+        now_ms: u64,
+    ) -> Result<SaveSummary, CadenceError> {
+        let mut uow = self.begin_unit_of_work(epoch_key, now_ms);
+        uow.save(entity);
+        uow.save_changes()
+    }
+
+    /// Fetches and hydrates one active [`CantusEntity`] (`Ok(None)` if missing, trashed, or shredded).
+    pub fn get_entity<T: CantusEntity>(
+        &self,
+        record_id: RecordId,
+        epoch_key: &EpochKey,
+    ) -> Result<Option<T>, CadenceError> {
+        self.get_entity_with_filter(record_id, RecordFilter::Active, epoch_key)
+    }
+
+    /// Fetches and hydrates one [`CantusEntity`] matching `filter`.
+    pub fn get_entity_with_filter<T: CantusEntity>(
+        &self,
+        record_id: RecordId,
+        filter: RecordFilter,
+        epoch_key: &EpochKey,
+    ) -> Result<Option<T>, CadenceError> {
+        let Some(rec) = self.get_record(record_id, epoch_key)? else {
+            return Ok(None);
+        };
+        if rec.collection != T::COLLECTION || !rec.matches_filter(filter) {
+            return Ok(None);
+        }
+        Ok(Some(T::from_record(&EntityReader::new(&rec))?))
+    }
+
+    pub(crate) fn tick_clock(&mut self, now_ms: u64) -> Result<Hlc, CadenceError> {
+        Ok(self.clock.tick(now_ms)?)
+    }
+
+    pub(crate) fn lookup_indexed_eq(
+        &self,
+        collection: &str,
+        field: &str,
+        value: &FieldValue,
+    ) -> Option<Vec<RecordId>> {
+        self.index.lookup_eq(collection, field, value)
+    }
+
+    pub(crate) fn update_index_for_record(&mut self, state: &RecordState) {
+        self.index.upsert_record(state);
+    }
+
+    pub(crate) fn emit_change(&self, event: &ChangeEvent) {
+        self.hooks.emit(event);
     }
 
     /// Sets a scalar field locally (offline-ready) using `policy` (`LastWriteWins` or `PreserveConflicts`).
@@ -402,7 +541,7 @@ impl<S: CadenceStore> CadenceEngine<S> {
             return Ok(false);
         }
 
-        self.apply_op_to_snapshot(&op, epoch_key)?;
+        self.apply_op_to_snapshot(&op, epoch_key, ChangeSource::RemoteSync)?;
         Ok(true)
     }
 
@@ -500,13 +639,13 @@ impl<S: CadenceStore> CadenceEngine<S> {
     }
 
     fn record_and_apply_local_op(
-        &self,
+        &mut self,
         op: &SyncOp,
         epoch_key: &EpochKey,
     ) -> Result<EncryptedOpEnvelope, CadenceError> {
         let env = op.seal(epoch_key, PaddingProfile::Bucket256)?;
         let _ = self.store.save_op(&env)?;
-        self.apply_op_to_snapshot(op, epoch_key)?;
+        self.apply_op_to_snapshot(op, epoch_key, ChangeSource::Local)?;
         Ok(env)
     }
 
@@ -530,29 +669,59 @@ impl<S: CadenceStore> CadenceEngine<S> {
         }
     }
 
-    fn apply_op_to_snapshot(&self, op: &SyncOp, epoch_key: &EpochKey) -> Result<(), CadenceError> {
+    fn apply_op_to_snapshot(
+        &mut self,
+        op: &SyncOp,
+        epoch_key: &EpochKey,
+        source: ChangeSource,
+    ) -> Result<(), CadenceError> {
         let mut state =
             self.load_or_init_record(op.record_id, &op.collection, op.hlc, epoch_key)?;
 
-        match &op.kind {
+        let (kind, changed_fields) = match &op.kind {
             SyncOpKind::SetField {
                 field,
                 value,
                 policy,
                 resolve_conflicts,
-            } => state.apply_set_field(field, value.clone(), op.hlc, *policy, *resolve_conflicts),
-            SyncOpKind::TextDelta { field, ops } => state.apply_text_ops(field, ops, op.hlc)?,
-            SyncOpKind::SoftDelete => state.apply_soft_delete(op.hlc),
-            SyncOpKind::RestoreFromTrash => state.apply_restore(op.hlc),
-            SyncOpKind::ShredRecord => state.apply_shred(op.hlc),
-        }
+            } => {
+                state.apply_set_field(field, value.clone(), op.hlc, *policy, *resolve_conflicts);
+                (ChangeKind::Upserted, vec![field.clone()])
+            }
+            SyncOpKind::TextDelta { field, ops } => {
+                state.apply_text_ops(field, ops, op.hlc)?;
+                (ChangeKind::Upserted, vec![field.clone()])
+            }
+            SyncOpKind::SoftDelete => {
+                state.apply_soft_delete(op.hlc);
+                (ChangeKind::SoftDeleted, Vec::new())
+            }
+            SyncOpKind::RestoreFromTrash => {
+                state.apply_restore(op.hlc);
+                (ChangeKind::Restored, Vec::new())
+            }
+            SyncOpKind::ShredRecord => {
+                state.apply_shred(op.hlc);
+                (ChangeKind::Shredded, Vec::new())
+            }
+        };
 
         let row = encode_snapshot_row(&state, epoch_key)?;
-        self.store.save_record_snapshot(&row)
+        self.store.save_record_snapshot(&row)?;
+        self.index.upsert_record(&state);
+        self.hooks.emit(&ChangeEvent {
+            record_id: state.record_id,
+            collection: state.collection,
+            kind,
+            source,
+            hlc: op.hlc,
+            changed_fields,
+        });
+        Ok(())
     }
 }
 
-fn encode_snapshot_row(
+pub(crate) fn encode_snapshot_row(
     state: &RecordState,
     epoch_key: &EpochKey,
 ) -> Result<StoredRecordRow, CadenceError> {

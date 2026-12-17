@@ -140,28 +140,59 @@ fn decode_record_row(row: &rusqlite::Row<'_>) -> Result<StoredRecordRow, Cadence
     })
 }
 
+fn exec_save_op(conn: &Connection, op: &EncryptedOpEnvelope) -> Result<bool, CadenceError> {
+    let hlc_bytes = op.hlc.to_bytes();
+    let inserted = conn
+        .execute(
+            "INSERT OR IGNORE INTO cadence_ops (
+                op_id, opus_id, octave_id, record_id, device_id, hlc_bytes, fermata_envelope, server_seq
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                op.op_id.as_bytes().as_slice(),
+                op.opus_id.as_bytes().as_slice(),
+                op.octave_id.as_bytes().as_slice(),
+                op.record_id.as_bytes().as_slice(),
+                op.device_id.as_bytes().as_slice(),
+                hlc_bytes.as_slice(),
+                op.fermata_envelope.as_slice(),
+                op.server_seq.map(u64::cast_signed),
+            ],
+        )
+        .map_err(map_sql_err)?;
+    Ok(inserted > 0)
+}
+
+fn exec_save_snapshot(conn: &Connection, row: &StoredRecordRow) -> Result<(), CadenceError> {
+    let trashed_ref = row.trashed_at_hlc.as_ref().map(<[u8; 28]>::as_slice);
+    conn.execute(
+        "INSERT INTO cadence_records (
+            record_id, opus_id, octave_id, collection, trashed_at_hlc, shredded, updated_at_hlc, fermata_snapshot
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(record_id) DO UPDATE SET
+            collection = excluded.collection,
+            trashed_at_hlc = excluded.trashed_at_hlc,
+            shredded = excluded.shredded,
+            updated_at_hlc = excluded.updated_at_hlc,
+            fermata_snapshot = excluded.fermata_snapshot",
+        params![
+            row.record_id.as_bytes().as_slice(),
+            row.opus_id.as_bytes().as_slice(),
+            row.octave_id.as_bytes().as_slice(),
+            row.collection.as_str(),
+            trashed_ref,
+            i64::from(row.shredded),
+            row.updated_at_hlc.as_slice(),
+            row.fermata_snapshot.as_slice(),
+        ],
+    )
+    .map_err(map_sql_err)?;
+    Ok(())
+}
+
 impl CadenceStore for SqliteCadenceStore {
     fn save_op(&self, op: &EncryptedOpEnvelope) -> Result<bool, CadenceError> {
         let conn = self.lock_conn()?;
-        let hlc_bytes = op.hlc.to_bytes();
-        let inserted = conn
-            .execute(
-                "INSERT OR IGNORE INTO cadence_ops (
-                    op_id, opus_id, octave_id, record_id, device_id, hlc_bytes, fermata_envelope, server_seq
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    op.op_id.as_bytes().as_slice(),
-                    op.opus_id.as_bytes().as_slice(),
-                    op.octave_id.as_bytes().as_slice(),
-                    op.record_id.as_bytes().as_slice(),
-                    op.device_id.as_bytes().as_slice(),
-                    hlc_bytes.as_slice(),
-                    op.fermata_envelope.as_slice(),
-                    op.server_seq.map(u64::cast_signed),
-                ],
-            )
-            .map_err(map_sql_err)?;
-        Ok(inserted > 0)
+        exec_save_op(&conn, op)
     }
 
     fn list_unsynced_ops(
@@ -251,30 +282,7 @@ impl CadenceStore for SqliteCadenceStore {
 
     fn save_record_snapshot(&self, row: &StoredRecordRow) -> Result<(), CadenceError> {
         let conn = self.lock_conn()?;
-        let trashed_ref = row.trashed_at_hlc.as_ref().map(<[u8; 28]>::as_slice);
-        conn.execute(
-            "INSERT INTO cadence_records (
-                record_id, opus_id, octave_id, collection, trashed_at_hlc, shredded, updated_at_hlc, fermata_snapshot
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(record_id) DO UPDATE SET
-                collection = excluded.collection,
-                trashed_at_hlc = excluded.trashed_at_hlc,
-                shredded = excluded.shredded,
-                updated_at_hlc = excluded.updated_at_hlc,
-                fermata_snapshot = excluded.fermata_snapshot",
-            params![
-                row.record_id.as_bytes().as_slice(),
-                row.opus_id.as_bytes().as_slice(),
-                row.octave_id.as_bytes().as_slice(),
-                row.collection.as_str(),
-                trashed_ref,
-                i64::from(row.shredded),
-                row.updated_at_hlc.as_slice(),
-                row.fermata_snapshot.as_slice(),
-            ],
-        )
-        .map_err(map_sql_err)?;
-        Ok(())
+        exec_save_snapshot(&conn, row)
     }
 
     fn get_record_snapshot(
@@ -430,5 +438,29 @@ impl CadenceStore for SqliteCadenceStore {
             octave_id: OctaveId::from_bytes(to_arr::<16>(&oct)?),
             fermata_envelope: env,
         }))
+    }
+
+    fn commit_batch(
+        &self,
+        purges: &[RecordId],
+        ops: &[EncryptedOpEnvelope],
+        snapshots: &[StoredRecordRow],
+    ) -> Result<(), CadenceError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(map_sql_err)?;
+        for rec_id in purges {
+            tx.execute(
+                "DELETE FROM cadence_ops WHERE record_id = ?1",
+                params![rec_id.as_bytes().as_slice()],
+            )
+            .map_err(map_sql_err)?;
+        }
+        for op in ops {
+            let _ = exec_save_op(&tx, op)?;
+        }
+        for row in snapshots {
+            exec_save_snapshot(&tx, row)?;
+        }
+        tx.commit().map_err(map_sql_err)
     }
 }

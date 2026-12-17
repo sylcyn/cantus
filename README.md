@@ -67,6 +67,7 @@ cargo run -p cantus-fermata --example vault_and_recovery
 cargo run -p cantus-fermata --example pq_stream_chat
 cargo run -p cantus-clef --features sqlite --example mode2_multi_app_ipc
 cargo run -p cantus-cadence --example offline_collab_notes
+cargo run -p cantus-cadence --example typed_entities_and_queries
 cargo run -p cantus-cadence --features lan-p2p --example lan_p2p_sync
 cargo run -p cantus-keysig --example dynamic_policy_gate
 cargo run -p cantus-broker --example full_stack_broker

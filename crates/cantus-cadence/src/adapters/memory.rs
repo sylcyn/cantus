@@ -170,4 +170,23 @@ impl CadenceStore for MemoryCadenceStore {
     ) -> Result<Option<EncryptedBlobChunk>, CadenceError> {
         Ok(self.read()?.blobs.get(chunk_hash).cloned())
     }
+
+    fn commit_batch(
+        &self,
+        purges: &[RecordId],
+        ops: &[EncryptedOpEnvelope],
+        snapshots: &[StoredRecordRow],
+    ) -> Result<(), CadenceError> {
+        let mut s = self.write()?;
+        for rec_id in purges {
+            s.ops.retain(|_, op| op.record_id != *rec_id);
+        }
+        for op in ops {
+            s.ops.entry(op.op_id).or_insert_with(|| op.clone());
+        }
+        for row in snapshots {
+            s.records.insert(row.record_id, row.clone());
+        }
+        Ok(())
+    }
 }

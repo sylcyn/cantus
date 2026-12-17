@@ -88,4 +88,26 @@ pub trait CadenceStore {
         &self,
         chunk_hash: &[u8; 32],
     ) -> Result<Option<EncryptedBlobChunk>, CadenceError>;
+
+    /// Atomically applies record op purges (for shreds), inserts new encrypted ops, and upserts
+    /// materialized record snapshots as one batched `SaveChanges` unit of work.
+    ///
+    /// Concrete database adapters override this to run inside a single native transaction.
+    fn commit_batch(
+        &self,
+        purges: &[RecordId],
+        ops: &[EncryptedOpEnvelope],
+        snapshots: &[StoredRecordRow],
+    ) -> Result<(), CadenceError> {
+        for rec_id in purges {
+            self.purge_record_ops(*rec_id)?;
+        }
+        for op in ops {
+            let _ = self.save_op(op)?;
+        }
+        for row in snapshots {
+            self.save_record_snapshot(row)?;
+        }
+        Ok(())
+    }
 }
