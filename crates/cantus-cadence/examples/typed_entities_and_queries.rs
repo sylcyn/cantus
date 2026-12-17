@@ -1,5 +1,5 @@
-//! Minimal one-shot example: EF-Core-style typed `CantusEntity`, `TypedCollection<T>`,
-//! LINQ-like fluent queries, batched `UnitOfWork::save_changes()`, local $O(1)$ equality
+//! Minimal one-shot example: Typed `CantusEntity`, `TypedCollection<T>`,
+//! fluent queries, batched `UnitOfWork::save_changes()`, local $O(1)$ equality
 //! indexing, and synchronous `on_change` hooks.
 //!
 //! Run with:
@@ -94,7 +94,7 @@ fn main() -> Result<(), CadenceError> {
         summary.emitted_ops, summary.affected_records
     );
 
-    // 3. Fluent LINQ-like query backed by O(1) index on `category == "work"`.
+    // 3. Fluent query backed by O(1) index on `category == "work"`.
     let urgent_work = engine
         .collection::<TodoItem>(&key)
         .query()

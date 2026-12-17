@@ -1,4 +1,4 @@
-//! Shared query-filter conventions (Entity Framework-style global soft-delete filtering).
+//! Shared query-filter conventions for global soft-delete filtering.
 
 use crate::error::CoreError;
 use crate::migration::validate_identifier;

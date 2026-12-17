@@ -33,7 +33,7 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), ClefError> {
 }
 
 /// Inspects migration status (`Pending`, `Applied`, or `ChecksumMismatch`) for `component`
-/// without mutating the database (mirrors `dotnet ef migrations list`).
+/// without mutating the database.
 pub fn inspect_component_migrations(
     conn: &Connection,
     component: &str,

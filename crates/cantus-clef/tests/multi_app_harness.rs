@@ -161,7 +161,7 @@ fn run_full_multi_app_scenario<S: ClefStore>(store: S) -> Result<(), ClefError> 
         &alice.master_key,
         &prf_output,
     )?;
-    let cred_id = b"yubikey-cred-01".to_vec();
+    let cred_id = b"passkey-cred-01".to_vec();
     svc.register_passkey(&PasskeyCredentialRecord {
         credential_id: cred_id.clone(),
         user_id: alice.user_id,
@@ -668,7 +668,7 @@ fn run_day2_lifecycle_suite<S: ClefStore>(svc: &ClefService<S>) -> Result<(), Cl
             .key_id()
     );
 
-    // 5. Enroll & confirm TOTP with Apple-style 28-char hyphenated recovery codes!
+    // 5. Enroll & confirm TOTP with 28-char hyphenated recovery codes!
     let totp_secret = svc.enroll_totp(reg.user_id)?;
     let live_code = totp_secret.generate_code(t0 / 1_000, cantus_clef::TotpConfig::default());
     let recovery_codes =
@@ -680,7 +680,7 @@ fn run_day2_lifecycle_suite<S: ClefStore>(svc: &ClefService<S>) -> Result<(), Cl
         assert_eq!(rc.split('-').count(), 7);
     }
 
-    // Login using a lowercase/space-formatted Apple-style recovery code (no authenticator needed!).
+    // Login using a lowercase/space-formatted hyphenated recovery code (no authenticator needed!).
     let ch1 = svc.begin_login(OpusId::DEFAULT, &username, t0 + 1_000)?;
     let (proof1, _) = prove_password_login(&ch1, b"Final!Pass77#Ok", None)?;
     let messy_rc = recovery_codes[0].to_lowercase().replace('-', " ");
@@ -738,7 +738,7 @@ fn run_day2_lifecycle_suite<S: ClefStore>(svc: &ClefService<S>) -> Result<(), Cl
 }
 
 #[test]
-fn day2_lifecycle_and_apple_recovery_codes_memory_and_sqlite() -> Result<(), ClefError> {
+fn day2_lifecycle_and_recovery_codes_memory_and_sqlite() -> Result<(), ClefError> {
     let mem_svc = build_service(MemoryClefStore::new())?;
     run_day2_lifecycle_suite(&mem_svc)?;
 

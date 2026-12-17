@@ -533,7 +533,7 @@ impl<S: ClefStore> ClefService<S> {
             .verify(&transcript, &proof.signature)
             .map_err(|_| ClefError::AuthenticationFailed)?;
 
-        // Enforce TOTP MFA (or single-use Apple-style TOTP recovery code) if enabled on this user.
+        // Enforce TOTP MFA (or single-use hyphenated TOTP recovery code) if enabled on this user.
         if let Some(totp_rec) = self.store.get_totp_credential(user.user_id)?
             && totp_rec.enabled
         {
@@ -628,7 +628,7 @@ impl<S: ClefStore> ClefService<S> {
     }
 
     /// Confirms and activates TOTP and immediately generates `backup_code_count` single-use
-    /// Apple-style hyphenated recovery codes (`XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`).
+    /// 28-character hyphenated recovery codes (`XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`).
     pub fn confirm_totp_with_recovery_codes(
         &self,
         user_id: UserId,
@@ -640,7 +640,7 @@ impl<S: ClefStore> ClefService<S> {
         self.generate_totp_recovery_codes(user_id, backup_code_count)
     }
 
-    /// Generates `count` (clamped to `1..=32`) fresh single-use Apple-style hyphenated TOTP
+    /// Generates `count` (clamped to `1..=32`) fresh single-use 28-character hyphenated TOTP
     /// recovery codes (`XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`), replacing any prior unused codes.
     ///
     /// Only keyed `BLAKE3` hashes are persisted; the plaintext strings are returned once for display.

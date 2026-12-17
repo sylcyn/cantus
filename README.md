@@ -23,8 +23,8 @@ Single-`Opus` and single-`Octave` workspaces are assumed by default (`OpusId::DE
 | `cantus-fermata` | End-to-end encrypted `Vault` (`0x01`) and continuous Hybrid PQ forward-secret `Stream` (`0x02`) envelopes (`XChaCha20-Poly1305` + `X25519 + ML-KEM-768` + `BLAKE3` + `Argon2id`), Recovery Kits, and mutually authenticated `channel` (Noise-style encrypted transport with zero TLS cert setup). |
 | `cantus-clef` | Three-mode zero-knowledge identity & auth library (split-key password auth, RFC 6238 TOTP, Passkey PRF, Admin-signed roster chains, Mode 2 cross-process OS IPC daemon, optional Octave Admin Escrow, SQLite adapter, and optional `federation` feature for OIDC + SAML 2.0 + SCIM 2.0). |
 | `cantus-keysig` | Strictly optional offline RBAC / ABAC / ReBAC policy evaluation engine with explicit-deny precedence and cycle-safe graph traversal. |
-| `cantus-cadence` | Offline-first field & RGA collaborative `TextCrdt` engine, `cantus_entity!` typed `DbSet<T>` mapping, LINQ-like queries, atomic `UnitOfWork`, device-local $O(1)$ equality + full-text search indexes, framed streaming `OctaveArchive` backup/restore + JSON escape hatch + `GfsRetentionPolicy`, two-stage Trash/Shred, presence, chunked blobs, and `lan-p2p`. |
-| `cantus-score` | Strictly optional, Serilog-style tamper-evident cryptographic audit log (`ScoreLogger::builder()`) with pluggable sinks (`Memory`, `SQLite`, `Console`, `ColdBundle`), encrypted-by-default (`Fermata`) or opt-in plaintext mode, offline chain/rollback verification, and `Hot -> Cold Bundles -> Hard Expiry` compaction. |
+| `cantus-cadence` | Offline-first field & RGA collaborative `TextCrdt` engine, `cantus_entity!` typed collections, fluent query builders (`where_*`, `select`, `group_by`, `page`), atomic `UnitOfWork`, device-local $O(1)$ equality + full-text search indexes, framed streaming `OctaveArchive` backup/restore + JSON escape hatch + `GfsRetentionPolicy`, two-stage Trash/Shred, presence, chunked blobs, and `lan-p2p`. |
+| `cantus-score` | Strictly optional tamper-evident cryptographic audit log (`ScoreLogger::builder()`, `ScoreRegistry`, `AuditQuery`) with pluggable sync/async sinks (`Memory`, `SQLite`, `Console`, `FileColdBundleStore`), encrypted-by-default (`Fermata`) or opt-in plaintext mode, offline chain/rollback verification, and `Hot -> Cold Bundles -> Hard Expiry` compaction. |
 | `cantus-ffi` | Unified native (`cantus_ffi.dll` / `.so` / `.dylib`) and WebAssembly (`cantus_ffi.wasm`, ~848 KB) C-ABI binary trapping secrets behind opaque `u64` handles across `Fermata` (`Vault` + `Stream`), `Clef` (including Mode 2 local OS IPC), `Keysig`, `Cadence`, and live encrypted TCP `BrokerServer`/`BrokerClient`, with `include/cantus.h`. |
 | `cantus-broker` | Standalone executable and library (`BrokerServer::builder()`, `BrokerClient::builder()`, `BrokerConfig`, `BrokerKeyBundle`) hosting persistent sealed keys, zero-dependency `cantus-broker.toml` configuration, full blind Mode 3 `Clef` auth/registration/Passkey/roster RPCs, live `WatchOctave` push wake-ups, and persistent SQLite `Cadence` relay over `cantus-fermata::channel`. |
 
@@ -72,7 +72,7 @@ cargo run -p cantus-cadence --example typed_entities_and_queries
 cargo run -p cantus-cadence --example search_backup_and_gfs
 cargo run -p cantus-cadence --features lan-p2p --example lan_p2p_sync
 cargo run -p cantus-keysig --example dynamic_policy_gate
-cargo run -p cantus-score --example serilog_audit_and_retention
+cargo run -p cantus-score --example audit_logging_and_retention
 cargo run -p cantus-broker --example full_stack_broker
 ```
 
@@ -88,3 +88,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
 cargo tree --all-features -d
 ```
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

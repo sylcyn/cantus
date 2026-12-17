@@ -1,6 +1,7 @@
 {
   "name": "@cantus/sdk",
   "version": "1.2.0",
+  "license": "Apache-2.0",
   "description": "Zero-knowledge, local-first identity, encryption, policy, and sync SDK for TypeScript and JavaScript.",
   "type": "module",
   "exports": {

@@ -1,4 +1,4 @@
-//! Track A verification suite: `cantus_entity!`, dirty-field diffing, fluent LINQ-like
+//! Verification suite: `cantus_entity!`, dirty-field diffing, fluent queries,
 //! `TypedQuery`/`RecordQuery`, `UnitOfWork::save_changes()` atomicity over SQLite,
 //! device-local $O(1)$ secondary indexes, and synchronous `on_change` hooks.
 
@@ -120,7 +120,7 @@ fn dirty_field_diffing_prevents_concurrent_clobbering_across_devices() -> Result
 
 #[allow(clippy::too_many_lines)]
 #[test]
-fn linq_style_queries_sorting_pagination_and_soft_delete_filters() -> Result<(), CadenceError> {
+fn fluent_queries_sorting_pagination_and_soft_delete_filters() -> Result<(), CadenceError> {
     let opus = OpusId::DEFAULT;
     let octave = OctaveId::DEFAULT;
     let t0: u64 = 1_766_600_000_000;
@@ -464,8 +464,7 @@ cantus_entity! {
 
 #[allow(clippy::too_many_lines)]
 #[test]
-fn extended_entity_types_full_linq_operators_fluent_uow_and_empty_trash() -> Result<(), CadenceError>
-{
+fn extended_entity_types_fluent_query_operators_uow_and_empty_trash() -> Result<(), CadenceError> {
     use cantus_cadence::ArchiveExportOptions;
     use cantus_core::UserId;
 
@@ -530,7 +529,7 @@ fn extended_entity_types_full_linq_operators_fluent_uow_and_empty_trash() -> Res
         .save_changes()?;
     assert_eq!(saved.affected_records, 4);
 
-    // Full LINQ operator suite: where_eq on RecordId (O(1) indexed), where_between on f64,
+    // Full fluent query operator suite: where_eq on RecordId (O(1) indexed), where_between on f64,
     // where_ends_with, where_not_in, where_contains on Vec<String> tags, select, group_by,
     // distinct_by, all, last_or_default, min_by_key, max_by_key, and Page<T>!
     let col = engine.collection::<ExpenseRecord>(&key);

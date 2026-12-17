@@ -1,4 +1,4 @@
-//! Fluent LINQ-like [`AuditQuery`] builder over any [`HotAuditStore`].
+//! Fluent [`AuditQuery`] builder over any [`HotAuditStore`].
 
 use cantus_core::{OctaveId, OpusId, UserId};
 use cantus_fermata::EpochKey;
@@ -17,7 +17,7 @@ pub struct AuditRecord {
     pub event: Option<AuditEvent>,
 }
 
-/// Fluent LINQ-style query builder over a [`HotAuditStore`] scoped to `(OpusId, OctaveId)`.
+/// Fluent query builder over a [`HotAuditStore`] scoped to `(OpusId, OctaveId)`.
 pub struct AuditQuery<'a, H: HotAuditStore> {
     store: &'a H,
     opus_id: OpusId,

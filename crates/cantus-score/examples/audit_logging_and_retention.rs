@@ -1,9 +1,9 @@
-//! Minimal one-shot example: Serilog-style `cantus-score` tamper-evident audit logging with
+//! Minimal one-shot example: `cantus-score` tamper-evident audit logging with
 //! non-blocking `AsyncAuditSink`, process-wide `ScoreRegistry`, encrypted-by-default payloads,
 //! offline chain verification, and `Hot -> Weekly Cold Bundles -> Hard Expiry` compaction.
 //!
 //! Run with:
-//! `cargo run -p cantus-score --example serilog_audit_and_retention`
+//! `cargo run -p cantus-score --example audit_logging_and_retention`
 
 use std::sync::Arc;
 
@@ -26,7 +26,7 @@ fn main() -> Result<(), ScoreError> {
     let hot = Arc::new(MemoryAuditSink::new());
     let cold = MemoryColdBundleStore::new();
 
-    // 1. Configure Serilog-style fluent async multi-sink encrypted pipeline + tiered retention.
+    // 1. Configure fluent async multi-sink encrypted pipeline + tiered retention.
     let logger = Arc::new(
         ScoreLogger::builder(opus, octave, authority_kp)
             .minimum_severity(AuditSeverity::Info)

@@ -82,7 +82,7 @@ impl PolicyEngineBuilder {
 
 /// Dynamic, strictly offline authorization engine combining RBAC, ABAC, and `ReBAC`.
 ///
-/// Evaluation precedence (matching AWS IAM / Cedar):
+/// Evaluation precedence (default-deny with explicit-deny override):
 /// 1. **Explicit Deny Always Wins:** If any `Effect::Deny` policy matches, immediately returns `Deny`.
 /// 2. **RBAC / ABAC Allow:** If any `Effect::Allow` policy matches, returns `Allow`.
 /// 3. **`ReBAC` Relationship Allow:** If `action` maps to a required relation satisfied in the
@@ -109,7 +109,7 @@ impl PolicyEngine {
         }
     }
 
-    /// Starts a fluent [`PolicyEngineBuilder`] mirroring ASP.NET's `AddAuthorization(...)`.
+    /// Starts a fluent [`PolicyEngineBuilder`] for chained engine configuration.
     pub fn builder() -> PolicyEngineBuilder {
         PolicyEngineBuilder {
             engine: Self::new(),

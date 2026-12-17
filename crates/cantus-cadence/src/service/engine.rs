@@ -244,12 +244,12 @@ impl<S: CadenceStore> CadenceEngine<S> {
         crate::service::archive::export_octave_json(self, epoch_key, filter, now_ms)
     }
 
-    /// Starts a fluent LINQ-like [`RecordQuery`] over `collection` (defaults to `RecordFilter::Active`).
+    /// Starts a fluent [`RecordQuery`] over `collection` (defaults to `RecordFilter::Active`).
     pub fn query<'a>(&'a self, collection: &str, epoch_key: &'a EpochKey) -> RecordQuery<'a, S> {
         RecordQuery::new(self, Some(collection), epoch_key)
     }
 
-    /// Returns a read-only EF-style `DbSet<T>` ([`TypedCollection`]) scoped to `T::COLLECTION`.
+    /// Returns a read-only [`TypedCollection`] view scoped to `T::COLLECTION`.
     pub const fn collection<'a, T: CantusEntity>(
         &'a self,
         epoch_key: &'a EpochKey,
@@ -257,7 +257,7 @@ impl<S: CadenceStore> CadenceEngine<S> {
         TypedCollection::new(self, epoch_key)
     }
 
-    /// Returns a mutable EF-style `DbSet<T>` ([`TypedCollectionMut`]) supporting queries and saves.
+    /// Returns a mutable [`TypedCollectionMut`] view supporting queries and saves.
     pub const fn collection_mut<'a, T: CantusEntity>(
         &'a mut self,
         epoch_key: &'a EpochKey,

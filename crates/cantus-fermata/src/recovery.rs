@@ -78,7 +78,7 @@ impl RecoveryKit {
     }
 
     /// Derives a domain-separated 256-bit [`crate::EpochKey`] (`epoch = 1`) from this recovery kit
-    /// without exposing raw recovery key bytes (e.g., for standalone Signal-style encrypted backups).
+    /// without exposing raw recovery key bytes (e.g., for standalone encrypted backups).
     pub fn derive_subkey(&self, context: &str) -> Result<crate::keys::EpochKey, FermataError> {
         let mut derived = prim::kdf_derive_key(context, self.secret.as_slice());
         let key_id = crate::keys::KeyId::derive(context, &derived);
@@ -130,7 +130,7 @@ impl fmt::Debug for RecoveryKit {
     }
 }
 
-/// Apple-style 28-character hyphenated recovery token (`XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`).
+/// Human-friendly 28-character hyphenated recovery token (`XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`).
 ///
 /// Packs 128 bits of OS-CSPRNG entropy plus a 12-bit domain-separated `BLAKE3` checksum
 /// (`140 bits = 28 Crockford Base32 chars = 7 exact 4-character hyphenated groups`) with
@@ -141,7 +141,7 @@ pub struct RecoveryCode {
 }
 
 impl RecoveryCode {
-    /// Generates a new 128-bit Apple-style [`RecoveryCode`] from the OS CSPRNG.
+    /// Generates a new 128-bit hyphenated [`RecoveryCode`] from the OS CSPRNG.
     pub fn generate() -> Result<Self, FermataError> {
         let mut raw = prim::random_array::<RECOVERY_CODE_RAW_BYTES>()?;
         let secret = SecretBytes::from_vec(raw.to_vec());
@@ -149,7 +149,7 @@ impl RecoveryCode {
         Ok(Self { secret })
     }
 
-    /// Formats the code in Apple's canonical 28-character hyphenated format:
+    /// Formats the code in the canonical 28-character hyphenated format:
     /// `XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`.
     pub fn to_printable(&self) -> String {
         let mut payload = [0u8; 18];
@@ -172,7 +172,7 @@ impl RecoveryCode {
         format_hyphenated_groups(&encoded, RECOVERY_GROUP_LEN)
     }
 
-    /// Parses and checksum-verifies an Apple-style 28-character hyphenated recovery token.
+    /// Parses and checksum-verifies a 28-character hyphenated recovery token.
     ///
     /// Ignores hyphens and whitespace, is case-insensitive, and normalizes `O` -> `0`,
     /// `I`/`L` -> `1`.

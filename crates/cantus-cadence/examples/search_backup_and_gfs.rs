@@ -1,4 +1,4 @@
-//! Minimal one-shot example: Device-local full-text search, Signal-style Recovery-Key encrypted
+//! Minimal one-shot example: Device-local full-text search, Recovery-Key encrypted
 //! `.cantus` `OctaveArchive` backup/restore with blind `BLAKE3` bit-rot verification, open RFC 8259
 //! plaintext JSON export, and cascading `GfsRetentionPolicy`.
 //!
@@ -64,7 +64,7 @@ fn main() -> Result<(), CadenceError> {
         hits[0].0.title, hits[0].1.score
     );
 
-    // 2. Seal framed `.cantus` archive under an independent Signal-style RecoveryKit.
+    // 2. Seal framed `.cantus` archive under an independent RecoveryKit.
     let backup_kit = RecoveryKit::generate()?;
     let (archive, header) = engine.export_octave_archive(
         &source_key,

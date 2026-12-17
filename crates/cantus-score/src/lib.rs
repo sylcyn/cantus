@@ -1,4 +1,4 @@
-//! `cantus-score` — Strictly optional, Serilog-style tamper-evident cryptographic audit log
+//! `cantus-score` — Strictly optional tamper-evident cryptographic audit log
 //! with pluggable sinks, encrypted-by-default (`Fermata`) or explicit opt-in plaintext modes,
 //! offline chain & rollback verification, and tiered cold-bundle retention.
 

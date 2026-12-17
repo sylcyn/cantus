@@ -29,7 +29,7 @@ use crate::service::clef_service::ClefService;
 /// Normalized identity claims verified from either an OIDC ID Token or a SAML 2.0 Assertion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FederatedIdentity {
-    /// Local provider identifier (e.g., `"entra"`, `"okta"`, `"authentik"`).
+    /// Local provider identifier (e.g., `"corp-oidc"`, `"corp-saml"`).
     pub provider_id: String,
     /// Immutable external subject identifier (`sub` / `NameID`).
     pub external_subject: String,

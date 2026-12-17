@@ -1,4 +1,4 @@
-//! Serilog-style fluent [`ScoreLogger`] pipeline fanning signed, hash-chained audit entries out
+//! Fluent [`ScoreLogger`] pipeline fanning signed, hash-chained audit entries out
 //! to any number of pluggable [`AuditSink`]s.
 
 use std::sync::{Arc, Mutex};
@@ -19,7 +19,7 @@ enum PayloadSecurity {
     PlaintextOptIn,
 }
 
-/// Fluent Serilog-style builder for [`ScoreLogger`].
+/// Fluent builder for [`ScoreLogger`].
 pub struct ScoreLoggerBuilder {
     opus_id: OpusId,
     octave_id: OctaveId,
@@ -62,9 +62,8 @@ impl ScoreLoggerBuilder {
         self
     }
 
-    /// Wraps `sink` in a non-blocking [`AsyncAuditSink`] inline inside the fluent pipeline
-    /// (mirroring Serilog's `WriteTo.Async(...)`), automatically tracked by [`ScoreLogger::flush`]
-    /// and [`ScoreLogger::close_and_flush`].
+    /// Wraps `sink` in a non-blocking [`AsyncAuditSink`] inline inside the fluent pipeline,
+    /// automatically tracked by [`ScoreLogger::flush`] and [`ScoreLogger::close_and_flush`].
     #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn write_to_async(
@@ -119,7 +118,7 @@ impl ScoreLoggerBuilder {
     }
 }
 
-/// Thread-safe, Serilog-style tamper-evident cryptographic audit logger.
+/// Thread-safe, tamper-evident cryptographic audit logger.
 pub struct ScoreLogger {
     opus_id: OpusId,
     octave_id: OctaveId,
@@ -230,7 +229,7 @@ impl ScoreLogger {
     }
 
     /// Flushes and cleanly shuts down all background sinks registered via
-    /// [`ScoreLoggerBuilder::write_to_async`] (mirroring Serilog's `CloseAndFlush`).
+    /// [`ScoreLoggerBuilder::write_to_async`].
     pub fn close_and_flush(&self) -> Result<(), ScoreError> {
         #[cfg(not(target_arch = "wasm32"))]
         for sink in &self.async_sinks {

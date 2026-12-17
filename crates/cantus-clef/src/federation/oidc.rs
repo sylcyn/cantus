@@ -37,7 +37,7 @@ pub struct OidcClaims {
 /// Configuration for a trusted `OpenID` Connect Identity Provider.
 #[derive(Debug, Clone)]
 pub struct OidcProviderConfig {
-    /// Unique local provider identifier (e.g., `"entra"`, `"authentik"`, `"okta"`).
+    /// Unique local provider identifier (e.g., `"corp-oidc"`, `"sso-primary"`).
     pub provider_id: String,
     /// Expected `iss` claim URI.
     pub issuer: String,
@@ -845,7 +845,7 @@ mod tests {
     #[test]
     fn oidc_eddsa_jwt_round_trip_and_tamper_rejection() -> Result<(), ClefError> {
         let idp_key = SigningKeyPair::generate()?;
-        let cfg = OidcProviderConfig::builder("authentik", "https://idp.example.com")
+        let cfg = OidcProviderConfig::builder("corp-oidc", "https://idp.example.com")
             .client_id("cantus-desktop")
             .signing_key(idp_key.verifying_key())
             .build()?;

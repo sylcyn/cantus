@@ -1,4 +1,4 @@
-//! Serilog `WriteTo.Async(...)`-style non-blocking background wrapper for any [`AuditSink`].
+//! Non-blocking background queue wrapper for any [`AuditSink`].
 //!
 //! Uses only `std::sync::mpsc::sync_channel` and one dedicated worker thread (zero external
 //! async runtime bloat), keeping UI and main threads free of disk or network latency while
@@ -92,8 +92,8 @@ impl AsyncAuditSink {
         self.dropped.load(Ordering::Relaxed)
     }
 
-    /// Blocks until every previously enqueued entry has been written to the wrapped sink
-    /// (mirroring Serilog's `Log.CloseAndFlush()`), surfacing any background sink error.
+    /// Blocks until every previously enqueued entry has been written to the wrapped sink,
+    /// surfacing any background sink error.
     pub fn flush(&self) -> Result<(), ScoreError> {
         let sender = {
             let guard = self

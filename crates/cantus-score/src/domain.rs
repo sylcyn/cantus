@@ -21,7 +21,7 @@ const ENTRY_MAGIC: &[u8; 4] = b"SCOR";
 const ENTRY_VERSION: u8 = 1;
 const BUNDLE_MAGIC: &[u8; 4] = b"SCBD";
 
-/// Severity tier mirroring Serilog levels for configurable sink filtering.
+/// Severity tier for configurable sink filtering.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum AuditSeverity {

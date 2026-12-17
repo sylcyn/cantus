@@ -1,4 +1,4 @@
-//! Serilog-style pluggable [`AuditSink`]s, hot storage adapters (`MemoryAuditSink`, optional
+//! Pluggable [`AuditSink`]s, hot storage adapters (`MemoryAuditSink`, optional
 //! `SqliteAuditSink`), cold bundle storage (`ColdBundleStore`), and [`ConsoleAuditSink`].
 
 use std::collections::BTreeMap;
@@ -11,7 +11,7 @@ use crate::domain::{
 };
 use crate::error::ScoreError;
 
-/// Pluggable Serilog-style sink receiving every signed audit entry produced by [`crate::ScoreLogger`].
+/// Pluggable sink receiving every signed audit entry produced by [`crate::ScoreLogger`].
 pub trait AuditSink: Send + Sync {
     /// Persists or emits one newly signed [`SignedAuditEntry`].
     fn write_entry(&self, entry: &SignedAuditEntry) -> Result<(), ScoreError>;
@@ -344,7 +344,7 @@ impl ColdBundleStore for FileColdBundleStore {
     }
 }
 
-/// Serilog-style formatted console/line sink that automatically redacts encrypted payloads and
+/// Formatted console/line sink that automatically redacts encrypted payloads and
 /// prints decoded action names when operating in explicit plaintext opt-in mode.
 pub struct ConsoleAuditSink {
     sink_fn: Box<dyn Fn(&str) + Send + Sync>,

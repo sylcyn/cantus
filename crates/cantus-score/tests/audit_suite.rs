@@ -1,4 +1,4 @@
-//! Verification suite for `cantus-score`: Serilog-style multi-sink logging, encrypted-by-default
+//! Verification suite for `cantus-score`: multi-sink logging, encrypted-by-default
 //! vs explicit plaintext opt-in, dual-key signing, tamper/rollback detection, tiered cold-bundle
 //! compaction, opt-in signed thinning, and optional SQLite storage.
 
@@ -17,7 +17,7 @@ const DAY_MS: u64 = 86_400_000;
 
 #[allow(clippy::too_many_lines)]
 #[test]
-fn serilog_multi_sink_encrypted_and_opt_in_plaintext_with_tamper_and_rollback_checks()
+fn multi_sink_encrypted_and_opt_in_plaintext_with_tamper_and_rollback_checks()
 -> Result<(), ScoreError> {
     let opus = OpusId::DEFAULT;
     let octave = OctaveId::DEFAULT;

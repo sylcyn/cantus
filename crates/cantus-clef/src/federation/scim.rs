@@ -1,6 +1,6 @@
 //! Zero-dependency SCIM 2.0 user and group provisioning engine.
 //!
-//! Bridges enterprise directory lifecycle events (Entra ID, Okta, Authentik) into `ClefService`
+//! Bridges enterprise directory lifecycle events (SCIM 2.0 identity providers) into `ClefService`
 //! while preserving zero-knowledge boundaries and optional Octave Admin Escrow.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,7 +46,7 @@ pub struct ScimGroup {
 /// Binding linking an external `IdP` subject to an internal opaque Cantus [`UserId`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FederatedUserBinding {
-    /// Provider identifier (`"entra"`, `"okta"`, etc.).
+    /// Provider identifier (`"corp-oidc"`, `"corp-saml"`, etc.).
     pub provider_id: String,
     /// External `IdP` `sub` / `NameID` / SCIM `externalId`.
     pub external_id: String,

@@ -1,6 +1,6 @@
 //! Portable sovereign backup, export, import, and cascading GFS retention:
 //!
-//! * [`OctaveArchive`] — Framed AEAD streaming `.cantus` binary archive (Signal-style independent
+//! * [`OctaveArchive`] — Framed AEAD streaming `.cantus` binary archive (independent
 //!   frames bound to `(archive_id, frame_seq)` + `EndOfArchive` sentinel + blind `BLAKE3`
 //!   bit-rot integrity verification without decryption keys).
 //! * [`export_records_json`] — Zero-dependency RFC 8259 UTF-8 JSON escape hatch (100% no lock-in).
@@ -119,7 +119,7 @@ impl ArchiveExportOptions {
 pub enum ArchiveKey<'a> {
     /// Seal/open directly under a workspace `EpochKey` (or `AppKey::as_epoch_key()`).
     Epoch(&'a EpochKey),
-    /// Seal/open under a standalone checksummed Signal-style [`RecoveryKit`] decoupled from login.
+    /// Seal/open under a standalone checksummed [`RecoveryKit`] decoupled from login.
     RecoveryKit(&'a RecoveryKit),
     /// Seal/open under a standalone user passphrase stretched via `Argon2id`.
     Passphrase {

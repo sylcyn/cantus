@@ -1,5 +1,5 @@
 //! Typed entity mapping (`CantusEntity`), `FieldValue` conversions, and the zero-dependency
-//! [`cantus_entity!`] declarative macro for EF-Core-style `DbSet<T>` ergonomics.
+//! [`cantus_entity!`] declarative macro for strongly-typed collection ergonomics.
 
 use cantus_core::{DeviceId, GroupId, OctaveId, OpusId, RecordId, UserId};
 

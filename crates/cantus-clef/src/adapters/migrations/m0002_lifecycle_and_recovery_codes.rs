@@ -1,5 +1,5 @@
-//! Migration `2`: account lifecycle session revocation watermark and Apple-style single-use
-//! TOTP recovery code hashes (`clef_totp_recovery_codes`).
+//! Migration `2`: account lifecycle session revocation watermark and single-use
+//! hyphenated TOTP recovery code hashes (`clef_totp_recovery_codes`).
 
 use cantus_core::migration::{ColumnType, MigrationBuilder, MigrationSpec, OnDelete};
 

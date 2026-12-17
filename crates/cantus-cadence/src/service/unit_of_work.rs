@@ -1,4 +1,4 @@
-//! Batched atomic `UnitOfWork` (`DbContext.SaveChanges()` semantics) with dirty-field diffing,
+//! Batched atomic `UnitOfWork` with dirty-field diffing,
 //! single-transaction persistence, index maintenance, and post-commit change notifications.
 
 use std::collections::BTreeMap;
@@ -51,7 +51,7 @@ struct StagedRecord {
     changed_fields: Vec<String>,
 }
 
-/// Atomic batched mutation builder mirroring EF Core's `DbContext` + `SaveChanges()`.
+/// Atomic batched mutation builder committing multiple encrypted changes in one transaction.
 ///
 /// Mutations queued on a `UnitOfWork` are held strictly in memory until [`Self::save_changes`]
 /// is called; dropping the `UnitOfWork` uncommitted performs zero writes.

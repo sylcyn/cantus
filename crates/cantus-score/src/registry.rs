@@ -1,5 +1,5 @@
-//! Process-wide ambient & multi-identity [`ScoreRegistry`] mirroring Serilog's `Log.Logger`
-//! and `.NET`'s named `ILoggerFactory` without sacrificing clean Dependency Injection in tests.
+//! Process-wide ambient & multi-identity [`ScoreRegistry`] for default and named loggers
+//! without sacrificing clean dependency injection in tests.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -25,7 +25,7 @@ fn registry() -> &'static RwLock<RegistryState> {
 pub struct ScoreRegistry;
 
 impl ScoreRegistry {
-    /// Installs `logger` as the process-wide default audit logger (mirroring `Log.Logger = ...`).
+    /// Installs `logger` as the process-wide default audit logger.
     pub fn set_default(logger: Arc<ScoreLogger>) -> Result<(), ScoreError> {
         let mut guard = registry()
             .write()
@@ -121,8 +121,7 @@ impl ScoreRegistry {
         Ok(())
     }
 
-    /// Flushes and cleanly shuts down all registered loggers and clears the registry
-    /// (mirroring Serilog's process-wide `Log.CloseAndFlush()`).
+    /// Flushes and cleanly shuts down all registered loggers and clears the registry.
     pub fn close_and_flush_all() -> Result<(), ScoreError> {
         let loggers = {
             let mut guard = registry()

@@ -17,7 +17,7 @@ const SAML_SIGN_DOMAIN: &[u8] = b"cantus.clef.federation.saml2.v1";
 /// Configuration for a trusted SAML 2.0 Identity Provider.
 #[derive(Debug, Clone)]
 pub struct SamlIdpConfig {
-    /// Unique local provider identifier (e.g., `"okta"`, `"entra-saml"`).
+    /// Unique local provider identifier (e.g., `"corp-saml"`, `"idp-saml"`).
     pub provider_id: String,
     /// Expected `IdP` `EntityID` / `Issuer`.
     pub issuer_entity_id: String,

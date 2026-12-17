@@ -1,4 +1,4 @@
-//! Cloud-IAM / ASP.NET-inspired fluent RBAC & ABAC policy statements with canonical serialization.
+//! Fluent RBAC & ABAC policy statements with canonical binary serialization.
 
 use std::collections::BTreeSet;
 
@@ -86,7 +86,7 @@ impl Condition {
     }
 }
 
-/// Dynamic, cloud-IAM / ASP.NET-style authorization policy statement.
+/// Dynamic authorization policy statement supporting RBAC roles and ABAC conditions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyStatement {
     /// Unique policy statement identifier (used for dynamic revocation and audit logs).

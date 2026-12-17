@@ -320,13 +320,13 @@ fn recovery_kit_and_password_wrap_restore_identical_master_keys() -> Result<(), 
 }
 
 #[test]
-fn apple_style_recovery_code_format_checksum_and_typo_normalization() -> Result<(), FermataError> {
+fn hyphenated_recovery_code_format_checksum_and_typo_normalization() -> Result<(), FermataError> {
     use cantus_fermata::RecoveryCode;
 
     let code = RecoveryCode::generate()?;
     let printable = code.to_printable();
 
-    // Exact Apple-style 28-char format: 7 hyphenated groups of 4 (`XXXX-XXXX-...-XXXX`, len 34).
+    // Canonical 28-char format: 7 hyphenated groups of 4 (`XXXX-XXXX-...-XXXX`, len 34).
     assert_eq!(printable.len(), 34);
     let groups: Vec<&str> = printable.split('-').collect();
     assert_eq!(groups.len(), 7);

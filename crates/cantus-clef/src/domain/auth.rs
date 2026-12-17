@@ -125,7 +125,7 @@ pub struct LoginProof {
     pub signature: [u8; 64],
     /// Optional 6-digit TOTP MFA code (required if TOTP is enrolled and no recovery code is supplied).
     pub totp_code: Option<u32>,
-    /// Optional single-use Apple-style hyphenated TOTP recovery code
+    /// Optional single-use 28-character hyphenated TOTP recovery code
     /// (`XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`) used when an authenticator device is unavailable.
     pub totp_recovery_code: Option<String>,
 }
@@ -138,7 +138,7 @@ impl LoginProof {
         self
     }
 
-    /// Fluent helper attaching a single-use Apple-style TOTP recovery code to this login proof.
+    /// Fluent helper attaching a single-use hyphenated TOTP recovery code to this login proof.
     #[must_use]
     pub fn with_recovery_code(mut self, recovery_code: impl Into<String>) -> Self {
         self.totp_recovery_code = Some(recovery_code.into());

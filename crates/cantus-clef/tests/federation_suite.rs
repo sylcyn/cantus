@@ -41,17 +41,17 @@ fn enterprise_oidc_saml_and_scim_lifecycle_with_group_rotation() -> Result<(), C
     let saml_idp_kp = SigningKeyPair::generate()?;
     let scim_secret = "scim-prod-bearer-9b34f8e1a2c0";
 
-    // Fluent .NET-style FederationGateway setup.
+    // Fluent FederationGateway setup.
     let mut gateway = FederationGateway::builder(opus, octave)
         .add_oidc_provider(
-            OidcProviderConfig::builder("entra", "https://login.microsoftonline.com/tenant-1/v2.0")
+            OidcProviderConfig::builder("corp-oidc", "https://idp.corp.example/tenant-1/v2.0")
                 .client_id("cantus-enterprise")
                 .signing_key(oidc_idp_kp.verifying_key())
                 .require_pkce(true)
                 .build()?,
         )
         .add_saml_idp(
-            SamlIdpConfig::builder("okta", "https://corp.okta.com/exk123")
+            SamlIdpConfig::builder("corp-saml", "https://sso.corp.example/exk123")
                 .expected_audience("urn:cantus:enterprise")
                 .signing_key(saml_idp_kp.verifying_key())
                 .build()?,
@@ -68,11 +68,13 @@ fn enterprise_oidc_saml_and_scim_lifecycle_with_group_rotation() -> Result<(), C
         email: Some("alice@corp.example".to_owned()),
         custom_attributes: BTreeMap::from([("department".to_owned(), "Security".to_owned())]),
     };
-    let bad_auth = gateway.scim_provision_user("wrong-token", &service, "entra", &alice_scim, t_ms);
+    let bad_auth =
+        gateway.scim_provision_user("wrong-token", &service, "corp-oidc", &alice_scim, t_ms);
     assert!(matches!(bad_auth, Err(ClefError::Unauthorized)));
 
     // Provision Alice & Bob via SCIM 2.0.
-    let alice = gateway.scim_provision_user(scim_secret, &service, "entra", &alice_scim, t_ms)?;
+    let alice =
+        gateway.scim_provision_user(scim_secret, &service, "corp-oidc", &alice_scim, t_ms)?;
     let bob_scim = ScimUser {
         external_id: "idp-u-bob".to_owned(),
         username: "bob_corp".to_owned(),
@@ -81,14 +83,14 @@ fn enterprise_oidc_saml_and_scim_lifecycle_with_group_rotation() -> Result<(), C
         email: Some("bob@corp.example".to_owned()),
         custom_attributes: BTreeMap::new(),
     };
-    let bob = gateway.scim_provision_user(scim_secret, &service, "entra", &bob_scim, t_ms)?;
-    // Also bind Alice's SAML subject from Okta to her same Cantus UserId.
+    let bob = gateway.scim_provision_user(scim_secret, &service, "corp-oidc", &bob_scim, t_ms)?;
+    // Also bind Alice's SAML subject from the SAML IdP to her same Cantus UserId.
     gateway
         .scim_mut()
-        .link_user("okta", "alice@corp.example", alice.binding.user_id);
+        .link_user("corp-saml", "alice@corp.example", alice.binding.user_id);
 
     // 2. OIDC Authorization Code + PKCE S256 + EdDSA ID Token mints offline IdentityToken.
-    let pending = gateway.begin_oidc_login("entra")?;
+    let pending = gateway.begin_oidc_login("corp-oidc")?;
     assert!(verify_pkce_s256(
         &pending.pkce_verifier,
         &pending.pkce_challenge
@@ -96,7 +98,7 @@ fn enterprise_oidc_saml_and_scim_lifecycle_with_group_rotation() -> Result<(), C
 
     let id_token = sign_oidc_eddsa_jwt(
         &OidcClaims {
-            issuer: "https://login.microsoftonline.com/tenant-1/v2.0".to_owned(),
+            issuer: "https://idp.corp.example/tenant-1/v2.0".to_owned(),
             subject: "idp-u-alice".to_owned(),
             audience: "cantus-enterprise".to_owned(),
             expires_at_secs: t_secs + 300,
@@ -112,7 +114,7 @@ fn enterprise_oidc_saml_and_scim_lifecycle_with_group_rotation() -> Result<(), C
 
     let oidc_sess = gateway.authenticate_oidc(
         &service,
-        "entra",
+        "corp-oidc",
         &id_token,
         Some(&pending.nonce),
         t_secs + 10,
@@ -126,7 +128,7 @@ fn enterprise_oidc_saml_and_scim_lifecycle_with_group_rotation() -> Result<(), C
     // 3. SAML 2.0 assertion verification + strict replay cache rejection.
     let mut saml = SamlAssertion {
         assertion_id: "_saml_assert_001".to_owned(),
-        issuer: "https://corp.okta.com/exk123".to_owned(),
+        issuer: "https://sso.corp.example/exk123".to_owned(),
         audience: "urn:cantus:enterprise".to_owned(),
         subject_name_id: "alice@corp.example".to_owned(),
         not_before_secs: t_secs - 10,
@@ -137,12 +139,12 @@ fn enterprise_oidc_saml_and_scim_lifecycle_with_group_rotation() -> Result<(), C
     };
     saml.sign_ed25519(&saml_idp_kp)?;
 
-    let saml_sess = gateway.authenticate_saml(&service, "okta", &saml, t_secs + 20)?;
+    let saml_sess = gateway.authenticate_saml(&service, "corp-saml", &saml, t_secs + 20)?;
     assert_eq!(saml_sess.user_id, alice.binding.user_id);
     // Replaying the exact same signed assertion must fail closed!
     assert!(
         gateway
-            .authenticate_saml(&service, "okta", &saml, t_secs + 25)
+            .authenticate_saml(&service, "corp-saml", &saml, t_secs + 25)
             .is_err()
     );
 
@@ -160,13 +162,13 @@ fn enterprise_oidc_saml_and_scim_lifecycle_with_group_rotation() -> Result<(), C
     )?;
     gateway
         .scim_mut()
-        .link_group("entra", "idp-g-eng", group.group.group_id);
+        .link_group("corp-oidc", "idp-g-eng", group.group.group_id);
 
-    // HR removes Bob from the Engineering group in Entra -> SCIM computes exact revocation diff.
+    // HR removes Bob from the Engineering group in the IdP -> SCIM computes exact revocation diff.
     let diff = gateway.scim_compute_group_diff(
         scim_secret,
         &service,
-        "entra",
+        "corp-oidc",
         &ScimGroup {
             external_id: "idp-g-eng".to_owned(),
             display_name: "Engineering".to_owned(),
@@ -186,10 +188,10 @@ fn enterprise_oidc_saml_and_scim_lifecycle_with_group_rotation() -> Result<(), C
     assert_eq!(rotated.new_epoch_key.epoch(), 2);
 
     // 5. SCIM deprovisioning immediately blocks future OIDC logins.
-    gateway.scim_deprovision_user(scim_secret, "entra", "idp-u-alice")?;
+    gateway.scim_deprovision_user(scim_secret, "corp-oidc", "idp-u-alice")?;
     let blocked = gateway.authenticate_oidc(
         &service,
-        "entra",
+        "corp-oidc",
         &id_token,
         Some(&pending.nonce),
         t_secs + 50,

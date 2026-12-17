@@ -161,7 +161,7 @@ fn octave_archive_recovery_key_passphrase_blind_integrity_merge_and_json_export(
     let blob_data = b"Encrypted PDF attachment payload bytes".repeat(80);
     let manifest = src.store_attachment(&blob_data, &source_key, 1_024)?;
 
-    // 1. Export sealed with a standalone Signal-style RecoveryKit + blind bit-rot verification.
+    // 1. Export sealed with a standalone RecoveryKit + blind bit-rot verification.
     let backup_kit = RecoveryKit::generate()?;
     let (mut archive_bytes, header) = src.export_octave_archive(
         &source_key,

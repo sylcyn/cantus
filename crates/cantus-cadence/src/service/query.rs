@@ -1,4 +1,4 @@
-//! Fluent LINQ-like local query builders (`RecordQuery`, `TypedQuery`), EF-style `DbSet<T>`
+//! Fluent local query builders (`RecordQuery`, `TypedQuery`), typed collection
 //! facades (`TypedCollection`, `TypedCollectionMut`), and device-local $O(1)$ equality indexes
 //! (`LocalFieldIndex`).
 
@@ -288,7 +288,7 @@ enum SortKey {
 
 type RecordFilterFn<'a> = Box<dyn Fn(&RecordState) -> bool + 'a>;
 
-/// Fluent LINQ-like query builder over decrypted `Cadence` [`RecordState`]s.
+/// Fluent query builder over decrypted `Cadence` [`RecordState`]s.
 ///
 /// Respects the global [`RecordFilter::Active`] soft-delete filter by default and automatically
 /// accelerates `where_eq` clauses through [`CadenceEngine::index_field`] when available.
@@ -330,7 +330,7 @@ impl<'a, S: CadenceStore> RecordQuery<'a, S> {
         self
     }
 
-    /// Includes soft-deleted (Trashed) records, mirroring EF Core's `IgnoreQueryFilters()`.
+    /// Includes soft-deleted (Trashed) records by bypassing the default active filter.
     #[must_use]
     pub const fn include_trashed(mut self) -> Self {
         self.filter = RecordFilter::All;
@@ -534,13 +534,13 @@ impl<'a, S: CadenceStore> RecordQuery<'a, S> {
         self
     }
 
-    /// Secondary ascending sort tie-breaker (alias for readability matching LINQ `ThenBy`).
+    /// Secondary ascending sort tie-breaker.
     #[must_use]
     pub fn then_by_asc(self, field: &str) -> Self {
         self.order_by_asc(field)
     }
 
-    /// Secondary descending sort tie-breaker (alias for readability matching LINQ `ThenByDescending`).
+    /// Secondary descending sort tie-breaker.
     #[must_use]
     pub fn then_by_desc(self, field: &str) -> Self {
         self.order_by_desc(field)
@@ -652,12 +652,12 @@ impl<'a, S: CadenceStore> RecordQuery<'a, S> {
             .count())
     }
 
-    /// Returns `true` if at least one record matches the query (mirrors LINQ `Any`).
+    /// Returns `true` if at least one record matches the query.
     pub fn any(self) -> Result<bool, CadenceError> {
         Ok(self.first_or_default()?.is_some())
     }
 
-    /// Returns `true` if every matching record satisfies `predicate` (mirrors LINQ `All`).
+    /// Returns `true` if every matching record satisfies `predicate`.
     pub fn all<F>(self, predicate: F) -> Result<bool, CadenceError>
     where
         F: Fn(&RecordState) -> bool,
@@ -665,12 +665,12 @@ impl<'a, S: CadenceStore> RecordQuery<'a, S> {
         Ok(self.to_vec()?.iter().all(predicate))
     }
 
-    /// Returns the last matching record after sorting/paging, or `Ok(None)` (mirrors LINQ `LastOrDefault`).
+    /// Returns the last matching record after sorting/paging, or `Ok(None)`.
     pub fn last_or_default(self) -> Result<Option<RecordState>, CadenceError> {
         Ok(self.to_vec()?.pop())
     }
 
-    /// Projects each matching record into `R` (mirrors LINQ `.Select(r => ...)`).
+    /// Projects each matching record into `R`.
     pub fn select<R, F>(self, projector: F) -> Result<Vec<R>, CadenceError>
     where
         F: FnMut(RecordState) -> R,
@@ -678,7 +678,7 @@ impl<'a, S: CadenceStore> RecordQuery<'a, S> {
         Ok(self.to_vec()?.into_iter().map(projector).collect())
     }
 
-    /// Groups matching records by a deterministic key `K` (mirrors LINQ `.GroupBy(...)`).
+    /// Groups matching records by a deterministic key `K`.
     pub fn group_by<K, F>(self, key_fn: F) -> Result<BTreeMap<K, Vec<RecordState>>, CadenceError>
     where
         K: Ord,
@@ -692,7 +692,7 @@ impl<'a, S: CadenceStore> RecordQuery<'a, S> {
         Ok(groups)
     }
 
-    /// Deduplicates matching records preserving the first record per key `K` (mirrors LINQ `.DistinctBy(...)`).
+    /// Deduplicates matching records preserving the first record per key `K`.
     pub fn distinct_by<K, F>(self, key_fn: F) -> Result<Vec<RecordState>, CadenceError>
     where
         K: Ord,
@@ -708,7 +708,7 @@ impl<'a, S: CadenceStore> RecordQuery<'a, S> {
         Ok(out)
     }
 
-    /// Returns the matching record minimizing `key_fn` (mirrors LINQ `.MinBy(...)`).
+    /// Returns the matching record minimizing `key_fn`.
     pub fn min_by_key<K, F>(self, key_fn: F) -> Result<Option<RecordState>, CadenceError>
     where
         K: Ord,
@@ -717,7 +717,7 @@ impl<'a, S: CadenceStore> RecordQuery<'a, S> {
         Ok(self.to_vec()?.into_iter().min_by_key(key_fn))
     }
 
-    /// Returns the matching record maximizing `key_fn` (mirrors LINQ `.MaxBy(...)`).
+    /// Returns the matching record maximizing `key_fn`.
     pub fn max_by_key<K, F>(self, key_fn: F) -> Result<Option<RecordState>, CadenceError>
     where
         K: Ord,
@@ -768,7 +768,7 @@ fn compare_records(a: &RecordState, b: &RecordState, sorts: &[SortKey]) -> Order
 
 type EntityFilterFn<'a, T> = Box<dyn Fn(&T) -> bool + 'a>;
 
-/// Strongly-typed LINQ-like query builder returning hydrated [`CantusEntity`] instances `T`.
+/// Strongly-typed fluent query builder returning hydrated [`CantusEntity`] instances `T`.
 pub struct TypedQuery<'a, S: CadenceStore, T: CantusEntity> {
     inner: RecordQuery<'a, S>,
     entity_predicates: Vec<EntityFilterFn<'a, T>>,
@@ -925,7 +925,7 @@ impl<'a, S: CadenceStore, T: CantusEntity> TypedQuery<'a, S, T> {
         self
     }
 
-    /// Attaches a strongly-typed Rust predicate over the hydrated entity `&T` (mirrors LINQ `.Where(x => ...)`).
+    /// Attaches a strongly-typed Rust predicate over the hydrated entity `&T`.
     #[must_use]
     pub fn where_entity<F>(mut self, predicate: F) -> Self
     where
@@ -1048,7 +1048,7 @@ impl<'a, S: CadenceStore, T: CantusEntity> TypedQuery<'a, S, T> {
         Ok(self.first_or_default()?.is_some())
     }
 
-    /// Returns `true` if every matching entity satisfies `predicate` (mirrors LINQ `All`).
+    /// Returns `true` if every matching entity satisfies `predicate`.
     pub fn all<F>(self, predicate: F) -> Result<bool, CadenceError>
     where
         F: Fn(&T) -> bool,
@@ -1056,12 +1056,12 @@ impl<'a, S: CadenceStore, T: CantusEntity> TypedQuery<'a, S, T> {
         Ok(self.to_vec()?.iter().all(predicate))
     }
 
-    /// Returns the last matching entity, or `Ok(None)` (mirrors LINQ `LastOrDefault`).
+    /// Returns the last matching entity, or `Ok(None)`.
     pub fn last_or_default(self) -> Result<Option<T>, CadenceError> {
         Ok(self.to_vec()?.pop())
     }
 
-    /// Projects each matching entity `T` into `R` (mirrors LINQ `.Select(x => ...)`).
+    /// Projects each matching entity `T` into `R`.
     pub fn select<R, F>(self, projector: F) -> Result<Vec<R>, CadenceError>
     where
         F: FnMut(T) -> R,
@@ -1069,7 +1069,7 @@ impl<'a, S: CadenceStore, T: CantusEntity> TypedQuery<'a, S, T> {
         Ok(self.to_vec()?.into_iter().map(projector).collect())
     }
 
-    /// Groups matching entities by a deterministic key `K` (mirrors LINQ `.GroupBy(...)`).
+    /// Groups matching entities by a deterministic key `K`.
     pub fn group_by<K, F>(self, key_fn: F) -> Result<BTreeMap<K, Vec<T>>, CadenceError>
     where
         K: Ord,
@@ -1083,7 +1083,7 @@ impl<'a, S: CadenceStore, T: CantusEntity> TypedQuery<'a, S, T> {
         Ok(groups)
     }
 
-    /// Deduplicates matching entities preserving the first entity per key `K` (mirrors LINQ `.DistinctBy(...)`).
+    /// Deduplicates matching entities preserving the first entity per key `K`.
     pub fn distinct_by<K, F>(self, key_fn: F) -> Result<Vec<T>, CadenceError>
     where
         K: Ord,
@@ -1099,7 +1099,7 @@ impl<'a, S: CadenceStore, T: CantusEntity> TypedQuery<'a, S, T> {
         Ok(out)
     }
 
-    /// Returns the matching entity minimizing `key_fn` (mirrors LINQ `.MinBy(...)`).
+    /// Returns the matching entity minimizing `key_fn`.
     pub fn min_by_key<K, F>(self, key_fn: F) -> Result<Option<T>, CadenceError>
     where
         K: Ord,
@@ -1108,7 +1108,7 @@ impl<'a, S: CadenceStore, T: CantusEntity> TypedQuery<'a, S, T> {
         Ok(self.to_vec()?.into_iter().min_by_key(key_fn))
     }
 
-    /// Returns the matching entity maximizing `key_fn` (mirrors LINQ `.MaxBy(...)`).
+    /// Returns the matching entity maximizing `key_fn`.
     pub fn max_by_key<K, F>(self, key_fn: F) -> Result<Option<T>, CadenceError>
     where
         K: Ord,
@@ -1126,7 +1126,7 @@ impl<'a, S: CadenceStore, T: CantusEntity> TypedQuery<'a, S, T> {
     }
 }
 
-/// Read-only EF-Core `DbSet<T>` view over one typed [`CantusEntity`] collection.
+/// Read-only typed view over one [`CantusEntity`] collection.
 pub struct TypedCollection<'a, S: CadenceStore, T: CantusEntity> {
     engine: &'a CadenceEngine<S>,
     epoch_key: &'a EpochKey,
@@ -1157,7 +1157,7 @@ impl<'a, S: CadenceStore, T: CantusEntity> TypedCollection<'a, S, T> {
             .get_entity_with_filter::<T>(id, filter, self.epoch_key)
     }
 
-    /// Starts a fluent LINQ-like [`TypedQuery`] over `T::COLLECTION`.
+    /// Starts a fluent [`TypedQuery`] over `T::COLLECTION`.
     pub fn query(&self) -> TypedQuery<'a, S, T> {
         TypedQuery::new(self.engine, self.epoch_key)
     }
@@ -1184,7 +1184,7 @@ impl<'a, S: CadenceStore, T: CantusEntity> TypedCollection<'a, S, T> {
     }
 }
 
-/// Mutable EF-Core `DbSet<T>` handle supporting both fluent queries and typed saves/deletes.
+/// Mutable typed collection handle supporting both fluent queries and typed saves/deletes.
 pub struct TypedCollectionMut<'a, S: CadenceStore, T: CantusEntity> {
     engine: &'a mut CadenceEngine<S>,
     epoch_key: &'a EpochKey,
@@ -1215,7 +1215,7 @@ impl<'a, S: CadenceStore, T: CantusEntity> TypedCollectionMut<'a, S, T> {
             .get_entity_with_filter::<T>(id, filter, self.epoch_key)
     }
 
-    /// Starts a fluent LINQ-like [`TypedQuery`] over `T::COLLECTION`.
+    /// Starts a fluent [`TypedQuery`] over `T::COLLECTION`.
     pub fn query(&self) -> TypedQuery<'_, S, T> {
         TypedQuery::new(self.engine, self.epoch_key)
     }

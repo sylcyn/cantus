@@ -59,7 +59,7 @@ fn live_tcp_broker_blind_auth_sync_presence_blobs_and_zero_plaintext_on_disk()
         .start()?;
     assert_eq!(broker.security(), TransportSecurity::FermataChannel);
 
-    // Inspect EF-style pure-Rust migrations for both components.
+    // Inspect pure-Rust migrations for both components.
     let (clef_migs, broker_migs) = broker.inspect_migrations()?;
     assert_eq!(clef_migs.len(), 2);
     assert_eq!(clef_migs[0].status, MigrationStatus::Applied);
@@ -437,7 +437,7 @@ fn live_mode3_remote_blind_registration_passkey_and_signed_roster_rpcs() -> Resu
         &registered.master_key,
         &prf_output,
     )?;
-    let cred_id = b"yubikey-bob-001".to_vec();
+    let cred_id = b"passkey-bob-001".to_vec();
     client.register_passkey(&PasskeyCredentialRecord {
         credential_id: cred_id.clone(),
         user_id: registered.user_id,

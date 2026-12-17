@@ -1,4 +1,4 @@
-//! Pure-Rust, dialect-aware schema migration DSL inspired by Entity Framework's `MigrationBuilder`.
+//! Pure-Rust, dialect-aware schema migration DSL (`MigrationBuilder`).
 //!
 //! Write migrations once as compile-checked `.rs` modules; render deterministic SQL for
 //! [`SqlDialect::Sqlite`] and [`SqlDialect::Postgres`] with strict identifier validation and
@@ -458,7 +458,7 @@ pub struct MigrationSpec {
     pub name: &'static str,
     /// Forward schema migration function.
     pub up: fn(&mut MigrationBuilder),
-    /// Optional rollback migration function (mirrors Entity Framework's `Down`).
+    /// Optional rollback migration function (`down`).
     pub down: Option<fn(&mut MigrationBuilder)>,
 }
 
@@ -564,7 +564,7 @@ pub struct IndexSnapshot {
     pub unique: bool,
 }
 
-/// Lightweight Entity Framework-style `ModelSnapshot` computed directly from pure-Rust
+/// Lightweight schema snapshot computed directly from pure-Rust
 /// [`MigrationSpec`]s without needing a live database connection.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SchemaSnapshot {
