@@ -5,8 +5,8 @@
     <Nullable>enable</Nullable>
     <AssemblyName>Cantus</AssemblyName>
     <RootNamespace>Cantus</RootNamespace>
-    <Version>1.2.0</Version>
-    <FileVersion>1.2.0.16</FileVersion>
+    <Version>1.3.0</Version>
+    <FileVersion>1.3.0.19</FileVersion>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
   </PropertyGroup>
 </Project>
