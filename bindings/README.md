@@ -6,4 +6,4 @@ Language wrappers in this directory consume the single unified native binary bui
 * `typescript/` — npm package (`@cantus/sdk`) with subpath exports (`/clef`, `/fermata`, `/cadence`, `/keysig`)
 * `python/` — PyPI wheel (`cantus`)
 * `go/` — Go module (`cantus`)
-* `java/` — Maven/Gradle package (`dev.cantus:cantus`) using Java 22+ FFM
+* `java/` — Java package (`cantus`) using OpenJDK 25 FFM

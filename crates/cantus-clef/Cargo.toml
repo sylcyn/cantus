@@ -20,5 +20,9 @@ postgres = []
 # Reserved feature flag for Phase 5 SAML 2.0 / OIDC / SCIM 2.0 federation bridge.
 federation = []
 
+[[example]]
+name = "mode2_multi_app_ipc"
+required-features = ["sqlite"]
+
 [lints]
 workspace = true

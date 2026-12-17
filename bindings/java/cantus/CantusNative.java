@@ -1,4 +1,4 @@
-package dev.cantus;
+package cantus;
 
 import java.lang.foreign.Arena;
 import java.lang.foreign.FunctionDescriptor;

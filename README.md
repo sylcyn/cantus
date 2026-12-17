@@ -37,7 +37,7 @@ All five host-language bindings load the single `cantus-ffi` native binary and e
 | **.NET** | `bindings/dotnet/Cantus` | `.NET 11` |
 | **Python** | `bindings/python/cantus` | `Python 3.15` (`ctypes`) |
 | **Go** | `bindings/go` | `Go 1.27` (Windows cgo-free + Linux/macOS cgo) |
-| **Java** | `bindings/java/dev/cantus` | `OpenJDK 25 LTS` (FFM API) |
+| **Java** | `bindings/java/cantus` | `OpenJDK 25 LTS` (FFM API) |
 | **TypeScript** | `bindings/typescript` | `TypeScript 7` / `Node 26 LTS` (live `cantus_ffi.wasm`) |
 
 ## Standalone Broker CLI
@@ -56,6 +56,20 @@ CANTUS_KEY_PASSPHRASE="change-me" cargo run -p cantus-broker -- serve \
 
 # Inspect pure-Rust migration status (read-only)
 cargo run -p cantus-broker -- migrate-status --db cantus-broker.db
+```
+
+## Minimal Terminal Examples
+
+Self-contained one-shot Rust blueprints covering every core capability:
+
+```bash
+cargo run -p cantus-fermata --example vault_and_recovery
+cargo run -p cantus-fermata --example pq_stream_chat
+cargo run -p cantus-clef --features sqlite --example mode2_multi_app_ipc
+cargo run -p cantus-cadence --example offline_collab_notes
+cargo run -p cantus-cadence --features lan-p2p --example lan_p2p_sync
+cargo run -p cantus-keysig --example dynamic_policy_gate
+cargo run -p cantus-broker --example full_stack_broker
 ```
 
 ## Documentation

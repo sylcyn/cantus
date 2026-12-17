@@ -64,9 +64,17 @@ impl PolicyEngine {
 
     /// Dynamically drops an RBAC role from a specific `UserId`.
     pub fn revoke_role_from_user(&mut self, user_id: UserId, role: &str) -> bool {
-        self.user_roles
+        let (removed, empty) = self
+            .user_roles
             .get_mut(&user_id)
-            .is_some_and(|roles| roles.remove(role))
+            .map_or((false, false), |roles| {
+                let r = roles.remove(role);
+                (r, roles.is_empty())
+            });
+        if empty {
+            self.user_roles.remove(&user_id);
+        }
+        removed
     }
 
     /// Dynamically assigns an RBAC role to all members of `group_id`.
@@ -79,9 +87,17 @@ impl PolicyEngine {
 
     /// Dynamically drops an RBAC role from `group_id`.
     pub fn revoke_role_from_group(&mut self, group_id: GroupId, role: &str) -> bool {
-        self.group_roles
-            .get_mut(&group_id)
-            .is_some_and(|roles| roles.remove(role))
+        let (removed, empty) =
+            self.group_roles
+                .get_mut(&group_id)
+                .map_or((false, false), |roles| {
+                    let r = roles.remove(role);
+                    (r, roles.is_empty())
+                });
+        if empty {
+            self.group_roles.remove(&group_id);
+        }
+        removed
     }
 
     /// Maps an `action` (e.g., `"documents:read"`) to a required `ReBAC` relation (e.g., `"viewer"`).
