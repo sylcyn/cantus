@@ -19,10 +19,12 @@ use cantus_clef::{
     BlindRegistrationStartResponse, GroupRecord, IdentityToken, LoginChallenge, LoginProof,
     OpaqueLoginChallenge, OpaqueLoginRequest, OpaqueRegistrationClient, PasskeyAssertion,
     PasskeyCredentialRecord, PasswordPolicy, RegisterUserRequest, RegisteredUser,
-    SignedRosterEvent, Username,
+    SignedRosterEvent, Username, VerifiedRosterState, replay_and_verify_roster_pinned,
 };
 use cantus_core::{DeviceId, GroupId, OctaveId, OpusId, RecordId};
-use cantus_fermata::{ChannelInitiator, SigningKeyPair, TransportSession, VerifyingKey};
+use cantus_fermata::{
+    Argon2Params, ChannelInitiator, SigningKeyPair, TransportSession, VerifyingKey,
+};
 
 use crate::error::BrokerError;
 use crate::protocol::{
@@ -299,18 +301,10 @@ impl BrokerClient {
 
     /// Authenticates this TCP connection using an already-issued signed [`IdentityToken`].
     ///
-    /// Required for sibling connections (e.g., dedicated watcher connections or post-restart
-    /// reconnects) before calling scoped `Sync`, `WatchOctave`, `RegisterPresencePeer`, or roster
-    /// RPCs. Connections that complete [`Self::finish_password_login`] or
-    /// [`Self::finish_passkey_login`] are automatically authenticated on the server.
-    pub fn authenticate_session(
-        &self,
-        token: &IdentityToken,
-        now_ms: u64,
-    ) -> Result<(), BrokerError> {
+    /// Expiration and revocation are enforced strictly against the broker's own server-side clock.
+    pub fn authenticate_session(&self, token: &IdentityToken) -> Result<(), BrokerError> {
         match self.rpc(&BrokerRequest::AuthenticateSession {
             token: token.clone(),
-            now_ms,
         })? {
             BrokerResponse::OkEmpty => Ok(()),
             _ => Err(BrokerError::Protocol(
@@ -338,21 +332,19 @@ impl BrokerClient {
         }
     }
 
-    /// Blind Mode 3 RFC 9807 `OPAQUE` password login Step 1: sends only the client-hashed username
-    /// digest and blinded `KE1` point, returning an [`OpaqueLoginChallenge`] (`KE2` or fake `KE2`).
+    /// Blind Mode 3 `OPAQUE` password login Step 1: sends only the client-hashed username digest
+    /// and blinded `KE1` point, returning an [`OpaqueLoginChallenge`] (`KE2` or fake `KE2`).
     pub fn begin_password_login(
         &self,
         opus_id: OpusId,
         username: &Username,
         ke1: &OpaqueLoginRequest,
-        now_ms: u64,
     ) -> Result<OpaqueLoginChallenge, BrokerError> {
         let lookup_hash = username.lookup_hash(opus_id);
         match self.rpc(&BrokerRequest::BeginPasswordLogin {
             opus_id,
             username_lookup_hash: lookup_hash,
             ke1: *ke1,
-            now_ms,
         })? {
             BrokerResponse::OpaqueLoginChallenge(ch) => Ok(*ch),
             _ => Err(BrokerError::Protocol(
@@ -361,17 +353,15 @@ impl BrokerClient {
         }
     }
 
-    /// Blind Mode 3 RFC 9807 `OPAQUE` password login Step 2: submits the `KE3` mutual AKE proof
-    /// (plus optional TOTP / recovery code), binds this connection's session, and returns an
+    /// Blind Mode 3 `OPAQUE` password login Step 2: submits the `KE3` mutual AKE proof (plus
+    /// optional TOTP / recovery code), binds this connection's session, and returns an
     /// offline-verifiable `IdentityToken` + encrypted UMK.
     pub fn finish_password_login(
         &self,
         proof: &LoginProof,
-        now_ms: u64,
     ) -> Result<AuthenticatedSession, BrokerError> {
         match self.rpc(&BrokerRequest::FinishPasswordLogin {
             proof: proof.clone(),
-            now_ms,
         })? {
             BrokerResponse::AuthenticatedSession(sess) => Ok(sess),
             _ => Err(BrokerError::Protocol(
@@ -380,8 +370,8 @@ impl BrokerClient {
         }
     }
 
-    /// Blind Mode 3 RFC 9807 `OPAQUE` registration Step 1: sends the blinded password element for
-    /// server OPRF evaluation.
+    /// Blind Mode 3 `OPAQUE` registration Step 1: sends the blinded password element for server
+    /// OPRF evaluation.
     pub fn begin_blind_registration(
         &self,
         req: &BlindRegistrationStartRequest,
@@ -394,8 +384,8 @@ impl BrokerClient {
         }
     }
 
-    /// Blind Mode 3 RFC 9807 `OPAQUE` registration Step 2: commits the client-constructed blind
-    /// user record and `OpaqueRegistrationRecord` to the broker.
+    /// Blind Mode 3 `OPAQUE` registration Step 2: commits the client-constructed blind user record
+    /// and `OpaqueRegistrationRecord` to the broker.
     pub fn finish_blind_registration(
         &self,
         payload: &BlindRegistrationPayload,
@@ -410,17 +400,35 @@ impl BrokerClient {
         }
     }
 
-    /// High-level fluent helper executing the complete 2-step RFC 9807 `OPAQUE` blind registration
-    /// strictly client-side (plaintext username, email, password, and UMK never cross the wire).
+    /// High-level fluent helper executing 2-step `OPAQUE` blind registration strictly client-side
+    /// while enforcing [`Argon2Params::MIN_PRODUCTION`] against the server's proposed parameters.
     pub fn register_blind_user_opaque(
         &self,
         req: &RegisterUserRequest,
         password_policy: &PasswordPolicy,
         now_ms: u64,
     ) -> Result<RegisteredUser, BrokerError> {
+        self.register_blind_user_opaque_with_floor(
+            req,
+            password_policy,
+            Argon2Params::MIN_PRODUCTION,
+            now_ms,
+        )
+    }
+
+    /// Two-step `OPAQUE` blind registration with an explicit minimum [`Argon2Params`] floor
+    /// (e.g., for fast unit tests or explicitly constrained devices).
+    pub fn register_blind_user_opaque_with_floor(
+        &self,
+        req: &RegisterUserRequest,
+        password_policy: &PasswordPolicy,
+        min_argon2_floor: Argon2Params,
+        now_ms: u64,
+    ) -> Result<RegisteredUser, BrokerError> {
         let (client_state, start_req) = OpaqueRegistrationClient::start(req, password_policy)?;
         let start_resp = self.begin_blind_registration(&start_req)?;
-        let (payload, registered) = client_state.finish(&start_resp, now_ms)?;
+        let (payload, registered) =
+            client_state.finish_with_floor(&start_resp, min_argon2_floor, now_ms)?;
         self.finish_blind_registration(&payload)?;
         Ok(registered)
     }
@@ -431,12 +439,10 @@ impl BrokerClient {
         &self,
         session_token: &IdentityToken,
         passkey: &PasskeyCredentialRecord,
-        now_ms: u64,
     ) -> Result<(), BrokerError> {
         match self.rpc(&BrokerRequest::RegisterPasskey {
             session_token: session_token.clone(),
             passkey: passkey.clone(),
-            now_ms,
         })? {
             BrokerResponse::OkEmpty => Ok(()),
             _ => Err(BrokerError::Protocol(
@@ -446,14 +452,9 @@ impl BrokerClient {
     }
 
     /// Begins passwordless discoverable Passkey login over encrypted TCP.
-    pub fn begin_passkey_login(
-        &self,
-        credential_id: &[u8],
-        now_ms: u64,
-    ) -> Result<LoginChallenge, BrokerError> {
+    pub fn begin_passkey_login(&self, credential_id: &[u8]) -> Result<LoginChallenge, BrokerError> {
         match self.rpc(&BrokerRequest::BeginPasskeyLogin {
             credential_id: credential_id.to_vec(),
-            now_ms,
         })? {
             BrokerResponse::LoginChallenge(ch) => Ok(ch),
             _ => Err(BrokerError::Protocol(
@@ -466,11 +467,9 @@ impl BrokerClient {
     pub fn finish_passkey_login(
         &self,
         assertion: &PasskeyAssertion,
-        now_ms: u64,
     ) -> Result<AuthenticatedSession, BrokerError> {
         match self.rpc(&BrokerRequest::FinishPasskeyLogin {
             assertion: assertion.clone(),
-            now_ms,
         })? {
             BrokerResponse::AuthenticatedSession(sess) => Ok(sess),
             _ => Err(BrokerError::Protocol(
@@ -517,7 +516,10 @@ impl BrokerClient {
         }
     }
 
-    /// Fetches the Admin-signed hash-chained group roster events over encrypted TCP.
+    /// Fetches the raw Admin-signed hash-chained group roster events over encrypted TCP.
+    ///
+    /// Prefer [`Self::list_group_roster_verified`] to enforce pinned Admin key, anti-rollback
+    /// `min_seq`, and chain-head hash verification automatically.
     pub fn list_group_roster(
         &self,
         group_id: GroupId,
@@ -528,6 +530,26 @@ impl BrokerClient {
                 "unexpected ListGroupRoster response".to_owned(),
             )),
         }
+    }
+
+    /// Fetches AND cryptographically verifies the group roster chain client-side against
+    /// `pinned_admin_vk`, rejecting tail truncation below `min_seq` and any history fork against
+    /// `expected_min_seq_hash`.
+    pub fn list_group_roster_verified(
+        &self,
+        group_id: GroupId,
+        pinned_admin_vk: &VerifyingKey,
+        min_seq: u64,
+        expected_min_seq_hash: Option<[u8; 32]>,
+    ) -> Result<(Vec<SignedRosterEvent>, VerifiedRosterState), BrokerError> {
+        let events = self.list_group_roster(group_id)?;
+        let state = replay_and_verify_roster_pinned(
+            &events,
+            pinned_admin_vk,
+            min_seq,
+            expected_min_seq_hash,
+        )?;
+        Ok((events, state))
     }
 
     fn sync_rpc(&self, sync_req: SyncWireRequest) -> Result<SyncWireResponse, CadenceError> {

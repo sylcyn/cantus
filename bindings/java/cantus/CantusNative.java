@@ -351,6 +351,35 @@ public final class CantusNative {
             ValueLayout.JAVA_LONG, ValueLayout.ADDRESS
         )
     );
+    private static final MethodHandle FN_BROKER_REGISTER = downcall(
+        "cantus_broker_client_register_user",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+            ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+            ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+            ValueLayout.JAVA_LONG,
+            ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS
+        )
+    );
+    private static final MethodHandle FN_BROKER_LOGIN = downcall(
+        "cantus_broker_client_login_password",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_LONG, ValueLayout.ADDRESS,
+            ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+            ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+            ValueLayout.JAVA_LONG,
+            ValueLayout.ADDRESS, ValueLayout.ADDRESS
+        )
+    );
+    private static final MethodHandle FN_BROKER_AUTH = downcall(
+        "cantus_broker_client_authenticate",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG
+        )
+    );
     private static final MethodHandle FN_CADENCE_SYNC_BROKER = downcall(
         "cantus_cadence_sync_with_broker",
         FunctionDescriptor.of(
@@ -369,6 +398,13 @@ public final class CantusNative {
             ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
             ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG,
             ValueLayout.ADDRESS, ValueLayout.ADDRESS
+        )
+    );
+    private static final MethodHandle FN_IPC_ISSUE_APP_DESC = downcall(
+        "cantus_ipc_server_issue_app_descriptor",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS
         )
     );
     private static final MethodHandle FN_IPC_CLIENT_CONNECT = downcall(
@@ -1034,6 +1070,51 @@ public final class CantusNative {
                 return new String(takeAndFree(outBuf), StandardCharsets.UTF_8);
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
         }
+
+        public RegisteredUser registerUser(byte[] opusId, byte[] octaveId, String username, String password, long nowMs) {
+            try (Arena arena = Arena.ofConfined()) {
+                byte[] ub = username.getBytes(StandardCharsets.UTF_8);
+                byte[] pb = password.getBytes(StandardCharsets.UTF_8);
+                MemorySegment uidOut = arena.allocate(16);
+                MemorySegment mkOut = arena.allocate(ValueLayout.JAVA_LONG);
+                MemorySegment kitBuf = arena.allocate(BUFFER_LAYOUT);
+                checkStatus((int) FN_BROKER_REGISTER.invokeExact(
+                    raw(), copyId16(arena, opusId), copyId16(arena, octaveId),
+                    copyBytes(arena, ub), (long) ub.length,
+                    copyBytes(arena, pb), (long) pb.length,
+                    nowMs, uidOut, mkOut, kitBuf
+                ));
+                return new RegisteredUser(
+                    uidOut.toArray(ValueLayout.JAVA_BYTE),
+                    new MasterKey(mkOut.get(ValueLayout.JAVA_LONG, 0)),
+                    new String(takeAndFree(kitBuf), StandardCharsets.UTF_8)
+                );
+            } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+        }
+
+        public LoginSession loginPassword(byte[] opusId, String username, String password) {
+            try (Arena arena = Arena.ofConfined()) {
+                byte[] ub = username.getBytes(StandardCharsets.UTF_8);
+                byte[] pb = password.getBytes(StandardCharsets.UTF_8);
+                MemorySegment tokBuf = arena.allocate(BUFFER_LAYOUT);
+                MemorySegment mkOut = arena.allocate(ValueLayout.JAVA_LONG);
+                checkStatus((int) FN_BROKER_LOGIN.invokeExact(
+                    raw(), copyId16(arena, opusId),
+                    copyBytes(arena, ub), (long) ub.length,
+                    copyBytes(arena, pb), (long) pb.length,
+                    -1L, tokBuf, mkOut
+                ));
+                return new LoginSession(takeAndFree(tokBuf), new MasterKey(mkOut.get(ValueLayout.JAVA_LONG, 0)));
+            } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+        }
+
+        public void authenticate(byte[] tokenBytes) {
+            try (Arena arena = Arena.ofConfined()) {
+                checkStatus((int) FN_BROKER_AUTH.invokeExact(
+                    raw(), copyBytes(arena, tokenBytes), (long) tokenBytes.length
+                ));
+            } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+        }
     }
 
     public record AppSessionGrant(AppKey appKey, byte[] tokenBytes) implements AutoCloseable {
@@ -1064,6 +1145,17 @@ public final class CantusNative {
         }
 
         public byte[] descriptorBytes() { return descriptorBytes.clone(); }
+
+        public byte[] issueAppDescriptor(String appId) {
+            try (Arena arena = Arena.ofConfined()) {
+                byte[] ab = appId.getBytes(StandardCharsets.UTF_8);
+                MemorySegment descBuf = arena.allocate(BUFFER_LAYOUT);
+                checkStatus((int) FN_IPC_ISSUE_APP_DESC.invokeExact(
+                    raw(), copyBytes(arena, ab), (long) ab.length, descBuf
+                ));
+                return takeAndFree(descBuf);
+            } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+        }
     }
 
     public static final class LocalIpcClient extends ManagedHandle {

@@ -20,7 +20,9 @@ use cantus_fermata::{
     Argon2Params, EpochKey, HybridKeyPair, SigningKeyPair, StreamMember, StreamSession,
 };
 
-use crate::arena::{self, CadenceHandleState, CantusHandle, ClefHandleState, ManagedObject};
+use crate::arena::{
+    self, CadenceHandleState, CantusHandle, ClefBackend, ClefHandleState, ManagedObject,
+};
 use crate::c_api::{
     CantusBuffer, CantusStatus, decode_padding, map_fermata_err, read_bytes, read_id16, read_str,
     run_ffi, write_out,
@@ -117,7 +119,9 @@ pub extern "C" fn cantus_stream_create_pair(
         let (sess0, genesis) =
             StreamSession::create(opus, octave, group_id, 0, &sig0, vec![m0, m1])
                 .map_err(map_fermata_err)?;
-        let sess1 = StreamSession::join_from_commit(&genesis, 1, &enc1).map_err(map_fermata_err)?;
+        let sess1 =
+            StreamSession::join_from_commit(&genesis, 1, &enc1, &sig1, &sig0.verifying_key())
+                .map_err(map_fermata_err)?;
 
         let h0 = arena::insert(ManagedObject::StreamSession(sess0))
             .map_err(|e| (CantusStatus::CryptoError, e.to_owned()))?;
@@ -192,15 +196,20 @@ pub extern "C" fn cantus_clef_new_memory(
 ) -> i32 {
     run_ffi(|| {
         let svc = make_clef_service(MemoryClefStore::new(), fast_test_kdf)?;
-        let h = arena::insert(ManagedObject::ClefService(Box::new(
-            ClefHandleState::Memory(Box::new(svc)),
-        )))
+        let h = arena::insert(ManagedObject::ClefService(Box::new(ClefHandleState {
+            backend: ClefBackend::Memory(Box::new(svc)),
+            fast_test_kdf: fast_test_kdf != 0,
+        })))
         .map_err(|e| (CantusStatus::CryptoError, e.to_owned()))?;
         write_out(out_clef_handle, h)
     })
 }
 
 /// Opens a persistent SQLite-backed `Clef` identity service handle at `db_path` (native only).
+///
+/// Persists and reloads the service's authority signing keypair, TOTP sealing key, and `OPAQUE`
+/// server setup in a restricted sidecar key bundle (`<db_path>.keys`, mode `0600` on Unix) so
+/// existing users and issued tokens remain valid across restarts.
 #[cfg(not(target_arch = "wasm32"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn cantus_clef_open_sqlite(
@@ -212,10 +221,19 @@ pub extern "C" fn cantus_clef_open_sqlite(
     run_ffi(|| {
         let path = read_str(db_path_ptr, db_path_len)?;
         let store = SqliteClefStore::open_file(path).map_err(map_clef_err)?;
-        let svc = make_clef_service(store, fast_test_kdf)?;
-        let h = arena::insert(ManagedObject::ClefService(Box::new(
-            ClefHandleState::Sqlite(Box::new(svc)),
-        )))
+        let key_path = std::path::PathBuf::from(format!("{path}.keys"));
+        let bundle = cantus_broker::BrokerKeyBundle::load_or_create_unsealed(&key_path)
+            .map_err(|e| (CantusStatus::CryptoError, e.to_string()))?;
+        let mut svc = ClefService::new(store, bundle.authority_keypair, bundle.totp_seal_key)
+            .with_opaque_setup(bundle.opaque_setup);
+        if fast_test_kdf != 0 {
+            svc = svc.with_argon2_params(FAST_TEST_ARGON2);
+        }
+        svc.bootstrap_default_workspace(0).map_err(map_clef_err)?;
+        let h = arena::insert(ManagedObject::ClefService(Box::new(ClefHandleState {
+            backend: ClefBackend::Sqlite(Box::new(svc)),
+            fast_test_kdf: fast_test_kdf != 0,
+        })))
         .map_err(|e| (CantusStatus::CryptoError, e.to_owned()))?;
         write_out(out_clef_handle, h)
     })
@@ -270,16 +288,17 @@ pub extern "C" fn cantus_clef_register_user(
         let username = read_str(username_ptr, username_len)?;
         let password = read_str(password_ptr, password_len)?;
 
-        let (user_id, master_key, kit) = arena::with_clef(clef_handle, |state| match state {
-            ClefHandleState::Memory(svc) => {
-                clef_register_impl(svc, opus, octave, username, password, now_ms)
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            ClefHandleState::Sqlite(svc) => {
-                clef_register_impl(svc, opus, octave, username, password, now_ms)
-            }
-        })
-        .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))??;
+        let (user_id, master_key, kit) =
+            arena::with_clef(clef_handle, |state| match &state.backend {
+                ClefBackend::Memory(svc) => {
+                    clef_register_impl(svc, opus, octave, username, password, now_ms)
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                ClefBackend::Sqlite(svc) => {
+                    clef_register_impl(svc, opus, octave, username, password, now_ms)
+                }
+            })
+            .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))??;
 
         let mk_handle = arena::insert(ManagedObject::MasterKey(master_key))
             .map_err(|e| (CantusStatus::CryptoError, e.to_owned()))?;
@@ -298,6 +317,7 @@ fn clef_login_impl<S: ClefStore>(
     username_str: &str,
     password_str: &str,
     totp_code: Option<u32>,
+    fast_test_kdf: bool,
     now_ms: u64,
 ) -> Result<(Vec<u8>, cantus_fermata::UserMasterKey), (CantusStatus, String)> {
     let username = Username::parse(username_str).map_err(map_clef_err)?;
@@ -306,9 +326,15 @@ fn clef_login_impl<S: ClefStore>(
     let challenge = svc
         .begin_login(opus, &username, &ke1, now_ms)
         .map_err(map_clef_err)?;
-    let (proof, vault_kek) = pending
-        .finish(&challenge, totp_code)
-        .map_err(map_clef_err)?;
+    let (proof, vault_kek) = if fast_test_kdf {
+        pending
+            .finish_with_floor(&challenge, totp_code, FAST_TEST_ARGON2)
+            .map_err(map_clef_err)?
+    } else {
+        pending
+            .finish(&challenge, totp_code)
+            .map_err(map_clef_err)?
+    };
     let session = svc
         .finish_password_login(&proof, now_ms)
         .map_err(map_clef_err)?;
@@ -349,14 +375,26 @@ pub extern "C" fn cantus_clef_login_password(
             })?)
         };
 
-        let (token_bytes, umk) = arena::with_clef(clef_handle, |state| match state {
-            ClefHandleState::Memory(svc) => {
-                clef_login_impl(svc, opus, username, password, totp_code, now_ms)
-            }
+        let (token_bytes, umk) = arena::with_clef(clef_handle, |state| match &state.backend {
+            ClefBackend::Memory(svc) => clef_login_impl(
+                svc,
+                opus,
+                username,
+                password,
+                totp_code,
+                state.fast_test_kdf,
+                now_ms,
+            ),
             #[cfg(not(target_arch = "wasm32"))]
-            ClefHandleState::Sqlite(svc) => {
-                clef_login_impl(svc, opus, username, password, totp_code, now_ms)
-            }
+            ClefBackend::Sqlite(svc) => clef_login_impl(
+                svc,
+                opus,
+                username,
+                password,
+                totp_code,
+                state.fast_test_kdf,
+                now_ms,
+            ),
         })
         .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))??;
 
@@ -380,10 +418,10 @@ pub extern "C" fn cantus_clef_verify_token(
     run_ffi(|| {
         let token_raw = read_bytes(token_ptr, token_len)?;
         let token = IdentityToken::from_bytes(token_raw).map_err(map_clef_err)?;
-        let vk = arena::with_clef(clef_handle, |state| match state {
-            ClefHandleState::Memory(svc) => svc.authority_verifying_key(),
+        let vk = arena::with_clef(clef_handle, |state| match &state.backend {
+            ClefBackend::Memory(svc) => svc.authority_verifying_key(),
             #[cfg(not(target_arch = "wasm32"))]
-            ClefHandleState::Sqlite(svc) => svc.authority_verifying_key(),
+            ClefBackend::Sqlite(svc) => svc.authority_verifying_key(),
         })
         .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))?;
         token.verify(&vk, now_ms).map_err(map_clef_err)?;
@@ -724,4 +762,120 @@ pub extern "C" fn cantus_cadence_sync_with_relay(
         write_out(out_pushed, summary.pushed_ops as u64)?;
         write_out(out_applied, summary.applied_remote_ops as u64)
     })
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::c_api::{cantus_buffer_free, cantus_handle_free};
+
+    #[test]
+    fn sqlite_clef_persists_opaque_and_authority_keys_across_reopen() {
+        let suffix = u64::from_be_bytes(cantus_fermata::random_array::<8>().unwrap_or([0; 8]));
+        let db_path = std::env::temp_dir().join(format!("cantus_ffi_clef_{suffix:016x}.db"));
+        let key_path = std::path::PathBuf::from(format!("{}.keys", db_path.display()));
+        let db_str = db_path.to_string_lossy().into_owned();
+        let default_id = *OpusId::DEFAULT.as_bytes();
+        let t0 = 1_768_500_000_000_u64;
+
+        // Session 1: open SQLite Clef, register user, login to mint token, close handle.
+        let mut clef1: CantusHandle = 0;
+        assert_eq!(
+            cantus_clef_open_sqlite(db_str.as_ptr(), db_str.len(), 1, &raw mut clef1),
+            0
+        );
+        let mut uid = [0u8; 16];
+        let mut reg_mk: CantusHandle = 0;
+        let mut kit_buf = CantusBuffer::empty();
+        assert_eq!(
+            cantus_clef_register_user(
+                clef1,
+                default_id.as_ptr(),
+                default_id.as_ptr(),
+                b"reopen_alice".as_ptr(),
+                12,
+                b"Strong!Pass99#Reopen".as_ptr(),
+                20,
+                t0,
+                uid.as_mut_ptr(),
+                &raw mut reg_mk,
+                &raw mut kit_buf,
+            ),
+            0
+        );
+        cantus_buffer_free(&raw mut kit_buf);
+
+        let mut tok1_buf = CantusBuffer::empty();
+        let mut mk1: CantusHandle = 0;
+        assert_eq!(
+            cantus_clef_login_password(
+                clef1,
+                default_id.as_ptr(),
+                b"reopen_alice".as_ptr(),
+                12,
+                b"Strong!Pass99#Reopen".as_ptr(),
+                20,
+                -1,
+                t0 + 100,
+                &raw mut tok1_buf,
+                &raw mut mk1,
+            ),
+            0
+        );
+        let tok1_bytes = if tok1_buf.ptr.is_null() || tok1_buf.len == 0 {
+            Vec::new()
+        } else {
+            // SAFETY: Valid Rust-allocated CantusBuffer.
+            unsafe { core::slice::from_raw_parts(tok1_buf.ptr, tok1_buf.len).to_vec() }
+        };
+        cantus_buffer_free(&raw mut tok1_buf);
+        for h in [mk1, reg_mk, clef1] {
+            assert_eq!(cantus_handle_free(h), 0);
+        }
+
+        // Session 2: reopen SAME SQLite path -> persisted OPAQUE setup & authority keypair MUST
+        // authenticate the existing user AND verify the pre-restart token!
+        let mut clef2: CantusHandle = 0;
+        assert_eq!(
+            cantus_clef_open_sqlite(db_str.as_ptr(), db_str.len(), 1, &raw mut clef2),
+            0
+        );
+        let mut verified_uid = [0u8; 16];
+        assert_eq!(
+            cantus_clef_verify_token(
+                clef2,
+                tok1_bytes.as_ptr(),
+                tok1_bytes.len(),
+                t0 + 200,
+                verified_uid.as_mut_ptr(),
+            ),
+            0
+        );
+        assert_eq!(verified_uid, uid);
+
+        let mut tok2_buf = CantusBuffer::empty();
+        let mut mk2: CantusHandle = 0;
+        assert_eq!(
+            cantus_clef_login_password(
+                clef2,
+                default_id.as_ptr(),
+                b"reopen_alice".as_ptr(),
+                12,
+                b"Strong!Pass99#Reopen".as_ptr(),
+                20,
+                -1,
+                t0 + 300,
+                &raw mut tok2_buf,
+                &raw mut mk2,
+            ),
+            0
+        );
+        cantus_buffer_free(&raw mut tok2_buf);
+        for h in [mk2, clef2] {
+            assert_eq!(cantus_handle_free(h), 0);
+        }
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(&key_path);
+    }
 }

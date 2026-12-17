@@ -395,6 +395,38 @@ internal static class NativeMethods
         ref CantusBuffer outVersionUtf8);
 
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_broker_client_register_user(
+        ulong clientHandle,
+        byte[] opusId16,
+        byte[] octaveId16,
+        byte[] usernameUtf8,
+        nuint usernameLen,
+        byte[] passwordUtf8,
+        nuint passwordLen,
+        ulong nowMs,
+        byte[] outUserId16,
+        out ulong outMasterHandle,
+        ref CantusBuffer outRecoveryKitUtf8);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_broker_client_login_password(
+        ulong clientHandle,
+        byte[] opusId16,
+        byte[] usernameUtf8,
+        nuint usernameLen,
+        byte[] passwordUtf8,
+        nuint passwordLen,
+        long totpCodeI64,
+        ref CantusBuffer outTokenBytes,
+        out ulong outMasterHandle);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_broker_client_authenticate(
+        ulong clientHandle,
+        byte[] tokenBytes,
+        nuint tokenLen);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int cantus_cadence_sync_with_broker(
         ulong cadenceHandle,
         ulong brokerClientHandle,
@@ -414,6 +446,13 @@ internal static class NativeMethods
         ulong nowMs,
         ulong ttlMs,
         out ulong outServerHandle,
+        ref CantusBuffer outDescriptorBytes);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_ipc_server_issue_app_descriptor(
+        ulong serverHandle,
+        byte[] appIdUtf8,
+        nuint appIdLen,
         ref CantusBuffer outDescriptorBytes);
 
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]

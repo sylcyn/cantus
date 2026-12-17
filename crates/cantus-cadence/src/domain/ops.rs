@@ -295,10 +295,13 @@ impl EncryptedOpEnvelope {
             version: op_aad_version(&self.op_id),
         };
         let mut pt = VaultEnvelope::open_with_epoch(&ctx, &self.fermata_envelope, epoch_key)?;
-        let expected_id = OpId::from_canonical_op_keyed(epoch_key, &pt);
+        let expected_keyed = OpId::from_canonical_op_keyed(epoch_key, &pt);
+        let expected_legacy = OpId::from_canonical_op(&pt);
         let op = SyncOp::from_canonical_bytes(&pt);
         cantus_core::secret::zeroize_slice(&mut pt);
-        if expected_id != self.op_id {
+        // Accept current keyed v2 OpIds AND read-only legacy v1 unkeyed OpIds (both remain
+        // strictly AAD-authenticated via `op_aad_version(&self.op_id)`).
+        if self.op_id != expected_keyed && self.op_id != expected_legacy {
             return Err(CadenceError::InvalidOperation);
         }
         op

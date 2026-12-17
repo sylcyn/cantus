@@ -307,6 +307,35 @@ int32_t cantus_broker_client_server_version(
     uint64_t client_handle,
     CantusBuffer *out_version_utf8
 );
+int32_t cantus_broker_client_register_user(
+    uint64_t client_handle,
+    const uint8_t *opus_id_16,
+    const uint8_t *octave_id_16,
+    const uint8_t *username_ptr,
+    size_t username_len,
+    const uint8_t *password_ptr,
+    size_t password_len,
+    uint64_t now_ms,
+    uint8_t *out_user_id_16,
+    uint64_t *out_master_handle,
+    CantusBuffer *out_recovery_kit_utf8
+);
+int32_t cantus_broker_client_login_password(
+    uint64_t client_handle,
+    const uint8_t *opus_id_16,
+    const uint8_t *username_ptr,
+    size_t username_len,
+    const uint8_t *password_ptr,
+    size_t password_len,
+    int64_t totp_code_i64,
+    CantusBuffer *out_token_bytes,
+    uint64_t *out_master_handle
+);
+int32_t cantus_broker_client_authenticate(
+    uint64_t client_handle,
+    const uint8_t *token_ptr,
+    size_t token_len
+);
 int32_t cantus_cadence_sync_with_broker(
     uint64_t cadence_handle,
     uint64_t broker_client_handle,
@@ -325,6 +354,12 @@ int32_t cantus_ipc_server_start_unlocked(
     uint64_t now_ms,
     uint64_t ttl_ms,
     uint64_t *out_server_handle,
+    CantusBuffer *out_descriptor_bytes
+);
+int32_t cantus_ipc_server_issue_app_descriptor(
+    uint64_t server_handle,
+    const uint8_t *app_id_ptr,
+    size_t app_id_len,
     CantusBuffer *out_descriptor_bytes
 );
 int32_t cantus_ipc_client_connect(

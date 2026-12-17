@@ -14,7 +14,11 @@ use crate::adapters::migrations::{MIGRATION_COMPONENT, MIGRATIONS};
 use crate::domain::blobs::EncryptedBlobChunk;
 use crate::domain::ops::{EncryptedOpEnvelope, OpId};
 use crate::error::CadenceError;
-use crate::ports::store::{CadenceStore, StoredRecordRow};
+use crate::ports::store::{
+    CadenceStore, PendingRecordPurge, QuarantinedOpEnvelope, StoredRecordRow,
+};
+
+const MAX_PERSISTED_QUARANTINE: i64 = 4_096;
 
 /// Shared handle to a SQLite [`Connection`] compatible with `SqliteClefStore::shared_connection()`.
 pub type SharedSqliteConnection = Arc<Mutex<Connection>>;
@@ -541,5 +545,201 @@ impl CadenceStore for SqliteCadenceStore {
             exec_save_snapshot(&tx, row)?;
         }
         tx.commit().map_err(map_sql_err)
+    }
+
+    fn save_quarantined_op(&self, item: &QuarantinedOpEnvelope) -> Result<(), CadenceError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(map_sql_err)?;
+        tx.execute(
+            "INSERT INTO cadence_quarantined_ops
+             (opus_id, octave_id, op_id, record_id, device_id, hlc, server_seq, fermata_envelope, reason, quarantined_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(opus_id, octave_id, op_id) DO UPDATE SET
+               reason = excluded.reason,
+               quarantined_at_ms = excluded.quarantined_at_ms",
+            params![
+                item.envelope.opus_id.as_bytes().as_slice(),
+                item.envelope.octave_id.as_bytes().as_slice(),
+                item.envelope.op_id.as_bytes().as_slice(),
+                item.envelope.record_id.as_bytes().as_slice(),
+                item.envelope.device_id.as_bytes().as_slice(),
+                item.envelope.hlc.to_bytes().as_slice(),
+                item.envelope.server_seq.map(u64::cast_signed),
+                item.envelope.fermata_envelope.as_slice(),
+                item.reason.as_str(),
+                item.quarantined_at_ms.cast_signed(),
+            ],
+        )
+        .map_err(map_sql_err)?;
+        // Enforce bounded quarantine capacity by evicting the oldest entries past 4,096.
+        let total: i64 = tx
+            .query_row("SELECT COUNT(*) FROM cadence_quarantined_ops", [], |r| {
+                r.get(0)
+            })
+            .map_err(map_sql_err)?;
+        if total > MAX_PERSISTED_QUARANTINE {
+            let excess = total - MAX_PERSISTED_QUARANTINE;
+            tx.execute(
+                "DELETE FROM cadence_quarantined_ops
+                 WHERE rowid IN (
+                     SELECT rowid FROM cadence_quarantined_ops
+                     ORDER BY quarantined_at_ms ASC LIMIT ?1
+                 )",
+                params![excess],
+            )
+            .map_err(map_sql_err)?;
+        }
+        tx.commit().map_err(map_sql_err)
+    }
+
+    fn list_quarantined_ops(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+    ) -> Result<Vec<QuarantinedOpEnvelope>, CadenceError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT op_id, record_id, device_id, hlc, server_seq, fermata_envelope, reason, quarantined_at_ms
+                 FROM cadence_quarantined_ops
+                 WHERE opus_id = ?1 AND octave_id = ?2
+                 ORDER BY hlc ASC",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map(
+                params![
+                    opus_id.as_bytes().as_slice(),
+                    octave_id.as_bytes().as_slice()
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                        row.get::<_, Vec<u8>>(3)?,
+                        row.get::<_, Option<i64>>(4)?,
+                        row.get::<_, Vec<u8>>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, i64>(7)?,
+                    ))
+                },
+            )
+            .map_err(map_sql_err)?;
+
+        let mut out = Vec::new();
+        for item in rows {
+            let (op_id_b, rec_b, dev_b, hlc_b, seq_opt, env, reason, q_ms) =
+                item.map_err(map_sql_err)?;
+            out.push(QuarantinedOpEnvelope {
+                envelope: EncryptedOpEnvelope {
+                    op_id: OpId::from_bytes(to_arr::<16>(&op_id_b)?),
+                    opus_id,
+                    octave_id,
+                    record_id: RecordId::from_bytes(to_arr::<16>(&rec_b)?),
+                    device_id: DeviceId::from_bytes(to_arr::<16>(&dev_b)?),
+                    hlc: Hlc::from_bytes(&to_arr::<HLC_ENCODED_LEN>(&hlc_b)?),
+                    fermata_envelope: env,
+                    server_seq: seq_opt.map(i64::cast_unsigned),
+                },
+                reason,
+                quarantined_at_ms: q_ms.cast_unsigned(),
+            });
+        }
+        Ok(out)
+    }
+
+    fn delete_quarantined_op(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        op_id: OpId,
+    ) -> Result<bool, CadenceError> {
+        let conn = self.lock_conn()?;
+        let n = conn
+            .execute(
+                "DELETE FROM cadence_quarantined_ops
+                 WHERE opus_id = ?1 AND octave_id = ?2 AND op_id = ?3",
+                params![
+                    opus_id.as_bytes().as_slice(),
+                    octave_id.as_bytes().as_slice(),
+                    op_id.as_bytes().as_slice(),
+                ],
+            )
+            .map_err(map_sql_err)?;
+        Ok(n > 0)
+    }
+
+    fn queue_pending_purge(&self, purge: &PendingRecordPurge) -> Result<(), CadenceError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO cadence_pending_purges (opus_id, octave_id, record_id, keep_op_id)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(opus_id, octave_id, record_id) DO UPDATE SET
+               keep_op_id = excluded.keep_op_id",
+            params![
+                purge.opus_id.as_bytes().as_slice(),
+                purge.octave_id.as_bytes().as_slice(),
+                purge.record_id.as_bytes().as_slice(),
+                purge.keep_op_id.as_bytes().as_slice(),
+            ],
+        )
+        .map_err(map_sql_err)?;
+        Ok(())
+    }
+
+    fn list_pending_purges(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+    ) -> Result<Vec<PendingRecordPurge>, CadenceError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT record_id, keep_op_id FROM cadence_pending_purges
+                 WHERE opus_id = ?1 AND octave_id = ?2",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map(
+                params![
+                    opus_id.as_bytes().as_slice(),
+                    octave_id.as_bytes().as_slice()
+                ],
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )
+            .map_err(map_sql_err)?;
+        let mut out = Vec::new();
+        for item in rows {
+            let (rec_b, keep_b) = item.map_err(map_sql_err)?;
+            out.push(PendingRecordPurge {
+                opus_id,
+                octave_id,
+                record_id: RecordId::from_bytes(to_arr::<16>(&rec_b)?),
+                keep_op_id: OpId::from_bytes(to_arr::<16>(&keep_b)?),
+            });
+        }
+        Ok(out)
+    }
+
+    fn clear_pending_purge(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        record_id: RecordId,
+    ) -> Result<bool, CadenceError> {
+        let conn = self.lock_conn()?;
+        let n = conn
+            .execute(
+                "DELETE FROM cadence_pending_purges
+                 WHERE opus_id = ?1 AND octave_id = ?2 AND record_id = ?3",
+                params![
+                    opus_id.as_bytes().as_slice(),
+                    octave_id.as_bytes().as_slice(),
+                    record_id.as_bytes().as_slice(),
+                ],
+            )
+            .map_err(map_sql_err)?;
+        Ok(n > 0)
     }
 }

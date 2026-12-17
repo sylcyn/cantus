@@ -5,6 +5,8 @@ use core::fmt;
 use cantus_core::CoreError;
 use cantus_fermata::FermataError;
 
+use crate::domain::SignedAuditEntry;
+
 /// Errors returned by `cantus-score` audit logging, verification, sink I/O, and retention compaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScoreError {
@@ -24,6 +26,19 @@ pub enum ScoreError {
         expected_min_seq: u64,
         /// Actual sequence number presented.
         observed_seq: u64,
+    },
+    /// At least one sink accepted `entry` (so the hash-chain tip advanced to `entry.seq`),
+    /// while one or more sibling sinks failed. Callers should backfill failed sink(s) with
+    /// `entry` directly instead of calling `ScoreLogger::log` again (which would allocate `seq + 1`).
+    PartialWrite {
+        /// Signed audit entry already persisted by `succeeded_sinks` sink(s).
+        entry: Box<SignedAuditEntry>,
+        /// Number of sinks that persisted `entry`.
+        succeeded_sinks: usize,
+        /// Number of sinks that returned an error.
+        failed_sinks: usize,
+        /// First sink error encountered.
+        cause: Box<ScoreError>,
     },
     /// Invalid or unsupported wire payload.
     InvalidEncoding,
@@ -45,6 +60,16 @@ impl fmt::Display for ScoreError {
             } => write!(
                 f,
                 "audit rollback detected: expected seq >= {expected_min_seq}, observed {observed_seq}"
+            ),
+            Self::PartialWrite {
+                entry,
+                succeeded_sinks,
+                failed_sinks,
+                cause,
+            } => write!(
+                f,
+                "partial audit fan-out at seq {} ({succeeded_sinks} succeeded, {failed_sinks} failed): {cause}",
+                entry.seq
             ),
             Self::InvalidEncoding => f.write_str("invalid audit binary encoding"),
         }

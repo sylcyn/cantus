@@ -30,6 +30,32 @@ pub struct StoredRecordRow {
     pub fermata_snapshot: Vec<u8>,
 }
 
+/// Persisted remote encrypted op envelope buffered in quarantine for later retry (e.g., after
+/// receiving a newly rotated `EpochKey` or after local clock catch-up).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuarantinedOpEnvelope {
+    /// Complete encrypted remote op envelope preserved verbatim for replay.
+    pub envelope: EncryptedOpEnvelope,
+    /// Diagnostic reason the op could not be applied on initial receipt.
+    pub reason: String,
+    /// Local timestamp (Unix milliseconds) when the op was quarantined.
+    pub quarantined_at_ms: u64,
+}
+
+/// Persisted blind-relay op purge queued after a local `ShredRecord` push so transient transport
+/// failures never lose remote ciphertext purging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingRecordPurge {
+    /// Owning `Opus` identifier.
+    pub opus_id: OpusId,
+    /// Owning `Octave` identifier.
+    pub octave_id: OctaveId,
+    /// Permanently shredded record identifier.
+    pub record_id: RecordId,
+    /// `OpId` of the permanent `ShredRecord` tombstone retained on the relay.
+    pub keep_op_id: OpId,
+}
+
 /// Domain-oriented persistence port implemented by `MemoryCadenceStore`, `SqliteCadenceStore`,
 /// and future `PostgresCadenceStore`.
 pub trait CadenceStore {
@@ -130,4 +156,40 @@ pub trait CadenceStore {
         }
         Ok(())
     }
+
+    /// Persists an unopenable or clock-skewed remote op envelope for bounded retry.
+    fn save_quarantined_op(&self, item: &QuarantinedOpEnvelope) -> Result<(), CadenceError>;
+
+    /// Lists all persisted quarantined op envelopes for `(opus_id, octave_id)` ordered by `Hlc`.
+    fn list_quarantined_ops(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+    ) -> Result<Vec<QuarantinedOpEnvelope>, CadenceError>;
+
+    /// Removes a quarantined op envelope after successful retry or explicit app discard.
+    fn delete_quarantined_op(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        op_id: OpId,
+    ) -> Result<bool, CadenceError>;
+
+    /// Queues a blind-relay `PurgeRecordOps` request for automatic retry on subsequent syncs.
+    fn queue_pending_purge(&self, purge: &PendingRecordPurge) -> Result<(), CadenceError>;
+
+    /// Lists all queued blind-relay record op purges for `(opus_id, octave_id)`.
+    fn list_pending_purges(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+    ) -> Result<Vec<PendingRecordPurge>, CadenceError>;
+
+    /// Clears a queued blind-relay purge once acknowledged by the remote transport.
+    fn clear_pending_purge(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        record_id: RecordId,
+    ) -> Result<bool, CadenceError>;
 }

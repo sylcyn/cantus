@@ -9,14 +9,15 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cantus_cadence::{
     SyncTransport, SyncWireRequest, SyncWireResponse, dispatch_sync_request, read_length_prefixed,
     write_length_prefixed,
 };
 use cantus_clef::{
-    ClefService, ClefStore, IdentityClaims, PasswordPolicy, SharedSqliteConnection, SqliteClefStore,
+    ClefService, ClefStore, IdentityClaims, MAX_TOKEN_CLOCK_SKEW_MS, PasswordPolicy,
+    SharedSqliteConnection, SqliteClefStore,
 };
 use cantus_core::migration::MigrationReport;
 use cantus_core::{OctaveId, OpusId};
@@ -155,6 +156,16 @@ enum SqliteTarget {
     Shared(SharedSqliteConnection),
 }
 
+fn system_wall_clock_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+type BrokerClockFn = Arc<dyn Fn() -> u64 + Send + Sync>;
+
 /// Fluent builder for [`BrokerServer`].
 pub struct BrokerServerBuilder {
     bind_addr: String,
@@ -167,6 +178,7 @@ pub struct BrokerServerBuilder {
     argon2_params: Argon2Params,
     security: TransportSecurity,
     require_session_auth: bool,
+    clock: BrokerClockFn,
     io_timeout: Duration,
     max_connections: usize,
 }
@@ -293,6 +305,17 @@ impl BrokerServerBuilder {
         self
     }
 
+    /// Overrides the server-side wall clock used for token issuance, expiry checks, challenge TTL,
+    /// and rate limiting (defaults to `SystemTime::now()`). Primarily intended for deterministic tests.
+    #[must_use]
+    pub fn with_clock<F>(mut self, clock: F) -> Self
+    where
+        F: Fn() -> u64 + Send + Sync + 'static,
+    {
+        self.clock = Arc::new(clock);
+        self
+    }
+
     /// Configures per-connection read/write timeouts (defaults to 10 seconds).
     #[must_use]
     pub const fn with_io_timeout(mut self, timeout: Duration) -> Self {
@@ -360,6 +383,7 @@ impl BrokerServerBuilder {
             watch_hub: Arc::clone(&watch_hub),
             security: self.security,
             require_session_auth: self.require_session_auth,
+            clock: self.clock,
             io_timeout: self.io_timeout,
         });
 
@@ -418,6 +442,7 @@ struct BrokerSharedState {
     watch_hub: Arc<OctaveWatchHub>,
     security: TransportSecurity,
     require_session_auth: bool,
+    clock: BrokerClockFn,
     io_timeout: Duration,
 }
 
@@ -474,6 +499,13 @@ fn authorize_octave(
     let Some(claims) = session_claims else {
         return Err("unauthorized: broker session is not authenticated".to_owned());
     };
+    let server_now_ms = (state.clock)();
+    if claims.issued_at_ms >= claims.expires_at_ms
+        || claims.issued_at_ms > server_now_ms.saturating_add(MAX_TOKEN_CLOCK_SKEW_MS)
+        || server_now_ms >= claims.expires_at_ms
+    {
+        return Err("unauthorized: broker session token has expired".to_owned());
+    }
     let user = state
         .clef
         .store()
@@ -586,14 +618,16 @@ fn dispatch_broker_bytes(
         Err(e) => return BrokerResponse::Error(e.to_string()),
     };
 
+    let server_now_ms = (state.clock)();
+
     match req {
         BrokerRequest::ServerInfo => BrokerResponse::ServerInfo(BrokerServerInfo {
             four_part_version: cantus_core::version_info().four_part.to_owned(),
             node_verifying_key: state.node_identity.verifying_key(),
             authority_verifying_key: state.clef.authority_verifying_key(),
         }),
-        BrokerRequest::AuthenticateSession { token, now_ms } => {
-            match state.clef.verify_session_token(&token, now_ms) {
+        BrokerRequest::AuthenticateSession { token } => {
+            match state.clef.verify_session_token(&token, server_now_ms) {
                 Ok(()) => {
                     *session_claims = Some(token.claims);
                     BrokerResponse::OkEmpty
@@ -643,18 +677,17 @@ fn dispatch_broker_bytes(
             opus_id,
             username_lookup_hash,
             ke1,
-            now_ms,
         } => match state.clef.begin_login_by_lookup_hash(
             opus_id,
             &username_lookup_hash,
             &ke1,
-            now_ms,
+            server_now_ms,
         ) {
             Ok(ch) => BrokerResponse::OpaqueLoginChallenge(Box::new(ch)),
             Err(e) => BrokerResponse::Error(e.to_string()),
         },
-        BrokerRequest::FinishPasswordLogin { proof, now_ms } => {
-            match state.clef.finish_password_login(&proof, now_ms) {
+        BrokerRequest::FinishPasswordLogin { proof } => {
+            match state.clef.finish_password_login(&proof, server_now_ms) {
                 Ok(session) => {
                     *session_claims = Some(session.token.claims.clone());
                     BrokerResponse::AuthenticatedSession(session)
@@ -677,23 +710,26 @@ fn dispatch_broker_bytes(
         BrokerRequest::RegisterPasskey {
             session_token,
             passkey,
-            now_ms,
-        } => match state
-            .clef
-            .register_passkey_authenticated(&session_token, &passkey, now_ms)
-        {
-            Ok(()) => BrokerResponse::OkEmpty,
-            Err(e) => BrokerResponse::Error(e.to_string()),
-        },
-        BrokerRequest::BeginPasskeyLogin {
-            credential_id,
-            now_ms,
-        } => match state.clef.begin_passkey_login(&credential_id, now_ms) {
-            Ok(ch) => BrokerResponse::LoginChallenge(ch),
-            Err(e) => BrokerResponse::Error(e.to_string()),
-        },
-        BrokerRequest::FinishPasskeyLogin { assertion, now_ms } => {
-            match state.clef.finish_passkey_login(&assertion, now_ms) {
+        } => {
+            match state
+                .clef
+                .register_passkey_authenticated(&session_token, &passkey, server_now_ms)
+            {
+                Ok(()) => BrokerResponse::OkEmpty,
+                Err(e) => BrokerResponse::Error(e.to_string()),
+            }
+        }
+        BrokerRequest::BeginPasskeyLogin { credential_id } => {
+            match state
+                .clef
+                .begin_passkey_login(&credential_id, server_now_ms)
+            {
+                Ok(ch) => BrokerResponse::LoginChallenge(ch),
+                Err(e) => BrokerResponse::Error(e.to_string()),
+            }
+        }
+        BrokerRequest::FinishPasskeyLogin { assertion } => {
+            match state.clef.finish_passkey_login(&assertion, server_now_ms) {
                 Ok(session) => {
                     *session_claims = Some(session.token.claims.clone());
                     BrokerResponse::AuthenticatedSession(session)
@@ -838,6 +874,7 @@ impl BrokerServer {
             argon2_params: Argon2Params::INTERACTIVE,
             security: TransportSecurity::FermataChannel,
             require_session_auth: true,
+            clock: Arc::new(system_wall_clock_ms),
             io_timeout: Duration::from_secs(10),
             max_connections: DEFAULT_MAX_BROKER_CONNECTIONS,
         }

@@ -12,6 +12,9 @@ use crate::error::ClefError;
 const TOKEN_MAGIC: &[u8; 4] = b"CLFT";
 const TOKEN_VERSION: u8 = 1;
 
+/// Maximum permitted future clock skew on `IdentityClaims::issued_at_ms` (5 minutes).
+pub const MAX_TOKEN_CLOCK_SKEW_MS: u64 = 5 * 60 * 1_000;
+
 /// Authenticated claims embedded inside an offline-verifiable [`IdentityToken`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentityClaims {
@@ -118,7 +121,8 @@ impl IdentityToken {
         })
     }
 
-    /// Verifies the token's `Ed25519` signature and expiration strictly offline.
+    /// Verifies the token's `Ed25519` signature, future-`iat` clock skew bound, and expiration
+    /// strictly offline.
     pub fn verify(&self, authority_vk: &VerifyingKey, now_ms: u64) -> Result<(), ClefError> {
         if self.issuer_key_id != authority_vk.key_id() {
             return Err(ClefError::TokenInvalid);
@@ -127,8 +131,29 @@ impl IdentityToken {
         authority_vk
             .verify(&payload, &self.signature)
             .map_err(|_| ClefError::TokenInvalid)?;
+        if self.claims.issued_at_ms >= self.claims.expires_at_ms {
+            return Err(ClefError::TokenInvalid);
+        }
+        if self.claims.issued_at_ms > now_ms.saturating_add(MAX_TOKEN_CLOCK_SKEW_MS) {
+            return Err(ClefError::TokenInvalid);
+        }
         if now_ms >= self.claims.expires_at_ms {
             return Err(ClefError::TokenExpired);
+        }
+        Ok(())
+    }
+
+    /// Verifies the token offline AND enforces exact `(opus_id, octave_id)` tenant scope.
+    pub fn verify_for_scope(
+        &self,
+        authority_vk: &VerifyingKey,
+        expected_opus: OpusId,
+        expected_octave: OctaveId,
+        now_ms: u64,
+    ) -> Result<(), ClefError> {
+        self.verify(authority_vk, now_ms)?;
+        if self.claims.opus_id != expected_opus || self.claims.octave_id != expected_octave {
+            return Err(ClefError::Unauthorized);
         }
         Ok(())
     }
@@ -200,6 +225,24 @@ mod tests {
         assert_eq!(
             decoded.verify(&authority.verifying_key(), 5_000),
             Err(ClefError::TokenExpired)
+        );
+
+        // Future-iat beyond clock skew bound is rejected
+        let future_tok = IdentityToken::sign(
+            IdentityClaims {
+                token_id: [0x09; 16],
+                user_id: UserId::from_bytes([0x02; 16]),
+                opus_id: OpusId::DEFAULT,
+                octave_id: OctaveId::DEFAULT,
+                groups: vec![admins],
+                issued_at_ms: 10_000_000,
+                expires_at_ms: 20_000_000,
+            },
+            &authority,
+        )?;
+        assert_eq!(
+            future_tok.verify(&authority.verifying_key(), 2_500),
+            Err(ClefError::TokenInvalid)
         );
 
         // Tampered group list fails signature verification

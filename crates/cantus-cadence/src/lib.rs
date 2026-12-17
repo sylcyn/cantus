@@ -44,7 +44,7 @@ pub use domain::presence::{
 pub use domain::record::{ConflictPolicy, FieldCell, FieldConflict, FieldValue, RecordState};
 pub use domain::text_crdt::{CharId, CursorAnchor, TextCrdt, TextOp};
 pub use error::CadenceError;
-pub use ports::store::{CadenceStore, StoredRecordRow};
+pub use ports::store::{CadenceStore, PendingRecordPurge, QuarantinedOpEnvelope, StoredRecordRow};
 pub use ports::transport::SyncTransport;
 pub use service::archive::{
     ArchiveExportOptions, ArchiveHeader, ArchiveKey, ArchiveKeyMode, ArchiveScope,

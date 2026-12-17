@@ -235,11 +235,20 @@ impl SyncTransport for BlindRelayHub {
             .write()
             .map_err(|_| CadenceError::Transport("relay lock poisoned".to_owned()))?;
         let Some(log) = scopes.get_mut(&(opus_id, octave_id)) else {
-            return Ok(0);
+            return Err(CadenceError::NotFound);
+        };
+        let Some(keep_seq) = log
+            .ops
+            .iter()
+            .find(|op| op.record_id == record_id && op.op_id == keep_op_id)
+            .and_then(|op| op.server_seq)
+        else {
+            return Err(CadenceError::NotFound);
         };
         let mut removed_ids = Vec::new();
         log.ops.retain(|op| {
-            let should_purge = op.record_id == record_id && op.op_id != keep_op_id;
+            let should_purge =
+                op.record_id == record_id && op.server_seq.is_some_and(|s| s < keep_seq);
             if should_purge {
                 removed_ids.push(op.op_id);
             }

@@ -402,22 +402,44 @@ impl SyncTransport for BrokerRelayStore {
         record_id: RecordId,
         keep_op_id: OpId,
     ) -> Result<usize, CadenceError> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|_| CadenceError::Storage("SQLite lock poisoned".to_owned()))?;
-        let deleted = conn
-            .execute(
-                "DELETE FROM broker_durable_ops
-                 WHERE opus_id = ?1 AND octave_id = ?2 AND record_id = ?3 AND op_id != ?4",
+        let tx = conn
+            .transaction()
+            .map_err(|e| CadenceError::Storage(format!("begin purge tx failed: {e}")))?;
+        let keep_seq: Option<i64> = tx
+            .query_row(
+                "SELECT server_seq FROM broker_durable_ops
+                 WHERE opus_id = ?1 AND octave_id = ?2 AND record_id = ?3 AND op_id = ?4",
                 params![
                     opus_id.as_bytes().as_slice(),
                     octave_id.as_bytes().as_slice(),
                     record_id.as_bytes().as_slice(),
                     keep_op_id.as_bytes().as_slice(),
                 ],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| CadenceError::Storage(format!("verify keep_op_id failed: {e}")))?;
+        let Some(keep_seq) = keep_seq else {
+            return Err(CadenceError::NotFound);
+        };
+        let deleted = tx
+            .execute(
+                "DELETE FROM broker_durable_ops
+                 WHERE opus_id = ?1 AND octave_id = ?2 AND record_id = ?3 AND server_seq < ?4",
+                params![
+                    opus_id.as_bytes().as_slice(),
+                    octave_id.as_bytes().as_slice(),
+                    record_id.as_bytes().as_slice(),
+                    keep_seq,
+                ],
             )
             .map_err(|e| CadenceError::Storage(format!("purge_record_ops failed: {e}")))?;
+        tx.commit()
+            .map_err(|e| CadenceError::Storage(format!("commit purge tx failed: {e}")))?;
         Ok(deleted)
     }
 }

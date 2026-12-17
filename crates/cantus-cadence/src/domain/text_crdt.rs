@@ -325,8 +325,8 @@ impl TextCrdt {
         Ok(())
     }
 
-    /// Decodes a previously encoded [`TextCrdt`] state snapshot (including pending out-of-order ops).
-    pub fn decode_state(dec: &mut WireDecoder<'_>) -> Result<Self, CadenceError> {
+    /// Decodes a legacy v1 [`TextCrdt`] state snapshot (node array only, empty pending buffers).
+    pub fn decode_state_v1(dec: &mut WireDecoder<'_>) -> Result<Self, CadenceError> {
         let count = dec.enter_array()? as usize;
         let mut nodes = Vec::with_capacity(count);
         for _ in 0..count {
@@ -347,6 +347,16 @@ impl TextCrdt {
             });
         }
         dec.exit_array();
+        Ok(Self {
+            nodes,
+            pending_inserts: Vec::new(),
+            pending_deletes: BTreeSet::new(),
+        })
+    }
+
+    /// Decodes a v2 [`TextCrdt`] state snapshot (including pending out-of-order ops).
+    pub fn decode_state(dec: &mut WireDecoder<'_>) -> Result<Self, CadenceError> {
+        let mut base = Self::decode_state_v1(dec)?;
 
         let pend_ins_count = dec.enter_array()? as usize;
         let mut pending_inserts = Vec::with_capacity(pend_ins_count);
@@ -370,11 +380,9 @@ impl TextCrdt {
         }
         dec.exit_array();
 
-        Ok(Self {
-            nodes,
-            pending_inserts,
-            pending_deletes,
-        })
+        base.pending_inserts = pending_inserts;
+        base.pending_deletes = pending_deletes;
+        Ok(base)
     }
 
     /// Deterministically merges another [`TextCrdt`] replica into `self` (commutative, associative,

@@ -44,9 +44,10 @@ pub use domain::entities::{
 pub use domain::password::{PasswordPolicy, PasswordViolation};
 pub use domain::roster::{
     RosterEventKind, SignedRosterEvent, VerifiedRosterState, WrappedEpochGrant,
-    replay_and_verify_roster, unwrap_epoch_key_grant, verify_roster_chain,
+    replay_and_verify_roster, replay_and_verify_roster_pinned, unwrap_epoch_key_grant,
+    verify_roster_chain,
 };
-pub use domain::token::{IdentityClaims, IdentityToken};
+pub use domain::token::{IdentityClaims, IdentityToken, MAX_TOKEN_CLOCK_SKEW_MS};
 pub use domain::totp::{TotpConfig, TotpSecret};
 pub use error::ClefError;
 #[cfg(feature = "federation")]

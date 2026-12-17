@@ -89,11 +89,11 @@ pub enum BrokerRequest {
     /// Queries broker version and public verifying keys.
     ServerInfo,
     /// Authenticates this TCP connection with an already-issued signed [`IdentityToken`].
+    ///
+    /// Expiration and future-`iat` checks are enforced strictly against the broker's own clock.
     AuthenticateSession {
         /// Signed `Clef` identity token whose `(opus_id, octave_id, user_id)` binds this connection.
         token: IdentityToken,
-        /// Timestamp in Unix milliseconds used to validate token expiry.
-        now_ms: u64,
     },
     /// Executes one blind `Cadence` [`SyncWireRequest`] (`PushOps`, `PullOps`, `Presence`, `Blobs`,
     /// `PurgeRecordOps`).
@@ -121,27 +121,23 @@ pub enum BrokerRequest {
         /// Maximum wait duration in milliseconds.
         timeout_ms: u64,
     },
-    /// Blind Mode 3 RFC 9807 `OPAQUE` password login Step 1 (`KE1`).
+    /// Blind Mode 3 `OPAQUE` password login Step 1 (`KE1`).
     BeginPasswordLogin {
         /// Owning `Opus` identifier.
         opus_id: OpusId,
         /// Client-computed `BLAKE3` lookup hash of `(opus_id, lowercase_username)`.
         username_lookup_hash: [u8; 32],
-        /// Client-generated RFC 9807 `KE1` (`blinded_element`, `client_nonce`, `client_ephemeral_pk`).
+        /// Client-generated `KE1` (`blinded_element`, `client_nonce`, `client_ephemeral_pk`).
         ke1: OpaqueLoginRequest,
-        /// Timestamp in Unix milliseconds.
-        now_ms: u64,
     },
-    /// Blind Mode 3 RFC 9807 `OPAQUE` password login Step 2 (`KE3` + optional TOTP / recovery code).
+    /// Blind Mode 3 `OPAQUE` password login Step 2 (`KE3` + optional TOTP / recovery code).
     FinishPasswordLogin {
         /// Verified `KE3` `client_mac` proof (never contains plaintext password).
         proof: LoginProof,
-        /// Timestamp in Unix milliseconds.
-        now_ms: u64,
     },
-    /// Blind Mode 3 RFC 9807 `OPAQUE` registration Step 1 (OPRF blind evaluation).
+    /// Blind Mode 3 `OPAQUE` registration Step 1 (OPRF blind evaluation).
     BeginBlindRegistration(BlindRegistrationStartRequest),
-    /// Blind Mode 3 RFC 9807 `OPAQUE` registration Step 2 (commits blind user + `OpaqueRegistrationRecord`).
+    /// Blind Mode 3 `OPAQUE` registration Step 2 (commits blind user + `OpaqueRegistrationRecord`).
     FinishBlindRegistration(Box<BlindRegistrationPayload>),
     /// Registers a WebAuthn / Passkey public credential (and optional PRF-wrapped UMK), requiring
     /// a valid, non-revoked [`IdentityToken`] proving ownership of `passkey.user_id`.
@@ -150,22 +146,16 @@ pub enum BrokerRequest {
         session_token: IdentityToken,
         /// Passkey public credential record to register.
         passkey: PasskeyCredentialRecord,
-        /// Timestamp in Unix milliseconds used to validate token expiration.
-        now_ms: u64,
     },
     /// Passwordless Passkey login Step 1 from `credential_id`.
     BeginPasskeyLogin {
         /// Passkey authenticator credential ID.
         credential_id: Vec<u8>,
-        /// Timestamp in Unix milliseconds.
-        now_ms: u64,
     },
     /// Passwordless Passkey login Step 2 verifying signature and monotonic counter.
     FinishPasskeyLogin {
         /// Signed Passkey assertion.
         assertion: PasskeyAssertion,
-        /// Timestamp in Unix milliseconds.
-        now_ms: u64,
     },
     /// Commits a client-signed `seq == 1` cryptographic group creation event.
     ///
@@ -399,10 +389,9 @@ impl BrokerRequest {
         enc.write_u8(BROKER_WIRE_VERSION);
         match self {
             Self::ServerInfo => enc.write_u8(REQ_SERVER_INFO),
-            Self::AuthenticateSession { token, now_ms } => {
+            Self::AuthenticateSession { token } => {
                 enc.write_u8(REQ_AUTHENTICATE_SESSION);
                 enc.write_bytes(&token.to_bytes()?)?;
-                enc.write_u64(*now_ms);
             }
             Self::Sync(sync_req) => {
                 enc.write_u8(REQ_SYNC);
@@ -422,7 +411,6 @@ impl BrokerRequest {
                 opus_id,
                 username_lookup_hash,
                 ke1,
-                now_ms,
             } => {
                 enc.write_u8(REQ_BEGIN_LOGIN);
                 enc.write_id16(opus_id.as_bytes());
@@ -430,9 +418,8 @@ impl BrokerRequest {
                 enc.write_bytes(&ke1.blinded_element)?;
                 enc.write_bytes(&ke1.client_nonce)?;
                 enc.write_bytes(&ke1.client_ephemeral_pk)?;
-                enc.write_u64(*now_ms);
             }
-            Self::FinishPasswordLogin { proof, now_ms } => {
+            Self::FinishPasswordLogin { proof } => {
                 enc.write_u8(REQ_FINISH_LOGIN);
                 enc.write_bytes(&proof.challenge_id)?;
                 enc.write_bytes(&proof.ke3.client_mac)?;
@@ -450,7 +437,6 @@ impl BrokerRequest {
                     }
                     None => enc.write_bool(false),
                 }
-                enc.write_u64(*now_ms);
             }
             Self::BeginBlindRegistration(req) => {
                 enc.write_u8(REQ_BEGIN_BLIND_REGISTRATION);
@@ -466,7 +452,6 @@ impl BrokerRequest {
             Self::RegisterPasskey {
                 session_token,
                 passkey: pk,
-                now_ms,
             } => {
                 enc.write_u8(REQ_REGISTER_PASSKEY);
                 enc.write_bytes(&session_token.to_bytes()?)?;
@@ -483,24 +468,18 @@ impl BrokerRequest {
                     None => enc.write_bool(false),
                 }
                 enc.write_u64(pk.created_at_ms);
-                enc.write_u64(*now_ms);
             }
-            Self::BeginPasskeyLogin {
-                credential_id,
-                now_ms,
-            } => {
+            Self::BeginPasskeyLogin { credential_id } => {
                 enc.write_u8(REQ_BEGIN_PASSKEY_LOGIN);
                 enc.write_bytes(credential_id)?;
-                enc.write_u64(*now_ms);
             }
-            Self::FinishPasskeyLogin { assertion, now_ms } => {
+            Self::FinishPasskeyLogin { assertion } => {
                 enc.write_u8(REQ_FINISH_PASSKEY_LOGIN);
                 enc.write_bytes(&assertion.credential_id)?;
                 enc.write_bytes(&assertion.challenge_id)?;
                 enc.write_bytes(&assertion.client_nonce)?;
                 enc.write_u32(assertion.sign_count);
                 enc.write_bytes(&assertion.signature)?;
-                enc.write_u64(*now_ms);
             }
             Self::CommitGroupCreate { group, event } => {
                 enc.write_u8(REQ_COMMIT_GROUP_CREATE);
@@ -547,7 +526,6 @@ impl BrokerRequest {
             REQ_SERVER_INFO => Self::ServerInfo,
             REQ_AUTHENTICATE_SESSION => Self::AuthenticateSession {
                 token: IdentityToken::from_bytes(dec.read_bytes()?)?,
-                now_ms: dec.read_u64()?,
             },
             REQ_SYNC => Self::Sync(SyncWireRequest::decode(dec.read_bytes()?)?),
             REQ_REGISTER_PRESENCE_PEER => Self::RegisterPresencePeer {
@@ -568,7 +546,6 @@ impl BrokerRequest {
                 let blinded_element = read_fixed::<32>(&mut dec, "blinded_element")?;
                 let client_nonce = read_fixed::<32>(&mut dec, "client_nonce")?;
                 let client_ephemeral_pk = read_fixed::<32>(&mut dec, "client_ephemeral_pk")?;
-                let now_ms = dec.read_u64()?;
                 Self::BeginPasswordLogin {
                     opus_id,
                     username_lookup_hash,
@@ -577,7 +554,6 @@ impl BrokerRequest {
                         client_nonce,
                         client_ephemeral_pk,
                     },
-                    now_ms,
                 }
             }
             REQ_FINISH_LOGIN => {
@@ -593,7 +569,6 @@ impl BrokerRequest {
                 } else {
                     None
                 };
-                let now_ms = dec.read_u64()?;
                 Self::FinishPasswordLogin {
                     proof: LoginProof {
                         challenge_id,
@@ -601,7 +576,6 @@ impl BrokerRequest {
                         totp_code,
                         totp_recovery_code,
                     },
-                    now_ms,
                 }
             }
             REQ_BEGIN_BLIND_REGISTRATION => {
@@ -630,7 +604,6 @@ impl BrokerRequest {
                     None
                 };
                 let created_at_ms = dec.read_u64()?;
-                let now_ms = dec.read_u64()?;
                 Self::RegisterPasskey {
                     session_token,
                     passkey: PasskeyCredentialRecord {
@@ -642,12 +615,10 @@ impl BrokerRequest {
                         prf_wrapped_umk,
                         created_at_ms,
                     },
-                    now_ms,
                 }
             }
             REQ_BEGIN_PASSKEY_LOGIN => Self::BeginPasskeyLogin {
                 credential_id: dec.read_bytes()?.to_vec(),
-                now_ms: dec.read_u64()?,
             },
             REQ_FINISH_PASSKEY_LOGIN => {
                 let credential_id = dec.read_bytes()?.to_vec();
@@ -655,7 +626,6 @@ impl BrokerRequest {
                 let client_nonce = read_fixed::<32>(&mut dec, "client_nonce")?;
                 let sign_count = dec.read_u32()?;
                 let signature = read_fixed::<64>(&mut dec, "passkey sig")?;
-                let now_ms = dec.read_u64()?;
                 Self::FinishPasskeyLogin {
                     assertion: PasskeyAssertion {
                         credential_id,
@@ -664,7 +634,6 @@ impl BrokerRequest {
                         sign_count,
                         signature,
                     },
-                    now_ms,
                 }
             }
             REQ_COMMIT_GROUP_CREATE => Self::CommitGroupCreate {

@@ -204,7 +204,7 @@ fn enterprise_oidc_saml_and_scim_lifecycle_with_group_rotation() -> Result<(), C
     let (dis_cli, dis_ke1) = cantus_clef::PendingPasswordLogin::start(b"Any!Pass99#Attempt")?;
     let fake_ch = service.begin_login(opus, &alice_username, &dis_ke1, t_ms + 52_000)?;
     assert_eq!(
-        dis_cli.finish(&fake_ch, None).err(),
+        dis_cli.finish_with_floor(&fake_ch, None, FAST_ARGON2).err(),
         Some(ClefError::AuthenticationFailed)
     );
     let blocked = gateway.authenticate_oidc(

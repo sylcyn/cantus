@@ -12,7 +12,9 @@ use crate::domain::presence::{PresenceTracker, PresenceUpdate};
 use crate::domain::record::{ConflictPolicy, FieldValue, RecordState};
 use crate::domain::text_crdt::TextCrdt;
 use crate::error::CadenceError;
-use crate::ports::store::{CadenceStore, StoredRecordRow};
+use crate::ports::store::{
+    CadenceStore, PendingRecordPurge, QuarantinedOpEnvelope, StoredRecordRow,
+};
 use crate::ports::transport::SyncTransport;
 use crate::service::archive::{
     ArchiveExportOptions, ArchiveHeader, ArchiveKey, ImportMode, ImportSummary,
@@ -97,9 +99,65 @@ impl<S: CadenceStore> CadenceEngine<S> {
         &self.quarantined_ops
     }
 
-    /// Drains and returns all quarantined remote op diagnostics accumulated so far.
+    /// Drains and returns all in-memory quarantined remote op diagnostics accumulated so far.
     pub fn take_quarantined_ops(&mut self) -> Vec<QuarantinedOp> {
         core::mem::take(&mut self.quarantined_ops)
+    }
+
+    /// Lists all persisted quarantined remote op envelopes stored durably in [`CadenceStore`]
+    /// for later retry after key rotation or clock catch-up.
+    pub fn persisted_quarantined_ops(&self) -> Result<Vec<QuarantinedOpEnvelope>, CadenceError> {
+        self.store
+            .list_quarantined_ops(self.opus_id, self.octave_id)
+    }
+
+    /// Retries every persisted quarantined op against `epoch_key` and `now_ms`.
+    ///
+    /// Ops that now decrypt, pass HLC drift validation, and merge cleanly are removed from
+    /// quarantine. Ops that still fail with quarantinable errors remain persisted for a future
+    /// retry. Returns the number of newly applied ops.
+    pub fn retry_quarantined_ops(
+        &mut self,
+        epoch_key: &EpochKey,
+        now_ms: u64,
+    ) -> Result<usize, CadenceError> {
+        let items = self
+            .store
+            .list_quarantined_ops(self.opus_id, self.octave_id)?;
+        let mut recovered = 0usize;
+        for item in items {
+            match self.ingest_remote_op(&item.envelope, epoch_key, now_ms) {
+                Ok(applied) => {
+                    let _ = self.store.delete_quarantined_op(
+                        self.opus_id,
+                        self.octave_id,
+                        item.envelope.op_id,
+                    )?;
+                    self.quarantined_ops
+                        .retain(|q| q.op_id != item.envelope.op_id);
+                    if applied {
+                        recovered += 1;
+                    }
+                }
+                Err(err) if is_quarantinable_remote_error(&err) => {
+                    // Still undecryptable or clock-skewed under current epoch_key / now_ms.
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(recovered)
+    }
+
+    /// Explicitly discards a permanently unrecoverable op from durable quarantine storage.
+    pub fn discard_quarantined_op(&mut self, op_id: OpId) -> Result<bool, CadenceError> {
+        self.quarantined_ops.retain(|q| q.op_id != op_id);
+        self.store
+            .delete_quarantined_op(self.opus_id, self.octave_id, op_id)
+    }
+
+    /// Lists all queued blind-relay `ShredRecord` op purges awaiting remote acknowledgement.
+    pub fn pending_purges(&self) -> Result<Vec<PendingRecordPurge>, CadenceError> {
+        self.store.list_pending_purges(self.opus_id, self.octave_id)
     }
 
     /// Configures a custom presence expiration TTL in milliseconds.
@@ -653,28 +711,52 @@ impl<S: CadenceStore> CadenceEngine<S> {
                 self.store.mark_op_synced(op_id, seq)?;
                 pushed_ops += 1;
             }
-            // For any pushed op belonging to a locally shredded record, purge prior historical
-            // ciphertexts on the blind relay while keeping the ShredRecord tombstone op_id so
-            // offline peers still learn the record was permanently shredded.
+            // Queue blind-relay op purges durably before calling the relay so transient transport
+            // failures never drop remote ciphertext purging or abort the pull phase.
             for env in &unsynced {
                 if let Some(row) = self.store.get_record_snapshot(env.record_id)?
                     && row.shredded
                 {
-                    let _ = transport.purge_record_ops(
-                        self.opus_id,
-                        self.octave_id,
-                        env.record_id,
-                        env.op_id,
-                    )?;
+                    self.store.queue_pending_purge(&PendingRecordPurge {
+                        opus_id: self.opus_id,
+                        octave_id: self.octave_id,
+                        record_id: env.record_id,
+                        keep_op_id: env.op_id,
+                    })?;
                 }
             }
         }
 
-        // 2. Pull remote encrypted ops past our cursor and merge deterministically.
-        //    Corrupted, wrong-epoch, or invalid remote ops are quarantined rather than stalling the
-        //    entire Octave cursor forever; local storage or transport failures still propagate.
+        // 1b. Drain any queued blind-relay purges; leave failed purges queued for retry without
+        //     blocking remote pulls.
+        for pending in self
+            .store
+            .list_pending_purges(self.opus_id, self.octave_id)?
+        {
+            if transport
+                .purge_record_ops(
+                    pending.opus_id,
+                    pending.octave_id,
+                    pending.record_id,
+                    pending.keep_op_id,
+                )
+                .is_ok()
+            {
+                let _ = self.store.clear_pending_purge(
+                    pending.opus_id,
+                    pending.octave_id,
+                    pending.record_id,
+                )?;
+            }
+        }
+
+        // 2. Retry any previously quarantined remote ops under the caller's current epoch key and
+        //    clock, then pull new remote ops past our cursor and merge deterministically.
+        //    Corrupted, wrong-epoch, or clock-skewed remote ops are durably quarantined rather
+        //    than stalling the Octave cursor forever; local storage or transport failures still
+        //    propagate.
         let mut cursor = self.store.get_sync_cursor(cursor_key)?;
-        let mut applied_remote_ops = 0usize;
+        let mut applied_remote_ops = self.retry_quarantined_ops(epoch_key, now_ms)?;
         let mut quarantined_ops = 0usize;
 
         loop {
@@ -693,7 +775,7 @@ impl<S: CadenceStore> CadenceEngine<S> {
                     Ok(true) => applied_remote_ops += 1,
                     Ok(false) => {}
                     Err(err) if is_quarantinable_remote_error(&err) => {
-                        self.record_quarantined_op(&env, &err);
+                        self.record_quarantined_op(&env, &err, now_ms)?;
                         quarantined_ops += 1;
                     }
                     Err(err) => {
@@ -858,7 +940,18 @@ impl<S: CadenceStore> CadenceEngine<S> {
         })
     }
 
-    fn record_quarantined_op(&mut self, env: &EncryptedOpEnvelope, err: &CadenceError) {
+    fn record_quarantined_op(
+        &mut self,
+        env: &EncryptedOpEnvelope,
+        err: &CadenceError,
+        now_ms: u64,
+    ) -> Result<(), CadenceError> {
+        let reason = err.to_string();
+        self.store.save_quarantined_op(&QuarantinedOpEnvelope {
+            envelope: env.clone(),
+            reason: reason.clone(),
+            quarantined_at_ms: now_ms,
+        })?;
         if self.quarantined_ops.len() >= MAX_QUARANTINED_OPS {
             self.quarantined_ops.remove(0);
         }
@@ -866,8 +959,9 @@ impl<S: CadenceStore> CadenceEngine<S> {
             op_id: env.op_id,
             record_id: env.record_id,
             server_seq: env.server_seq,
-            reason: err.to_string(),
+            reason,
         });
+        Ok(())
     }
 
     fn record_and_apply_local_op(

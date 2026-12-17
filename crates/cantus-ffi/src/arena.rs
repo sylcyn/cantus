@@ -19,13 +19,22 @@ use cantus_keysig::PolicyEngine;
 /// Opaque numeric handle handed across FFI boundaries (0 is always invalid/null).
 pub type CantusHandle = u64;
 
-/// Unified enum wrapping either in-memory or SQLite-backed `ClefService`.
-pub enum ClefHandleState {
+/// Backend storage variant for a `ClefService` arena handle.
+pub enum ClefBackend {
     /// Pure in-memory `ClefService` (works on native and `wasm32`).
     Memory(Box<ClefService<MemoryClefStore>>),
     /// Persistent SQLite-backed `ClefService` (native targets only).
     #[cfg(not(target_arch = "wasm32"))]
     Sqlite(Box<ClefService<SqliteClefStore>>),
+}
+
+/// Managed `ClefService` state paired with whether the caller explicitly opted into fast test KDF.
+pub struct ClefHandleState {
+    /// Underlying `ClefService` storage backend.
+    pub backend: ClefBackend,
+    /// When `true`, client password login accepts the fast test Argon2id floor instead of
+    /// `Argon2Params::MIN_PRODUCTION`.
+    pub fast_test_kdf: bool,
 }
 
 /// Unified enum wrapping either in-memory or SQLite-backed `CadenceEngine`.
@@ -340,6 +349,22 @@ pub fn with_cadence_broker_and_app_key<R>(
     };
     map.insert(cadence_handle, cadence_obj);
     result
+}
+
+/// Borrows an immutable reference to a [`LocalIpcServer`] behind `handle`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn with_ipc_server<R>(
+    handle: CantusHandle,
+    f: impl FnOnce(&LocalIpcServer) -> R,
+) -> Result<R, &'static str> {
+    let map = arena()
+        .objects
+        .read()
+        .map_err(|_| "handle arena lock poisoned")?;
+    match map.get(&handle) {
+        Some(ManagedObject::LocalIpcServer(server)) => Ok(f(server)),
+        _ => Err("invalid or wrong-type LocalIpcServer handle"),
+    }
 }
 
 /// Borrows an immutable reference to a [`LocalIpcClient`] behind `handle`.

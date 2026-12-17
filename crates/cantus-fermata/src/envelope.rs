@@ -18,7 +18,9 @@ const MAX_RECIPIENTS: usize = 64;
 /// External context bound into every `Fermata` envelope's AEAD Associated Data (AAD).
 ///
 /// The caller supplies this context from its local database slot or request metadata during both
-/// `seal` and `open`, defeating ciphertext swapping across records/Octaves and version rollbacks.
+/// `seal` and `open`, defeating ciphertext swapping across records/Octaves and version tampering.
+/// Preventing state rollback requires the caller to supply `version` from a trusted monotonic
+/// source or signed chain rather than an untrusted server field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EnvelopeContext {
     /// Owning `Opus` (organization) identifier.
@@ -27,7 +29,8 @@ pub struct EnvelopeContext {
     pub octave_id: OctaveId,
     /// Target record identifier.
     pub record_id: RecordId,
-    /// Monotonic record version bound to prevent replay/rollback attacks.
+    /// Monotonic record version bound into AAD (caller must track expected minimum version to
+    /// detect rollback).
     pub version: u64,
 }
 

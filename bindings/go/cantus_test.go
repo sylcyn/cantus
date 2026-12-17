@@ -249,7 +249,7 @@ func TestCantusFfiEndToEnd(t *testing.T) {
 		t.Fatalf("expected Shredded (3), got %d %v", st, err)
 	}
 
-	// Live encrypted TCP BrokerServer + pinned BrokerClient + Cadence TCP sync
+	// Live encrypted TCP BrokerServer + pinned BrokerClient + OPAQUE auth + Cadence TCP sync
 	srv, err := StartBrokerInMemory("127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -262,6 +262,11 @@ func TestCantusFfiEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer bcli.Close()
+	bcliB, err := ConnectBroker(srv.LocalAddr, &vk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bcliB.Close()
 
 	if ver, err := bcli.ServerVersion(); err != nil || ver != fourPart {
 		t.Fatalf("broker version mismatch: %q vs %q err=%v", ver, fourPart, err)
@@ -282,36 +287,83 @@ func TestCantusFfiEndToEnd(t *testing.T) {
 	if err := ta.SetTextField(ak, tcpRec, "notes", "title", "Go TCP Sync", t0+210); err != nil {
 		t.Fatal(err)
 	}
+	if _, _, err := ta.SyncWithBroker(bcli, "go-a", ak, t0+215); err == nil {
+		t.Fatal("expected unauthenticated broker sync to fail closed")
+	}
+
+	_, bRegMk, _, err := bcli.RegisterUser(DefaultID, DefaultID, "go_tcp_alice", "Strong!Pass99#Broker", t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bRegMk.Close()
+	bTok, bLoginMk, err := bcli.LoginPassword(DefaultID, "go_tcp_alice", "Strong!Pass99#Broker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bLoginMk.Close()
+	if err := bcliB.Authenticate(bTok); err != nil {
+		t.Fatal(err)
+	}
+
 	if pushed, _, err := ta.SyncWithBroker(bcli, "go-a", ak, t0+220); err != nil || pushed != 1 {
 		t.Fatalf("tcp push failed: pushed=%d err=%v", pushed, err)
 	}
-	if _, applied, err := tb.SyncWithBroker(bcli, "go-b", ak, t0+230); err != nil || applied != 1 {
+	if _, applied, err := tb.SyncWithBroker(bcliB, "go-b", ak, t0+230); err != nil || applied != 1 {
 		t.Fatalf("tcp pull failed: applied=%d err=%v", applied, err)
 	}
 	if got, err := tb.GetTextField(ak, tcpRec, "title"); err != nil || got != "Go TCP Sync" {
 		t.Fatalf("tcp synced title mismatch: %q err=%v", got, err)
 	}
 
-	// Mode 2 cross-process LocalIpcServer / LocalIpcClient isolation + Lock
+	// Mode 2 cross-process LocalIpcServer / LocalIpcClient per-app isolation + Lock
 	ipcSrv, err := StartLocalIpcUnlocked(umk, opus, octHome, alice, t0, 60_000)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ipcSrv.Close()
 
-	ipcCli, err := ConnectLocalIpc(ipcSrv.Descriptor)
+	todoDesc, err := ipcSrv.IssueAppDescriptor("todo")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ipcCli.Close()
+	contactsDesc, err := ipcSrv.IssueAppDescriptor("contacts")
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	ipcTodo, tok1, err := ipcCli.RequestAppKey("todo", t0+50)
+	ipcCtrl, err := ConnectLocalIpc(ipcSrv.Descriptor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ipcCtrl.Close()
+	ipcTodoCli, err := ConnectLocalIpc(todoDesc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ipcTodoCli.Close()
+	ipcContactsCli, err := ConnectLocalIpc(contactsDesc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ipcContactsCli.Close()
+
+	if _, _, err := ipcCtrl.RequestAppKey("todo", t0+50); !errors.As(err, &ce) || ce.Status != StatusDecryptionFailed {
+		t.Fatalf("expected controller app grant rejection, got %v", err)
+	}
+	if _, _, err := ipcTodoCli.RequestAppKey("contacts", t0+50); !errors.As(err, &ce) || ce.Status != StatusDecryptionFailed {
+		t.Fatalf("expected cross-app IPC grant rejection, got %v", err)
+	}
+	if err := ipcTodoCli.Lock(); !errors.As(err, &ce) || ce.Status != StatusDecryptionFailed {
+		t.Fatalf("expected app-scoped IPC lock rejection, got %v", err)
+	}
+
+	ipcTodo, tok1, err := ipcTodoCli.RequestAppKey("todo", t0+50)
 	if err != nil || len(tok1) == 0 {
 		t.Fatalf("ipc todo key failed: %v", err)
 	}
 	defer ipcTodo.Close()
 
-	ipcContacts, tok2, err := ipcCli.RequestAppKey("contacts", t0+50)
+	ipcContacts, tok2, err := ipcContactsCli.RequestAppKey("contacts", t0+50)
 	if err != nil || len(tok2) == 0 {
 		t.Fatalf("ipc contacts key failed: %v", err)
 	}
@@ -323,10 +375,10 @@ func TestCantusFfiEndToEnd(t *testing.T) {
 	if _, err := ipcContacts.Open(opus, octHome, rec, 1, env); !errors.As(err, &ce) || ce.Status != StatusNotFound {
 		t.Fatalf("expected StatusNotFound for ipc contacts key, got %v", err)
 	}
-	if err := ipcCli.Lock(); err != nil {
+	if err := ipcCtrl.Lock(); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := ipcCli.RequestAppKey("todo", t0+90); !errors.As(err, &ce) || ce.Status != StatusDecryptionFailed {
+	if _, _, err := ipcTodoCli.RequestAppKey("todo", t0+90); !errors.As(err, &ce) || ce.Status != StatusDecryptionFailed {
 		t.Fatalf("expected StatusDecryptionFailed after ipc lock, got %v", err)
 	}
 }

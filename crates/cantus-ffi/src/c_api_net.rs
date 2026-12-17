@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 
 use cantus_broker::{BrokerClient, BrokerError, BrokerServer};
 use cantus_clef::{
-    IdentityClaims, IdentityToken, LocalIdentityBroker, LocalIpcClient, LocalIpcDescriptor,
-    LocalIpcServer,
+    ClefService, IdentityClaims, IdentityToken, LocalIdentityBroker, LocalIpcClient,
+    LocalIpcDescriptor, LocalIpcServer, MemoryClefStore, PasswordPolicy, PendingPasswordLogin,
+    RegisterUserRequest, UserProfile, Username,
 };
 use cantus_core::{OctaveId, OpusId, SecretBytes, UserId};
 use cantus_fermata::{SigningKeyPair, UserMasterKey, VerifyingKey, random_array};
@@ -34,6 +35,20 @@ fn map_broker_err(err: BrokerError) -> (CantusStatus, String) {
     }
 }
 
+fn write_id16(out: *mut u8, id: &[u8; 16]) -> Result<(), (CantusStatus, String)> {
+    if out.is_null() {
+        return Err((
+            CantusStatus::InvalidArgument,
+            "null 16-byte ID output pointer".to_owned(),
+        ));
+    }
+    // SAFETY: Caller guarantees `out` points to 16 writable bytes.
+    unsafe {
+        core::ptr::copy_nonoverlapping(id.as_ptr(), out, 16);
+    }
+    Ok(())
+}
+
 fn write_bytes32(out: *mut u8, bytes: &[u8; 32]) -> Result<(), (CantusStatus, String)> {
     if out.is_null() {
         return Err((
@@ -52,7 +67,9 @@ fn write_bytes32(out: *mut u8, bytes: &[u8; 32]) -> Result<(), (CantusStatus, St
 // Live Encrypted TCP Broker (`cantus-broker`)
 // =========================================================================
 
-/// Starts an in-memory encrypted TCP [`BrokerServer`] bound to `bind_ptr` (e.g., `"127.0.0.1:0"`).
+/// Starts an in-memory encrypted TCP [`BrokerServer`] bound to `bind_ptr` (e.g., `"127.0.0.1:0"`)
+/// with session authentication enabled by default and `OpusId::DEFAULT` / `OctaveId::DEFAULT`
+/// bootstrapped.
 ///
 /// Writes the opaque server handle into `out_broker_handle`, the bound TCP socket address UTF-8
 /// string into `out_addr_utf8`, and the server's 32-byte `Ed25519` transport key into
@@ -70,9 +87,12 @@ pub extern "C" fn cantus_broker_start_in_memory(
         let bind_addr = read_str(bind_ptr, bind_len)?;
         let server = BrokerServer::builder()
             .bind(bind_addr)
-            .allow_unauthenticated_relay_dev(true)
             .start()
             .map_err(map_broker_err)?;
+        server
+            .clef()
+            .bootstrap_default_workspace(0)
+            .map_err(map_clef_err)?;
 
         let addr_str = server.local_addr().to_string();
         let node_vk = *server.node_verifying_key().as_bytes();
@@ -138,6 +158,133 @@ pub extern "C" fn cantus_broker_client_server_version(
             out_version_utf8,
             CantusBuffer::from_vec(info.four_part_version.into_bytes()),
         )
+    })
+}
+
+/// Registers a user blindly over encrypted TCP using two-step `OPAQUE` registration while
+/// enforcing `Argon2Params::MIN_PRODUCTION`, returning `out_user_id_16`, a trapped `MasterKey`
+/// handle, and the printable Personal Recovery Kit UTF-8 string.
+#[unsafe(no_mangle)]
+pub extern "C" fn cantus_broker_client_register_user(
+    client_handle: CantusHandle,
+    opus_id_16: *const u8,
+    octave_id_16: *const u8,
+    username_ptr: *const u8,
+    username_len: usize,
+    password_ptr: *const u8,
+    password_len: usize,
+    now_ms: u64,
+    out_user_id_16: *mut u8,
+    out_master_handle: *mut CantusHandle,
+    out_recovery_kit_utf8: *mut CantusBuffer,
+) -> i32 {
+    run_ffi(|| {
+        write_out(out_recovery_kit_utf8, CantusBuffer::empty())?;
+        let opus_id = OpusId::from_bytes(read_id16(opus_id_16)?);
+        let octave_id = OctaveId::from_bytes(read_id16(octave_id_16)?);
+        let user_text = read_str(username_ptr, username_len)?;
+        let secret_text = read_str(password_ptr, password_len)?;
+        let username = Username::parse(user_text).map_err(map_clef_err)?;
+        let profile = UserProfile::new(&username);
+        let req = RegisterUserRequest {
+            opus_id,
+            octave_id,
+            username,
+            password: secret_text.to_owned(),
+            profile,
+        };
+        let policy = PasswordPolicy::standard();
+
+        let registered = arena::with_broker_client(client_handle, |client| {
+            client.register_blind_user_opaque(&req, &policy, now_ms)
+        })
+        .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))?
+        .map_err(map_broker_err)?;
+
+        let kit_str = registered.recovery_kit.to_printable();
+        let mk_handle = arena::insert(ManagedObject::MasterKey(registered.master_key))
+            .map_err(|e| (CantusStatus::CryptoError, e.to_owned()))?;
+        write_id16(out_user_id_16, registered.user_id.as_bytes())?;
+        write_out(out_master_handle, mk_handle)?;
+        write_out(
+            out_recovery_kit_utf8,
+            CantusBuffer::from_vec(kit_str.into_bytes()),
+        )
+    })
+}
+
+/// Runs full two-step blind `OPAQUE` password login over encrypted TCP (plus optional TOTP when
+/// `totp_code_i64 >= 0`), enforcing `Argon2Params::MIN_PRODUCTION`, binding this TCP session on
+/// the broker, and returning the signed `IdentityToken` bytes + unlocked `MasterKey` handle.
+#[unsafe(no_mangle)]
+pub extern "C" fn cantus_broker_client_login_password(
+    client_handle: CantusHandle,
+    opus_id_16: *const u8,
+    username_ptr: *const u8,
+    username_len: usize,
+    password_ptr: *const u8,
+    password_len: usize,
+    totp_code_i64: i64,
+    out_token_bytes: *mut CantusBuffer,
+    out_master_handle: *mut CantusHandle,
+) -> i32 {
+    run_ffi(|| {
+        write_out(out_token_bytes, CantusBuffer::empty())?;
+        let opus_id = OpusId::from_bytes(read_id16(opus_id_16)?);
+        let user_text = read_str(username_ptr, username_len)?;
+        let secret_text = read_str(password_ptr, password_len)?;
+        let username = Username::parse(user_text).map_err(map_clef_err)?;
+        let totp_code = if totp_code_i64 < 0 {
+            None
+        } else {
+            Some(u32::try_from(totp_code_i64).map_err(|_| {
+                (
+                    CantusStatus::InvalidArgument,
+                    "TOTP code out of u32 range".to_owned(),
+                )
+            })?)
+        };
+
+        let (token_bytes, umk) = arena::with_broker_client(client_handle, |client| {
+            let (pending, ke1) =
+                PendingPasswordLogin::start(secret_text.as_bytes()).map_err(map_clef_err)?;
+            let challenge = client
+                .begin_password_login(opus_id, &username, &ke1)
+                .map_err(map_broker_err)?;
+            let (proof, vault_kek) = pending
+                .finish(&challenge, totp_code)
+                .map_err(map_clef_err)?;
+            let session = client
+                .finish_password_login(&proof)
+                .map_err(map_broker_err)?;
+            let umk =
+                ClefService::<MemoryClefStore>::unwrap_session_master_key(&session, &vault_kek)
+                    .map_err(map_clef_err)?;
+            let token_bytes = session.token.to_bytes().map_err(map_clef_err)?;
+            Ok::<(Vec<u8>, UserMasterKey), (CantusStatus, String)>((token_bytes, umk))
+        })
+        .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))??;
+
+        let mk_handle = arena::insert(ManagedObject::MasterKey(umk))
+            .map_err(|e| (CantusStatus::CryptoError, e.to_owned()))?;
+        write_out(out_token_bytes, CantusBuffer::from_vec(token_bytes))?;
+        write_out(out_master_handle, mk_handle)
+    })
+}
+
+/// Authenticates an existing connected [`BrokerClient`] handle using signed `IdentityToken` bytes.
+#[unsafe(no_mangle)]
+pub extern "C" fn cantus_broker_client_authenticate(
+    client_handle: CantusHandle,
+    token_ptr: *const u8,
+    token_len: usize,
+) -> i32 {
+    run_ffi(|| {
+        let raw = read_bytes(token_ptr, token_len)?;
+        let token = IdentityToken::from_bytes(raw).map_err(map_clef_err)?;
+        arena::with_broker_client(client_handle, |client| client.authenticate_session(&token))
+            .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))?
+            .map_err(map_broker_err)
     })
 }
 
@@ -229,7 +376,6 @@ pub extern "C" fn cantus_ipc_server_start_unlocked(
 
         let started = Instant::now();
         let server = LocalIpcServer::builder(broker)
-            .allow_controller_app_grants(true)
             .with_clock(move || {
                 let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 now_ms.saturating_add(elapsed)
@@ -241,6 +387,28 @@ pub extern "C" fn cantus_ipc_server_start_unlocked(
         let handle = arena::insert(ManagedObject::LocalIpcServer(server))
             .map_err(|e| (CantusStatus::CryptoError, e.to_owned()))?;
         write_out(out_server_handle, handle)?;
+        write_out(out_descriptor_bytes, CantusBuffer::from_vec(desc_bytes))
+    })
+}
+
+/// Issues a per-app [`LocalIpcDescriptor`] strictly scoped to `app_id` so the target app process
+/// can only fetch its own HKDF-isolated `AppKey` and cannot request sibling apps' keys or lock
+/// the daemon.
+#[unsafe(no_mangle)]
+pub extern "C" fn cantus_ipc_server_issue_app_descriptor(
+    server_handle: CantusHandle,
+    app_id_ptr: *const u8,
+    app_id_len: usize,
+    out_descriptor_bytes: *mut CantusBuffer,
+) -> i32 {
+    run_ffi(|| {
+        write_out(out_descriptor_bytes, CantusBuffer::empty())?;
+        let app_id = read_str(app_id_ptr, app_id_len)?;
+        let desc_bytes = arena::with_ipc_server(server_handle, |srv| {
+            srv.issue_app_descriptor(app_id).and_then(|d| d.to_bytes())
+        })
+        .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))?
+        .map_err(map_clef_err)?;
         write_out(out_descriptor_bytes, CantusBuffer::from_vec(desc_bytes))
     })
 }
@@ -328,8 +496,8 @@ mod tests {
 
     #[test]
     fn c_abi_live_tcp_broker_sync_works_end_to_end() {
-        let opus = [0x11u8; 16];
-        let octave = [0x22u8; 16];
+        let opus = *OpusId::DEFAULT.as_bytes();
+        let octave = *OctaveId::DEFAULT.as_bytes();
         let rec = [0x44u8; 16];
         let dev_a = [0xA1u8; 16];
         let dev_b = [0xB2u8; 16];
@@ -351,20 +519,30 @@ mod tests {
         );
         let addr_bytes = take_buf(addr_buf);
 
-        let mut client_h: CantusHandle = 0;
+        let mut client_a: CantusHandle = 0;
         assert_eq!(
             cantus_broker_connect(
                 addr_bytes.as_ptr(),
                 addr_bytes.len(),
                 node_vk.as_ptr(),
-                &raw mut client_h,
+                &raw mut client_a,
+            ),
+            0
+        );
+        let mut client_b: CantusHandle = 0;
+        assert_eq!(
+            cantus_broker_connect(
+                addr_bytes.as_ptr(),
+                addr_bytes.len(),
+                node_vk.as_ptr(),
+                &raw mut client_b,
             ),
             0
         );
 
         let mut ver_buf = CantusBuffer::empty();
         assert_eq!(
-            cantus_broker_client_server_version(client_h, &raw mut ver_buf),
+            cantus_broker_client_server_version(client_a, &raw mut ver_buf),
             0
         );
         assert_eq!(
@@ -372,21 +550,20 @@ mod tests {
             Some(cantus_core::version_info().four_part)
         );
 
-        let mut mk_h: CantusHandle = 0;
-        assert_eq!(cantus_master_key_generate(&raw mut mk_h), 0);
-        let mut ak_h: CantusHandle = 0;
+        let mut unauth_master: CantusHandle = 0;
+        assert_eq!(cantus_master_key_generate(&raw mut unauth_master), 0);
+        let mut unauth_app_key: CantusHandle = 0;
         assert_eq!(
             cantus_master_key_derive_app_key(
-                mk_h,
+                unauth_master,
                 opus.as_ptr(),
                 octave.as_ptr(),
                 b"todo".as_ptr(),
                 4,
-                &raw mut ak_h,
+                &raw mut unauth_app_key,
             ),
             0
         );
-
         let (mut cad_a, mut cad_b) = (0u64, 0u64);
         assert_eq!(
             cantus_cadence_new_memory(
@@ -409,7 +586,83 @@ mod tests {
             0
         );
 
-        let val = b"Ship Cantus 1.1 over TCP";
+        // Unauthenticated broker sync MUST fail closed by default!
+        let (mut pushed_unauth, mut applied_unauth) = (0u64, 0u64);
+        assert_ne!(
+            cantus_cadence_sync_with_broker(
+                cad_a,
+                client_a,
+                b"broker".as_ptr(),
+                6,
+                unauth_app_key,
+                t0 + 5,
+                &raw mut pushed_unauth,
+                &raw mut applied_unauth,
+            ),
+            0
+        );
+
+        // Blind OPAQUE register + login over TCP (enforcing MIN_PRODUCTION) authenticates client_a!
+        let mut uid = [0u8; 16];
+        let mut reg_mk: CantusHandle = 0;
+        let mut kit_buf = CantusBuffer::empty();
+        assert_eq!(
+            cantus_broker_client_register_user(
+                client_a,
+                opus.as_ptr(),
+                octave.as_ptr(),
+                b"ffi_broker_alice".as_ptr(),
+                16,
+                b"Strong!Pass99#Broker".as_ptr(),
+                20,
+                t0,
+                uid.as_mut_ptr(),
+                &raw mut reg_mk,
+                &raw mut kit_buf,
+            ),
+            0
+        );
+        assert_ne!(take_buf(kit_buf).len(), 0);
+
+        let mut tok_buf = CantusBuffer::empty();
+        let mut login_mk: CantusHandle = 0;
+        assert_eq!(
+            cantus_broker_client_login_password(
+                client_a,
+                opus.as_ptr(),
+                b"ffi_broker_alice".as_ptr(),
+                16,
+                b"Strong!Pass99#Broker".as_ptr(),
+                20,
+                -1,
+                &raw mut tok_buf,
+                &raw mut login_mk,
+            ),
+            0
+        );
+        let tok_bytes = take_buf(tok_buf);
+        assert_ne!(tok_bytes.len(), 0);
+
+        // Authenticate sibling connection `client_b` using the issued IdentityToken!
+        assert_eq!(
+            cantus_broker_client_authenticate(client_b, tok_bytes.as_ptr(), tok_bytes.len()),
+            0
+        );
+
+        let mut ak_h: CantusHandle = 0;
+        assert_eq!(
+            cantus_master_key_derive_app_key(
+                login_mk,
+                opus.as_ptr(),
+                octave.as_ptr(),
+                b"todo".as_ptr(),
+                4,
+                &raw mut ak_h,
+            ),
+            0
+        );
+
+        let val = b"Ship Cantus 1.4 over authenticated TCP";
         assert_eq!(
             cantus_cadence_set_text_field(
                 cad_a,
@@ -430,7 +683,7 @@ mod tests {
         assert_eq!(
             cantus_cadence_sync_with_broker(
                 cad_a,
-                client_h,
+                client_a,
                 b"broker".as_ptr(),
                 6,
                 ak_h,
@@ -446,7 +699,7 @@ mod tests {
         assert_eq!(
             cantus_cadence_sync_with_broker(
                 cad_b,
-                client_h,
+                client_b,
                 b"broker".as_ptr(),
                 6,
                 ak_h,
@@ -472,7 +725,18 @@ mod tests {
         );
         assert_eq!(take_buf(got_buf), val);
 
-        for h in [cad_b, cad_a, ak_h, mk_h, client_h, broker_h] {
+        for h in [
+            cad_b,
+            cad_a,
+            ak_h,
+            login_mk,
+            reg_mk,
+            unauth_app_key,
+            unauth_master,
+            client_b,
+            client_a,
+            broker_h,
+        ] {
             assert_eq!(cantus_handle_free(h), 0);
         }
     }
@@ -501,7 +765,7 @@ mod tests {
         );
 
         let mut ipc_srv: CantusHandle = 0;
-        let mut desc_buf = CantusBuffer::empty();
+        let mut ctrl_desc_buf = CantusBuffer::empty();
         assert_eq!(
             cantus_ipc_server_start_unlocked(
                 mk_h,
@@ -511,23 +775,96 @@ mod tests {
                 t0,
                 60_000,
                 &raw mut ipc_srv,
-                &raw mut desc_buf,
+                &raw mut ctrl_desc_buf,
             ),
             0
         );
-        let desc_bytes = take_buf(desc_buf);
+        let ctrl_desc = take_buf(ctrl_desc_buf);
 
-        let mut ipc_cli: CantusHandle = 0;
+        // Issue strictly per-app scoped descriptors for "todo" and "contacts".
+        let mut todo_desc_buf = CantusBuffer::empty();
         assert_eq!(
-            cantus_ipc_client_connect(desc_bytes.as_ptr(), desc_bytes.len(), &raw mut ipc_cli),
+            cantus_ipc_server_issue_app_descriptor(
+                ipc_srv,
+                b"todo".as_ptr(),
+                4,
+                &raw mut todo_desc_buf,
+            ),
             0
+        );
+        let todo_desc = take_buf(todo_desc_buf);
+
+        let mut contacts_desc_buf = CantusBuffer::empty();
+        assert_eq!(
+            cantus_ipc_server_issue_app_descriptor(
+                ipc_srv,
+                b"contacts".as_ptr(),
+                8,
+                &raw mut contacts_desc_buf,
+            ),
+            0
+        );
+        let contacts_desc = take_buf(contacts_desc_buf);
+
+        let (mut ctrl_cli, mut todo_cli, mut contacts_cli) = (0u64, 0u64, 0u64);
+        assert_eq!(
+            cantus_ipc_client_connect(ctrl_desc.as_ptr(), ctrl_desc.len(), &raw mut ctrl_cli),
+            0
+        );
+        assert_eq!(
+            cantus_ipc_client_connect(todo_desc.as_ptr(), todo_desc.len(), &raw mut todo_cli),
+            0
+        );
+        assert_eq!(
+            cantus_ipc_client_connect(
+                contacts_desc.as_ptr(),
+                contacts_desc.len(),
+                &raw mut contacts_cli,
+            ),
+            0
+        );
+
+        // Controller descriptor cannot fetch app keys by default (strict per-app isolation)!
+        let mut denied_ctrl_ak: CantusHandle = 0;
+        let mut denied_ctrl_tok = CantusBuffer::empty();
+        assert_eq!(
+            cantus_ipc_client_request_app_key(
+                ctrl_cli,
+                b"todo".as_ptr(),
+                4,
+                t0 + 100,
+                &raw mut denied_ctrl_ak,
+                &raw mut denied_ctrl_tok,
+            ),
+            CantusStatus::DecryptionFailed as i32
+        );
+        cantus_buffer_free(&raw mut denied_ctrl_tok);
+
+        // "todo" descriptor can ONLY fetch "todo", NOT "contacts" and NOT lock()!
+        let mut cross_ak: CantusHandle = 0;
+        let mut cross_tok = CantusBuffer::empty();
+        assert_eq!(
+            cantus_ipc_client_request_app_key(
+                todo_cli,
+                b"contacts".as_ptr(),
+                8,
+                t0 + 100,
+                &raw mut cross_ak,
+                &raw mut cross_tok,
+            ),
+            CantusStatus::DecryptionFailed as i32
+        );
+        cantus_buffer_free(&raw mut cross_tok);
+        assert_eq!(
+            cantus_ipc_client_lock(todo_cli),
+            CantusStatus::DecryptionFailed as i32
         );
 
         let (mut todo_ak, mut contacts_ak) = (0u64, 0u64);
         let (mut tok1, mut tok2) = (CantusBuffer::empty(), CantusBuffer::empty());
         assert_eq!(
             cantus_ipc_client_request_app_key(
-                ipc_cli,
+                todo_cli,
                 b"todo".as_ptr(),
                 4,
                 t0 + 100,
@@ -539,7 +876,7 @@ mod tests {
         assert_ne!(take_buf(tok1).len(), 0);
         assert_eq!(
             cantus_ipc_client_request_app_key(
-                ipc_cli,
+                contacts_cli,
                 b"contacts".as_ptr(),
                 8,
                 t0 + 100,
@@ -600,12 +937,13 @@ mod tests {
         );
         cantus_buffer_free(&raw mut pt_bad);
 
-        assert_eq!(cantus_ipc_client_lock(ipc_cli), 0);
+        // Only controller can lock the daemon; afterward app grants fail closed.
+        assert_eq!(cantus_ipc_client_lock(ctrl_cli), 0);
         let mut denied_ak: CantusHandle = 0;
         let mut denied_tok = CantusBuffer::empty();
         assert_eq!(
             cantus_ipc_client_request_app_key(
-                ipc_cli,
+                todo_cli,
                 b"todo".as_ptr(),
                 4,
                 t0 + 200,
@@ -616,7 +954,16 @@ mod tests {
         );
         cantus_buffer_free(&raw mut denied_tok);
 
-        for h in [contacts_ak, todo_ak, ipc_cli, ipc_srv, ak_direct, mk_h] {
+        for h in [
+            contacts_ak,
+            todo_ak,
+            contacts_cli,
+            todo_cli,
+            ctrl_cli,
+            ipc_srv,
+            ak_direct,
+            mk_h,
+        ] {
             assert_eq!(cantus_handle_free(h), 0);
         }
     }

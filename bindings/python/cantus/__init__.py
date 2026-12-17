@@ -214,6 +214,20 @@ class _Native:
             ctypes.c_uint64, buf_p,
         ]
         self.lib.cantus_broker_client_server_version.restype = ctypes.c_int32
+        self.lib.cantus_broker_client_register_user.argtypes = [
+            ctypes.c_uint64, u8_p, u8_p, u8_p, ctypes.c_size_t, u8_p, ctypes.c_size_t,
+            ctypes.c_uint64, ctypes.c_char_p, u64_p, buf_p,
+        ]
+        self.lib.cantus_broker_client_register_user.restype = ctypes.c_int32
+        self.lib.cantus_broker_client_login_password.argtypes = [
+            ctypes.c_uint64, u8_p, u8_p, ctypes.c_size_t, u8_p, ctypes.c_size_t,
+            ctypes.c_int64, buf_p, u64_p,
+        ]
+        self.lib.cantus_broker_client_login_password.restype = ctypes.c_int32
+        self.lib.cantus_broker_client_authenticate.argtypes = [
+            ctypes.c_uint64, u8_p, ctypes.c_size_t,
+        ]
+        self.lib.cantus_broker_client_authenticate.restype = ctypes.c_int32
         self.lib.cantus_cadence_sync_with_broker.argtypes = [
             ctypes.c_uint64, ctypes.c_uint64, u8_p, ctypes.c_size_t,
             ctypes.c_uint64, ctypes.c_uint64, u64_p, u64_p,
@@ -224,6 +238,10 @@ class _Native:
             ctypes.c_uint64, ctypes.c_uint64, u64_p, buf_p,
         ]
         self.lib.cantus_ipc_server_start_unlocked.restype = ctypes.c_int32
+        self.lib.cantus_ipc_server_issue_app_descriptor.argtypes = [
+            ctypes.c_uint64, u8_p, ctypes.c_size_t, buf_p,
+        ]
+        self.lib.cantus_ipc_server_issue_app_descriptor.restype = ctypes.c_int32
         self.lib.cantus_ipc_client_connect.argtypes = [
             u8_p, ctypes.c_size_t, u64_p,
         ]
@@ -753,6 +771,47 @@ class BrokerClient(_ManagedHandle):
         n.check(n.lib.cantus_broker_client_server_version(self.raw, ctypes.byref(out)))
         return n.take_and_free(out).decode("utf-8")
 
+    def register_user(
+        self, opus_id: bytes, octave_id: bytes, username: str, password: str, now_ms: int
+    ) -> tuple[bytes, MasterKey, str]:
+        n = _native()
+        ub, pb = username.encode("utf-8"), password.encode("utf-8")
+        uid_buf = ctypes.create_string_buffer(16)
+        mk_out = ctypes.c_uint64(0)
+        kit_buf = _CantusBuffer()
+        n.check(
+            n.lib.cantus_broker_client_register_user(
+                self.raw,
+                _check_id16(opus_id, "opus_id"),
+                _check_id16(octave_id, "octave_id"),
+                ub, len(ub), pb, len(pb), now_ms,
+                uid_buf, ctypes.byref(mk_out), ctypes.byref(kit_buf),
+            )
+        )
+        return uid_buf.raw, MasterKey(mk_out.value), n.take_and_free(kit_buf).decode("utf-8")
+
+    def login_password(
+        self, opus_id: bytes, username: str, password: str, totp_code: Optional[int] = None
+    ) -> tuple[bytes, MasterKey]:
+        n = _native()
+        ub, pb = username.encode("utf-8"), password.encode("utf-8")
+        tok_buf = _CantusBuffer()
+        mk_out = ctypes.c_uint64(0)
+        n.check(
+            n.lib.cantus_broker_client_login_password(
+                self.raw,
+                _check_id16(opus_id, "opus_id"),
+                ub, len(ub), pb, len(pb),
+                -1 if totp_code is None else totp_code,
+                ctypes.byref(tok_buf), ctypes.byref(mk_out),
+            )
+        )
+        return n.take_and_free(tok_buf), MasterKey(mk_out.value)
+
+    def authenticate(self, token_bytes: bytes) -> None:
+        n = _native()
+        n.check(n.lib.cantus_broker_client_authenticate(self.raw, token_bytes, len(token_bytes)))
+
 
 class LocalIpcServer(_ManagedHandle):
     """Mode 2 cross-process local OS IPC vault daemon holding an unlocked UserMasterKey."""
@@ -787,6 +846,17 @@ class LocalIpcServer(_ManagedHandle):
             )
         )
         return cls(out_h.value, n.take_and_free(desc_buf))
+
+    def issue_app_descriptor(self, app_id: str) -> bytes:
+        n = _native()
+        ab = app_id.encode("utf-8")
+        desc_buf = _CantusBuffer()
+        n.check(
+            n.lib.cantus_ipc_server_issue_app_descriptor(
+                self.raw, ab, len(ab), ctypes.byref(desc_buf)
+            )
+        )
+        return n.take_and_free(desc_buf)
 
 
 class LocalIpcClient(_ManagedHandle):

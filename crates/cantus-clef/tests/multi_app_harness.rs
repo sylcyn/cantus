@@ -91,11 +91,11 @@ fn run_full_multi_app_scenario<S: ClefStore>(store: S) -> Result<(), ClefError> 
     let enroll_code = totp_secret.generate_code(now_ms / 1_000, TotpConfig::default());
     svc.confirm_totp(alice.user_id, enroll_code, now_ms / 1_000)?;
 
-    // 3. Zero-knowledge RFC 9807 OPAQUE password login (password never sent to ClefService)
+    // 3. Zero-knowledge OPAQUE password login (password never sent to ClefService)
     let login_time_ms = now_ms + 30_000; // Next 30s TOTP step
     let (pending1, ke1_1) = PendingPasswordLogin::start(alice_pw.as_bytes())?;
     let ch1 = svc.begin_login(OpusId::DEFAULT, &alice_name, &ke1_1, login_time_ms)?;
-    let (proof_no_totp, _kek1) = pending1.finish(&ch1, None)?;
+    let (proof_no_totp, _kek1) = pending1.finish_with_floor(&ch1, None, FAST_ARGON2)?;
     assert_eq!(
         svc.finish_password_login(&proof_no_totp, login_time_ms),
         Err(ClefError::TotpRequired)
@@ -111,7 +111,7 @@ fn run_full_multi_app_scenario<S: ClefStore>(store: S) -> Result<(), ClefError> 
     let (pending2, ke1_2) = PendingPasswordLogin::start(alice_pw.as_bytes())?;
     let ch2 = svc.begin_login(OpusId::DEFAULT, &alice_name, &ke1_2, login_time_ms)?;
     let login_totp = totp_secret.generate_code(login_time_ms / 1_000, TotpConfig::default());
-    let (proof_ok, vault_kek) = pending2.finish(&ch2, Some(login_totp))?;
+    let (proof_ok, vault_kek) = pending2.finish_with_floor(&ch2, Some(login_totp), FAST_ARGON2)?;
     let session = svc.finish_password_login(&proof_ok, login_time_ms)?;
     let unlocked_umk = ClefService::<S>::unwrap_session_master_key(&session, &vault_kek)?;
 
@@ -333,7 +333,7 @@ fn run_full_multi_app_scenario<S: ClefStore>(store: S) -> Result<(), ClefError> 
     let (pending3, ke1_3) = PendingPasswordLogin::start(new_pw.as_bytes())?;
     let ch3 = svc.begin_login(OpusId::DEFAULT, &alice_name, &ke1_3, recovery_login_ms)?;
     let totp3 = totp_secret.generate_code(recovery_login_ms / 1_000, TotpConfig::default());
-    let (proof3, kek3) = pending3.finish(&ch3, Some(totp3))?;
+    let (proof3, kek3) = pending3.finish_with_floor(&ch3, Some(totp3), FAST_ARGON2)?;
     let session3 = svc.finish_password_login(&proof3, recovery_login_ms)?;
     let umk3 = ClefService::<S>::unwrap_session_master_key(&session3, &kek3)?;
     assert_eq!(
@@ -693,7 +693,7 @@ fn run_day2_lifecycle_suite<S: ClefStore>(svc: &ClefService<S>) -> Result<(), Cl
     // Login using a lowercase/space-formatted hyphenated recovery code (no authenticator needed!).
     let (pending1, ke1_1) = PendingPasswordLogin::start(b"Final!Pass77#Ok")?;
     let ch1 = svc.begin_login(OpusId::DEFAULT, &username, &ke1_1, t0 + 1_000)?;
-    let (proof1, _) = pending1.finish(&ch1, None)?;
+    let (proof1, _) = pending1.finish_with_floor(&ch1, None, FAST_ARGON2)?;
     let messy_rc = recovery_codes[0].to_lowercase().replace('-', " ");
     let sess1 = svc.finish_password_login(&proof1.with_recovery_code(messy_rc), t0 + 1_100)?;
     assert_eq!(svc.remaining_totp_recovery_codes(reg.user_id)?, 3);
@@ -701,7 +701,7 @@ fn run_day2_lifecycle_suite<S: ClefStore>(svc: &ClefService<S>) -> Result<(), Cl
     // Replaying the exact same burned single-use recovery code MUST fail!
     let (pending2, ke1_2) = PendingPasswordLogin::start(b"Final!Pass77#Ok")?;
     let ch2 = svc.begin_login(OpusId::DEFAULT, &username, &ke1_2, t0 + 2_000)?;
-    let (proof2, _) = pending2.finish(&ch2, None)?;
+    let (proof2, _) = pending2.finish_with_floor(&ch2, None, FAST_ARGON2)?;
     assert_eq!(
         svc.finish_password_login(&proof2.with_recovery_code(&recovery_codes[0]), t0 + 2_100),
         Err(ClefError::InvalidTotpCode)
@@ -720,7 +720,7 @@ fn run_day2_lifecycle_suite<S: ClefStore>(svc: &ClefService<S>) -> Result<(), Cl
     assert_eq!(svc.remaining_totp_recovery_codes(reg.user_id)?, 0);
     let (pending3, ke1_3) = PendingPasswordLogin::start(b"Final!Pass77#Ok")?;
     let ch3 = svc.begin_login(OpusId::DEFAULT, &username, &ke1_3, t0 + 3_200)?;
-    let (proof3, _) = pending3.finish(&ch3, None)?;
+    let (proof3, _) = pending3.finish_with_floor(&ch3, None, FAST_ARGON2)?;
     let sess3 = svc.finish_password_login(&proof3, t0 + 3_300)?;
     svc.verify_session_token(&sess3.token, t0 + 3_400)?;
 
@@ -781,13 +781,15 @@ fn run_security_hardening_suite<S: cantus_clef::ClefStore>(
         t0 + 10,
     )?;
 
-    // 1. RFC 9807 Fake-KE2 anti-enumeration: unknown AND disabled users return structurally valid
+    // 1. Fake-KE2 anti-enumeration: unknown AND disabled users return structurally valid
     //    fake KE2 responses on Step 1 and fail uniformly during client verification / Step 2!
     let ghost = Username::parse("no_such_user")?;
     let (ghost_pending, ghost_ke1) = PendingPasswordLogin::start(b"Any!Password99#Ok")?;
     let ghost_ch = svc.begin_login(OpusId::DEFAULT, &ghost, &ghost_ke1, t0 + 20)?;
     assert_eq!(
-        ghost_pending.finish(&ghost_ch, None).err(),
+        ghost_pending
+            .finish_with_floor(&ghost_ch, None, FAST_ARGON2)
+            .err(),
         Some(ClefError::AuthenticationFailed)
     );
     // Submitting a forged KE3 for a fake challenge fails uniformly without DB persistence.
@@ -810,26 +812,26 @@ fn run_security_hardening_suite<S: cantus_clef::ClefStore>(
     let (dis_pending, dis_ke1) = PendingPasswordLogin::start(b"Hardened!Bob88#Ok")?;
     let dis_ch = svc.begin_login(OpusId::DEFAULT, &bob_name, &dis_ke1, t0 + 25)?;
     assert_eq!(
-        dis_pending.finish(&dis_ch, None).err(),
+        dis_pending
+            .finish_with_floor(&dis_ch, None, FAST_ARGON2)
+            .err(),
         Some(ClefError::AuthenticationFailed)
     );
     svc.set_user_disabled(bob.user_id, false)?;
 
     // 2. Authenticated passkey registration enforces ownership AND rejects duplicate credential_id!
+    //    Default `finish()` enforces `Argon2Params::MIN_PRODUCTION` and rejects downgraded FAST_ARGON2!
     let (pending_floor, ke1_floor) = PendingPasswordLogin::start(b"Hardened!Alice99#Ok")?;
     let ch_floor = svc.begin_login(OpusId::DEFAULT, &alice_name, &ke1_floor, t0 + 28)?;
-    // Verify production Argon2 floor rejects downgraded FAST_ARGON2 challenge!
     assert_eq!(
-        pending_floor
-            .finish_with_floor(&ch_floor, None, Argon2Params::MIN_PRODUCTION)
-            .err(),
+        pending_floor.finish(&ch_floor, None).err(),
         Some(ClefError::Fermata(
             cantus_fermata::FermataError::PasswordKdfFailed
         ))
     );
     let (pending_a, ke1_a) = PendingPasswordLogin::start(b"Hardened!Alice99#Ok")?;
     let ch_a = svc.begin_login(OpusId::DEFAULT, &alice_name, &ke1_a, t0 + 30)?;
-    let (proof_a, _) = pending_a.finish(&ch_a, None)?;
+    let (proof_a, _) = pending_a.finish_with_floor(&ch_a, None, FAST_ARGON2)?;
     let sess_a = svc.finish_password_login(&proof_a, t0 + 40)?;
 
     let pk_kp = SigningKeyPair::generate()?;
@@ -872,7 +874,7 @@ fn run_security_hardening_suite<S: cantus_clef::ClefStore>(
         let ch = svc.begin_login(OpusId::DEFAULT, &bob_name, &ke1_bad, t0 + 1_000 + i * 100)?;
         // Honest client detects wrong password locally during KE2 envelope/MAC verification.
         assert_eq!(
-            pending_bad.finish(&ch, None).err(),
+            pending_bad.finish_with_floor(&ch, None, FAST_ARGON2).err(),
             Some(ClefError::AuthenticationFailed)
         );
         // Active attacker sending forged KE3 is rejected and increments the server rate limiter.
@@ -898,7 +900,7 @@ fn run_security_hardening_suite<S: cantus_clef::ClefStore>(
     // After the 60s lockout window elapses, Bob can log in normally again.
     let (pending_ok, ke1_ok) = PendingPasswordLogin::start(b"Hardened!Bob88#Ok")?;
     let ch_ok = svc.begin_login(OpusId::DEFAULT, &bob_name, &ke1_ok, t0 + 100_000)?;
-    let (proof_ok, _) = pending_ok.finish(&ch_ok, None)?;
+    let (proof_ok, _) = pending_ok.finish_with_floor(&ch_ok, None, FAST_ARGON2)?;
     let sess_ok = svc.finish_password_login(&proof_ok, t0 + 100_010)?;
     svc.verify_session_token(&sess_ok.token, t0 + 100_020)?;
 

@@ -343,6 +343,17 @@ pub fn replay_and_verify_roster(
     pinned_admin_vk: &VerifyingKey,
     min_seq: u64,
 ) -> Result<VerifiedRosterState, ClefError> {
+    replay_and_verify_roster_pinned(events, pinned_admin_vk, min_seq, None)
+}
+
+/// Authoritative roster replay enforcing an optional previously observed `(min_seq, head_hash)`
+/// pin so clients detect both tail-truncation rollbacks AND forked alternate roster histories.
+pub fn replay_and_verify_roster_pinned(
+    events: &[SignedRosterEvent],
+    pinned_admin_vk: &VerifyingKey,
+    min_seq: u64,
+    expected_min_seq_hash: Option<[u8; 32]>,
+) -> Result<VerifiedRosterState, ClefError> {
     let Some(first) = events.first() else {
         return Err(ClefError::RosterChainInvalid);
     };
@@ -352,6 +363,18 @@ pub fn replay_and_verify_roster(
     }
 
     let head_hash = verify_roster_chain(events, pinned_admin_vk)?;
+    if let Some(expected_hash) = expected_min_seq_hash {
+        if min_seq == 0 {
+            return Err(ClefError::RosterChainInvalid);
+        }
+        let anchor_idx = usize::try_from(min_seq - 1).map_err(|_| ClefError::RosterChainInvalid)?;
+        let anchor = events
+            .get(anchor_idx)
+            .ok_or(ClefError::RosterChainInvalid)?;
+        if anchor.event_hash()? != expected_hash {
+            return Err(ClefError::RosterChainInvalid);
+        }
+    }
     let nil_user = UserId::from_bytes([0u8; 16]);
     let mut members: BTreeSet<UserId> = BTreeSet::new();
     let mut current_epoch = 0u32;

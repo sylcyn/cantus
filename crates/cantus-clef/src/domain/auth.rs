@@ -160,18 +160,21 @@ impl PendingPasswordLogin {
         Ok((Self { inner }, ke1))
     }
 
-    /// Step 2 (client-side): verifies `challenge.ke2` (envelope MAC + `server_mac`), derives the
-    /// client-only `vault_kek`, and produces the `KE3` [`LoginProof`].
+    /// Step 2 (client-side): enforces [`Argon2Params::MIN_PRODUCTION`], verifies `challenge.ke2`
+    /// (envelope MAC + `server_mac`), derives the client-only `vault_kek`, and produces the `KE3`
+    /// [`LoginProof`].
+    ///
+    /// For fast unit tests or explicitly constrained devices, use [`Self::finish_with_floor`].
     pub fn finish(
         self,
         challenge: &OpaqueLoginChallenge,
         totp_code: Option<u32>,
     ) -> Result<(LoginProof, EpochKey), ClefError> {
-        self.finish_internal(challenge, totp_code, None)
+        self.finish_internal(challenge, totp_code, Some(Argon2Params::MIN_PRODUCTION))
     }
 
-    /// Step 2 (client-side) enforcing a minimum acceptable [`Argon2Params`] floor (e.g.,
-    /// [`Argon2Params::MIN_PRODUCTION`]) before stretching the password.
+    /// Step 2 (client-side) enforcing an explicit minimum acceptable [`Argon2Params`] floor before
+    /// stretching the password.
     pub fn finish_with_floor(
         self,
         challenge: &OpaqueLoginChallenge,

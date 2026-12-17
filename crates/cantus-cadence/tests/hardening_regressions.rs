@@ -604,3 +604,450 @@ fn shred_record_sync_purges_historical_ops_on_blind_relay_while_preserving_tombs
     );
     Ok(())
 }
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn persisted_quarantine_recovers_after_key_rotation_clock_catchup_and_sqlite_restart()
+-> Result<(), CadenceError> {
+    let opus = OpusId::from_bytes([0x31; 16]);
+    let octave = OctaveId::from_bytes([0x32; 16]);
+    let key_v1 = EpochKey::generate(1)?;
+    let key_v2 = EpochKey::generate(2)?;
+    let relay = BlindRelayHub::new();
+    let t0 = 1_768_000_000_000_u64;
+
+    let r_v1 = RecordId::from_bytes([0xc1; 16]);
+    let r_v2 = RecordId::from_bytes([0xc2; 16]);
+    let r_future = RecordId::from_bytes([0xc3; 16]);
+    let r_corrupt = RecordId::from_bytes([0xc4; 16]);
+
+    let mut sender = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        opus,
+        octave,
+        DeviceId::from_bytes([0x01; 16]),
+        t0,
+    );
+    let env_v1 = sender.set_field(
+        r_v1,
+        "notes",
+        "title",
+        FieldValue::Text("Epoch 1".to_owned()),
+        ConflictPolicy::LastWriteWins,
+        &key_v1,
+        t0 + 10,
+    )?;
+
+    // Op sealed under rotated EpochKey v2
+    let op_v2 = SyncOp {
+        opus_id: opus,
+        octave_id: octave,
+        record_id: r_v2,
+        collection: "notes".to_owned(),
+        hlc: Hlc::new(t0 + 20, DeviceId::from_bytes([0x02; 16])),
+        kind: SyncOpKind::SetField {
+            field: "title".to_owned(),
+            value: FieldValue::Text("Epoch 2 recovered".to_owned()),
+            policy: ConflictPolicy::LastWriteWins,
+            resolve_conflicts: false,
+            base_hlc: None,
+        },
+    };
+    let env_v2 = op_v2.seal(&key_v2, PaddingProfile::Bucket256)?;
+
+    // Op with physical clock 20 minutes ahead of receiver's current clock (> 5 min default drift)
+    let op_future = SyncOp {
+        opus_id: opus,
+        octave_id: octave,
+        record_id: r_future,
+        collection: "notes".to_owned(),
+        hlc: Hlc::new(t0 + 20 * 60 * 1_000, DeviceId::from_bytes([0x03; 16])),
+        kind: SyncOpKind::SetField {
+            field: "title".to_owned(),
+            value: FieldValue::Text("Clock caught up".to_owned()),
+            policy: ConflictPolicy::LastWriteWins,
+            resolve_conflicts: false,
+            base_hlc: None,
+        },
+    };
+    let env_future = op_future.seal(&key_v1, PaddingProfile::Bucket256)?;
+
+    // Permanently corrupt envelope (tampered ciphertext) to test explicit discard
+    let mut env_corrupt = sender.set_field(
+        r_corrupt,
+        "notes",
+        "title",
+        FieldValue::Text("Corrupt".to_owned()),
+        ConflictPolicy::LastWriteWins,
+        &key_v1,
+        t0 + 30,
+    )?;
+    if let Some(last) = env_corrupt.fermata_envelope.last_mut() {
+        *last ^= 0xFF;
+    }
+
+    let _ = relay.push_ops(
+        opus,
+        octave,
+        &[
+            env_v1,
+            env_v2.clone(),
+            env_future.clone(),
+            env_corrupt.clone(),
+        ],
+    )?;
+
+    #[cfg(feature = "sqlite")]
+    let sqlite_path = std::env::temp_dir().join(format!(
+        "cantus-quarantine-test-{}.sqlite3",
+        std::process::id()
+    ));
+    #[cfg(feature = "sqlite")]
+    let _ = std::fs::remove_file(&sqlite_path);
+
+    #[cfg(feature = "sqlite")]
+    {
+        let store1 = cantus_cadence::SqliteCadenceStore::open_file(&sqlite_path)?;
+        let mut recv1 =
+            CadenceEngine::new(store1, opus, octave, DeviceId::from_bytes([0x09; 16]), t0);
+        let summary = recv1.sync_with(&relay, "relay", &key_v1, t0 + 40)?;
+        assert_eq!(summary.applied_remote_ops, 1);
+        assert_eq!(summary.quarantined_ops, 3);
+        assert_eq!(summary.new_cursor, 4);
+        assert_eq!(recv1.persisted_quarantined_ops()?.len(), 3);
+    }
+
+    // Reopen fresh engine over the SAME SQLite file -> quarantine survived restart!
+    #[cfg(feature = "sqlite")]
+    let mut receiver = CadenceEngine::new(
+        cantus_cadence::SqliteCadenceStore::open_file(&sqlite_path)?,
+        opus,
+        octave,
+        DeviceId::from_bytes([0x09; 16]),
+        t0,
+    );
+    #[cfg(not(feature = "sqlite"))]
+    let mut receiver = {
+        let mut r = CadenceEngine::new(
+            MemoryCadenceStore::new(),
+            opus,
+            octave,
+            DeviceId::from_bytes([0x09; 16]),
+            t0,
+        );
+        let summary = r.sync_with(&relay, "relay", &key_v1, t0 + 40)?;
+        assert_eq!(summary.applied_remote_ops, 1);
+        assert_eq!(summary.quarantined_ops, 3);
+        r
+    };
+
+    assert_eq!(receiver.persisted_quarantined_ops()?.len(), 3);
+
+    // 1. Supply rotated EpochKey v2 during sync -> automatically recovers `env_v2`!
+    let sum_v2 = receiver.sync_with(&relay, "relay", &key_v2, t0 + 50)?;
+    assert_eq!(sum_v2.applied_remote_ops, 1);
+    assert_eq!(receiver.persisted_quarantined_ops()?.len(), 2);
+    assert_eq!(
+        receiver
+            .get_record(r_v2, &key_v2)?
+            .ok_or(CadenceError::NotFound)?
+            .fields["title"]
+            .value,
+        FieldValue::Text("Epoch 2 recovered".to_owned())
+    );
+
+    // 2. Local clock catches up -> `retry_quarantined_ops` recovers `env_future`!
+    let recovered_clock = receiver.retry_quarantined_ops(&key_v1, t0 + 20 * 60 * 1_000)?;
+    assert_eq!(recovered_clock, 1);
+    assert_eq!(receiver.persisted_quarantined_ops()?.len(), 1);
+    assert_eq!(
+        receiver
+            .get_record(r_future, &key_v1)?
+            .ok_or(CadenceError::NotFound)?
+            .fields["title"]
+            .value,
+        FieldValue::Text("Clock caught up".to_owned())
+    );
+
+    // 3. Explicitly discard the permanently corrupt envelope.
+    assert!(receiver.discard_quarantined_op(env_corrupt.op_id)?);
+    assert_eq!(receiver.persisted_quarantined_ops()?.len(), 0);
+
+    #[cfg(feature = "sqlite")]
+    let _ = std::fs::remove_file(&sqlite_path);
+    Ok(())
+}
+
+struct FlakyPurgeTransport {
+    inner: BlindRelayHub,
+    fail_purge: std::sync::atomic::AtomicBool,
+}
+
+impl SyncTransport for FlakyPurgeTransport {
+    fn push_ops(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        ops: &[EncryptedOpEnvelope],
+    ) -> Result<Vec<(OpId, u64)>, CadenceError> {
+        self.inner.push_ops(opus_id, octave_id, ops)
+    }
+
+    fn pull_ops(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        after_server_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<EncryptedOpEnvelope>, CadenceError> {
+        self.inner
+            .pull_ops(opus_id, octave_id, after_server_seq, limit)
+    }
+
+    fn purge_record_ops(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        record_id: RecordId,
+        keep_op_id: OpId,
+    ) -> Result<usize, CadenceError> {
+        if self.fail_purge.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(CadenceError::Transport("transient purge outage".to_owned()));
+        }
+        self.inner
+            .purge_record_ops(opus_id, octave_id, record_id, keep_op_id)
+    }
+
+    fn put_blob_chunk(
+        &self,
+        chunk: &cantus_cadence::EncryptedBlobChunk,
+    ) -> Result<(), CadenceError> {
+        self.inner.put_blob_chunk(chunk)
+    }
+
+    fn fetch_blob_chunk(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        chunk_hash: &[u8; 32],
+    ) -> Result<Option<cantus_cadence::EncryptedBlobChunk>, CadenceError> {
+        self.inner.fetch_blob_chunk(opus_id, octave_id, chunk_hash)
+    }
+
+    fn broadcast_presence(
+        &self,
+        frame: &cantus_cadence::EncryptedPresenceFrame,
+    ) -> Result<(), CadenceError> {
+        self.inner.broadcast_presence(frame)
+    }
+
+    fn poll_presence(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        exclude_device: DeviceId,
+    ) -> Result<Vec<cantus_cadence::EncryptedPresenceFrame>, CadenceError> {
+        self.inner.poll_presence(opus_id, octave_id, exclude_device)
+    }
+}
+
+#[test]
+fn transient_purge_failure_does_not_abort_pull_and_retries_automatically_next_sync()
+-> Result<(), CadenceError> {
+    let opus = OpusId::from_bytes([0x41; 16]);
+    let octave = OctaveId::from_bytes([0x42; 16]);
+    let key = EpochKey::generate(1)?;
+    let t0 = 1_768_100_000_000_u64;
+
+    let flaky = FlakyPurgeTransport {
+        inner: BlindRelayHub::new(),
+        fail_purge: std::sync::atomic::AtomicBool::new(false),
+    };
+
+    let mut dev_a = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        opus,
+        octave,
+        DeviceId::from_bytes([0x11; 16]),
+        t0,
+    );
+    let mut dev_b = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        opus,
+        octave,
+        DeviceId::from_bytes([0x22; 16]),
+        t0,
+    );
+
+    let secret_id = RecordId::from_bytes([0xd1; 16]);
+    let peer_id = RecordId::from_bytes([0xd2; 16]);
+
+    dev_a.set_field(
+        secret_id,
+        "notes",
+        "title",
+        FieldValue::Text("Historical secret".to_owned()),
+        ConflictPolicy::LastWriteWins,
+        &key,
+        t0 + 10,
+    )?;
+    dev_a.sync_with(&flaky, "relay", &key, t0 + 20)?;
+
+    // Device B pushes a new unrelated record while Device A shreds `secret_id`.
+    dev_b.set_field(
+        peer_id,
+        "notes",
+        "title",
+        FieldValue::Text("Remote peer record".to_owned()),
+        ConflictPolicy::LastWriteWins,
+        &key,
+        t0 + 30,
+    )?;
+    dev_b.sync_with(&flaky, "relay", &key, t0 + 40)?;
+    dev_a.shred_record(secret_id, "notes", &key, t0 + 50)?;
+
+    // Simulate transient purge outage: sync_with MUST still succeed and pull `peer_id`, while
+    // retaining `secret_id` in durable `pending_purges`!
+    flaky
+        .fail_purge
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let sum1 = dev_a.sync_with(&flaky, "relay", &key, t0 + 60)?;
+    assert_eq!(sum1.pushed_ops, 1);
+    assert!(dev_a.get_record(peer_id, &key)?.is_some());
+    assert_eq!(dev_a.pending_purges()?.len(), 1);
+    assert_eq!(flaky.inner.raw_durable_payloads(opus, octave)?.len(), 3);
+
+    // Relay recovers -> next sync_with drains the queued purge automatically!
+    flaky
+        .fail_purge
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let _ = dev_a.sync_with(&flaky, "relay", &key, t0 + 70)?;
+    assert_eq!(dev_a.pending_purges()?.len(), 0);
+    assert_eq!(flaky.inner.raw_durable_payloads(opus, octave)?.len(), 2);
+
+    // BlindRelayHub rejects a purge whose `keep_op_id` does not exist on the relay!
+    let bogus_err =
+        flaky
+            .inner
+            .purge_record_ops(opus, octave, peer_id, OpId::from_bytes([0xee; 16]));
+    assert_eq!(bogus_err, Err(CadenceError::NotFound));
+    assert_eq!(flaky.inner.raw_durable_payloads(opus, octave)?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn legacy_v1_record_snapshot_and_unkeyed_op_id_decode_and_open_cleanly() -> Result<(), CadenceError>
+{
+    let opus = OpusId::from_bytes([0x51; 16]);
+    let octave = OctaveId::from_bytes([0x52; 16]);
+    let rec_id = RecordId::from_bytes([0x53; 16]);
+    let dev = DeviceId::from_bytes([0x54; 16]);
+    let key = EpochKey::generate(1)?;
+    let hlc = Hlc::new(1_768_200_000_000, dev);
+
+    // 1. Construct an exact legacy v1 `RecordState` snapshot with a CollaborativeText field
+    //    (omitting pending_inserts/pending_deletes) followed by a second scalar field.
+    let mut enc = cantus_core::codec::WireEncoder::new();
+    enc.write_u8(1); // SNAPSHOT_SCHEMA_V1
+    enc.write_id16(rec_id.as_bytes());
+    enc.write_id16(opus.as_bytes());
+    enc.write_id16(octave.as_bytes());
+    enc.write_str("notes")?;
+    enc.write_bool(false); // trashed_at = None
+    enc.write_bool(false); // restored_at = None
+    enc.write_bool(false); // shredded_at = None
+    enc.write_hlc(&hlc);
+    enc.write_array_header(2); // 2 fields
+
+    // Field 1: "body" (CollaborativeText with 2 nodes, NO v2 pending arrays!)
+    enc.write_str("body")?;
+    enc.write_u8(0x05); // FieldValue::CollaborativeText tag
+    enc.write_array_header(2);
+    // Node 0: 'H', left_parent = None
+    enc.write_hlc(&hlc);
+    enc.write_u32(0);
+    enc.write_bool(false);
+    enc.write_u32('H' as u32);
+    enc.write_bool(false);
+    // Node 1: 'i', left_parent = Some((hlc, 0))
+    enc.write_hlc(&hlc);
+    enc.write_u32(1);
+    enc.write_bool(true);
+    enc.write_hlc(&hlc);
+    enc.write_u32(0);
+    enc.write_u32('i' as u32);
+    enc.write_bool(false);
+    // Cell footer for v1 (no resolved_at, no superseded)
+    enc.write_hlc(&hlc);
+    enc.write_u8(0x01); // LastWriteWins
+    enc.write_array_header(0); // 0 conflicts
+
+    // Field 2: "title" (Text = "Legacy") right after CollaborativeText proves stream alignment!
+    enc.write_str("title")?;
+    enc.write_u8(0x03); // FieldValue::Text tag
+    enc.write_str("Legacy")?;
+    enc.write_hlc(&hlc);
+    enc.write_u8(0x01);
+    enc.write_array_header(0);
+
+    let v1_bytes = enc.finish();
+    let decoded = RecordState::from_canonical_bytes(&v1_bytes)?;
+    assert_eq!(decoded.record_id, rec_id);
+    assert_eq!(decoded.collection, "notes");
+    let FieldValue::CollaborativeText(ref crdt) = decoded.fields["body"].value else {
+        return Err(CadenceError::FieldTypeMismatch);
+    };
+    assert_eq!(crdt.render_string(), "Hi");
+    assert_eq!(
+        decoded.fields["title"].value,
+        FieldValue::Text("Legacy".to_owned())
+    );
+
+    // 2. Construct an exact legacy v1 unkeyed-OpId `EncryptedOpEnvelope` and verify `open` works.
+    let legacy_op = SyncOp {
+        opus_id: opus,
+        octave_id: octave,
+        record_id: rec_id,
+        collection: "notes".to_owned(),
+        hlc,
+        kind: SyncOpKind::SetField {
+            field: "title".to_owned(),
+            value: FieldValue::Text("From v1 client".to_owned()),
+            policy: ConflictPolicy::LastWriteWins,
+            resolve_conflicts: false,
+            base_hlc: None,
+        },
+    };
+    let raw_op = legacy_op.to_canonical_bytes()?;
+    let legacy_op_id = OpId::from_canonical_op(&raw_op);
+    let b = legacy_op_id.as_bytes();
+    let ctx = cantus_fermata::EnvelopeContext {
+        opus_id: opus,
+        octave_id: octave,
+        record_id: rec_id,
+        version: u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+    };
+    let legacy_fermata = cantus_fermata::VaultEnvelope::seal(
+        &ctx,
+        &raw_op,
+        &[cantus_fermata::VaultRecipient::Epoch(&key)],
+        PaddingProfile::Bucket256,
+    )?;
+    let legacy_env = EncryptedOpEnvelope {
+        op_id: legacy_op_id,
+        opus_id: opus,
+        octave_id: octave,
+        record_id: rec_id,
+        device_id: dev,
+        hlc,
+        server_seq: Some(1),
+        fermata_envelope: legacy_fermata,
+    };
+    assert_eq!(legacy_env.open(&key)?, legacy_op);
+
+    // Tampering with op_id on the legacy envelope MUST still fail authentication!
+    let mut bad_env = legacy_env;
+    bad_env.op_id = OpId::from_bytes([0xaa; 16]);
+    assert!(bad_env.open(&key).is_err());
+    Ok(())
+}

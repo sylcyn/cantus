@@ -602,6 +602,66 @@ namespace Cantus.Broker
         public Task<string> ServerVersionAsync(CancellationToken cancellationToken = default) =>
             Task.Run(ServerVersion, cancellationToken);
 
+        public Cantus.Clef.RegisteredAccount RegisterUser(
+            byte[] opusId16,
+            byte[] octaveId16,
+            string username,
+            string password,
+            ulong nowMs)
+        {
+            byte[] uBytes = Encoding.UTF8.GetBytes(username);
+            byte[] pBytes = Encoding.UTF8.GetBytes(password);
+            byte[] userId = new byte[16];
+            CantusBuffer kitBuf = default;
+            NativeMethods.CheckStatus(NativeMethods.cantus_broker_client_register_user(
+                Handle.RawId, opusId16, octaveId16, uBytes, (nuint)uBytes.Length,
+                pBytes, (nuint)pBytes.Length, nowMs, userId, out ulong mkHandle, ref kitBuf));
+            string kit = Encoding.UTF8.GetString(NativeMethods.TakeAndFree(ref kitBuf));
+            return new Cantus.Clef.RegisteredAccount(userId, new MasterKeyHandle(mkHandle), kit);
+        }
+
+        public Task<Cantus.Clef.RegisteredAccount> RegisterUserAsync(
+            byte[] opusId16,
+            byte[] octaveId16,
+            string username,
+            string password,
+            ulong nowMs,
+            CancellationToken cancellationToken = default) =>
+            Task.Run(() => RegisterUser(opusId16, octaveId16, username, password, nowMs), cancellationToken);
+
+        public Cantus.Clef.LoginResult LoginPassword(
+            byte[] opusId16,
+            string username,
+            string password,
+            uint? totpCode = null)
+        {
+            byte[] uBytes = Encoding.UTF8.GetBytes(username);
+            byte[] pBytes = Encoding.UTF8.GetBytes(password);
+            CantusBuffer tokBuf = default;
+            long totpArg = totpCode.HasValue ? totpCode.Value : -1;
+            NativeMethods.CheckStatus(NativeMethods.cantus_broker_client_login_password(
+                Handle.RawId, opusId16, uBytes, (nuint)uBytes.Length,
+                pBytes, (nuint)pBytes.Length, totpArg, ref tokBuf, out ulong mkHandle));
+            return new Cantus.Clef.LoginResult(NativeMethods.TakeAndFree(ref tokBuf), new MasterKeyHandle(mkHandle));
+        }
+
+        public Task<Cantus.Clef.LoginResult> LoginPasswordAsync(
+            byte[] opusId16,
+            string username,
+            string password,
+            uint? totpCode = null,
+            CancellationToken cancellationToken = default) =>
+            Task.Run(() => LoginPassword(opusId16, username, password, totpCode), cancellationToken);
+
+        public void Authenticate(byte[] identityTokenBytes)
+        {
+            NativeMethods.CheckStatus(NativeMethods.cantus_broker_client_authenticate(
+                Handle.RawId, identityTokenBytes, (nuint)identityTokenBytes.Length));
+        }
+
+        public Task AuthenticateAsync(byte[] identityTokenBytes, CancellationToken cancellationToken = default) =>
+            Task.Run(() => Authenticate(identityTokenBytes), cancellationToken);
+
         public void Dispose() => Handle.Dispose();
     }
 }
@@ -639,6 +699,15 @@ namespace Cantus.Clef
             NativeMethods.CheckStatus(NativeMethods.cantus_ipc_server_start_unlocked(
                 masterKey.RawId, opusId16, octaveId16, userId16, nowMs, ttlMs, out ulong h, ref descBuf));
             return new LocalIpcServer(h, NativeMethods.TakeAndFree(ref descBuf));
+        }
+
+        public byte[] IssueAppDescriptor(string appId)
+        {
+            byte[] appBytes = Encoding.UTF8.GetBytes(appId);
+            CantusBuffer descBuf = default;
+            NativeMethods.CheckStatus(NativeMethods.cantus_ipc_server_issue_app_descriptor(
+                _handle.RawId, appBytes, (nuint)appBytes.Length, ref descBuf));
+            return NativeMethods.TakeAndFree(ref descBuf);
         }
 
         public void Dispose() => _handle.Dispose();

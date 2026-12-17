@@ -577,13 +577,14 @@ fn partial_sink_failure_advances_tip_without_forking_and_memory_rejects_duplicat
 
     struct ToggleFailingSink {
         should_fail: AtomicBool,
+        inner: MemoryAuditSink,
     }
     impl AuditSink for ToggleFailingSink {
-        fn write_entry(&self, _entry: &cantus_score::SignedAuditEntry) -> Result<(), ScoreError> {
+        fn write_entry(&self, entry: &cantus_score::SignedAuditEntry) -> Result<(), ScoreError> {
             if self.should_fail.load(Ordering::Acquire) {
                 Err(ScoreError::Storage("simulated sink outage".to_owned()))
             } else {
-                Ok(())
+                self.inner.write_entry(entry)
             }
         }
     }
@@ -594,9 +595,32 @@ fn partial_sink_failure_advances_tip_without_forking_and_memory_rejects_duplicat
     let vk = signer.verifying_key();
     let audit_key = EpochKey::generate(1)?;
 
+    // First verify TOTAL failure (0 sinks succeeded) returns the raw sink error and does NOT
+    // advance the tip so retrying produces seq = 1 cleanly.
+    let solo_flaky = Arc::new(ToggleFailingSink {
+        should_fail: AtomicBool::new(true),
+        inner: MemoryAuditSink::new(),
+    });
+    let solo_logger = ScoreLogger::builder(opus, octave, SigningKeyPair::generate()?)
+        .allow_plaintext_opt_in()
+        .write_to(Arc::clone(&solo_flaky) as Arc<dyn AuditSink>)
+        .build()?;
+    assert!(matches!(
+        solo_logger.info("clef.total_fail", 500),
+        Err(ScoreError::Storage(_))
+    ));
+    solo_flaky.should_fail.store(false, Ordering::Release);
+    let retried = solo_logger
+        .info("clef.total_fail", 501)?
+        .ok_or_else(|| ScoreError::Storage("missing retried entry".to_owned()))?;
+    assert_eq!(retried.seq, 1);
+
+    // Now verify PARTIAL fan-out (1 succeeded, 1 failed) returns `ScoreError::PartialWrite`
+    // carrying the committed `SignedAuditEntry` so callers can backfill the failed sink directly!
     let healthy = Arc::new(MemoryAuditSink::new());
     let flaky = Arc::new(ToggleFailingSink {
         should_fail: AtomicBool::new(true),
+        inner: MemoryAuditSink::new(),
     });
 
     let logger = ScoreLogger::builder(opus, octave, signer)
@@ -605,20 +629,40 @@ fn partial_sink_failure_advances_tip_without_forking_and_memory_rejects_duplicat
         .write_to(Arc::clone(&flaky) as Arc<dyn AuditSink>)
         .build()?;
 
-    // Entry 1 succeeds on `healthy` and fails on `flaky`: error propagates, yet tip advances!
-    assert!(logger.info("clef.first", 1_000).is_err());
+    let err = logger
+        .info("clef.first", 1_000)
+        .err()
+        .ok_or_else(|| ScoreError::Storage("expected PartialWrite".to_owned()))?;
+    let ScoreError::PartialWrite {
+        entry: committed_e1,
+        succeeded_sinks,
+        failed_sinks,
+        cause,
+    } = err
+    else {
+        return Err(ScoreError::Storage(format!(
+            "expected PartialWrite, got {err}"
+        )));
+    };
+    assert_eq!(committed_e1.seq, 1);
+    assert_eq!(succeeded_sinks, 1);
+    assert_eq!(failed_sinks, 1);
+    assert!(matches!(*cause, ScoreError::Storage(_)));
     assert_eq!(healthy.list_entries(opus, octave)?.len(), 1);
     assert_eq!(healthy.latest_tip(opus, octave)?.0, 1);
 
-    // Next entry gets `seq = 2` chained cleanly onto entry 1 — zero fork or duplicate-seq error!
+    // Once `flaky` recovers, backfill entry 1 directly and continue logging seq = 2 with zero fork!
     flaky.should_fail.store(false, Ordering::Release);
+    flaky.write_entry(&committed_e1)?;
     let e2 = logger
         .info("clef.second", 2_000)?
         .ok_or_else(|| ScoreError::Storage("missing entry 2".to_owned()))?;
     assert_eq!(e2.seq, 2);
 
     let entries = healthy.list_entries(opus, octave)?;
+    let flaky_entries = flaky.inner.list_entries(opus, octave)?;
     assert_eq!(entries.len(), 2);
+    assert_eq!(flaky_entries, entries);
     verify_audit_chain(&entries, None, &[], |_| Some(vk))?;
 
     // Attempting to overwrite an existing sequence in MemoryAuditSink fails closed!

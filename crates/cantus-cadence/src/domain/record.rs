@@ -135,15 +135,29 @@ impl FieldValue {
         Ok(())
     }
 
-    /// Decodes a canonical [`FieldValue`].
+    /// Decodes a canonical [`FieldValue`] (current v2 encoding).
     pub fn decode(dec: &mut WireDecoder<'_>) -> Result<Self, CadenceError> {
+        Self::decode_with_snapshot_version(dec, SNAPSHOT_SCHEMA_V2)
+    }
+
+    pub(crate) fn decode_with_snapshot_version(
+        dec: &mut WireDecoder<'_>,
+        snapshot_version: u8,
+    ) -> Result<Self, CadenceError> {
         match dec.read_u8()? {
             VAL_NULL => Ok(Self::Null),
             VAL_BOOL => Ok(Self::Bool(dec.read_bool()?)),
             VAL_INT64 => Ok(Self::Int64(dec.read_u64()?.cast_signed())),
             VAL_TEXT => Ok(Self::Text(dec.read_str()?.to_owned())),
             VAL_BYTES => Ok(Self::Bytes(dec.read_bytes()?.to_vec())),
-            VAL_COLLAB_TEXT => Ok(Self::CollaborativeText(TextCrdt::decode_state(dec)?)),
+            VAL_COLLAB_TEXT => {
+                let crdt = if snapshot_version == SNAPSHOT_SCHEMA_V1 {
+                    TextCrdt::decode_state_v1(dec)?
+                } else {
+                    TextCrdt::decode_state(dec)?
+                };
+                Ok(Self::CollaborativeText(crdt))
+            }
             VAL_TEXT_LIST => {
                 let count = dec.enter_array()? as usize;
                 let mut items = Vec::with_capacity(count);
@@ -471,14 +485,14 @@ impl RecordState {
         let mut fields = BTreeMap::new();
         for _ in 0..field_count {
             let name = dec.read_str()?.to_owned();
-            let value = FieldValue::decode(&mut dec)?;
+            let value = FieldValue::decode_with_snapshot_version(&mut dec, ver)?;
             let cell_hlc = dec.read_hlc()?;
             let policy = ConflictPolicy::from_u8(dec.read_u8()?)?;
             let c_count = dec.enter_array()? as usize;
             let mut conflicts = Vec::with_capacity(c_count);
             for _ in 0..c_count {
                 let c_hlc = dec.read_hlc()?;
-                let c_val = FieldValue::decode(&mut dec)?;
+                let c_val = FieldValue::decode_with_snapshot_version(&mut dec, ver)?;
                 conflicts.push(FieldConflict {
                     hlc: c_hlc,
                     value: c_val,

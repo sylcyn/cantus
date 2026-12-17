@@ -88,8 +88,12 @@ var (
 	procBrokerStart       *syscall.LazyProc
 	procBrokerConnect     *syscall.LazyProc
 	procBrokerServerVer   *syscall.LazyProc
+	procBrokerRegUser     *syscall.LazyProc
+	procBrokerLoginPw     *syscall.LazyProc
+	procBrokerAuth        *syscall.LazyProc
 	procCadenceSyncBroker *syscall.LazyProc
 	procIpcServerStart    *syscall.LazyProc
+	procIpcIssueAppDesc   *syscall.LazyProc
 	procIpcClientConnect  *syscall.LazyProc
 	procIpcRequestAppKey  *syscall.LazyProc
 	procIpcClientLock     *syscall.LazyProc
@@ -143,8 +147,12 @@ func ensureLoaded() error {
 		procBrokerStart = dll.NewProc("cantus_broker_start_in_memory")
 		procBrokerConnect = dll.NewProc("cantus_broker_connect")
 		procBrokerServerVer = dll.NewProc("cantus_broker_client_server_version")
+		procBrokerRegUser = dll.NewProc("cantus_broker_client_register_user")
+		procBrokerLoginPw = dll.NewProc("cantus_broker_client_login_password")
+		procBrokerAuth = dll.NewProc("cantus_broker_client_authenticate")
 		procCadenceSyncBroker = dll.NewProc("cantus_cadence_sync_with_broker")
 		procIpcServerStart = dll.NewProc("cantus_ipc_server_start_unlocked")
+		procIpcIssueAppDesc = dll.NewProc("cantus_ipc_server_issue_app_descriptor")
 		procIpcClientConnect = dll.NewProc("cantus_ipc_client_connect")
 		procIpcRequestAppKey = dll.NewProc("cantus_ipc_client_request_app_key")
 		procIpcClientLock = dll.NewProc("cantus_ipc_client_lock")
@@ -789,6 +797,56 @@ func (c *BrokerClient) ServerVersion() (string, error) {
 	return string(takeAndFree(&out)), nil
 }
 
+func (c *BrokerClient) RegisterUser(opusID, octaveID [16]byte, username, password string, nowMs uint64) ([16]byte, *MasterKey, string, error) {
+	ub, pb := []byte(username), []byte(password)
+	var uid [16]byte
+	var mk uint64
+	var kitBuf cantusBuffer
+	r, _, _ := procBrokerRegUser.Call(
+		uintptr(c.handle),
+		uintptr(unsafe.Pointer(&opusID[0])),
+		uintptr(unsafe.Pointer(&octaveID[0])),
+		slicePtr(ub), uintptr(len(ub)),
+		slicePtr(pb), uintptr(len(pb)),
+		uintptr(nowMs),
+		uintptr(unsafe.Pointer(&uid[0])),
+		uintptr(unsafe.Pointer(&mk)),
+		uintptr(unsafe.Pointer(&kitBuf)),
+	)
+	if err := checkStatus(r); err != nil {
+		return uid, nil, "", err
+	}
+	return uid, &MasterKey{handle: mk}, string(takeAndFree(&kitBuf)), nil
+}
+
+func (c *BrokerClient) LoginPassword(opusID [16]byte, username, password string) ([]byte, *MasterKey, error) {
+	ub, pb := []byte(username), []byte(password)
+	var tokBuf cantusBuffer
+	var mk uint64
+	negOne := int64(-1)
+	r, _, _ := procBrokerLoginPw.Call(
+		uintptr(c.handle),
+		uintptr(unsafe.Pointer(&opusID[0])),
+		slicePtr(ub), uintptr(len(ub)),
+		slicePtr(pb), uintptr(len(pb)),
+		uintptr(negOne),
+		uintptr(unsafe.Pointer(&tokBuf)),
+		uintptr(unsafe.Pointer(&mk)),
+	)
+	if err := checkStatus(r); err != nil {
+		return nil, nil, err
+	}
+	return takeAndFree(&tokBuf), &MasterKey{handle: mk}, nil
+}
+
+func (c *BrokerClient) Authenticate(token []byte) error {
+	r, _, _ := procBrokerAuth.Call(
+		uintptr(c.handle),
+		slicePtr(token), uintptr(len(token)),
+	)
+	return checkStatus(r)
+}
+
 func (c *BrokerClient) Close() error {
 	if c == nil || c.handle == 0 {
 		return nil
@@ -827,6 +885,20 @@ func StartLocalIpcUnlocked(mk *MasterKey, opusID, octaveID, userID [16]byte, now
 		handle:     h,
 		Descriptor: takeAndFree(&descBuf),
 	}, nil
+}
+
+func (s *LocalIpcServer) IssueAppDescriptor(appID string) ([]byte, error) {
+	ab := []byte(appID)
+	var descBuf cantusBuffer
+	r, _, _ := procIpcIssueAppDesc.Call(
+		uintptr(s.handle),
+		slicePtr(ab), uintptr(len(ab)),
+		uintptr(unsafe.Pointer(&descBuf)),
+	)
+	if err := checkStatus(r); err != nil {
+		return nil, err
+	}
+	return takeAndFree(&descBuf), nil
 }
 
 func (s *LocalIpcServer) Close() error {

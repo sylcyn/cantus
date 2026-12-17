@@ -154,26 +154,59 @@ Assert(c1.GetRecordStatus(syncAppKey, recordId) == RecordLifecycleStatus.Active,
 c1.Shred(syncAppKey, recordId, "notes", t0 + 290);
 Assert(c1.GetRecordStatus(syncAppKey, recordId) == RecordLifecycleStatus.Shredded, "Expected Shredded");
 
-// 7. Live encrypted TCP BrokerServer + pinned BrokerClient (async) + Cadence sync over TCP
+// 7. Live encrypted TCP BrokerServer + pinned BrokerClient (async) + OPAQUE auth + Cadence sync over TCP
 using BrokerServer brokerServer = BrokerServer.StartInMemory("127.0.0.1:0");
 using BrokerClient brokerClient = await BrokerClient.ConnectAsync(brokerServer.LocalAddr, brokerServer.NodeVerifyingKey);
+using BrokerClient brokerClientB = await BrokerClient.ConnectAsync(brokerServer.LocalAddr, brokerServer.NodeVerifyingKey);
 Assert(await brokerClient.ServerVersionAsync() == fourPart, "Broker server version mismatch over TCP");
 
 byte[] tcpRec = Enumerable.Repeat((byte)0xbc, 16).ToArray();
 using CadenceClient tcpA = CadenceClient.CreateInMemory(ClefClient.DefaultId, ClefClient.DefaultId, dev1, t0);
 using CadenceClient tcpB = CadenceClient.CreateInMemory(ClefClient.DefaultId, ClefClient.DefaultId, dev2, t0);
 tcpA.SetTextField(syncAppKey, tcpRec, "notes", "title", "TCP Encrypted Sync", t0 + 300);
+
+// Unauthenticated sync must fail closed by default!
+bool unauthRejected = false;
+try { _ = await tcpA.SyncWithAsync(brokerClient, "tcp-a", syncAppKey, t0 + 305); }
+catch (CantusException) { unauthRejected = true; }
+Assert(unauthRejected, "Unauthenticated broker sync must fail closed");
+
+using RegisteredAccount brokerReg = await brokerClient.RegisterUserAsync(
+    ClefClient.DefaultId, ClefClient.DefaultId, "dotnet_tcp_alice", "Strong!Pass99#Broker", t0);
+using LoginResult brokerLogin = await brokerClient.LoginPasswordAsync(
+    ClefClient.DefaultId, "dotnet_tcp_alice", "Strong!Pass99#Broker");
+await brokerClientB.AuthenticateAsync(brokerLogin.IdentityTokenBytes);
+
 SyncStats pushTcp = await tcpA.SyncWithAsync(brokerClient, "tcp-a", syncAppKey, t0 + 310);
 Assert(pushTcp.PushedOps == 1, "Expected 1 op pushed over TCP");
-SyncStats pullTcp = await tcpB.SyncWithAsync(brokerClient, "tcp-b", syncAppKey, t0 + 320);
+SyncStats pullTcp = await tcpB.SyncWithAsync(brokerClientB, "tcp-b", syncAppKey, t0 + 320);
 Assert(pullTcp.AppliedRemoteOps == 1, "Expected 1 op applied over TCP");
 Assert(tcpB.GetTextField(syncAppKey, tcpRec, "title") == "TCP Encrypted Sync", "TCP synced field mismatch");
 
-// 8. Mode 2 cross-process LocalIpcServer / LocalIpcClient isolated AppKeys (async) + Lock
+// 8. Mode 2 cross-process LocalIpcServer / LocalIpcClient per-app isolated descriptors (async) + Lock
 using LocalIpcServer ipcServer = LocalIpcServer.StartUnlocked(umk, opus, octaveHome, aliceId, t0, 60_000);
-using LocalIpcClient ipcClient = await LocalIpcClient.ConnectAsync(ipcServer.DescriptorBytes);
-using AppSessionGrant ipcTodo = await ipcClient.RequestAppKeyAsync("todo", t0 + 100);
-using AppSessionGrant ipcContacts = await ipcClient.RequestAppKeyAsync("contacts", t0 + 100);
+using LocalIpcClient ipcCtrl = await LocalIpcClient.ConnectAsync(ipcServer.DescriptorBytes);
+using LocalIpcClient ipcTodoClient = await LocalIpcClient.ConnectAsync(ipcServer.IssueAppDescriptor("todo"));
+using LocalIpcClient ipcContactsClient = await LocalIpcClient.ConnectAsync(ipcServer.IssueAppDescriptor("contacts"));
+
+// Controller cannot fetch app keys; "todo" cannot fetch "contacts" or lock the daemon!
+bool ctrlGrantBlocked = false;
+try { using var _ = await ipcCtrl.RequestAppKeyAsync("todo", t0 + 100); }
+catch (CantusException ex) when (ex.Status == CantusStatus.DecryptionFailed) { ctrlGrantBlocked = true; }
+Assert(ctrlGrantBlocked, "Controller descriptor must not be able to mint app keys by default");
+
+bool crossAppIpcBlocked = false;
+try { using var _ = await ipcTodoClient.RequestAppKeyAsync("contacts", t0 + 100); }
+catch (CantusException ex) when (ex.Status == CantusStatus.DecryptionFailed) { crossAppIpcBlocked = true; }
+Assert(crossAppIpcBlocked, "App-scoped IPC client must not fetch sibling app keys");
+
+bool appLockBlocked = false;
+try { ipcTodoClient.Lock(); }
+catch (CantusException ex) when (ex.Status == CantusStatus.DecryptionFailed) { appLockBlocked = true; }
+Assert(appLockBlocked, "App-scoped IPC client must not lock the vault daemon");
+
+using AppSessionGrant ipcTodo = await ipcTodoClient.RequestAppKeyAsync("todo", t0 + 100);
+using AppSessionGrant ipcContacts = await ipcContactsClient.RequestAppKeyAsync("contacts", t0 + 100);
 Assert(ipcTodo.TokenBytes.Length > 0, "Expected signed token bytes from IPC");
 byte[] ipcOpened = Vault.OpenForApp(ipcTodo.AppKey, opus, octaveHome, recordId, 1, sealedEnv);
 Assert(ipcOpened.SequenceEqual(plaintext), "Mode 2 IPC derived AppKey must match direct AppKey");
@@ -181,9 +214,9 @@ bool ipcCrossBlocked = false;
 try { Vault.OpenForApp(ipcContacts.AppKey, opus, octaveHome, recordId, 1, sealedEnv); }
 catch (CantusException ex) when (ex.Status == CantusStatus.NotFound) { ipcCrossBlocked = true; }
 Assert(ipcCrossBlocked, "Mode 2 IPC cross-app key must be isolated");
-ipcClient.Lock();
+ipcCtrl.Lock();
 bool lockedRejected = false;
-try { using var _ = ipcClient.RequestAppKey("todo", t0 + 200); }
+try { using var _ = ipcTodoClient.RequestAppKey("todo", t0 + 200); }
 catch (CantusException ex) when (ex.Status == CantusStatus.DecryptionFailed) { lockedRejected = true; }
 Assert(lockedRejected, "Locked Mode 2 IPC daemon must reject AppKey requests");
 

@@ -268,12 +268,14 @@ impl ScoreLogger {
             actor_signer,
         )?;
 
-        let mut any_written = false;
+        let mut succeeded_sinks = 0usize;
+        let mut failed_sinks = 0usize;
         let mut first_err: Option<ScoreError> = None;
         for sink in &self.sinks {
             match sink.write_entry(&entry) {
-                Ok(()) => any_written = true,
+                Ok(()) => succeeded_sinks += 1,
                 Err(err) => {
+                    failed_sinks += 1;
                     if first_err.is_none() {
                         first_err = Some(err);
                     }
@@ -283,11 +285,19 @@ impl ScoreLogger {
 
         // Advance the chain tip whenever zero sinks exist or at least one sink accepted `entry`
         // so subsequent events never fork or collide on `entry.seq` after a partial fan-out error.
-        if self.sinks.is_empty() || any_written {
+        if self.sinks.is_empty() || succeeded_sinks > 0 {
             *tip_guard = (entry.seq, entry.entry_hash);
         }
         drop(tip_guard);
         if let Some(err) = first_err {
+            if succeeded_sinks > 0 {
+                return Err(ScoreError::PartialWrite {
+                    entry: Box::new(entry),
+                    succeeded_sinks,
+                    failed_sinks,
+                    cause: Box::new(err),
+                });
+            }
             return Err(err);
         }
         Ok(Some(entry))

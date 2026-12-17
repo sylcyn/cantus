@@ -8,7 +8,11 @@ use cantus_core::{OctaveId, OpusId, RecordFilter, RecordId};
 use crate::domain::blobs::EncryptedBlobChunk;
 use crate::domain::ops::{EncryptedOpEnvelope, OpId};
 use crate::error::CadenceError;
-use crate::ports::store::{CadenceStore, StoredRecordRow};
+use crate::ports::store::{
+    CadenceStore, PendingRecordPurge, QuarantinedOpEnvelope, StoredRecordRow,
+};
+
+const MAX_PERSISTED_QUARANTINE: usize = 4_096;
 
 #[derive(Default)]
 struct MemoryState {
@@ -16,6 +20,8 @@ struct MemoryState {
     records: BTreeMap<RecordId, StoredRecordRow>,
     cursors: BTreeMap<String, u64>,
     blobs: BTreeMap<[u8; 32], EncryptedBlobChunk>,
+    quarantined: BTreeMap<(OpusId, OctaveId, OpId), QuarantinedOpEnvelope>,
+    pending_purges: BTreeMap<(OpusId, OctaveId, RecordId), PendingRecordPurge>,
 }
 
 /// Zero-dependency in-memory implementation of [`CadenceStore`].
@@ -218,5 +224,88 @@ impl CadenceStore for MemoryCadenceStore {
             s.records.insert(row.record_id, row.clone());
         }
         Ok(())
+    }
+
+    fn save_quarantined_op(&self, item: &QuarantinedOpEnvelope) -> Result<(), CadenceError> {
+        let mut s = self.write()?;
+        let key = (
+            item.envelope.opus_id,
+            item.envelope.octave_id,
+            item.envelope.op_id,
+        );
+        if !s.quarantined.contains_key(&key)
+            && s.quarantined.len() >= MAX_PERSISTED_QUARANTINE
+            && let Some(oldest_key) = s
+                .quarantined
+                .iter()
+                .min_by_key(|(_, v)| v.quarantined_at_ms)
+                .map(|(k, _)| *k)
+        {
+            s.quarantined.remove(&oldest_key);
+        }
+        s.quarantined.insert(key, item.clone());
+        Ok(())
+    }
+
+    fn list_quarantined_ops(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+    ) -> Result<Vec<QuarantinedOpEnvelope>, CadenceError> {
+        let s = self.read()?;
+        let mut out: Vec<QuarantinedOpEnvelope> = s
+            .quarantined
+            .values()
+            .filter(|q| q.envelope.opus_id == opus_id && q.envelope.octave_id == octave_id)
+            .cloned()
+            .collect();
+        out.sort_by_key(|q| q.envelope.hlc);
+        Ok(out)
+    }
+
+    fn delete_quarantined_op(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        op_id: OpId,
+    ) -> Result<bool, CadenceError> {
+        Ok(self
+            .write()?
+            .quarantined
+            .remove(&(opus_id, octave_id, op_id))
+            .is_some())
+    }
+
+    fn queue_pending_purge(&self, purge: &PendingRecordPurge) -> Result<(), CadenceError> {
+        self.write()?
+            .pending_purges
+            .insert((purge.opus_id, purge.octave_id, purge.record_id), *purge);
+        Ok(())
+    }
+
+    fn list_pending_purges(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+    ) -> Result<Vec<PendingRecordPurge>, CadenceError> {
+        let s = self.read()?;
+        Ok(s.pending_purges
+            .values()
+            .filter(|p| p.opus_id == opus_id && p.octave_id == octave_id)
+            .copied()
+            .collect())
+    }
+
+    fn clear_pending_purge(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        record_id: RecordId,
+    ) -> Result<bool, CadenceError> {
+        Ok(self
+            .write()?
+            .pending_purges
+            .remove(&(opus_id, octave_id, record_id))
+            .is_some())
     }
 }

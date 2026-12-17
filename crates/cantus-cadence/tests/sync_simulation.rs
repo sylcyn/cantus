@@ -530,9 +530,11 @@ fn cadence_pure_rust_migrations_render_sqlite_and_postgres_and_snapshot() -> Res
     let snap = cantus_cadence::adapters::migrations::schema_snapshot()?;
 
     assert!(sqlite_sql.contains("CREATE TABLE IF NOT EXISTS cadence_ops"));
+    assert!(sqlite_sql.contains("CREATE TABLE IF NOT EXISTS cadence_quarantined_ops"));
+    assert!(sqlite_sql.contains("CREATE TABLE IF NOT EXISTS cadence_pending_purges"));
     assert!(pg_sql.contains("op_id BYTEA PRIMARY KEY NOT NULL"));
     assert!(pg_sql.contains("shredded BOOLEAN NOT NULL DEFAULT FALSE"));
-    assert_eq!(snap.tables().len(), 4);
+    assert_eq!(snap.tables().len(), 6);
     assert_eq!(snap.indexes().len(), 3);
     Ok(())
 }
@@ -614,9 +616,11 @@ fn shared_sqlite_connection_coexists_with_clef_and_supports_rollback() -> Result
     assert_eq!(trashed.len(), 1);
     assert_eq!(trashed[0].record_id, rec_trashed);
 
-    // 3. Roll back cadence v1 cleanly without disturbing clef_* tables in the same DB!
-    let rolled = engine.store().rollback_last_migration()?;
-    assert_eq!(rolled, Some(1));
+    // 3. Roll back cadence v2 & v1 cleanly without disturbing clef_* tables in the same DB!
+    let rolled_v2 = engine.store().rollback_last_migration()?;
+    assert_eq!(rolled_v2, Some(2));
+    let rolled_v1 = engine.store().rollback_last_migration()?;
+    assert_eq!(rolled_v1, Some(1));
     assert_eq!(
         clef_svc
             .store()

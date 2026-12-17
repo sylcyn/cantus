@@ -225,12 +225,30 @@ fn write_restricted_file(path: &Path, bytes: &[u8]) -> Result<(), BrokerError> {
         std::fs::create_dir_all(parent)
             .map_err(|e| BrokerError::Io(format!("create key directory failed: {e}")))?;
     }
-    std::fs::write(path, bytes)
-        .map_err(|e| BrokerError::Io(format!("write key file failed: {e}")))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| BrokerError::Io(format!("open key file failed: {e}")))?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| {
+                let _ = std::fs::remove_file(path);
+                BrokerError::Io(format!("restrict key file permissions failed: {e}"))
+            })?;
+        file.write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| BrokerError::Io(format!("write key file failed: {e}")))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)
+            .map_err(|e| BrokerError::Io(format!("write key file failed: {e}")))?;
     }
     Ok(())
 }

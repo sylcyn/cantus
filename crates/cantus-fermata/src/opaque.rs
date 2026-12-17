@@ -1,14 +1,17 @@
-//! RFC 9807-aligned Augmented PAKE (`OPAQUE`: `Ristretto255-OPRF` + `Argon2id` + `3DH` mutual AKE).
+//! Augmented PAKE modeled on RFC 9807 `OPAQUE` (`Ristretto255-OPRF` + `Argon2id` + `3DH` AKE),
+//! instantiated over `BLAKE3` rather than SHA-512/HKDF (not wire-interoperable with third-party
+//! SHA-512 RFC 9807 clients).
 //!
 //! Protects user passwords against BOTH server eavesdropping AND offline dictionary cracking on
 //! stolen database dumps:
 //! * The server never sees plaintext passwords (only blinded Ristretto255 points `r * H(password)`).
 //! * Persisted database records contain **zero** offline-testable password verifiers without the
 //!   server's separate `oprf_seed`.
-//! * Unknown or disabled accounts receive RFC 9807-style fake `KE2` responses indistinguishable on
-//!   the wire from real accounts, preventing account enumeration.
-//! * `3DH` mutual authentication binds `KE1`, `KE2`, `credential_id`, and `Argon2Params` into
-//!   both `server_mac` and `client_mac`.
+//! * Unknown or disabled accounts execute an indistinguishable dummy `3DH` + fake `KE2` path,
+//!   preventing account enumeration.
+//! * `3DH` mutual authentication binds application context, `KE1`, `KE2`, `credential_id`, and
+//!   `Argon2Params` into `server_mac`, `client_mac`, and a shared `session_key` returned to both
+//!   client and server.
 
 use cantus_core::SecretBytes;
 use cantus_core::codec::{WireDecoder, WireEncoder};
@@ -32,10 +35,12 @@ const CTX_CLIENT_AKE_SK: &str = "cantus.opaque.v1.client-ake-sk";
 const CTX_CREDENTIAL_MASK: &str = "cantus.opaque.v1.credential-mask";
 const CTX_ENVELOPE_MAC_DOMAIN: &[u8] = b"cantus.opaque.v1.envelope-mac\0";
 const CTX_PREAMBLE_DOMAIN: &[u8] = b"cantus.opaque.v1.3dh-preamble\0";
+const OPAQUE_APP_CONTEXT: &[u8] = b"cantus-clef-opaque-v1";
 const CTX_AKE_KM2: &str = "cantus.opaque.v1.3dh.km2";
 const CTX_AKE_KM3: &str = "cantus.opaque.v1.3dh.km3";
 const CTX_AKE_SESSION_KEY: &str = "cantus.opaque.v1.3dh.session-key";
 const CTX_FAKE_MASKING_KEY: &str = "cantus.opaque.v1.fake-masking-key";
+const CTX_FAKE_CLIENT_SK: &str = "cantus.opaque.v1.fake-client-sk";
 
 /// Length in bytes of an OPAQUE masked credential response (`server_pk || nonce || auth_tag`).
 pub const OPAQUE_MASKED_RESPONSE_LEN: usize = 96;
@@ -185,7 +190,7 @@ impl OpaqueServerSetup {
             &eph_public,
             argon2_params,
         )?;
-        let (km2, km3, _session_key) = derive_3dh_keys(&dh1, &dh2, &dh3, &preamble);
+        let (km2, km3, session_key) = derive_3dh_keys(&dh1, &dh2, &dh3, &preamble);
         let server_mac = prim::keyed_hash(&km2, &preamble);
         let client_mac_input = hash_two(&preamble, &server_mac);
         let expected_client_mac = prim::keyed_hash(&km3, &client_mac_input);
@@ -202,13 +207,15 @@ impl OpaqueServerSetup {
             },
             OpaqueServerLoginState {
                 expected_client_mac,
+                session_key,
                 is_fake: false,
             },
         ))
     }
 
-    /// Server-side RFC 9807 fake `KE2` for unknown or disabled accounts so Step 1 leaks zero
-    /// information about whether a username exists or is disabled.
+    /// Server-side fake `KE2` for unknown or disabled accounts executing the exact same OPRF,
+    /// credential masking, and 3DH computation path so Step 1 leaks neither wire structure nor
+    /// timing differences about whether a username exists or is disabled.
     pub fn start_fake_login(
         &self,
         ke1: &OpaqueLoginRequest,
@@ -219,12 +226,15 @@ impl OpaqueServerSetup {
         let fake_ku = prim::oprf_derive_key_scalar(self.oprf_seed.as_slice(), fake_credential_id);
         let evaluated_element = prim::oprf_evaluate(fake_ku.as_slice(), &ke1.blinded_element)?;
 
-        let mut fake_mask_input =
+        let mut fake_seed_input =
             Vec::with_capacity(self.oprf_seed.len() + fake_credential_id.len());
-        fake_mask_input.extend_from_slice(self.oprf_seed.as_slice());
-        fake_mask_input.extend_from_slice(fake_credential_id);
-        let mut fake_masking_key = prim::kdf_derive_key(CTX_FAKE_MASKING_KEY, &fake_mask_input);
-        zeroize_slice(&mut fake_mask_input);
+        fake_seed_input.extend_from_slice(self.oprf_seed.as_slice());
+        fake_seed_input.extend_from_slice(fake_credential_id);
+        let mut fake_masking_key = prim::kdf_derive_key(CTX_FAKE_MASKING_KEY, &fake_seed_input);
+        let mut fake_client_secret = prim::kdf_derive_key(CTX_FAKE_CLIENT_SK, &fake_seed_input);
+        zeroize_slice(&mut fake_seed_input);
+        let fake_client_public = prim::x25519_public_from_secret(&fake_client_secret)?;
+        zeroize_slice(&mut fake_client_secret);
 
         let masking_nonce = prim::random_array::<32>()?;
         let fake_nonce = prim::random_array::<32>()?;
@@ -239,9 +249,27 @@ impl OpaqueServerSetup {
         zeroize_slice(&mut fake_masking_key);
 
         let server_nonce = prim::random_array::<32>()?;
-        let (_, server_eph_pk) = prim::x25519_keygen()?;
-        let server_mac = prim::random_array::<32>()?;
-        let expected_client_mac = prim::random_array::<32>()?;
+        let (eph_secret, server_eph_pk) = prim::x25519_keygen()?;
+
+        // Execute the exact same 3DH + transcript + MAC work as `start_login` to eliminate timing
+        // divergence between unknown/disabled and active accounts.
+        let dh1 = prim::x25519_dh(eph_secret.as_slice(), &ke1.client_ephemeral_pk)?;
+        let dh2 = prim::x25519_dh(self.server_ake_sk.as_slice(), &ke1.client_ephemeral_pk)?;
+        let dh3 = prim::x25519_dh(eph_secret.as_slice(), &fake_client_public)?;
+        let preamble = build_preamble_hash(
+            fake_credential_id,
+            ke1,
+            &evaluated_element,
+            &masking_nonce,
+            &masked_response,
+            &server_nonce,
+            &server_eph_pk,
+            argon2_params,
+        )?;
+        let (km2, km3, session_key) = derive_3dh_keys(&dh1, &dh2, &dh3, &preamble);
+        let server_mac = prim::keyed_hash(&km2, &preamble);
+        let client_mac_input = hash_two(&preamble, &server_mac);
+        let expected_client_mac = prim::keyed_hash(&km3, &client_mac_input);
 
         Ok((
             OpaqueLoginResponse {
@@ -255,6 +283,7 @@ impl OpaqueServerSetup {
             },
             OpaqueServerLoginState {
                 expected_client_mac,
+                session_key,
                 is_fake: true,
             },
         ))
@@ -421,41 +450,55 @@ pub struct OpaqueLoginFinish {
     pub client_mac: [u8; HASH_LEN],
 }
 
-/// Short-lived server state persisted between `KE2` and `KE3` (33 bytes canonical).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Short-lived server state persisted between `KE2` and `KE3` (65 bytes canonical).
+#[derive(Debug, PartialEq, Eq)]
 pub struct OpaqueServerLoginState {
     expected_client_mac: [u8; HASH_LEN],
+    session_key: SecretBytes,
     is_fake: bool,
 }
 
+impl Clone for OpaqueServerLoginState {
+    fn clone(&self) -> Self {
+        Self {
+            expected_client_mac: self.expected_client_mac,
+            session_key: SecretBytes::from_vec(self.session_key.as_slice().to_vec()),
+            is_fake: self.is_fake,
+        }
+    }
+}
+
 impl OpaqueServerLoginState {
-    /// Verifies the client's `KE3` authentication MAC in constant time (always fails for fake
-    /// anti-enumeration states).
-    pub fn finish(self, ke3: &OpaqueLoginFinish) -> Result<(), FermataError> {
+    /// Verifies the client's `KE3` authentication MAC in constant time and returns the mutually
+    /// authenticated 32-byte `3DH` `session_key` (always fails for fake anti-enumeration states).
+    pub fn finish(self, ke3: &OpaqueLoginFinish) -> Result<SecretBytes, FermataError> {
         let mac_ok = ct_eq(&self.expected_client_mac, &ke3.client_mac);
         if self.is_fake || !mac_ok {
             return Err(FermataError::HandshakeFailed);
         }
-        Ok(())
+        Ok(self.session_key)
     }
 
-    /// Encodes this server login state into 33 canonical bytes for short-lived challenge storage.
-    pub fn to_bytes(&self) -> [u8; 33] {
-        let mut out = [0u8; 33];
+    /// Encodes this server login state into 65 canonical bytes for short-lived challenge storage.
+    pub fn to_bytes(&self) -> [u8; 65] {
+        let mut out = [0u8; 65];
         out[0] = u8::from(self.is_fake);
         out[1..33].copy_from_slice(&self.expected_client_mac);
+        out[33..65].copy_from_slice(self.session_key.as_slice());
         out
     }
 
-    /// Decodes a 33-byte [`OpaqueServerLoginState`].
+    /// Decodes a 65-byte [`OpaqueServerLoginState`].
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, FermataError> {
-        if bytes.len() != 33 || bytes[0] > 1 {
+        if bytes.len() != 65 || bytes[0] > 1 {
             return Err(FermataError::HandshakeFailed);
         }
         let mut expected_client_mac = [0u8; 32];
         expected_client_mac.copy_from_slice(&bytes[1..33]);
+        let session_key = SecretBytes::from_vec(bytes[33..65].to_vec());
         Ok(Self {
             expected_client_mac,
+            session_key,
             is_fake: bytes[0] == 1,
         })
     }
@@ -696,8 +739,9 @@ fn build_preamble_hash(
     server_ephemeral_pk: &[u8; X25519_KEY_LEN],
     argon2_params: Argon2Params,
 ) -> Result<[u8; HASH_LEN], FermataError> {
-    let mut enc = WireEncoder::with_capacity(384 + credential_id.len());
+    let mut enc = WireEncoder::with_capacity(416 + credential_id.len());
     enc.write_bytes(CTX_PREAMBLE_DOMAIN)?;
+    enc.write_bytes(OPAQUE_APP_CONTEXT)?;
     enc.write_bytes(credential_id)?;
     enc.write_bytes(&ke1.blinded_element)?;
     enc.write_bytes(&ke1.client_nonce)?;
@@ -745,6 +789,7 @@ fn hash_two(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
 mod tests {
     use super::*;
 
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn opaque_registration_login_wrong_pw_tamper_fake_ke2_and_offline_resistance()
     -> Result<(), FermataError> {
@@ -761,15 +806,20 @@ mod tests {
         let encoded = record.to_bytes();
         assert_eq!(OpaqueRegistrationRecord::from_bytes(&encoded)?, record);
 
-        // 2. Valid 3DH Login -> recovers identical export_key!
+        // 2. Valid 3DH Login -> recovers identical export_key AND mutual 3DH session_key!
         let (login_client, ke1) = OpaqueClientLogin::start(password)?;
         let (ke2, srv_state) = server.start_login(&ke1, &record, cred_id, params)?;
-        let (ke3, login_export_key, _sess_key) = login_client.finish(&ke2, cred_id, None)?;
+        let state_roundtrip = OpaqueServerLoginState::from_bytes(&srv_state.to_bytes())?;
+        let (ke3, login_export_key, client_sess_key) = login_client.finish(&ke2, cred_id, None)?;
         assert!(ct_eq(
             reg_export_key.as_slice(),
             login_export_key.as_slice()
         ));
-        srv_state.finish(&ke3)?;
+        let server_sess_key = state_roundtrip.finish(&ke3)?;
+        assert!(ct_eq(
+            client_sess_key.as_slice(),
+            server_sess_key.as_slice()
+        ));
 
         // 3. Wrong password fails immediately on client envelope check!
         let (bad_client, bad_ke1) = OpaqueClientLogin::start(b"Wrong!Password99#Nope")?;
@@ -829,10 +879,49 @@ mod tests {
         assert_ne!(att_record.masking_key, record.masking_key);
         assert_ne!(att_record.client_public_key, record.client_public_key);
 
-        // 8. Setup serialization roundtrip
+        // 8. Setup serialization roundtrip & invalid/identity Ristretto255 & X25519 point rejection
         let setup_bytes = server.to_canonical_bytes()?;
         let restored = OpaqueServerSetup::from_canonical_bytes(&setup_bytes)?;
         assert_eq!(restored.server_public_key(), server.server_public_key());
+
+        // Identity Ristretto255 point (all zeros) MUST fail closed during registration & login.
+        assert!(
+            server
+                .evaluate_registration(
+                    &OpaqueRegistrationRequest {
+                        blinded_element: [0u8; 32],
+                    },
+                    cred_id
+                )
+                .is_err()
+        );
+        assert!(
+            server
+                .start_login(
+                    &OpaqueLoginRequest {
+                        blinded_element: [0xff; 32],
+                        client_nonce: [1u8; 32],
+                        client_ephemeral_pk: [2u8; 32],
+                    },
+                    &record,
+                    cred_id,
+                    params,
+                )
+                .is_err()
+        );
+        // Low-order all-zero X25519 client ephemeral key MUST fail closed in both real and fake paths!
+        let (_c_low, mut ke1_low) = OpaqueClientLogin::start(password)?;
+        ke1_low.client_ephemeral_pk = [0u8; 32];
+        assert!(
+            server
+                .start_login(&ke1_low, &record, cred_id, params)
+                .is_err()
+        );
+        assert!(
+            server
+                .start_fake_login(&ke1_low, b"fake-cred", params)
+                .is_err()
+        );
         Ok(())
     }
 }

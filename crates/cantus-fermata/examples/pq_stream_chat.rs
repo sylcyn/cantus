@@ -39,7 +39,13 @@ fn main() -> Result<(), FermataError> {
     // 2. Start epoch 1 with Alice and Bob; send 3 ratcheted frames and deliver out-of-order.
     let (mut alice, genesis) =
         StreamSession::create(opus, octave, group_id, 0, &alice_sig, vec![m_alice, m_bob])?;
-    let mut bob = StreamSession::join_from_commit(&genesis, 1, &bob_enc)?;
+    let mut bob = StreamSession::join_from_commit(
+        &genesis,
+        1,
+        &bob_enc,
+        &bob_sig,
+        &alice_sig.verifying_key(),
+    )?;
     println!(
         "Started Stream (0x02) epoch {} with Alice & Bob.",
         alice.epoch()
@@ -69,7 +75,13 @@ fn main() -> Result<(), FermataError> {
     // 3. Add Carol (epoch 2), then revoke Bob (epoch 3) via Hybrid X25519 + ML-KEM-768 PCS.
     let add_carol = alice.commit(StreamCommitKind::AddMember(m_carol), &alice_sig)?;
     bob.apply_commit(&add_carol, &bob_enc)?;
-    let mut carol = StreamSession::join_from_commit(&add_carol, 2, &carol_enc)?;
+    let mut carol = StreamSession::join_from_commit(
+        &add_carol,
+        2,
+        &carol_enc,
+        &carol_sig,
+        &alice_sig.verifying_key(),
+    )?;
     println!("Added Carol -> epoch {}.", carol.epoch());
 
     let revoke_bob = alice.commit(StreamCommitKind::RemoveMember { leaf_index: 1 }, &alice_sig)?;

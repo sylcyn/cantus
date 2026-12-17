@@ -52,7 +52,7 @@ fn main() -> Result<(), ClefError> {
     // 2. Authenticate via RFC 9807 OPAQUE and unlock the Mode 2 LocalIdentityBroker.
     let (pending, ke1) = PendingPasswordLogin::start(password.as_bytes())?;
     let challenge = clef.begin_login(opus, &username, &ke1, t0 + 10)?;
-    let (proof, vault_kek) = pending.finish(&challenge, None)?;
+    let (proof, vault_kek) = pending.finish_with_floor(&challenge, None, DEMO_ARGON2)?;
     let session = clef.finish_password_login(&proof, t0 + 20)?;
     let master_key =
         ClefService::<SqliteClefStore>::unwrap_session_master_key(&session, &vault_kek)?;

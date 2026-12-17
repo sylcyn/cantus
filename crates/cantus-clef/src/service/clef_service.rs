@@ -258,18 +258,32 @@ impl OpaqueRegistrationClient {
         ))
     }
 
-    /// Step 2 (client-side): unblinds the server's OPRF evaluation, stretches via `Argon2id`,
-    /// generates client keys and Personal Recovery Kit, seals `UserMasterKey` under the `OPAQUE`
-    /// `export_key`, and returns `(BlindRegistrationPayload, RegisteredUser)`.
+    /// Step 2 (client-side): enforces [`Argon2Params::MIN_PRODUCTION`], unblinds the server's
+    /// OPRF evaluation, stretches via `Argon2id`, generates client keys and Personal Recovery Kit,
+    /// seals `UserMasterKey` under the `OPAQUE` `export_key`, and returns
+    /// `(BlindRegistrationPayload, RegisteredUser)`.
+    ///
+    /// For fast unit tests or explicitly constrained devices, use [`Self::finish_with_floor`].
     pub fn finish(
         self,
         resp: &BlindRegistrationStartResponse,
         now_ms: u64,
     ) -> Result<(BlindRegistrationPayload, RegisteredUser), ClefError> {
+        self.finish_with_floor(resp, Argon2Params::MIN_PRODUCTION, now_ms)
+    }
+
+    /// Step 2 (client-side) enforcing an explicit minimum [`Argon2Params`] floor before
+    /// stretching the password.
+    pub fn finish_with_floor(
+        self,
+        resp: &BlindRegistrationStartResponse,
+        min_argon2_floor: Argon2Params,
+        now_ms: u64,
+    ) -> Result<(BlindRegistrationPayload, RegisteredUser), ClefError> {
         if resp.opus_id != self.opus_id || resp.octave_id != self.octave_id {
             return Err(ClefError::Unauthorized);
         }
-        resp.argon2_params.validate_bounds()?;
+        resp.argon2_params.meets_floor(min_argon2_floor)?;
 
         let user_id = resp.user_id;
         let cred_id = opaque_credential_id(self.opus_id, self.octave_id, user_id);
@@ -564,9 +578,8 @@ impl<S: ClefStore> ClefService<S> {
         Ok(octave)
     }
 
-    /// Registers a new user with password policy enforcement, zero-knowledge split-key credential,
-    /// Registers a new user with password policy enforcement, RFC 9807 `OPAQUE` credential
-    /// registration, encrypted optional profile attributes, and a Personal Recovery Kit.
+    /// Registers a new user with password policy enforcement, `OPAQUE` credential registration,
+    /// encrypted optional profile attributes, and a Personal Recovery Kit.
     pub fn register_user(
         &self,
         req: &RegisterUserRequest,
@@ -574,7 +587,8 @@ impl<S: ClefStore> ClefService<S> {
     ) -> Result<RegisteredUser, ClefError> {
         let (reg_client, start_req) = OpaqueRegistrationClient::start(req, &self.password_policy)?;
         let start_resp = self.begin_blind_registration(&start_req)?;
-        let (payload, registered) = reg_client.finish(&start_resp, now_ms)?;
+        let (payload, registered) =
+            reg_client.finish_with_floor(&start_resp, self.argon2_params, now_ms)?;
         self.commit_blind_registration(&payload)?;
         Ok(registered)
     }
@@ -721,8 +735,14 @@ impl<S: ClefStore> ClefService<S> {
             });
         }
 
-        // Unknown or disabled account: emit a deterministic-ID RFC 9807 fake KE2 without writing
-        // to SQLite (prevents both user enumeration and challenge-table write flooding).
+        // Unknown or disabled account: emit a deterministic-ID fake KE2 without writing to SQLite
+        // (prevents both user enumeration and challenge-table write flooding). Match the Opus's
+        // primary Octave so non-DEFAULT single-Octave orgs don't leak Octave mismatch.
+        let fake_octave_id = self
+            .store
+            .list_octaves(opus_id)?
+            .first()
+            .map_or(OctaveId::DEFAULT, |o| o.octave_id);
         let (fake_user_id, ke2) = self.with_resolved_opaque_setup(|setup| {
             let mut uid_in = Vec::with_capacity(setup.oprf_seed_bytes().len() + 48);
             uid_in.extend_from_slice(setup.oprf_seed_bytes());
@@ -733,7 +753,7 @@ impl<S: ClefStore> ClefService<S> {
             let mut uid_bytes = [0u8; 16];
             uid_bytes.copy_from_slice(&uid_digest[..16]);
             let fake_uid = UserId::from_bytes(uid_bytes);
-            let fake_cred_id = opaque_credential_id(opus_id, OctaveId::DEFAULT, fake_uid);
+            let fake_cred_id = opaque_credential_id(opus_id, fake_octave_id, fake_uid);
             let (fake_ke2, _fake_state) =
                 setup.start_fake_login(ke1, &fake_cred_id, self.argon2_params)?;
             Ok((fake_uid, fake_ke2))
@@ -742,7 +762,7 @@ impl<S: ClefStore> ClefService<S> {
             challenge_id,
             user_id: fake_user_id,
             opus_id,
-            octave_id: OctaveId::DEFAULT,
+            octave_id: fake_octave_id,
             ke2,
             expires_at_ms,
         })

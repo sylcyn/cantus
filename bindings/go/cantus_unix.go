@@ -438,6 +438,41 @@ func (c *BrokerClient) ServerVersion() (string, error) {
 	return string(takeAndFree(&out)), nil
 }
 
+func (c *BrokerClient) RegisterUser(opusID, octaveID [16]byte, username, password string, nowMs uint64) ([16]byte, *MasterKey, string, error) {
+	ub, pb := []byte(username), []byte(password)
+	var uid [16]byte
+	var mk C.uint64_t
+	var kitBuf C.CantusBuffer
+	if err := checkStatus(C.cantus_broker_client_register_user(
+		C.uint64_t(c.handle), cBytes(opusID[:]), cBytes(octaveID[:]),
+		cBytes(ub), C.size_t(len(ub)), cBytes(pb), C.size_t(len(pb)),
+		C.uint64_t(nowMs), cBytes(uid[:]), &mk, &kitBuf,
+	)); err != nil {
+		return uid, nil, "", err
+	}
+	return uid, &MasterKey{handle: uint64(mk)}, string(takeAndFree(&kitBuf)), nil
+}
+
+func (c *BrokerClient) LoginPassword(opusID [16]byte, username, password string) ([]byte, *MasterKey, error) {
+	ub, pb := []byte(username), []byte(password)
+	var tokBuf C.CantusBuffer
+	var mk C.uint64_t
+	if err := checkStatus(C.cantus_broker_client_login_password(
+		C.uint64_t(c.handle), cBytes(opusID[:]),
+		cBytes(ub), C.size_t(len(ub)), cBytes(pb), C.size_t(len(pb)),
+		C.int64_t(-1), &tokBuf, &mk,
+	)); err != nil {
+		return nil, nil, err
+	}
+	return takeAndFree(&tokBuf), &MasterKey{handle: uint64(mk)}, nil
+}
+
+func (c *BrokerClient) Authenticate(token []byte) error {
+	return checkStatus(C.cantus_broker_client_authenticate(
+		C.uint64_t(c.handle), cBytes(token), C.size_t(len(token)),
+	))
+}
+
 func (c *BrokerClient) Close() error { return freeHandle(&c.handle) }
 
 type LocalIpcServer struct {
@@ -458,6 +493,17 @@ func StartLocalIpcUnlocked(mk *MasterKey, opusID, octaveID, userID [16]byte, now
 		handle:     uint64(h),
 		Descriptor: takeAndFree(&descBuf),
 	}, nil
+}
+
+func (s *LocalIpcServer) IssueAppDescriptor(appID string) ([]byte, error) {
+	ab := []byte(appID)
+	var descBuf C.CantusBuffer
+	if err := checkStatus(C.cantus_ipc_server_issue_app_descriptor(
+		C.uint64_t(s.handle), cBytes(ab), C.size_t(len(ab)), &descBuf,
+	)); err != nil {
+		return nil, err
+	}
+	return takeAndFree(&descBuf), nil
 }
 
 func (s *LocalIpcServer) Close() error { return freeHandle(&s.handle) }

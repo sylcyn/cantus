@@ -253,17 +253,31 @@ impl LocalIpcDescriptor {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn write_restricted_ipc_file(path: &Path, bytes: &[u8]) -> Result<(), ClefError> {
-    std::fs::write(path, bytes)
-        .map_err(|e| ClefError::Storage(format!("write IPC descriptor failed: {e}")))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
-            let _ = std::fs::remove_file(path);
-            ClefError::Storage(format!(
-                "failed to restrict IPC descriptor permissions to 0600: {e}"
-            ))
-        })?;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| ClefError::Storage(format!("open IPC descriptor failed: {e}")))?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| {
+                let _ = std::fs::remove_file(path);
+                ClefError::Storage(format!(
+                    "failed to restrict IPC descriptor permissions to 0600: {e}"
+                ))
+            })?;
+        file.write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| ClefError::Storage(format!("write IPC descriptor failed: {e}")))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)
+            .map_err(|e| ClefError::Storage(format!("write IPC descriptor failed: {e}")))?;
     }
     Ok(())
 }

@@ -65,7 +65,7 @@ fn register_login_and_push(
         .connect()?;
     let username = Username::parse("sovereign_alice")?;
     let password = "Broker!Sovereign99#Ok";
-    let _registered = client.register_blind_user_opaque(
+    let _registered = client.register_blind_user_opaque_with_floor(
         &RegisterUserRequest {
             opus_id: OpusId::DEFAULT,
             octave_id: OctaveId::DEFAULT,
@@ -74,13 +74,14 @@ fn register_login_and_push(
             profile: UserProfile::new(&username),
         },
         &PasswordPolicy::standard(),
+        DEMO_ARGON2,
         t0,
     )?;
 
     let (pending, ke1) = PendingPasswordLogin::start(password.as_bytes())?;
-    let challenge = client.begin_password_login(OpusId::DEFAULT, &username, &ke1, t0 + 10)?;
-    let (proof, vault_kek) = pending.finish(&challenge, None)?;
-    let session = client.finish_password_login(&proof, t0 + 20)?;
+    let challenge = client.begin_password_login(OpusId::DEFAULT, &username, &ke1)?;
+    let (proof, vault_kek) = pending.finish_with_floor(&challenge, None, DEMO_ARGON2)?;
+    let session = client.finish_password_login(&proof)?;
     let umk = ClefService::<MemoryClefStore>::unwrap_session_master_key(&session, &vault_kek)?;
     let epoch_key = umk
         .derive_app_key(OpusId::DEFAULT, OctaveId::DEFAULT, "tasks")?
@@ -137,6 +138,7 @@ fn main() -> Result<(), BrokerError> {
         .with_config(&loaded_cfg)
         .with_key_bundle(bundle1)
         .with_argon2_params(DEMO_ARGON2)
+        .with_clock(move || t0 + 20)
         .start()?;
     let node_vk = broker1.node_verifying_key();
     broker1.clef().bootstrap_default_workspace(t0)?;
@@ -159,6 +161,7 @@ fn main() -> Result<(), BrokerError> {
         .with_config(&loaded_cfg)
         .with_key_bundle(bundle2)
         .with_argon2_params(DEMO_ARGON2)
+        .with_clock(move || t0 + 55)
         .start()?;
     assert_eq!(broker2.node_verifying_key(), node_vk);
     session
@@ -169,7 +172,7 @@ fn main() -> Result<(), BrokerError> {
         .connect_to(broker2.local_addr())
         .expect_server_key(node_vk)
         .connect()?;
-    client2.authenticate_session(&session.token, t0 + 55)?;
+    client2.authenticate_session(&session.token)?;
     let mut dev_b = CadenceEngine::new(
         MemoryCadenceStore::new(),
         OpusId::DEFAULT,

@@ -91,26 +91,51 @@ class TestCantusFfi(unittest.TestCase):
                         c1.shred(ak, rec, "notes", t0 + 200)
                         self.assertEqual(c1.record_status(ak, rec), 3)
 
-                        # Live encrypted TCP BrokerServer + pinned BrokerClient + Cadence TCP sync
+                        # Live encrypted TCP BrokerServer + pinned BrokerClient + OPAQUE auth + Cadence TCP sync
                         tcp_rec = bytes([0xBC] * 16)
                         with cantus.BrokerServer.start_in_memory("127.0.0.1:0") as srv, \
                              cantus.BrokerClient.connect(srv.local_addr, srv.node_verifying_key) as bcli, \
+                             cantus.BrokerClient.connect(srv.local_addr, srv.node_verifying_key) as bcli_b, \
                              cantus.CadenceEngine.create_in_memory(cantus.DEFAULT_ID, cantus.DEFAULT_ID, bytes([1]*16), t0) as ta, \
                              cantus.CadenceEngine.create_in_memory(cantus.DEFAULT_ID, cantus.DEFAULT_ID, bytes([2]*16), t0) as tb:
                             self.assertEqual(bcli.server_version(), cantus.four_part_version())
                             ta.set_text_field(ak, tcp_rec, "notes", "title", "Python TCP Sync", t0 + 210)
-                            pushed, _ = ta.sync_with_broker(bcli, "py-a", ak, t0 + 220)
-                            self.assertEqual(pushed, 1)
-                            _, applied = tb.sync_with_broker(bcli, "py-b", ak, t0 + 230)
-                            self.assertEqual(applied, 1)
-                            self.assertEqual(tb.get_text_field(ak, tcp_rec, "title"), "Python TCP Sync")
+                            with self.assertRaises(cantus.CantusError):
+                                ta.sync_with_broker(bcli, "py-a", ak, t0 + 215)
+                            _, b_reg_mk, _ = bcli.register_user(
+                                cantus.DEFAULT_ID, cantus.DEFAULT_ID, "py_tcp_alice", "Strong!Pass99#Broker", t0
+                            )
+                            with b_reg_mk:
+                                b_tok, b_login_mk = bcli.login_password(
+                                    cantus.DEFAULT_ID, "py_tcp_alice", "Strong!Pass99#Broker"
+                                )
+                                with b_login_mk:
+                                    bcli_b.authenticate(b_tok)
+                                    pushed, _ = ta.sync_with_broker(bcli, "py-a", ak, t0 + 220)
+                                    self.assertEqual(pushed, 1)
+                                    _, applied = tb.sync_with_broker(bcli_b, "py-b", ak, t0 + 230)
+                                    self.assertEqual(applied, 1)
+                                    self.assertEqual(tb.get_text_field(ak, tcp_rec, "title"), "Python TCP Sync")
 
-                    # Mode 2 cross-process LocalIpcServer / LocalIpcClient isolation + Lock
+                    # Mode 2 cross-process LocalIpcServer / LocalIpcClient per-app isolation + Lock
                     with cantus.LocalIpcServer.start_unlocked(
                         login_mk, opus, oct_home, alice, t0, 60_000
-                    ) as ipc_srv, cantus.LocalIpcClient.connect(ipc_srv.descriptor_bytes) as ipc_cli:
-                        ipc_todo, tok1 = ipc_cli.request_app_key("todo", t0 + 50)
-                        ipc_contacts, tok2 = ipc_cli.request_app_key("contacts", t0 + 50)
+                    ) as ipc_srv, \
+                         cantus.LocalIpcClient.connect(ipc_srv.descriptor_bytes) as ipc_ctrl, \
+                         cantus.LocalIpcClient.connect(ipc_srv.issue_app_descriptor("todo")) as ipc_todo_cli, \
+                         cantus.LocalIpcClient.connect(ipc_srv.issue_app_descriptor("contacts")) as ipc_contacts_cli:
+                        with self.assertRaises(cantus.CantusError) as cctx:
+                            ipc_ctrl.request_app_key("todo", t0 + 50)
+                        self.assertEqual(cctx.exception.status, cantus.CantusStatus.DECRYPTION_FAILED)
+                        with self.assertRaises(cantus.CantusError) as xctx:
+                            ipc_todo_cli.request_app_key("contacts", t0 + 50)
+                        self.assertEqual(xctx.exception.status, cantus.CantusStatus.DECRYPTION_FAILED)
+                        with self.assertRaises(cantus.CantusError) as ldeny:
+                            ipc_todo_cli.lock()
+                        self.assertEqual(ldeny.exception.status, cantus.CantusStatus.DECRYPTION_FAILED)
+
+                        ipc_todo, tok1 = ipc_todo_cli.request_app_key("todo", t0 + 50)
+                        ipc_contacts, tok2 = ipc_contacts_cli.request_app_key("contacts", t0 + 50)
                         with ipc_todo, ipc_contacts:
                             self.assertGreater(len(tok1), 0)
                             self.assertGreater(len(tok2), 0)
@@ -119,9 +144,9 @@ class TestCantusFfi(unittest.TestCase):
                             with self.assertRaises(cantus.CantusError) as ictx:
                                 ipc_contacts.open(opus, oct_home, rec, 1, env2)
                             self.assertEqual(ictx.exception.status, cantus.CantusStatus.NOT_FOUND)
-                        ipc_cli.lock()
+                        ipc_ctrl.lock()
                         with self.assertRaises(cantus.CantusError) as lctx:
-                            ipc_cli.request_app_key("todo", t0 + 90)
+                            ipc_todo_cli.request_app_key("todo", t0 + 90)
                         self.assertEqual(lctx.exception.status, cantus.CantusStatus.DECRYPTION_FAILED)
 
 
