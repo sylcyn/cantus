@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cantus-sdk"
-version = "1.1.1"
+version = "1.2.0"
 description = "Zero-dependency Python ctypes bindings for the Cantus zero-knowledge identity, encryption, policy, and sync toolkit."
 requires-python = ">=3.11"
 license = { text = "MIT OR Apache-2.0" }

@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "cantus-broker"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "cantus-cadence",
  "cantus-clef",
@@ -93,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "cantus-cadence"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "cantus-clef",
  "cantus-core",
@@ -103,7 +103,7 @@ dependencies = [
 
 [[package]]
 name = "cantus-clef"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "cantus-core",
  "cantus-fermata",
@@ -112,11 +112,11 @@ dependencies = [
 
 [[package]]
 name = "cantus-core"
-version = "1.1.1"
+version = "1.2.0"
 
 [[package]]
 name = "cantus-fermata"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "argon2",
  "blake3",
@@ -129,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "cantus-ffi"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "cantus-broker",
  "cantus-cadence",
@@ -142,14 +142,14 @@ dependencies = [
 
 [[package]]
 name = "cantus-keysig"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "cantus-core",
 ]
 
 [[package]]
 name = "cantus-score"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "cantus-core",
  "cantus-fermata",
