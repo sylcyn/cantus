@@ -96,8 +96,14 @@ impl AuditSink for MemoryAuditSink {
             .state
             .write()
             .map_err(|_| ScoreError::Storage("audit memory lock poisoned".to_owned()))?;
-        s.entries
-            .insert((entry.opus_id, entry.octave_id, entry.seq), entry.clone());
+        let key = (entry.opus_id, entry.octave_id, entry.seq);
+        if s.entries.contains_key(&key) {
+            return Err(ScoreError::ChainIntegrityViolation(format!(
+                "duplicate audit sequence {}",
+                entry.seq
+            )));
+        }
+        s.entries.insert(key, entry.clone());
         Ok(())
     }
 }

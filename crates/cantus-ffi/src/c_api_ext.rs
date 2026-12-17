@@ -45,7 +45,8 @@ pub(crate) fn map_clef_err(err: ClefError) -> (CantusStatus, String) {
         | ClefError::InvalidTotpCode
         | ClefError::TotpReplayDetected
         | ClefError::TotpRequired
-        | ClefError::Unauthorized => CantusStatus::DecryptionFailed,
+        | ClefError::Unauthorized
+        | ClefError::RateLimited => CantusStatus::DecryptionFailed,
         _ => CantusStatus::CryptoError,
     };
     (status, err.to_string())
@@ -213,7 +214,7 @@ pub extern "C" fn cantus_clef_open_sqlite(
         let store = SqliteClefStore::open_file(path).map_err(map_clef_err)?;
         let svc = make_clef_service(store, fast_test_kdf)?;
         let h = arena::insert(ManagedObject::ClefService(Box::new(
-            ClefHandleState::Sqlite(svc),
+            ClefHandleState::Sqlite(Box::new(svc)),
         )))
         .map_err(|e| (CantusStatus::CryptoError, e.to_owned()))?;
         write_out(out_clef_handle, h)

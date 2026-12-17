@@ -72,11 +72,12 @@ impl Hlc {
                 .checked_add(1)
                 .ok_or(CoreError::ClockOverflow)?;
         } else if max_phys == remote.physical_ms {
-            self.physical_ms = remote.physical_ms;
-            self.logical = remote
+            let next_logical = remote
                 .logical
                 .checked_add(1)
                 .ok_or(CoreError::ClockOverflow)?;
+            self.physical_ms = remote.physical_ms;
+            self.logical = next_logical;
         } else {
             self.physical_ms = now_ms;
             self.logical = 0;
@@ -151,5 +152,24 @@ mod tests {
             device_id: dev,
         };
         assert_eq!(Hlc::from_bytes(&hlc.to_bytes()), hlc);
+    }
+
+    #[test]
+    fn receive_overflow_leaves_local_clock_unmodified() {
+        let local_dev = DeviceId::from_bytes([1; 16]);
+        let remote_dev = DeviceId::from_bytes([2; 16]);
+        let mut local = Hlc::new(10_000, local_dev);
+        let before = local;
+
+        let remote = Hlc {
+            physical_ms: 15_000,
+            logical: u32::MAX,
+            device_id: remote_dev,
+        };
+        assert_eq!(
+            local.receive(remote, 10_000, DEFAULT_MAX_DRIFT_MS),
+            Err(CoreError::ClockOverflow)
+        );
+        assert_eq!(local, before);
     }
 }

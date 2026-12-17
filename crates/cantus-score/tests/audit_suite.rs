@@ -569,3 +569,62 @@ fn file_cold_bundle_store_audit_query_write_to_async_and_level_shorthands() -> R
     logger.close_and_flush()?;
     Ok(())
 }
+
+#[test]
+fn partial_sink_failure_advances_tip_without_forking_and_memory_rejects_duplicate_seq()
+-> Result<(), ScoreError> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ToggleFailingSink {
+        should_fail: AtomicBool,
+    }
+    impl AuditSink for ToggleFailingSink {
+        fn write_entry(&self, _entry: &cantus_score::SignedAuditEntry) -> Result<(), ScoreError> {
+            if self.should_fail.load(Ordering::Acquire) {
+                Err(ScoreError::Storage("simulated sink outage".to_owned()))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    let opus = OpusId::DEFAULT;
+    let octave = OctaveId::DEFAULT;
+    let signer = SigningKeyPair::generate()?;
+    let vk = signer.verifying_key();
+    let audit_key = EpochKey::generate(1)?;
+
+    let healthy = Arc::new(MemoryAuditSink::new());
+    let flaky = Arc::new(ToggleFailingSink {
+        should_fail: AtomicBool::new(true),
+    });
+
+    let logger = ScoreLogger::builder(opus, octave, signer)
+        .encrypted_with(audit_key)
+        .write_to(Arc::clone(&healthy) as Arc<dyn AuditSink>)
+        .write_to(Arc::clone(&flaky) as Arc<dyn AuditSink>)
+        .build()?;
+
+    // Entry 1 succeeds on `healthy` and fails on `flaky`: error propagates, yet tip advances!
+    assert!(logger.info("clef.first", 1_000).is_err());
+    assert_eq!(healthy.list_entries(opus, octave)?.len(), 1);
+    assert_eq!(healthy.latest_tip(opus, octave)?.0, 1);
+
+    // Next entry gets `seq = 2` chained cleanly onto entry 1 — zero fork or duplicate-seq error!
+    flaky.should_fail.store(false, Ordering::Release);
+    let e2 = logger
+        .info("clef.second", 2_000)?
+        .ok_or_else(|| ScoreError::Storage("missing entry 2".to_owned()))?;
+    assert_eq!(e2.seq, 2);
+
+    let entries = healthy.list_entries(opus, octave)?;
+    assert_eq!(entries.len(), 2);
+    verify_audit_chain(&entries, None, &[], |_| Some(vk))?;
+
+    // Attempting to overwrite an existing sequence in MemoryAuditSink fails closed!
+    assert!(matches!(
+        healthy.write_entry(&entries[0]),
+        Err(ScoreError::ChainIntegrityViolation(_))
+    ));
+    Ok(())
+}

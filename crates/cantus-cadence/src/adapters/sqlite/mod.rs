@@ -195,6 +195,19 @@ impl CadenceStore for SqliteCadenceStore {
         exec_save_op(&conn, op)
     }
 
+    fn has_op(&self, _record_id: RecordId, op_id: OpId) -> Result<bool, CadenceError> {
+        let conn = self.lock_conn()?;
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM cadence_ops WHERE op_id = ?1 LIMIT 1",
+                params![op_id.as_bytes().as_slice()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        Ok(found.is_some())
+    }
+
     fn list_unsynced_ops(
         &self,
         opus_id: OpusId,

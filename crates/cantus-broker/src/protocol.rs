@@ -124,8 +124,16 @@ pub enum BrokerRequest {
     },
     /// Blind Mode 3 user registration carrying zero plaintext username, email, or password.
     RegisterBlindUser(BlindRegistrationPayload),
-    /// Registers a WebAuthn / Passkey public credential (and optional PRF-wrapped UMK).
-    RegisterPasskey(PasskeyCredentialRecord),
+    /// Registers a WebAuthn / Passkey public credential (and optional PRF-wrapped UMK), requiring
+    /// a valid, non-revoked [`IdentityToken`] proving ownership of `passkey.user_id`.
+    RegisterPasskey {
+        /// Authenticated caller session token whose `user_id` must match `passkey.user_id`.
+        session_token: IdentityToken,
+        /// Passkey public credential record to register.
+        passkey: PasskeyCredentialRecord,
+        /// Timestamp in Unix milliseconds used to validate token expiration.
+        now_ms: u64,
+    },
     /// Passwordless Passkey login Step 1 from `credential_id`.
     BeginPasskeyLogin {
         /// Passkey authenticator credential ID.
@@ -393,8 +401,13 @@ impl BrokerRequest {
                 enc.write_u8(REQ_REGISTER_BLIND_USER);
                 encode_blind_registration(&mut enc, payload)?;
             }
-            Self::RegisterPasskey(pk) => {
+            Self::RegisterPasskey {
+                session_token,
+                passkey: pk,
+                now_ms,
+            } => {
                 enc.write_u8(REQ_REGISTER_PASSKEY);
+                enc.write_bytes(&session_token.to_bytes()?)?;
                 enc.write_bytes(&pk.credential_id)?;
                 enc.write_id16(pk.user_id.as_bytes());
                 enc.write_str(&pk.rp_id)?;
@@ -408,6 +421,7 @@ impl BrokerRequest {
                     None => enc.write_bool(false),
                 }
                 enc.write_u64(pk.created_at_ms);
+                enc.write_u64(*now_ms);
             }
             Self::BeginPasskeyLogin {
                 credential_id,
@@ -546,6 +560,7 @@ impl BrokerRequest {
                 Self::RegisterBlindUser(decode_blind_registration(&mut dec)?)
             }
             REQ_REGISTER_PASSKEY => {
+                let session_token = IdentityToken::from_bytes(dec.read_bytes()?)?;
                 let credential_id = dec.read_bytes()?.to_vec();
                 let user_id = UserId::from_bytes(dec.read_id16()?);
                 let rp_id = dec.read_str()?.to_owned();
@@ -560,15 +575,20 @@ impl BrokerRequest {
                     None
                 };
                 let created_at_ms = dec.read_u64()?;
-                Self::RegisterPasskey(PasskeyCredentialRecord {
-                    credential_id,
-                    user_id,
-                    rp_id,
-                    public_key: VerifyingKey::from_bytes(pk_bytes),
-                    sign_count,
-                    prf_wrapped_umk,
-                    created_at_ms,
-                })
+                let now_ms = dec.read_u64()?;
+                Self::RegisterPasskey {
+                    session_token,
+                    passkey: PasskeyCredentialRecord {
+                        credential_id,
+                        user_id,
+                        rp_id,
+                        public_key: VerifyingKey::from_bytes(pk_bytes),
+                        sign_count,
+                        prf_wrapped_umk,
+                        created_at_ms,
+                    },
+                    now_ms,
+                }
             }
             REQ_BEGIN_PASSKEY_LOGIN => Self::BeginPasskeyLogin {
                 credential_id: dec.read_bytes()?.to_vec(),

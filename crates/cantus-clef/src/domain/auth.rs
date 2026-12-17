@@ -186,6 +186,19 @@ pub fn prove_password_login(
     ))
 }
 
+/// Client-side helper enforcing a minimum acceptable [`Argon2Params`] floor (e.g.,
+/// [`Argon2Params::MIN_PRODUCTION`]) against a potentially untrusted server's [`LoginChallenge`]
+/// before deriving password keys and signing.
+pub fn prove_password_login_with_floor(
+    challenge: &LoginChallenge,
+    password: &[u8],
+    totp_code: Option<u32>,
+    min_params: Argon2Params,
+) -> Result<(LoginProof, EpochKey), ClefError> {
+    challenge.argon2_params.meets_floor(min_params)?;
+    prove_password_login(challenge, password, totp_code)
+}
+
 /// Persisted TOTP multi-factor record (shared secret sealed under a vault/broker key).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TotpCredentialRecord {

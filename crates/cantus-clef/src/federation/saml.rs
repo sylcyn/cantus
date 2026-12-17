@@ -4,7 +4,7 @@
 //! [`SamlSignatureVerifier`] port so enterprise apps integrating XML-DSig/RSA `IdPs` can bridge
 //! signatures without coupling `cantus-clef` to external XML/ASN.1 crates.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use cantus_core::codec::WireEncoder;
 use cantus_fermata::{SigningKeyPair, VerifyingKey};
@@ -13,6 +13,7 @@ use crate::error::ClefError;
 use crate::federation::FederatedIdentity;
 
 const SAML_SIGN_DOMAIN: &[u8] = b"cantus.clef.federation.saml2.v1";
+const MAX_SAML_REPLAY_CACHE_ENTRIES: usize = 16_384;
 
 /// Configuration for a trusted SAML 2.0 Identity Provider.
 #[derive(Debug, Clone)]
@@ -173,23 +174,60 @@ impl SamlSignatureVerifier for Ed25519SamlVerifier {
     }
 }
 
-/// Stateful SAML assertion replay cache preventing an intercepted assertion from being re-submitted.
+/// Bounded, expiry-pruned stateful SAML assertion replay cache preventing intercepted assertions
+/// from being re-submitted while capping long-running process memory.
 #[derive(Debug, Default)]
 pub struct SamlReplayCache {
-    seen_ids: BTreeSet<String>,
+    seen_until_secs: BTreeMap<String, u64>,
 }
 
 impl SamlReplayCache {
-    /// Records `assertion_id` as consumed, returning an error if already seen.
+    /// Returns the number of currently retained unexpired assertion IDs in the cache.
+    pub fn len(&self) -> usize {
+        self.seen_until_secs.len()
+    }
+
+    /// Returns `true` if no assertion IDs are currently tracked.
+    pub fn is_empty(&self) -> bool {
+        self.seen_until_secs.is_empty()
+    }
+
+    /// Removes all tracked assertion IDs whose validity window has elapsed (`expires_at <= now_secs`).
+    pub fn prune_expired(&mut self, now_secs: u64) {
+        self.seen_until_secs
+            .retain(|_, expires_at| *expires_at > now_secs);
+    }
+
+    /// Records `assertion_id` as consumed without an expiration timestamp (retained until cleared).
     pub fn record_once(&mut self, assertion_id: &str) -> Result<(), ClefError> {
+        self.record_once_until(assertion_id, u64::MAX, 0)
+    }
+
+    /// Prunes expired entries relative to `now_secs`, rejects replayed or empty `assertion_id`s,
+    /// enforces the maximum cache cap (failing closed if full of active unexpired assertions), and
+    /// records `assertion_id` until `expires_at_secs`.
+    pub fn record_once_until(
+        &mut self,
+        assertion_id: &str,
+        expires_at_secs: u64,
+        now_secs: u64,
+    ) -> Result<(), ClefError> {
         if assertion_id.is_empty() {
             return Err(ClefError::Federation("empty SAML assertion_id".to_owned()));
         }
-        if !self.seen_ids.insert(assertion_id.to_owned()) {
+        self.prune_expired(now_secs);
+        if self.seen_until_secs.contains_key(assertion_id) {
             return Err(ClefError::Federation(
                 "replayed SAML assertion detected".to_owned(),
             ));
         }
+        if self.seen_until_secs.len() >= MAX_SAML_REPLAY_CACHE_ENTRIES {
+            return Err(ClefError::Federation(
+                "SAML replay cache capacity exceeded".to_owned(),
+            ));
+        }
+        self.seen_until_secs
+            .insert(assertion_id.to_owned(), expires_at_secs);
         Ok(())
     }
 }
@@ -213,16 +251,15 @@ pub fn verify_saml_assertion<V: SamlSignatureVerifier>(
             "SAML assertion not yet valid".to_owned(),
         ));
     }
-    if now_secs
-        >= assertion
-            .not_on_or_after_secs
-            .saturating_add(config.max_clock_skew_secs)
-    {
+    let valid_until_secs = assertion
+        .not_on_or_after_secs
+        .saturating_add(config.max_clock_skew_secs);
+    if now_secs >= valid_until_secs {
         return Err(ClefError::TokenExpired);
     }
 
     verifier.verify(config, assertion)?;
-    replay_cache.record_once(&assertion.assertion_id)?;
+    replay_cache.record_once_until(&assertion.assertion_id, valid_until_secs, now_secs)?;
 
     Ok(FederatedIdentity {
         provider_id: config.provider_id.clone(),

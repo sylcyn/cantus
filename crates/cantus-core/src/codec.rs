@@ -283,7 +283,13 @@ impl<'a> WireDecoder<'a> {
         Ok(Hlc::from_bytes(&arr))
     }
 
-    /// Reads an array header and enforces the nesting depth limit.
+    /// Returns the number of unread bytes remaining in the decoder buffer.
+    pub const fn remaining(&self) -> usize {
+        self.input.len().saturating_sub(self.pos)
+    }
+
+    /// Reads an array header, enforces the nesting depth limit, and rejects counts exceeding
+    /// the remaining input byte length (preventing attacker-driven `Vec::with_capacity` OOM).
     pub fn enter_array(&mut self) -> Result<u32, CoreError> {
         if self.depth >= self.max_depth {
             return Err(CoreError::MaxDepthExceeded {
@@ -292,8 +298,12 @@ impl<'a> WireDecoder<'a> {
         }
         self.expect_tag(Tag::Array)?;
         let b = self.take(4)?;
+        let count = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+        if (count as usize) > self.remaining() {
+            return Err(CoreError::UnexpectedEof);
+        }
         self.depth += 1;
-        Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+        Ok(count)
     }
 
     /// Marks exit from a previously entered array scope.
@@ -377,5 +387,16 @@ mod tests {
             Err(CoreError::MaxDepthExceeded { max: 1 })
         );
         Ok(())
+    }
+
+    #[test]
+    fn rejects_array_count_exceeding_remaining_bytes() {
+        let mut crafted = WireEncoder::new();
+        crafted.write_array_header(u32::MAX);
+        let bytes = crafted.finish();
+        assert_eq!(bytes.len(), 5);
+
+        let mut dec = WireDecoder::new(&bytes);
+        assert_eq!(dec.enter_array(), Err(CoreError::UnexpectedEof));
     }
 }

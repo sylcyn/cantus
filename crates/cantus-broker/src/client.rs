@@ -15,8 +15,8 @@ use cantus_cadence::{
     SyncTransport, SyncWireRequest, SyncWireResponse, read_length_prefixed, write_length_prefixed,
 };
 use cantus_clef::{
-    AuthenticatedSession, BlindRegistrationPayload, GroupRecord, LoginChallenge, LoginProof,
-    PasskeyAssertion, PasskeyCredentialRecord, SignedRosterEvent, Username,
+    AuthenticatedSession, BlindRegistrationPayload, GroupRecord, IdentityToken, LoginChallenge,
+    LoginProof, PasskeyAssertion, PasskeyCredentialRecord, SignedRosterEvent, Username,
 };
 use cantus_core::{DeviceId, GroupId, OctaveId, OpusId, UserId};
 use cantus_fermata::{ChannelInitiator, SigningKeyPair, TransportSession, VerifyingKey};
@@ -32,6 +32,7 @@ pub struct BrokerClientBuilder {
     identity: Option<SigningKeyPair>,
     target_addr: Option<SocketAddr>,
     expected_server_key: Option<VerifyingKey>,
+    allow_unpinned_tofu: bool,
     security: TransportSecurity,
     io_timeout: Duration,
 }
@@ -58,6 +59,18 @@ impl BrokerClientBuilder {
         self
     }
 
+    /// Explicitly opts into Trust-On-First-Use (TOFU) without a pinned server key.
+    ///
+    /// Disabled (`false`) by default so [`Self::connect`] fails closed unless
+    /// [`Self::expect_server_key`] is provided. Only enable this during initial out-of-band
+    /// provisioning where the user verifies [`BrokerClient::server_verifying_key`] before trusting
+    /// the connection.
+    #[must_use]
+    pub const fn allow_unpinned_tofu(mut self, allow: bool) -> Self {
+        self.allow_unpinned_tofu = allow;
+        self
+    }
+
     /// Explicitly opts into plaintext dev mode (must match broker `--allow-plaintext-dev`).
     #[must_use]
     pub const fn allow_plaintext_dev(mut self, allow: bool) -> Self {
@@ -78,10 +91,21 @@ impl BrokerClientBuilder {
 
     /// Connects to the broker, completes the mutual `Fermata` Noise handshake (unless in dev mode),
     /// and returns a live [`BrokerClient`].
+    ///
+    /// Fails closed under [`TransportSecurity::FermataChannel`] unless [`Self::expect_server_key`]
+    /// is pinned or [`Self::allow_unpinned_tofu`] is explicitly opted in.
     pub fn connect(self) -> Result<BrokerClient, BrokerError> {
         let addr = self
             .target_addr
             .ok_or_else(|| BrokerError::Config("broker target address not set".to_owned()))?;
+        if self.security == TransportSecurity::FermataChannel
+            && self.expected_server_key.is_none()
+            && !self.allow_unpinned_tofu
+        {
+            return Err(BrokerError::Config(
+                "expected_server_key must be pinned for FermataChannel connections (call expect_server_key(...) or opt in explicitly via allow_unpinned_tofu(true))".to_owned(),
+            ));
+        }
         let mut stream = TcpStream::connect_timeout(&addr, self.io_timeout)
             .map_err(|e| BrokerError::Io(format!("connect to {addr} failed: {e}")))?;
         let _ = stream.set_read_timeout(Some(self.io_timeout));
@@ -132,6 +156,7 @@ impl BrokerClient {
             identity: None,
             target_addr: None,
             expected_server_key: None,
+            allow_unpinned_tofu: false,
             security: TransportSecurity::FermataChannel,
             io_timeout: Duration::from_secs(5),
         }
@@ -341,9 +366,19 @@ impl BrokerClient {
         }
     }
 
-    /// Registers a WebAuthn / Passkey public credential over encrypted TCP.
-    pub fn register_passkey(&self, passkey: &PasskeyCredentialRecord) -> Result<(), BrokerError> {
-        match self.rpc(&BrokerRequest::RegisterPasskey(passkey.clone()))? {
+    /// Registers a WebAuthn / Passkey public credential over encrypted TCP using an authenticated
+    /// `session_token` belonging to `passkey.user_id`.
+    pub fn register_passkey(
+        &self,
+        session_token: &IdentityToken,
+        passkey: &PasskeyCredentialRecord,
+        now_ms: u64,
+    ) -> Result<(), BrokerError> {
+        match self.rpc(&BrokerRequest::RegisterPasskey {
+            session_token: session_token.clone(),
+            passkey: passkey.clone(),
+            now_ms,
+        })? {
             BrokerResponse::OkEmpty => Ok(()),
             _ => Err(BrokerError::Protocol(
                 "unexpected RegisterPasskey response".to_owned(),

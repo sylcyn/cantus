@@ -31,7 +31,7 @@ pub use cantus_fermata::{EnvelopeMode, RecoveryCode};
 pub use domain::auth::{
     LoginChallenge, LoginProof, PasskeyAssertion, PasskeyCredentialRecord,
     PasswordCredentialRecord, TotpCredentialRecord, build_passkey_transcript, prove_password_login,
-    unwrap_umk_with_passkey_prf, wrap_umk_with_passkey_prf,
+    prove_password_login_with_floor, unwrap_umk_with_passkey_prf, wrap_umk_with_passkey_prf,
 };
 pub use domain::entities::{
     AttributeValue, GroupRecord, OctaveRecord, OpusRecord, UserProfile, UserRecord, Username,

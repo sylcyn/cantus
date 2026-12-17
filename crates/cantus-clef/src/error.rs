@@ -48,6 +48,8 @@ pub enum ClefError {
     MigrationFailed(String),
     /// Enterprise federation (OIDC, SAML 2.0, or SCIM 2.0) protocol or policy error.
     Federation(String),
+    /// Account or lookup key is temporarily rate-limited after repeated authentication failures.
+    RateLimited,
 }
 
 impl From<CoreError> for ClefError {
@@ -86,6 +88,9 @@ impl fmt::Display for ClefError {
             Self::Storage(msg) => write!(f, "storage error: {msg}"),
             Self::MigrationFailed(msg) => write!(f, "migration error: {msg}"),
             Self::Federation(msg) => write!(f, "federation error: {msg}"),
+            Self::RateLimited => {
+                f.write_str("too many failed authentication attempts; retry later")
+            }
         }
     }
 }

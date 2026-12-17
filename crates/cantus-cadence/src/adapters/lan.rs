@@ -256,6 +256,8 @@ fn build_lan_prologue(opus_id: OpusId, octave_id: OctaveId) -> Vec<u8> {
     out
 }
 
+const DEFAULT_MAX_LAN_CONNECTIONS: usize = 64;
+
 /// Fluent builder for [`LanPeerNode`] (host-side direct LAN sync listener).
 pub struct LanPeerNodeBuilder {
     opus_id: OpusId,
@@ -264,6 +266,8 @@ pub struct LanPeerNodeBuilder {
     bind_addr: String,
     hub: Option<Arc<BlindRelayHub>>,
     allowed_peers: BTreeSet<[u8; 32]>,
+    allow_any_peer: bool,
+    max_connections: usize,
     io_timeout: Duration,
 }
 
@@ -284,10 +288,26 @@ impl LanPeerNodeBuilder {
 
     /// Restricts incoming LAN handshakes to an explicit allow-list of peer `Ed25519` keys.
     ///
-    /// When empty, any peer passing the mutual `Opus`/`Octave`-bound handshake is accepted.
+    /// [`Self::start`] fails closed unless at least one peer key is allow-listed (or
+    /// [`Self::allow_any_peer_insecure`] is explicitly enabled).
     #[must_use]
     pub fn allow_peer(mut self, peer_key: VerifyingKey) -> Self {
         self.allowed_peers.insert(*peer_key.as_bytes());
+        self
+    }
+
+    /// Explicitly opts into accepting any LAN peer matching `(OpusId, OctaveId)` without pinning
+    /// peer keys (intended strictly for initial pairing or local development).
+    #[must_use]
+    pub const fn allow_any_peer_insecure(mut self, allow: bool) -> Self {
+        self.allow_any_peer = allow;
+        self
+    }
+
+    /// Caps the maximum number of concurrent peer connections (defaults to `64`).
+    #[must_use]
+    pub fn with_max_connections(mut self, max: usize) -> Self {
+        self.max_connections = max.max(1);
         self
     }
 
@@ -300,6 +320,12 @@ impl LanPeerNodeBuilder {
 
     /// Starts the background LAN listener thread and returns a running [`LanPeerNode`].
     pub fn start(self) -> Result<LanPeerNode, CadenceError> {
+        if self.allowed_peers.is_empty() && !self.allow_any_peer {
+            return Err(CadenceError::Transport(
+                "LanPeerNode requires at least one allow_peer(...) key (or explicit allow_any_peer_insecure(true))"
+                    .to_owned(),
+            ));
+        }
         let listener = TcpListener::bind(&self.bind_addr)
             .map_err(|e| CadenceError::Transport(format!("LanPeerNode bind failed: {e}")))?;
         let local_addr = listener
@@ -309,6 +335,9 @@ impl LanPeerNodeBuilder {
         let verifying_key = self.identity.verifying_key();
         let identity = Arc::new(self.identity);
         let allowed = Arc::new(self.allowed_peers);
+        let allow_any = self.allow_any_peer;
+        let max_conns = self.max_connections;
+        let active_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let prologue = Arc::new(build_lan_prologue(self.opus_id, self.octave_id));
         let shutdown = Arc::new(AtomicBool::new(false));
         let timeout = self.io_timeout;
@@ -323,19 +352,33 @@ impl LanPeerNodeBuilder {
                 let Ok(stream) = incoming else {
                     continue;
                 };
+                if active_conns.fetch_add(1, Ordering::AcqRel) >= max_conns {
+                    active_conns.fetch_sub(1, Ordering::AcqRel);
+                    drop(stream);
+                    continue;
+                }
                 let _ = stream.set_read_timeout(Some(timeout));
                 let _ = stream.set_write_timeout(Some(timeout));
                 let conn_hub = Arc::clone(&thread_hub);
                 let conn_id = Arc::clone(&identity);
                 let conn_allowed = Arc::clone(&allowed);
                 let conn_prologue = Arc::clone(&prologue);
+                let conn_counter = Arc::clone(&active_conns);
                 thread::spawn(move || {
+                    struct ConnGuard(Arc<std::sync::atomic::AtomicUsize>);
+                    impl Drop for ConnGuard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                    let _guard = ConnGuard(conn_counter);
                     let _ = handle_lan_peer_connection(
                         stream,
                         &conn_hub,
                         &conn_id,
                         &conn_prologue,
                         &conn_allowed,
+                        allow_any,
                     );
                 });
             }
@@ -357,6 +400,7 @@ fn handle_lan_peer_connection(
     identity: &SigningKeyPair,
     prologue: &[u8],
     allowed_peers: &BTreeSet<[u8; 32]>,
+    allow_any_peer: bool,
 ) -> Result<(), CadenceError> {
     let Some(msg1) = read_length_prefixed(&mut stream)? else {
         return Ok(());
@@ -367,8 +411,7 @@ fn handle_lan_peer_connection(
         return Ok(());
     };
     let mut session = responder.finish(&msg3)?;
-    if !allowed_peers.is_empty() && !allowed_peers.contains(session.peer_verifying_key().as_bytes())
-    {
+    if !allow_any_peer && !allowed_peers.contains(session.peer_verifying_key().as_bytes()) {
         return Err(CadenceError::Transport(
             "LAN peer identity not in allow-list".to_owned(),
         ));
@@ -408,6 +451,8 @@ impl LanPeerNode {
             bind_addr: "127.0.0.1:0".to_owned(),
             hub: None,
             allowed_peers: BTreeSet::new(),
+            allow_any_peer: false,
+            max_connections: DEFAULT_MAX_LAN_CONNECTIONS,
             io_timeout: Duration::from_secs(5),
         }
     }

@@ -53,6 +53,10 @@ impl CadenceStore for MemoryCadenceStore {
         Ok(true)
     }
 
+    fn has_op(&self, _record_id: RecordId, op_id: OpId) -> Result<bool, CadenceError> {
+        Ok(self.read()?.ops.contains_key(&op_id))
+    }
+
     fn list_unsynced_ops(
         &self,
         opus_id: OpusId,

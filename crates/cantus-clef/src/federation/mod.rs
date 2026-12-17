@@ -1,7 +1,7 @@
 //! Optional enterprise federation gateway (`federation` feature): OIDC, SAML 2.0, and SCIM 2.0.
 //!
-//! Styled after `.NET`'s fluent `AddAuthentication().AddOpenIdConnect(...).AddSaml2(...)` builder
-//! ergonomics while remaining 100% zero-dependency and compiled out for standalone/home apps.
+//! Provides fluent configuration builders while remaining 100% zero-dependency and compiled out
+//! for standalone/home applications.
 
 pub mod oidc;
 pub mod saml;
@@ -14,7 +14,7 @@ use cantus_core::{OctaveId, OpusId, UserId};
 use crate::domain::token::IdentityToken;
 use crate::error::ClefError;
 use crate::federation::oidc::{
-    OidcProviderConfig, PendingOidcLogin, begin_oidc_login, verify_oidc_id_token,
+    OidcProviderConfig, PendingOidcLogin, begin_oidc_login, verify_oidc_id_token, verify_oidc_state,
 };
 use crate::federation::saml::{
     Ed25519SamlVerifier, SamlAssertion, SamlIdpConfig, SamlReplayCache, SamlSignatureVerifier,
@@ -146,8 +146,32 @@ impl FederationGateway {
         begin_oidc_login(cfg)
     }
 
+    /// Verifies an OIDC callback against the originating [`PendingOidcLogin`] (enforcing constant-time
+    /// CSRF `state` equality and mandatory `nonce` verification), ensures the bound Cantus user is
+    /// active, and mints an offline-verifiable Cantus [`IdentityToken`].
+    pub fn authenticate_oidc_callback<S: ClefStore>(
+        &self,
+        service: &ClefService<S>,
+        pending: &PendingOidcLogin,
+        returned_state: &str,
+        compact_jwt: &str,
+        now_secs: u64,
+    ) -> Result<FederatedSession, ClefError> {
+        verify_oidc_state(&pending.state, returned_state)?;
+        self.authenticate_oidc(
+            service,
+            &pending.provider_id,
+            compact_jwt,
+            Some(pending.nonce.as_str()),
+            now_secs,
+        )
+    }
+
     /// Verifies an OIDC compact `EdDSA` ID Token, ensures the bound Cantus user is active,
     /// and mints an offline-verifiable Cantus [`IdentityToken`].
+    ///
+    /// Prefer [`Self::authenticate_oidc_callback`] for interactive authorization-code flows so both
+    /// CSRF `state` and `nonce` are enforced automatically.
     pub fn authenticate_oidc<S: ClefStore>(
         &self,
         service: &ClefService<S>,
@@ -222,15 +246,19 @@ impl FederationGateway {
         )
     }
 
-    /// Authorizes a SCIM bearer token and deprovisions an external user (immediately blocking SSO).
-    pub fn scim_deprovision_user(
+    /// Authorizes a SCIM bearer token, deactivates the federated binding, disables the underlying
+    /// `ClefService` user (blocking password and passkey logins), and revokes all active sessions.
+    pub fn scim_deprovision_user<S: ClefStore>(
         &mut self,
         bearer_token: &str,
+        service: &ClefService<S>,
         provider_id: &str,
         external_id: &str,
+        now_ms: u64,
     ) -> Result<UserId, ClefError> {
         self.scim.authorize_bearer(bearer_token)?;
-        self.scim.deprovision_user(provider_id, external_id)
+        self.scim
+            .deprovision_user_in_service(service, provider_id, external_id, now_ms)
     }
 
     /// Authorizes a SCIM bearer token and computes the exact group membership diff for rotation.

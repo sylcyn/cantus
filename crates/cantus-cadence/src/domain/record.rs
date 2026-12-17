@@ -20,6 +20,9 @@ const VAL_FLOAT64: u8 = 0x07;
 
 const POLICY_LWW: u8 = 0x01;
 const POLICY_PRESERVE_CONFLICTS: u8 = 0x02;
+const SNAPSHOT_SCHEMA_V1: u8 = 1;
+const SNAPSHOT_SCHEMA_V2: u8 = 2;
+const MAX_SUPERSEDED_HLCS: usize = 128;
 
 /// Per-field conflict resolution policy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -176,6 +179,12 @@ pub struct FieldCell {
     pub policy: ConflictPolicy,
     /// Unresolved concurrent values (non-empty only under [`ConflictPolicy::PreserveConflicts`]).
     pub conflicts: Vec<FieldConflict>,
+    /// Causal resolution watermark (`resolve_conflicts = true`): writes strictly older than this
+    /// timestamp are dropped even when delivered out of order.
+    pub resolved_at: Option<Hlc>,
+    /// Bounded causal ancestry timestamps superseded by sequential writes under
+    /// [`ConflictPolicy::PreserveConflicts`], preventing false conflicts regardless of delivery order.
+    pub superseded: Vec<Hlc>,
 }
 
 /// Materialized offline-first CRDT state for one record (e.g., a Contact, Task, or Document).
@@ -261,6 +270,23 @@ impl RecordState {
         policy: ConflictPolicy,
         resolve_conflicts: bool,
     ) {
+        self.apply_set_field_causal(field_name, value, hlc, policy, resolve_conflicts, None);
+    }
+
+    /// Applies a scalar field write with optional causal `base_hlc` ancestry tracking.
+    ///
+    /// Under [`ConflictPolicy::PreserveConflicts`], writes whose `base_hlc` equals an older write
+    /// causally supersede that older write (in any delivery order) instead of raising a false
+    /// conflict, while genuinely concurrent sibling writes are preserved until resolved.
+    pub fn apply_set_field_causal(
+        &mut self,
+        field_name: &str,
+        value: FieldValue,
+        hlc: Hlc,
+        policy: ConflictPolicy,
+        resolve_conflicts: bool,
+        base_hlc: Option<Hlc>,
+    ) {
         if self.is_shredded() {
             return;
         }
@@ -269,6 +295,12 @@ impl RecordState {
         }
 
         let Some(cell) = self.fields.get_mut(field_name) else {
+            let mut superseded = Vec::new();
+            if policy == ConflictPolicy::PreserveConflicts
+                && let Some(base) = base_hlc
+            {
+                superseded.push(base);
+            }
             self.fields.insert(
                 field_name.to_owned(),
                 FieldCell {
@@ -276,6 +308,8 @@ impl RecordState {
                     updated_at: hlc,
                     policy,
                     conflicts: Vec::new(),
+                    resolved_at: if resolve_conflicts { Some(hlc) } else { None },
+                    superseded,
                 },
             );
             return;
@@ -291,39 +325,15 @@ impl RecordState {
         };
         cell.policy = effective_policy;
 
-        if hlc == cell.updated_at {
+        if effective_policy == ConflictPolicy::LastWriteWins {
+            if hlc > cell.updated_at {
+                cell.value = value;
+                cell.updated_at = hlc;
+            }
             return;
         }
 
-        if resolve_conflicts && hlc > cell.updated_at {
-            cell.value = value;
-            cell.updated_at = hlc;
-            cell.conflicts.clear();
-            return;
-        }
-
-        match effective_policy {
-            ConflictPolicy::LastWriteWins => {
-                if hlc > cell.updated_at {
-                    cell.value = value;
-                    cell.updated_at = hlc;
-                }
-            }
-            ConflictPolicy::PreserveConflicts => {
-                if hlc > cell.updated_at {
-                    if cell.value != value {
-                        let prev = FieldConflict {
-                            hlc: cell.updated_at,
-                            value: core::mem::replace(&mut cell.value, value),
-                        };
-                        push_conflict_sorted(&mut cell.conflicts, prev);
-                    }
-                    cell.updated_at = hlc;
-                } else if cell.value != value {
-                    push_conflict_sorted(&mut cell.conflicts, FieldConflict { hlc, value });
-                }
-            }
-        }
+        apply_preserve_conflicts(cell, value, hlc, resolve_conflicts, base_hlc);
     }
 
     /// Applies replicated collaborative [`TextOp`] deltas to a text field.
@@ -351,6 +361,8 @@ impl RecordState {
                 updated_at: hlc,
                 policy: ConflictPolicy::LastWriteWins,
                 conflicts: Vec::new(),
+                resolved_at: None,
+                superseded: Vec::new(),
             });
 
         let FieldValue::CollaborativeText(crdt) = &mut cell.value else {
@@ -403,7 +415,7 @@ impl RecordState {
     /// Encodes the materialized record state into canonical binary bytes for encrypted local storage.
     pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, CadenceError> {
         let mut enc = WireEncoder::new();
-        enc.write_u8(1); // snapshot schema version
+        enc.write_u8(SNAPSHOT_SCHEMA_V2);
         enc.write_id16(self.record_id.as_bytes());
         enc.write_id16(self.opus_id.as_bytes());
         enc.write_id16(self.octave_id.as_bytes());
@@ -428,15 +440,22 @@ impl RecordState {
                 enc.write_hlc(&conflict.hlc);
                 conflict.value.encode(&mut enc)?;
             }
+            write_opt_hlc(&mut enc, cell.resolved_at);
+            let s_count =
+                u32::try_from(cell.superseded.len()).map_err(|_| CadenceError::InvalidOperation)?;
+            enc.write_array_header(s_count);
+            for h in &cell.superseded {
+                enc.write_hlc(h);
+            }
         }
         Ok(enc.finish())
     }
 
-    /// Decodes a canonical binary [`RecordState`] snapshot.
+    /// Decodes a canonical binary [`RecordState`] snapshot (supports both v1 and v2 snapshots).
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CadenceError> {
         let mut dec = WireDecoder::new(bytes);
         let ver = dec.read_u8()?;
-        if ver != 1 {
+        if ver != SNAPSHOT_SCHEMA_V1 && ver != SNAPSHOT_SCHEMA_V2 {
             return Err(CadenceError::InvalidOperation);
         }
         let record_id = RecordId::from_bytes(dec.read_id16()?);
@@ -466,6 +485,18 @@ impl RecordState {
                 });
             }
             dec.exit_array();
+            let (resolved_at, superseded) = if ver == SNAPSHOT_SCHEMA_V2 {
+                let res = read_opt_hlc(&mut dec)?;
+                let s_count = dec.enter_array()? as usize;
+                let mut sup = Vec::with_capacity(s_count);
+                for _ in 0..s_count {
+                    sup.push(dec.read_hlc()?);
+                }
+                dec.exit_array();
+                (res, sup)
+            } else {
+                (None, Vec::new())
+            };
             fields.insert(
                 name,
                 FieldCell {
@@ -473,6 +504,8 @@ impl RecordState {
                     updated_at: cell_hlc,
                     policy,
                     conflicts,
+                    resolved_at,
+                    superseded,
                 },
             );
         }
@@ -490,6 +523,70 @@ impl RecordState {
             shredded_at,
             updated_at,
         })
+    }
+}
+
+fn apply_preserve_conflicts(
+    cell: &mut FieldCell,
+    value: FieldValue,
+    hlc: Hlc,
+    resolve_conflicts: bool,
+    base_hlc: Option<Hlc>,
+) {
+    if resolve_conflicts {
+        if cell.resolved_at.is_none_or(|r| hlc > r) {
+            cell.resolved_at = Some(hlc);
+        }
+        if let Some(r) = cell.resolved_at {
+            cell.conflicts.retain(|c| c.hlc >= r);
+            cell.superseded.retain(|h| *h >= r);
+        }
+    }
+
+    if let Some(base) = base_hlc {
+        if cell.resolved_at.is_none_or(|r| base >= r) {
+            push_superseded_bounded(&mut cell.superseded, base);
+        }
+        cell.conflicts.retain(|c| c.hlc != base);
+    }
+
+    if cell.resolved_at.is_some_and(|r| hlc < r) {
+        return;
+    }
+    if hlc == cell.updated_at || cell.superseded.contains(&hlc) {
+        return;
+    }
+
+    if hlc > cell.updated_at {
+        let prev_superseded = resolve_conflicts
+            || base_hlc == Some(cell.updated_at)
+            || cell.superseded.contains(&cell.updated_at)
+            || cell.resolved_at.is_some_and(|r| cell.updated_at < r);
+        if !prev_superseded && cell.value != value {
+            let prev = FieldConflict {
+                hlc: cell.updated_at,
+                value: core::mem::replace(&mut cell.value, value),
+            };
+            push_conflict_sorted(&mut cell.conflicts, prev);
+        } else {
+            cell.value = value;
+        }
+        cell.updated_at = hlc;
+        cell.conflicts.retain(|c| c.hlc != hlc);
+    } else if cell.value != value {
+        push_conflict_sorted(&mut cell.conflicts, FieldConflict { hlc, value });
+    }
+}
+
+fn push_superseded_bounded(superseded: &mut Vec<Hlc>, hlc: Hlc) {
+    if superseded.contains(&hlc) {
+        return;
+    }
+    superseded.push(hlc);
+    superseded.sort();
+    if superseded.len() > MAX_SUPERSEDED_HLCS {
+        let excess = superseded.len() - MAX_SUPERSEDED_HLCS;
+        superseded.drain(..excess);
     }
 }
 

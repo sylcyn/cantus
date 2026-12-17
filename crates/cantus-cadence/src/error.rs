@@ -16,6 +16,8 @@ pub enum CadenceError {
     RecordShredded,
     /// Requested record, field, or blob chunk does not exist.
     NotFound,
+    /// Required entity field was missing from a stored record (e.g., after schema evolution).
+    MissingField(String),
     /// Attempted a text CRDT operation on a field holding a non-text scalar value.
     FieldTypeMismatch,
     /// Binary sync frame or operation payload was malformed.
@@ -51,6 +53,7 @@ impl fmt::Display for CadenceError {
             Self::Fermata(e) => write!(f, "fermata error: {e}"),
             Self::RecordShredded => f.write_str("record has been permanently crypto-shredded"),
             Self::NotFound => f.write_str("record or chunk not found"),
+            Self::MissingField(field) => write!(f, "missing required entity field '{field}'"),
             Self::FieldTypeMismatch => f.write_str("field type mismatch"),
             Self::InvalidOperation => f.write_str("malformed sync operation"),
             Self::BlobIntegrityFailed => f.write_str("blob chunk content hash mismatch"),

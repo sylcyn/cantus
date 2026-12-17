@@ -463,8 +463,8 @@ fn merge_record_states(
             FieldValue::CollaborativeText(inc_crdt) => {
                 if let Some(ex_cell) = existing.fields.get_mut(&name) {
                     if let FieldValue::CollaborativeText(ex_crdt) = &mut ex_cell.value {
+                        ex_crdt.merge(&inc_crdt);
                         if inc_cell.updated_at > ex_cell.updated_at {
-                            *ex_crdt = inc_crdt;
                             ex_cell.updated_at = inc_cell.updated_at;
                         }
                     } else {
@@ -478,20 +478,48 @@ fn merge_record_states(
                             updated_at: inc_cell.updated_at,
                             policy: inc_cell.policy,
                             conflicts: inc_cell.conflicts,
+                            resolved_at: inc_cell.resolved_at,
+                            superseded: inc_cell.superseded,
                         },
                     );
                 }
             }
             scalar => {
-                existing.apply_set_field(
+                let resolved = inc_cell
+                    .resolved_at
+                    .is_some_and(|r| r >= inc_cell.updated_at);
+                let base_hlc = inc_cell.superseded.last().copied();
+                existing.apply_set_field_causal(
                     &name,
                     scalar,
                     inc_cell.updated_at,
                     inc_cell.policy,
-                    false,
+                    resolved,
+                    base_hlc,
                 );
+                if let Some(ex_cell) = existing.fields.get_mut(&name) {
+                    if let Some(r) = inc_cell.resolved_at
+                        && ex_cell.resolved_at.is_none_or(|cur| r > cur)
+                    {
+                        ex_cell.resolved_at = Some(r);
+                        ex_cell.conflicts.retain(|c| c.hlc >= r);
+                    }
+                    for h in inc_cell.superseded {
+                        if !ex_cell.superseded.contains(&h) {
+                            ex_cell.superseded.push(h);
+                        }
+                        ex_cell.conflicts.retain(|c| c.hlc != h);
+                    }
+                }
                 for c in inc_cell.conflicts {
-                    existing.apply_set_field(&name, c.value, c.hlc, inc_cell.policy, false);
+                    existing.apply_set_field_causal(
+                        &name,
+                        c.value,
+                        c.hlc,
+                        inc_cell.policy,
+                        false,
+                        None,
+                    );
                 }
             }
         }

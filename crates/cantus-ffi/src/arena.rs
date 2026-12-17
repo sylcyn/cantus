@@ -25,7 +25,7 @@ pub enum ClefHandleState {
     Memory(Box<ClefService<MemoryClefStore>>),
     /// Persistent SQLite-backed `ClefService` (native targets only).
     #[cfg(not(target_arch = "wasm32"))]
-    Sqlite(ClefService<SqliteClefStore>),
+    Sqlite(Box<ClefService<SqliteClefStore>>),
 }
 
 /// Unified enum wrapping either in-memory or SQLite-backed `CadenceEngine`.

@@ -4,6 +4,7 @@ use cantus_core::codec::{WireDecoder, WireEncoder};
 use cantus_core::{DeviceId, Hlc, OctaveId, OpusId, RecordId};
 use cantus_fermata::{
     EnvelopeContext, EpochKey, PaddingProfile, VaultEnvelope, VaultRecipient, blake3_hash,
+    blake3_keyed_hash, kdf_derive_key,
 };
 
 use crate::domain::record::{ConflictPolicy, FieldValue};
@@ -11,7 +12,9 @@ use crate::domain::text_crdt::TextOp;
 use crate::error::CadenceError;
 
 const OP_MAGIC: &[u8; 4] = b"CDOP";
-const OP_VERSION: u8 = 1;
+const OP_VERSION_V1: u8 = 1;
+const OP_VERSION_V2: u8 = 2;
+const OP_ID_KEY_CTX: &str = "cantus.cadence.v1.op-id-key";
 
 const KIND_SET_FIELD: u8 = 0x01;
 const KIND_TEXT_DELTA: u8 = 0x02;
@@ -34,9 +37,24 @@ impl OpId {
         &self.0
     }
 
-    /// Derives a deterministic `OpId` from canonical plaintext operation bytes.
+    /// Derives a deterministic unkeyed `OpId` from canonical operation bytes.
+    ///
+    /// Prefer [`Self::from_canonical_op_keyed`] (used automatically by [`SyncOp::seal`]) so
+    /// untrusted relays cannot offline-guess low-entropy plaintext payloads.
     pub fn from_canonical_op(op_bytes: &[u8]) -> Self {
         let digest = blake3_hash(op_bytes);
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&digest[..16]);
+        Self(out)
+    }
+
+    /// Derives a deterministic, keyed `OpId` bound to `epoch_key` using a domain-separated
+    /// `BLAKE3` keyed MAC. Identical ops sealed under the same epoch deduplicate reliably while
+    /// preventing blind relays from dictionary-testing low-entropy field values.
+    pub fn from_canonical_op_keyed(epoch_key: &EpochKey, op_bytes: &[u8]) -> Self {
+        let mut mac_key = kdf_derive_key(OP_ID_KEY_CTX, epoch_key.as_bytes());
+        let digest = blake3_keyed_hash(&mac_key, op_bytes);
+        cantus_core::secret::zeroize_slice(&mut mac_key);
         let mut out = [0u8; 16];
         out.copy_from_slice(&digest[..16]);
         Self(out)
@@ -56,6 +74,9 @@ pub enum SyncOpKind {
         policy: ConflictPolicy,
         /// When `true`, clears previously retained conflicts upon applying this write.
         resolve_conflicts: bool,
+        /// Causal `Hlc` of the field value observed locally immediately prior to this write
+        /// (`None` for brand-new fields or legacy v1 ops).
+        base_hlc: Option<Hlc>,
     },
     /// Applies one or more causal RGA collaborative text deltas to a text field.
     TextDelta {
@@ -94,7 +115,7 @@ impl SyncOp {
     pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, CadenceError> {
         let mut enc = WireEncoder::new();
         enc.write_bytes(OP_MAGIC)?;
-        enc.write_u8(OP_VERSION);
+        enc.write_u8(OP_VERSION_V2);
         enc.write_id16(self.opus_id.as_bytes());
         enc.write_id16(self.octave_id.as_bytes());
         enc.write_id16(self.record_id.as_bytes());
@@ -107,6 +128,7 @@ impl SyncOp {
                 value,
                 policy,
                 resolve_conflicts,
+                base_hlc,
             } => {
                 enc.write_u8(KIND_SET_FIELD);
                 enc.write_str(field)?;
@@ -117,6 +139,13 @@ impl SyncOp {
                 };
                 enc.write_u8(p_byte);
                 enc.write_bool(*resolve_conflicts);
+                match base_hlc {
+                    Some(ts) => {
+                        enc.write_bool(true);
+                        enc.write_hlc(ts);
+                    }
+                    None => enc.write_bool(false),
+                }
             }
             SyncOpKind::TextDelta { field, ops } => {
                 enc.write_u8(KIND_TEXT_DELTA);
@@ -140,7 +169,8 @@ impl SyncOp {
         if dec.read_bytes()? != OP_MAGIC {
             return Err(CadenceError::InvalidOperation);
         }
-        if dec.read_u8()? != OP_VERSION {
+        let op_version = dec.read_u8()?;
+        if op_version != OP_VERSION_V1 && op_version != OP_VERSION_V2 {
             return Err(CadenceError::InvalidOperation);
         }
         let opus_id = OpusId::from_bytes(dec.read_id16()?);
@@ -159,11 +189,17 @@ impl SyncOp {
                     _ => return Err(CadenceError::InvalidOperation),
                 };
                 let resolve_conflicts = dec.read_bool()?;
+                let base_hlc = if op_version == OP_VERSION_V2 && dec.read_bool()? {
+                    Some(dec.read_hlc()?)
+                } else {
+                    None
+                };
                 SyncOpKind::SetField {
                     field,
                     value,
                     policy,
                     resolve_conflicts,
+                    base_hlc,
                 }
             }
             KIND_TEXT_DELTA => {
@@ -200,7 +236,7 @@ impl SyncOp {
         padding: PaddingProfile,
     ) -> Result<EncryptedOpEnvelope, CadenceError> {
         let mut raw = self.to_canonical_bytes()?;
-        let op_id = OpId::from_canonical_op(&raw);
+        let op_id = OpId::from_canonical_op_keyed(epoch_key, &raw);
         let aad_version = op_aad_version(&op_id);
         let ctx = EnvelopeContext {
             opus_id: self.opus_id,
@@ -259,7 +295,7 @@ impl EncryptedOpEnvelope {
             version: op_aad_version(&self.op_id),
         };
         let mut pt = VaultEnvelope::open_with_epoch(&ctx, &self.fermata_envelope, epoch_key)?;
-        let expected_id = OpId::from_canonical_op(&pt);
+        let expected_id = OpId::from_canonical_op_keyed(epoch_key, &pt);
         let op = SyncOp::from_canonical_bytes(&pt);
         cantus_core::secret::zeroize_slice(&mut pt);
         if expected_id != self.op_id {

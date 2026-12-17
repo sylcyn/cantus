@@ -200,7 +200,10 @@ impl ScimDirectory {
         })
     }
 
-    /// Deactivates a federated user binding immediately (blocking future OIDC/SAML logins).
+    /// Deactivates a federated user binding in the local SCIM directory only.
+    ///
+    /// Prefer [`Self::deprovision_user_in_service`] so the underlying `ClefService` account is
+    /// also disabled (blocking password/passkey logins) and all active session tokens are revoked.
     pub fn deprovision_user(
         &mut self,
         provider_id: &str,
@@ -212,7 +215,22 @@ impl ScimDirectory {
         Ok(binding.user_id)
     }
 
-    /// Re-activates a previously deprovisioned federated user binding.
+    /// Deactivates the federated binding, disables the underlying `ClefService` account (blocking
+    /// direct password and passkey logins), and immediately revokes all previously issued sessions.
+    pub fn deprovision_user_in_service<S: ClefStore>(
+        &mut self,
+        service: &ClefService<S>,
+        provider_id: &str,
+        external_id: &str,
+        now_ms: u64,
+    ) -> Result<UserId, ClefError> {
+        let user_id = self.deprovision_user(provider_id, external_id)?;
+        service.set_user_disabled(user_id, true)?;
+        service.revoke_user_sessions(user_id, now_ms)?;
+        Ok(user_id)
+    }
+
+    /// Re-activates a previously deprovisioned federated user binding in the SCIM directory.
     pub fn reactivate_user(
         &mut self,
         provider_id: &str,
@@ -222,6 +240,18 @@ impl ScimDirectory {
         let binding = self.users.get_mut(&key).ok_or(ClefError::NotFound)?;
         binding.active = true;
         Ok(binding.user_id)
+    }
+
+    /// Re-activates a federated binding and re-enables the underlying `ClefService` user account.
+    pub fn reactivate_user_in_service<S: ClefStore>(
+        &mut self,
+        service: &ClefService<S>,
+        provider_id: &str,
+        external_id: &str,
+    ) -> Result<UserId, ClefError> {
+        let user_id = self.reactivate_user(provider_id, external_id)?;
+        service.set_user_disabled(user_id, false)?;
+        Ok(user_id)
     }
 
     /// Computes exact member additions and revocations required to synchronize `scim_group`

@@ -283,7 +283,8 @@ impl TextCrdt {
         0
     }
 
-    /// Encodes the full CRDT state (including tombstones) into canonical binary bytes.
+    /// Encodes the full CRDT state (including tombstones and buffered out-of-order pending ops)
+    /// into canonical binary bytes so snapshots never drop early arrivals across reloads.
     pub fn encode_state(&self, enc: &mut WireEncoder) -> Result<(), CadenceError> {
         let count = u32::try_from(self.nodes.len()).map_err(|_| CadenceError::InvalidOperation)?;
         enc.write_array_header(count);
@@ -299,10 +300,32 @@ impl TextCrdt {
             enc.write_u32(node.ch as u32);
             enc.write_bool(node.deleted);
         }
+
+        let pend_ins = u32::try_from(self.pending_inserts.len())
+            .map_err(|_| CadenceError::InvalidOperation)?;
+        enc.write_array_header(pend_ins);
+        for (id, origin_left, ch) in &self.pending_inserts {
+            id.encode(enc);
+            match origin_left {
+                Some(left) => {
+                    enc.write_bool(true);
+                    left.encode(enc);
+                }
+                None => enc.write_bool(false),
+            }
+            enc.write_u32(*ch as u32);
+        }
+
+        let pend_del = u32::try_from(self.pending_deletes.len())
+            .map_err(|_| CadenceError::InvalidOperation)?;
+        enc.write_array_header(pend_del);
+        for target in &self.pending_deletes {
+            target.encode(enc);
+        }
         Ok(())
     }
 
-    /// Decodes a previously encoded [`TextCrdt`] state snapshot.
+    /// Decodes a previously encoded [`TextCrdt`] state snapshot (including pending out-of-order ops).
     pub fn decode_state(dec: &mut WireDecoder<'_>) -> Result<Self, CadenceError> {
         let count = dec.enter_array()? as usize;
         let mut nodes = Vec::with_capacity(count);
@@ -324,11 +347,59 @@ impl TextCrdt {
             });
         }
         dec.exit_array();
+
+        let pend_ins_count = dec.enter_array()? as usize;
+        let mut pending_inserts = Vec::with_capacity(pend_ins_count);
+        for _ in 0..pend_ins_count {
+            let id = CharId::decode(dec)?;
+            let origin_left = if dec.read_bool()? {
+                Some(CharId::decode(dec)?)
+            } else {
+                None
+            };
+            let code = dec.read_u32()?;
+            let ch = char::from_u32(code).ok_or(CadenceError::InvalidOperation)?;
+            pending_inserts.push((id, origin_left, ch));
+        }
+        dec.exit_array();
+
+        let pend_del_count = dec.enter_array()? as usize;
+        let mut pending_deletes = BTreeSet::new();
+        for _ in 0..pend_del_count {
+            pending_deletes.insert(CharId::decode(dec)?);
+        }
+        dec.exit_array();
+
         Ok(Self {
             nodes,
-            pending_inserts: Vec::new(),
-            pending_deletes: BTreeSet::new(),
+            pending_inserts,
+            pending_deletes,
         })
+    }
+
+    /// Deterministically merges another [`TextCrdt`] replica into `self` (commutative, associative,
+    /// idempotent) without discarding concurrent edits from either replica.
+    pub fn merge(&mut self, other: &Self) {
+        for node in &other.nodes {
+            self.apply_op(&TextOp::Insert {
+                id: node.id,
+                origin_left: node.origin_left,
+                ch: node.ch,
+            });
+            if node.deleted {
+                self.apply_op(&TextOp::Delete { target: node.id });
+            }
+        }
+        for &(id, origin_left, ch) in &other.pending_inserts {
+            self.apply_op(&TextOp::Insert {
+                id,
+                origin_left,
+                ch,
+            });
+        }
+        for &target in &other.pending_deletes {
+            self.apply_op(&TextOp::Delete { target });
+        }
     }
 
     fn try_insert_node(&mut self, id: CharId, origin_left: Option<CharId>, ch: char) -> bool {

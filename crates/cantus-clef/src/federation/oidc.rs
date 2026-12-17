@@ -1,5 +1,5 @@
 //! Zero-dependency `OpenID` Connect (OIDC) Relying Party & `EdDSA` (RFC 8037) JWT primitives
-//! with RFC 7636 PKCE (`S256`) and fluent `.NET`-style configuration builders.
+//! with RFC 7636 PKCE (`S256`) and fluent configuration builders.
 
 use std::collections::BTreeMap;
 
@@ -196,6 +196,18 @@ pub fn pkce_s256_challenge(verifier: &str) -> String {
     encode_b64url(&digest)
 }
 
+/// Verifies an OIDC callback's CSRF `state` parameter in constant time, rejecting empty or
+/// mismatched values.
+pub fn verify_oidc_state(expected_state: &str, returned_state: &str) -> Result<(), ClefError> {
+    if expected_state.is_empty()
+        || returned_state.is_empty()
+        || !ct_eq(expected_state.as_bytes(), returned_state.as_bytes())
+    {
+        return Err(ClefError::Federation("OIDC state mismatch".to_owned()));
+    }
+    Ok(())
+}
+
 /// Verifies a PKCE `code_verifier` against a previously issued `S256` `code_challenge`.
 pub fn verify_pkce_s256(verifier: &str, expected_challenge: &str) -> bool {
     let computed = pkce_s256_challenge(verifier);
@@ -317,7 +329,16 @@ pub fn verify_oidc_id_token(
         return Err(ClefError::Federation("OIDC token not yet valid".to_owned()));
     }
     if let Some(exp_nonce) = expected_nonce {
-        let actual = claims.nonce.as_deref().unwrap_or("");
+        if exp_nonce.is_empty() {
+            return Err(ClefError::Federation(
+                "empty expected OIDC nonce".to_owned(),
+            ));
+        }
+        let Some(actual) = claims.nonce.as_deref() else {
+            return Err(ClefError::Federation(
+                "missing required OIDC nonce".to_owned(),
+            ));
+        };
         if !ct_eq(exp_nonce.as_bytes(), actual.as_bytes()) {
             return Err(ClefError::Federation("OIDC nonce mismatch".to_owned()));
         }

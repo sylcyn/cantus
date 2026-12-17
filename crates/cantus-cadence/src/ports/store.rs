@@ -35,6 +35,13 @@ pub struct StoredRecordRow {
 pub trait CadenceStore {
     /// Persists an encrypted op idempotently; returns `true` if inserted, `false` if already stored.
     fn save_op(&self, op: &EncryptedOpEnvelope) -> Result<bool, CadenceError>;
+    /// Returns `true` if an op with `op_id` is already persisted locally.
+    fn has_op(&self, record_id: RecordId, op_id: OpId) -> Result<bool, CadenceError> {
+        Ok(self
+            .list_record_ops(record_id)?
+            .iter()
+            .any(|op| op.op_id == op_id))
+    }
     /// Lists local ops not yet acknowledged by a relay (`server_seq IS NULL`), ordered by `Hlc`.
     fn list_unsynced_ops(
         &self,

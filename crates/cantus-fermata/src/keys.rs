@@ -3,6 +3,7 @@
 use core::fmt;
 
 use cantus_core::codec::WireEncoder;
+use cantus_core::secret::zeroize_slice;
 use cantus_core::{OctaveId, OpusId, SecretBytes};
 
 use crate::error::FermataError;
@@ -75,10 +76,10 @@ pub struct UserMasterKey {
 impl UserMasterKey {
     /// Generates a fresh 256-bit `UserMasterKey` from the OS CSPRNG.
     pub fn generate() -> Result<Self, FermataError> {
-        let raw = prim::random_array::<SYMMETRIC_KEY_LEN>()?;
-        Ok(Self {
-            secret: SecretBytes::from_vec(raw.to_vec()),
-        })
+        let mut raw = prim::random_array::<SYMMETRIC_KEY_LEN>()?;
+        let secret = SecretBytes::from_vec(raw.to_vec());
+        zeroize_slice(&mut raw);
+        Ok(Self { secret })
     }
 
     /// Reconstructs a `UserMasterKey` from raw 32 bytes.
@@ -212,12 +213,14 @@ impl EpochKey {
     /// Generates a fresh 256-bit `EpochKey` at the given `epoch` number with an independent
     /// random 128-bit [`KeyId`].
     pub fn generate(epoch: u32) -> Result<Self, FermataError> {
-        let raw = prim::random_array::<SYMMETRIC_KEY_LEN>()?;
+        let mut raw = prim::random_array::<SYMMETRIC_KEY_LEN>()?;
         let key_id = KeyId::from_bytes(prim::random_array::<16>()?);
+        let secret = SecretBytes::from_vec(raw.to_vec());
+        zeroize_slice(&mut raw);
         Ok(Self {
             key_id,
             epoch,
-            secret: SecretBytes::from_vec(raw.to_vec()),
+            secret,
         })
     }
 
@@ -276,10 +279,10 @@ pub struct RecordDek {
 impl RecordDek {
     /// Generates a fresh random 256-bit DEK.
     pub fn generate() -> Result<Self, FermataError> {
-        let raw = prim::random_array::<SYMMETRIC_KEY_LEN>()?;
-        Ok(Self {
-            secret: SecretBytes::from_vec(raw.to_vec()),
-        })
+        let mut raw = prim::random_array::<SYMMETRIC_KEY_LEN>()?;
+        let secret = SecretBytes::from_vec(raw.to_vec());
+        zeroize_slice(&mut raw);
+        Ok(Self { secret })
     }
 
     /// Wraps raw 32-byte key material as a `RecordDek`.

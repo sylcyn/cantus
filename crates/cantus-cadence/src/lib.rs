@@ -51,7 +51,7 @@ pub use service::archive::{
     BackupDescriptor, GfsRetentionPolicy, GfsRetentionPolicyBuilder, ImportMode, ImportSummary,
     OctaveArchive, RetentionPlan,
 };
-pub use service::engine::{CadenceEngine, SyncSummary};
+pub use service::engine::{CadenceEngine, QuarantinedOp, SyncSummary};
 pub use service::hooks::{ChangeEvent, ChangeKind, ChangeListenerId, ChangeSource};
 pub use service::query::{
     Page, RecordQuery, SortDirection, TypedCollection, TypedCollectionMut, TypedQuery,

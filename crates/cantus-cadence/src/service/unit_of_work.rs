@@ -162,13 +162,24 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
     ///
     /// Takes `&mut self` so callers can chain in a single fluent expression
     /// (`engine.begin_unit_of_work(&key, now).save(&a).save(&b).save_changes()?`) or commit
-    /// across multiple statements cleanly.
+    /// across multiple statements cleanly. If staging or storage commit fails, the queued
+    /// mutations remain intact in this `UnitOfWork` so callers can inspect or retry.
     pub fn save_changes(&mut self) -> Result<SaveSummary, CadenceError> {
-        let mutations = core::mem::take(&mut self.pending);
-        if mutations.is_empty() {
+        if self.pending.is_empty() {
             return Ok(SaveSummary::default());
         }
+        let mutations = core::mem::take(&mut self.pending);
+        let result = self.commit_mutations(&mutations);
+        if result.is_err() {
+            self.pending = mutations;
+        }
+        result
+    }
 
+    fn commit_mutations(
+        &mut self,
+        mutations: &[PendingMutation],
+    ) -> Result<SaveSummary, CadenceError> {
         let mut staged: BTreeMap<RecordId, StagedRecord> = BTreeMap::new();
         let mut envelopes: Vec<EncryptedOpEnvelope> = Vec::new();
         let mut purges: Vec<RecordId> = Vec::new();
@@ -223,7 +234,7 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
 
     fn apply_pending_mutation(
         &mut self,
-        mutation: PendingMutation,
+        mutation: &PendingMutation,
         staged: &mut BTreeMap<RecordId, StagedRecord>,
         envelopes: &mut Vec<EncryptedOpEnvelope>,
         purges: &mut Vec<RecordId>,
@@ -233,13 +244,13 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
                 record_id,
                 collection,
                 writes,
-            } => self.stage_field_writes(record_id, &collection, writes, staged, envelopes),
+            } => self.stage_field_writes(*record_id, collection, writes, staged, envelopes),
             PendingMutation::SoftDelete {
                 record_id,
                 collection,
             } => self.stage_lifecycle(
-                record_id,
-                &collection,
+                *record_id,
+                collection,
                 &SyncOpKind::SoftDelete,
                 ChangeKind::SoftDeleted,
                 staged,
@@ -250,8 +261,8 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
                 record_id,
                 collection,
             } => self.stage_lifecycle(
-                record_id,
-                &collection,
+                *record_id,
+                collection,
                 &SyncOpKind::RestoreFromTrash,
                 ChangeKind::Restored,
                 staged,
@@ -262,8 +273,8 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
                 record_id,
                 collection,
             } => self.stage_lifecycle(
-                record_id,
-                &collection,
+                *record_id,
+                collection,
                 &SyncOpKind::ShredRecord,
                 ChangeKind::Shredded,
                 staged,
@@ -277,7 +288,7 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
         &mut self,
         record_id: RecordId,
         collection: &str,
-        writes: Vec<EntityFieldWrite>,
+        writes: &[EntityFieldWrite],
         staged: &mut BTreeMap<RecordId, StagedRecord>,
         envelopes: &mut Vec<EncryptedOpEnvelope>,
     ) -> Result<(), CadenceError> {
@@ -297,13 +308,13 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
                     value,
                     policy,
                 } => {
-                    let unchanged = state_opt
-                        .as_ref()
-                        .and_then(|s| s.fields.get(&field))
-                        .is_some_and(|cell| cell.value == value && cell.policy == policy);
+                    let existing_cell = state_opt.as_ref().and_then(|s| s.fields.get(field));
+                    let unchanged = existing_cell
+                        .is_some_and(|cell| cell.value == *value && cell.policy == *policy);
                     if unchanged {
                         continue;
                     }
+                    let base_hlc = existing_cell.map(|c| c.updated_at);
                     let hlc = self.engine.tick_clock(self.now_ms)?;
                     let state = state_opt.get_or_insert_with(|| {
                         RecordState::new(
@@ -323,26 +334,34 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
                         kind: SyncOpKind::SetField {
                             field: field.clone(),
                             value: value.clone(),
-                            policy,
+                            policy: *policy,
                             resolve_conflicts: false,
+                            base_hlc,
                         },
                     };
                     envelopes.push(op.seal(self.epoch_key, PaddingProfile::Bucket256)?);
-                    state.apply_set_field(&field, value, hlc, policy, false);
+                    state.apply_set_field_causal(
+                        field,
+                        value.clone(),
+                        hlc,
+                        *policy,
+                        false,
+                        base_hlc,
+                    );
                     last_hlc = Some(hlc);
-                    push_unique(&mut changed_fields, field);
+                    push_unique(&mut changed_fields, field.clone());
                 }
                 EntityFieldWrite::CollaborativeText { field, text } => {
                     if let Some(hlc) = self.stage_collab_field_write(
                         record_id,
                         collection,
-                        &field,
-                        &text,
+                        field,
+                        text,
                         &mut state_opt,
                         envelopes,
                     )? {
                         last_hlc = Some(hlc);
-                        push_unique(&mut changed_fields, field);
+                        push_unique(&mut changed_fields, field.clone());
                     }
                 }
             }
@@ -394,9 +413,34 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
             },
             None => TextCrdt::new(),
         };
-        let old_len = crdt.render_string().chars().count();
-        let mut text_ops = crdt.delete_range(0, old_len);
-        text_ops.extend(crdt.insert_str(0, text, hlc));
+        // Minimal common-prefix / common-suffix diff so untouched characters keep their original
+        // RGA CharIds and concurrent multi-device edits merge cleanly without duplicating text.
+        let old_chars: Vec<char> = crdt.render_string().chars().collect();
+        let new_chars: Vec<char> = text.chars().collect();
+        let mut prefix = 0usize;
+        while prefix < old_chars.len()
+            && prefix < new_chars.len()
+            && old_chars[prefix] == new_chars[prefix]
+        {
+            prefix += 1;
+        }
+        let mut suffix = 0usize;
+        while suffix < (old_chars.len() - prefix)
+            && suffix < (new_chars.len() - prefix)
+            && old_chars[old_chars.len() - 1 - suffix] == new_chars[new_chars.len() - 1 - suffix]
+        {
+            suffix += 1;
+        }
+        let delete_count = old_chars.len() - prefix - suffix;
+        let inserted: String = new_chars[prefix..new_chars.len() - suffix].iter().collect();
+
+        let mut text_ops = Vec::new();
+        if delete_count > 0 {
+            text_ops.extend(crdt.delete_range(prefix, delete_count));
+        }
+        if !inserted.is_empty() {
+            text_ops.extend(crdt.insert_str(prefix, &inserted, hlc));
+        }
 
         let op = SyncOp {
             opus_id: self.engine.opus_id(),

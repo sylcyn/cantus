@@ -7,7 +7,7 @@ use cantus_fermata::{EnvelopeContext, EpochKey, PaddingProfile, VaultEnvelope, V
 
 use crate::domain::blobs::{BlobManifest, open_blob_chunks, seal_blob_chunks};
 use crate::domain::entity::{CantusEntity, EntityReader};
-use crate::domain::ops::{EncryptedOpEnvelope, SyncOp, SyncOpKind};
+use crate::domain::ops::{EncryptedOpEnvelope, OpId, SyncOp, SyncOpKind};
 use crate::domain::presence::{PresenceTracker, PresenceUpdate};
 use crate::domain::record::{ConflictPolicy, FieldValue, RecordState};
 use crate::domain::text_crdt::TextCrdt;
@@ -24,6 +24,21 @@ use crate::service::unit_of_work::{SaveSummary, UnitOfWork};
 
 const SNAPSHOT_AAD_VERSION: u64 = 0x534e_4150; // "SNAP"
 const DEFAULT_PULL_BATCH_LIMIT: usize = 512;
+const MAX_QUARANTINED_OPS: usize = 1_024;
+
+/// Diagnostic record for a remote op that could not be decrypted, validated, or applied locally
+/// and was quarantined so [`CadenceEngine::sync_with`] can continue advancing past it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuarantinedOp {
+    /// Envelope operation identifier.
+    pub op_id: OpId,
+    /// Target record identifier from the outer envelope header.
+    pub record_id: RecordId,
+    /// Relay sequence number if delivered from a blind relay.
+    pub server_seq: Option<u64>,
+    /// Safe diagnostic reason (never contains plaintext secrets).
+    pub reason: String,
+}
 
 /// Summary counts returned by [`CadenceEngine::sync_with`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -32,6 +47,8 @@ pub struct SyncSummary {
     pub pushed_ops: usize,
     /// Number of new remote encrypted ops pulled, decrypted, and merged locally.
     pub applied_remote_ops: usize,
+    /// Number of corrupted, wrong-epoch, or invalid remote ops quarantined without stalling sync.
+    pub quarantined_ops: usize,
     /// Updated relay sequence watermark.
     pub new_cursor: u64,
 }
@@ -48,6 +65,7 @@ pub struct CadenceEngine<S: CadenceStore> {
     index: LocalFieldIndex,
     search_index: LocalSearchIndex,
     hooks: ChangeHub,
+    quarantined_ops: Vec<QuarantinedOp>,
 }
 
 impl<S: CadenceStore> CadenceEngine<S> {
@@ -70,7 +88,18 @@ impl<S: CadenceStore> CadenceEngine<S> {
             index: LocalFieldIndex::default(),
             search_index: LocalSearchIndex::default(),
             hooks: ChangeHub::default(),
+            quarantined_ops: Vec::new(),
         }
+    }
+
+    /// Returns any remote ops quarantined during recent sync runs (bounded to 1,024 newest entries).
+    pub fn quarantined_ops(&self) -> &[QuarantinedOp] {
+        &self.quarantined_ops
+    }
+
+    /// Drains and returns all quarantined remote op diagnostics accumulated so far.
+    pub fn take_quarantined_ops(&mut self) -> Vec<QuarantinedOp> {
+        core::mem::take(&mut self.quarantined_ops)
     }
 
     /// Configures a custom presence expiration TTL in milliseconds.
@@ -345,6 +374,9 @@ impl<S: CadenceStore> CadenceEngine<S> {
         epoch_key: &EpochKey,
         now_ms: u64,
     ) -> Result<EncryptedOpEnvelope, CadenceError> {
+        let base_hlc = self
+            .get_record(record_id, epoch_key)?
+            .and_then(|rec| rec.fields.get(field).map(|cell| cell.updated_at));
         let hlc = self.clock.tick(now_ms)?;
         let op = SyncOp {
             opus_id: self.opus_id,
@@ -357,6 +389,7 @@ impl<S: CadenceStore> CadenceEngine<S> {
                 value,
                 policy,
                 resolve_conflicts: false,
+                base_hlc,
             },
         };
         self.record_and_apply_local_op(&op, epoch_key)
@@ -372,6 +405,9 @@ impl<S: CadenceStore> CadenceEngine<S> {
         epoch_key: &EpochKey,
         now_ms: u64,
     ) -> Result<EncryptedOpEnvelope, CadenceError> {
+        let base_hlc = self
+            .get_record(record_id, epoch_key)?
+            .and_then(|rec| rec.fields.get(field).map(|cell| cell.updated_at));
         let hlc = self.clock.tick(now_ms)?;
         let op = SyncOp {
             opus_id: self.opus_id,
@@ -384,6 +420,7 @@ impl<S: CadenceStore> CadenceEngine<S> {
                 value: winning_value,
                 policy: ConflictPolicy::PreserveConflicts,
                 resolve_conflicts: true,
+                base_hlc,
             },
         };
         self.record_and_apply_local_op(&op, epoch_key)
@@ -511,8 +548,8 @@ impl<S: CadenceStore> CadenceEngine<S> {
         self.record_and_apply_local_op(&op, epoch_key)
     }
 
-    /// Permanently hard-deletes and crypto-shreds `record_id`, purging prior encrypted ops locally
-    /// and emitting a permanent tombstone that drops all late offline edits forever.
+    /// Permanently hard-deletes and crypto-shreds `record_id`, atomically purging prior encrypted
+    /// ops locally and emitting a permanent tombstone that drops all late offline edits forever.
     pub fn shred_record(
         &mut self,
         record_id: RecordId,
@@ -529,8 +566,6 @@ impl<S: CadenceStore> CadenceEngine<S> {
             hlc,
             kind: SyncOpKind::ShredRecord,
         };
-        // Purge all historical ciphertext ops for this record before persisting the shred tombstone.
-        self.store.purge_record_ops(record_id)?;
         self.record_and_apply_local_op(&op, epoch_key)
     }
 
@@ -621,8 +656,11 @@ impl<S: CadenceStore> CadenceEngine<S> {
         }
 
         // 2. Pull remote encrypted ops past our cursor and merge deterministically.
+        //    Corrupted, wrong-epoch, or invalid remote ops are quarantined rather than stalling the
+        //    entire Octave cursor forever; local storage or transport failures still propagate.
         let mut cursor = self.store.get_sync_cursor(cursor_key)?;
         let mut applied_remote_ops = 0usize;
+        let mut quarantined_ops = 0usize;
 
         loop {
             let batch = transport.pull_ops(
@@ -636,13 +674,27 @@ impl<S: CadenceStore> CadenceEngine<S> {
             }
             let batch_len = batch.len();
             for env in batch {
+                match self.ingest_remote_op(&env, epoch_key, now_ms) {
+                    Ok(true) => applied_remote_ops += 1,
+                    Ok(false) => {}
+                    Err(err) if is_quarantinable_remote_error(&err) => {
+                        self.record_quarantined_op(&env, &err);
+                        quarantined_ops += 1;
+                    }
+                    Err(err) => {
+                        self.store.set_sync_cursor(
+                            cursor_key,
+                            self.opus_id,
+                            self.octave_id,
+                            cursor,
+                        )?;
+                        return Err(err);
+                    }
+                }
                 if let Some(seq) = env.server_seq
                     && seq > cursor
                 {
                     cursor = seq;
-                }
-                if self.ingest_remote_op(&env, epoch_key, now_ms)? {
-                    applied_remote_ops += 1;
                 }
             }
             self.store
@@ -655,6 +707,7 @@ impl<S: CadenceStore> CadenceEngine<S> {
         Ok(SyncSummary {
             pushed_ops,
             applied_remote_ops,
+            quarantined_ops,
             new_cursor: cursor,
         })
     }
@@ -669,8 +722,18 @@ impl<S: CadenceStore> CadenceEngine<S> {
         if env.opus_id != self.opus_id || env.octave_id != self.octave_id {
             return Err(CadenceError::InvalidOperation);
         }
+        if self.store.has_op(env.record_id, env.op_id)? {
+            return Ok(false);
+        }
 
         let op = env.open(epoch_key)?;
+        if op.opus_id != env.opus_id
+            || op.octave_id != env.octave_id
+            || op.record_id != env.record_id
+            || op.hlc != env.hlc
+        {
+            return Err(CadenceError::InvalidOperation);
+        }
         let _ = self
             .clock
             .receive(op.hlc, now_ms, self.max_clock_drift_ms)?;
@@ -683,16 +746,7 @@ impl<S: CadenceStore> CadenceEngine<S> {
             return Ok(false);
         }
 
-        if matches!(op.kind, SyncOpKind::ShredRecord) {
-            self.store.purge_record_ops(op.record_id)?;
-        }
-
-        let inserted = self.store.save_op(env)?;
-        if !inserted {
-            return Ok(false);
-        }
-
-        self.apply_op_to_snapshot(&op, epoch_key, ChangeSource::RemoteSync)?;
+        self.commit_op_and_snapshot(env, &op, epoch_key, ChangeSource::RemoteSync)?;
         Ok(true)
     }
 
@@ -789,14 +843,25 @@ impl<S: CadenceStore> CadenceEngine<S> {
         })
     }
 
+    fn record_quarantined_op(&mut self, env: &EncryptedOpEnvelope, err: &CadenceError) {
+        if self.quarantined_ops.len() >= MAX_QUARANTINED_OPS {
+            self.quarantined_ops.remove(0);
+        }
+        self.quarantined_ops.push(QuarantinedOp {
+            op_id: env.op_id,
+            record_id: env.record_id,
+            server_seq: env.server_seq,
+            reason: err.to_string(),
+        });
+    }
+
     fn record_and_apply_local_op(
         &mut self,
         op: &SyncOp,
         epoch_key: &EpochKey,
     ) -> Result<EncryptedOpEnvelope, CadenceError> {
         let env = op.seal(epoch_key, PaddingProfile::Bucket256)?;
-        let _ = self.store.save_op(&env)?;
-        self.apply_op_to_snapshot(op, epoch_key, ChangeSource::Local)?;
+        self.commit_op_and_snapshot(&env, op, epoch_key, ChangeSource::Local)?;
         Ok(env)
     }
 
@@ -820,8 +885,9 @@ impl<S: CadenceStore> CadenceEngine<S> {
         }
     }
 
-    fn apply_op_to_snapshot(
+    fn commit_op_and_snapshot(
         &mut self,
+        env: &EncryptedOpEnvelope,
         op: &SyncOp,
         epoch_key: &EpochKey,
         source: ChangeSource,
@@ -835,8 +901,16 @@ impl<S: CadenceStore> CadenceEngine<S> {
                 value,
                 policy,
                 resolve_conflicts,
+                base_hlc,
             } => {
-                state.apply_set_field(field, value.clone(), op.hlc, *policy, *resolve_conflicts);
+                state.apply_set_field_causal(
+                    field,
+                    value.clone(),
+                    op.hlc,
+                    *policy,
+                    *resolve_conflicts,
+                    *base_hlc,
+                );
                 (ChangeKind::Upserted, vec![field.clone()])
             }
             SyncOpKind::TextDelta { field, ops } => {
@@ -858,7 +932,16 @@ impl<S: CadenceStore> CadenceEngine<S> {
         };
 
         let row = encode_snapshot_row(&state, epoch_key)?;
-        self.store.save_record_snapshot(&row)?;
+        let purges = if matches!(op.kind, SyncOpKind::ShredRecord) {
+            vec![op.record_id]
+        } else {
+            Vec::new()
+        };
+        self.store.commit_batch(
+            &purges,
+            core::slice::from_ref(env),
+            core::slice::from_ref(&row),
+        )?;
         self.index.upsert_record(&state);
         self.search_index.upsert_record(&state);
         self.hooks.emit(&ChangeEvent {
@@ -871,6 +954,16 @@ impl<S: CadenceStore> CadenceEngine<S> {
         });
         Ok(())
     }
+}
+
+const fn is_quarantinable_remote_error(err: &CadenceError) -> bool {
+    matches!(
+        err,
+        CadenceError::Fermata(_)
+            | CadenceError::InvalidOperation
+            | CadenceError::FieldTypeMismatch
+            | CadenceError::Core(cantus_core::CoreError::ClockDriftExceeded { .. })
+    )
 }
 
 pub(crate) fn encode_snapshot_row(

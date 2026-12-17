@@ -1,4 +1,4 @@
-//! Live standalone `BrokerServer` with fluent `.NET`-inspired [`BrokerServerBuilder`].
+//! Live standalone `BrokerServer` with fluent [`BrokerServerBuilder`].
 //!
 //! Serves both blind `Clef` identity endpoints and blind `Cadence` sync/presence/blob relay
 //! endpoints over `std::net::TcpListener` with zero async runtime dependencies.
@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -30,6 +30,7 @@ use crate::storage::BrokerRelayStore;
 /// Handshake prologue separating `cantus-broker` connections from LAN P2P or other channels.
 pub const BROKER_CHANNEL_PROLOGUE: &[u8] = b"cantus.broker.v1";
 const MAX_WATCH_TIMEOUT_MS: u64 = 30_000;
+const DEFAULT_MAX_BROKER_CONNECTIONS: usize = 256;
 
 #[derive(Default)]
 struct WatchHubInner {
@@ -150,7 +151,7 @@ enum SqliteTarget {
     Shared(SharedSqliteConnection),
 }
 
-/// Fluent builder for [`BrokerServer`] styled after `.NET`'s `HostApplicationBuilder`.
+/// Fluent builder for [`BrokerServer`].
 pub struct BrokerServerBuilder {
     bind_addr: String,
     sqlite_target: SqliteTarget,
@@ -161,6 +162,7 @@ pub struct BrokerServerBuilder {
     argon2_params: Argon2Params,
     security: TransportSecurity,
     io_timeout: Duration,
+    max_connections: usize,
 }
 
 impl BrokerServerBuilder {
@@ -271,6 +273,17 @@ impl BrokerServerBuilder {
         self
     }
 
+    /// Configures maximum concurrent client TCP connections (defaults to `256`).
+    #[must_use]
+    pub const fn with_max_connections(mut self, max_connections: usize) -> Self {
+        self.max_connections = if max_connections == 0 {
+            1
+        } else {
+            max_connections
+        };
+        self
+    }
+
     /// Applies pure-Rust migrations, binds the TCP socket, spawns the accept loop, and returns
     /// the running [`BrokerServer`].
     pub fn start(self) -> Result<BrokerServer, BrokerError> {
@@ -323,6 +336,8 @@ impl BrokerServerBuilder {
         let shutdown = Arc::new(AtomicBool::new(false));
         let loop_shutdown = Arc::clone(&shutdown);
         let loop_state = Arc::clone(&state);
+        let active_conns = Arc::new(AtomicUsize::new(0));
+        let max_conns = self.max_connections;
 
         let accept_thread = thread::spawn(move || {
             for incoming in listener.incoming() {
@@ -332,8 +347,21 @@ impl BrokerServerBuilder {
                 let Ok(stream) = incoming else {
                     continue;
                 };
+                if active_conns.fetch_add(1, Ordering::AcqRel) >= max_conns {
+                    active_conns.fetch_sub(1, Ordering::AcqRel);
+                    drop(stream);
+                    continue;
+                }
                 let conn_state = Arc::clone(&loop_state);
+                let conn_counter = Arc::clone(&active_conns);
                 thread::spawn(move || {
+                    struct ConnGuard(Arc<AtomicUsize>);
+                    impl Drop for ConnGuard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                    let _guard = ConnGuard(conn_counter);
                     let _ = handle_connection(stream, &conn_state);
                 });
             }
@@ -511,7 +539,14 @@ fn dispatch_broker_bytes(state: &BrokerSharedState, req_bytes: &[u8]) -> BrokerR
                 Err(e) => BrokerResponse::Error(e.to_string()),
             }
         }
-        BrokerRequest::RegisterPasskey(passkey) => match state.clef.register_passkey(&passkey) {
+        BrokerRequest::RegisterPasskey {
+            session_token,
+            passkey,
+            now_ms,
+        } => match state
+            .clef
+            .register_passkey_authenticated(&session_token, &passkey, now_ms)
+        {
             Ok(()) => BrokerResponse::OkEmpty,
             Err(e) => BrokerResponse::Error(e.to_string()),
         },
@@ -615,6 +650,7 @@ impl BrokerServer {
             argon2_params: Argon2Params::INTERACTIVE,
             security: TransportSecurity::FermataChannel,
             io_timeout: Duration::from_secs(10),
+            max_connections: DEFAULT_MAX_BROKER_CONNECTIONS,
         }
     }
 

@@ -187,8 +187,24 @@ fn enterprise_oidc_saml_and_scim_lifecycle_with_group_rotation() -> Result<(), C
     )?;
     assert_eq!(rotated.new_epoch_key.epoch(), 2);
 
-    // 5. SCIM deprovisioning immediately blocks future OIDC logins.
-    gateway.scim_deprovision_user(scim_secret, "corp-oidc", "idp-u-alice")?;
+    // 5. SCIM deprovisioning disables the Clef user, revokes sessions, and blocks future SSO logins.
+    gateway.scim_deprovision_user(
+        scim_secret,
+        &service,
+        "corp-oidc",
+        "idp-u-alice",
+        t_ms + 50_000,
+    )?;
+    assert_eq!(
+        service.verify_session_token(&oidc_sess.token, t_ms + 51_000),
+        Err(ClefError::Unauthorized)
+    );
+    // Direct password login is also blocked because the underlying Clef user is disabled!
+    let alice_username = cantus_clef::Username::parse("alice_corp")?;
+    assert_eq!(
+        service.begin_login(opus, &alice_username, t_ms + 52_000),
+        Err(ClefError::AuthenticationFailed)
+    );
     let blocked = gateway.authenticate_oidc(
         &service,
         "corp-oidc",
@@ -197,6 +213,34 @@ fn enterprise_oidc_saml_and_scim_lifecycle_with_group_rotation() -> Result<(), C
         t_secs + 50,
     );
     assert!(matches!(blocked, Err(ClefError::Unauthorized)));
+
+    // 6. OIDC callback helper enforces CSRF `state` equality and rejects missing/wrong nonces.
+    assert!(
+        gateway
+            .authenticate_oidc_callback(
+                &service,
+                &pending,
+                "forged-csrf-state",
+                &id_token,
+                t_secs + 12,
+            )
+            .is_err()
+    );
+
+    // 7. SAML replay cache prunes expired entries automatically so memory stays bounded.
+    let mut replay_cache = cantus_clef::federation::saml::SamlReplayCache::default();
+    replay_cache.record_once_until("a1", t_secs + 60, t_secs)?;
+    replay_cache.record_once_until("a2", t_secs + 60, t_secs)?;
+    assert_eq!(replay_cache.len(), 2);
+    // Replay while unexpired is blocked.
+    assert!(
+        replay_cache
+            .record_once_until("a1", t_secs + 60, t_secs + 30)
+            .is_err()
+    );
+    // Once past expiration, recording a fresh assertion prunes expired `a1` and `a2`.
+    replay_cache.record_once_until("a3", t_secs + 180, t_secs + 65)?;
+    assert_eq!(replay_cache.len(), 1);
 
     Ok(())
 }

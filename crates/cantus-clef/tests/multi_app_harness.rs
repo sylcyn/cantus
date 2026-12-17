@@ -749,3 +749,121 @@ fn day2_lifecycle_and_recovery_codes_memory_and_sqlite() -> Result<(), ClefError
     }
     Ok(())
 }
+
+#[allow(clippy::too_many_lines)]
+fn run_security_hardening_suite<S: cantus_clef::ClefStore>(
+    svc: &ClefService<S>,
+) -> Result<(), ClefError> {
+    let t0: u64 = 1_767_100_000_000;
+    svc.bootstrap_default_workspace(t0)?;
+
+    let alice_name = Username::parse("hardened_alice")?;
+    let bob_name = Username::parse("hardened_bob")?;
+    let alice = svc.register_user(
+        &RegisterUserRequest::new(alice_name.clone(), "Hardened!Alice99#Ok"),
+        t0,
+    )?;
+    let bob = svc.register_user(
+        &RegisterUserRequest::new(bob_name.clone(), "Hardened!Bob88#Ok"),
+        t0 + 10,
+    )?;
+
+    // 1. Uniform AuthenticationFailed error for unknown AND disabled users (no enumeration!).
+    let ghost = Username::parse("no_such_user")?;
+    assert_eq!(
+        svc.begin_login(OpusId::DEFAULT, &ghost, t0 + 20),
+        Err(ClefError::AuthenticationFailed)
+    );
+    svc.set_user_disabled(bob.user_id, true)?;
+    assert_eq!(
+        svc.begin_login(OpusId::DEFAULT, &bob_name, t0 + 25),
+        Err(ClefError::AuthenticationFailed)
+    );
+    svc.set_user_disabled(bob.user_id, false)?;
+
+    // 2. Authenticated passkey registration enforces ownership AND rejects duplicate credential_id!
+    let ch_a = svc.begin_login(OpusId::DEFAULT, &alice_name, t0 + 30)?;
+    // Verify production Argon2 floor rejects downgraded FAST_ARGON2 challenge!
+    assert_eq!(
+        cantus_clef::prove_password_login_with_floor(
+            &ch_a,
+            b"Hardened!Alice99#Ok",
+            None,
+            Argon2Params::MIN_PRODUCTION,
+        )
+        .err(),
+        Some(ClefError::Fermata(
+            cantus_fermata::FermataError::PasswordKdfFailed
+        ))
+    );
+    let (proof_a, _) = prove_password_login(&ch_a, b"Hardened!Alice99#Ok", None)?;
+    let sess_a = svc.finish_password_login(&proof_a, t0 + 40)?;
+
+    let pk_kp = SigningKeyPair::generate()?;
+    let alice_pk = PasskeyCredentialRecord {
+        credential_id: b"shared-cred-id".to_vec(),
+        user_id: alice.user_id,
+        rp_id: "cantus.local".to_owned(),
+        public_key: pk_kp.verifying_key(),
+        sign_count: 1,
+        prf_wrapped_umk: None,
+        created_at_ms: t0 + 45,
+    };
+    svc.register_passkey_authenticated(&sess_a.token, &alice_pk, t0 + 45)?;
+
+    // Duplicate credential_id MUST fail with AlreadyExists (cannot overwrite existing passkey!).
+    assert_eq!(
+        svc.register_passkey_authenticated(&sess_a.token, &alice_pk, t0 + 50),
+        Err(ClefError::AlreadyExists)
+    );
+
+    // Alice's session token CANNOT register a passkey onto Bob's account!
+    let forged_bob_pk = PasskeyCredentialRecord {
+        credential_id: b"forged-bob-cred".to_vec(),
+        user_id: bob.user_id,
+        rp_id: "cantus.local".to_owned(),
+        public_key: pk_kp.verifying_key(),
+        sign_count: 1,
+        prf_wrapped_umk: None,
+        created_at_ms: t0 + 55,
+    };
+    assert_eq!(
+        svc.register_passkey_authenticated(&sess_a.token, &forged_bob_pk, t0 + 55),
+        Err(ClefError::Unauthorized)
+    );
+
+    // 3. Per-account rate limiting blocks brute force after 5 failed password proofs, then clears
+    //    after the lockout window and resets on successful authentication.
+    for i in 0..5u64 {
+        let ch = svc.begin_login(OpusId::DEFAULT, &bob_name, t0 + 1_000 + i * 100)?;
+        let (bad_proof, _) = prove_password_login(&ch, b"Wrong!Pass99#Bad", None)?;
+        assert_eq!(
+            svc.finish_password_login(&bad_proof, t0 + 1_050 + i * 100),
+            Err(ClefError::AuthenticationFailed)
+        );
+    }
+    assert_eq!(
+        svc.begin_login(OpusId::DEFAULT, &bob_name, t0 + 2_000),
+        Err(ClefError::RateLimited)
+    );
+
+    // After the 60s lockout window elapses, Bob can log in normally again.
+    let ch_ok = svc.begin_login(OpusId::DEFAULT, &bob_name, t0 + 100_000)?;
+    let (proof_ok, _) = prove_password_login(&ch_ok, b"Hardened!Bob88#Ok", None)?;
+    let sess_ok = svc.finish_password_login(&proof_ok, t0 + 100_010)?;
+    svc.verify_session_token(&sess_ok.token, t0 + 100_020)?;
+    Ok(())
+}
+
+#[test]
+fn clef_security_hardening_memory_and_sqlite() -> Result<(), ClefError> {
+    let mem_svc = build_service(MemoryClefStore::new())?;
+    run_security_hardening_suite(&mem_svc)?;
+
+    #[cfg(feature = "sqlite")]
+    {
+        let sql_svc = build_service(cantus_clef::SqliteClefStore::open_in_memory()?)?;
+        run_security_hardening_suite(&sql_svc)?;
+    }
+    Ok(())
+}

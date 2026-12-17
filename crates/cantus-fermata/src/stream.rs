@@ -28,6 +28,7 @@ pub const DEFAULT_MAX_SKIP: u32 = 256;
 
 const STREAM_MAGIC: &[u8; 4] = b"FMST";
 const CTX_EPOCH_SECRET: &str = "cantus.fermata.stream.v1.epoch-secret";
+const CTX_INIT_SECRET: &str = "cantus.fermata.stream.v1.init-secret";
 const CTX_SENDER_CHAIN: &str = "cantus.fermata.stream.v1.sender-chain";
 const CTX_MSG_KEY: &str = "cantus.fermata.stream.v1.msg-key";
 const CTX_MSG_NONCE: &str = "cantus.fermata.stream.v1.msg-nonce";
@@ -215,6 +216,45 @@ struct SenderChainState {
     skipped: BTreeMap<u32, (SecretBytes, [u8; AEAD_NONCE_LEN])>,
 }
 
+struct CandidateChainStep {
+    msg_key: SecretBytes,
+    msg_nonce: [u8; AEAD_NONCE_LEN],
+    remove_skipped: Option<u32>,
+    advance: Option<ChainAdvance>,
+}
+
+struct ChainAdvance {
+    new_chain_key: SecretBytes,
+    new_next_generation: u32,
+    newly_skipped: Vec<(u32, SecretBytes, [u8; AEAD_NONCE_LEN])>,
+}
+
+fn step_chain_once(
+    chain_key: &SecretBytes,
+    generation: u32,
+) -> (SecretBytes, SecretBytes, [u8; AEAD_NONCE_LEN]) {
+    let mut msg_mat = Vec::with_capacity(chain_key.len() + 4);
+    msg_mat.extend_from_slice(chain_key.as_slice());
+    msg_mat.extend_from_slice(&generation.to_be_bytes());
+
+    let mut msg_key = prim::kdf_derive_key(CTX_MSG_KEY, &msg_mat);
+    let mut nonce_full = prim::kdf_derive_key(CTX_MSG_NONCE, &msg_mat);
+    let mut next_chain = prim::kdf_derive_key(CTX_CHAIN_STEP, chain_key.as_slice());
+    zeroize_slice(&mut msg_mat);
+
+    let mut nonce = [0u8; AEAD_NONCE_LEN];
+    nonce.copy_from_slice(&nonce_full[..AEAD_NONCE_LEN]);
+    zeroize_slice(&mut nonce_full);
+
+    let key_secret = SecretBytes::from_vec(msg_key.to_vec());
+    zeroize_slice(&mut msg_key);
+
+    let next_chain_secret = SecretBytes::from_vec(next_chain.to_vec());
+    zeroize_slice(&mut next_chain);
+
+    (next_chain_secret, key_secret, nonce)
+}
+
 impl SenderChainState {
     fn from_epoch_secret(epoch_secret: &SecretBytes, sender_leaf: u32) -> Self {
         let mut mat = Vec::with_capacity(epoch_secret.len() + 4);
@@ -238,60 +278,82 @@ impl SenderChainState {
         let next_gen = generation
             .checked_add(1)
             .ok_or(FermataError::NonceExhausted)?;
-
-        let mut msg_mat = Vec::with_capacity(self.chain_key.len() + 4);
-        msg_mat.extend_from_slice(self.chain_key.as_slice());
-        msg_mat.extend_from_slice(&generation.to_be_bytes());
-
-        let mut msg_key = prim::kdf_derive_key(CTX_MSG_KEY, &msg_mat);
-        let mut nonce_full = prim::kdf_derive_key(CTX_MSG_NONCE, &msg_mat);
-        let mut next_chain = prim::kdf_derive_key(CTX_CHAIN_STEP, self.chain_key.as_slice());
-        zeroize_slice(&mut msg_mat);
-
-        let mut nonce = [0u8; AEAD_NONCE_LEN];
-        nonce.copy_from_slice(&nonce_full[..AEAD_NONCE_LEN]);
-        zeroize_slice(&mut nonce_full);
-
-        let key_secret = SecretBytes::from_vec(msg_key.to_vec());
-        zeroize_slice(&mut msg_key);
-
+        let (next_chain, key_secret, nonce) = step_chain_once(&self.chain_key, generation);
         // Immediately overwrite chain_key to preserve one-way forward secrecy.
-        self.chain_key = SecretBytes::from_vec(next_chain.to_vec());
-        zeroize_slice(&mut next_chain);
+        self.chain_key = next_chain;
         self.next_generation = next_gen;
-
         Ok((generation, key_secret, nonce))
     }
 
-    fn take_key_for_generation(
-        &mut self,
+    /// Computes candidate key material for `target_gen` WITHOUT mutating chain state so forged
+    /// headers failing AEAD authentication can never advance the ratchet or exhaust memory.
+    fn prepare_key_for_generation(
+        &self,
         target_gen: u32,
         max_skip: u32,
-    ) -> Result<(SecretBytes, [u8; AEAD_NONCE_LEN]), FermataError> {
-        if let Some(found) = self.skipped.remove(&target_gen) {
-            return Ok(found);
+    ) -> Result<CandidateChainStep, FermataError> {
+        if let Some((cached_key, cached_nonce)) = self.skipped.get(&target_gen) {
+            return Ok(CandidateChainStep {
+                msg_key: SecretBytes::from_vec(cached_key.as_slice().to_vec()),
+                msg_nonce: *cached_nonce,
+                remove_skipped: Some(target_gen),
+                advance: None,
+            });
         }
         if target_gen < self.next_generation {
             // Replayed or already-consumed generation -> fail closed.
             return Err(FermataError::DecryptionFailed);
         }
         let skip_count = target_gen.saturating_sub(self.next_generation);
-        if skip_count > max_skip {
+        let total_skipped = self.skipped.len().saturating_add(skip_count as usize);
+        if skip_count > max_skip || total_skipped > max_skip as usize {
             return Err(FermataError::DecryptionFailed);
         }
-        while self.next_generation < target_gen {
-            let (g, k, n) = self.derive_and_advance()?;
-            self.skipped.insert(g, (k, n));
+
+        let mut sim_chain = SecretBytes::from_vec(self.chain_key.as_slice().to_vec());
+        let mut sim_gen = self.next_generation;
+        let mut newly_skipped = Vec::with_capacity(skip_count as usize);
+        while sim_gen < target_gen {
+            let next_gen = sim_gen.checked_add(1).ok_or(FermataError::NonceExhausted)?;
+            let (next_chain, k, n) = step_chain_once(&sim_chain, sim_gen);
+            newly_skipped.push((sim_gen, k, n));
+            sim_chain = next_chain;
+            sim_gen = next_gen;
         }
-        let (_g, k, n) = self.derive_and_advance()?;
-        Ok((k, n))
+        let final_next_gen = sim_gen.checked_add(1).ok_or(FermataError::NonceExhausted)?;
+        let (final_chain, msg_key, msg_nonce) = step_chain_once(&sim_chain, sim_gen);
+        Ok(CandidateChainStep {
+            msg_key,
+            msg_nonce,
+            remove_skipped: None,
+            advance: Some(ChainAdvance {
+                new_chain_key: final_chain,
+                new_next_generation: final_next_gen,
+                newly_skipped,
+            }),
+        })
+    }
+
+    /// Commits a previously prepared step strictly after AEAD authentication has succeeded.
+    fn commit_step(&mut self, step: CandidateChainStep) {
+        if let Some(generation) = step.remove_skipped {
+            let _ = self.skipped.remove(&generation);
+        }
+        if let Some(adv) = step.advance {
+            for (g, k, n) in adv.newly_skipped {
+                self.skipped.insert(g, (k, n));
+            }
+            self.chain_key = adv.new_chain_key;
+            self.next_generation = adv.new_next_generation;
+        }
     }
 }
 
 /// Stateful client-side `Stream` (`0x02`) ratcheting group session.
 ///
 /// Every encrypted message advances the sender's one-way chain and zeroizes used message keys;
-/// every membership change rotates the epoch via hybrid `X25519 + ML-KEM-768` for PCS.
+/// `epoch_secret` is dropped immediately after deriving independent per-sender chains and an
+/// isolated `init_secret`, preserving per-message forward secrecy within each epoch.
 pub struct StreamSession {
     opus_id: OpusId,
     octave_id: OctaveId,
@@ -299,7 +361,7 @@ pub struct StreamSession {
     epoch: u32,
     own_leaf: u32,
     transcript_hash: [u8; HASH_LEN],
-    epoch_secret: SecretBytes,
+    init_secret: SecretBytes,
     roster: BTreeMap<u32, StreamMember>,
     chains: BTreeMap<u32, SenderChainState>,
     max_skip: u32,
@@ -451,13 +513,14 @@ impl StreamSession {
             .epoch
             .checked_add(1)
             .ok_or(FermataError::NonceExhausted)?;
-        let fresh_entropy = prim::random_array::<32>()?;
+        let mut fresh_entropy = prim::random_array::<32>()?;
         let new_epoch_secret = derive_next_epoch_secret(
-            &self.epoch_secret,
+            &self.init_secret,
             &self.transcript_hash,
             &fresh_entropy,
             new_epoch,
         );
+        zeroize_slice(&mut fresh_entropy);
 
         let roster_vec: Vec<StreamMember> = next_roster.values().cloned().collect();
         let commit = build_signed_commit(
@@ -588,17 +651,20 @@ impl StreamSession {
             return Err(FermataError::RecipientNotFound);
         };
 
-        let (msg_key, msg_nonce) =
-            chain.take_key_for_generation(header.generation, self.max_skip)?;
+        let candidate = chain.prepare_key_for_generation(header.generation, self.max_skip)?;
         let aad = build_stream_aad(self.opus_id, self.octave_id, header_bytes)?;
 
-        let mut key_arr: [u8; SYMMETRIC_KEY_LEN] = msg_key
+        let mut key_arr: [u8; SYMMETRIC_KEY_LEN] = candidate
+            .msg_key
             .as_slice()
             .try_into()
             .map_err(|_| FermataError::InvalidKeyMaterial)?;
-        let padded = prim::aead_open(&key_arr, &msg_nonce, &aad, ciphertext);
+        let padded = prim::aead_open(&key_arr, &candidate.msg_nonce, &aad, ciphertext);
         zeroize_slice(&mut key_arr);
         let plaintext = unpad(padded?)?;
+
+        // Commit ratchet advancement strictly AFTER AEAD authentication & unpadding succeed.
+        chain.commit_step(candidate);
         Ok((header, plaintext))
     }
 
@@ -623,6 +689,13 @@ impl StreamSession {
                 SenderChainState::from_epoch_secret(&epoch_secret, m.leaf_index),
             );
         }
+        // Derive an independent init_secret for the next epoch commit and drop epoch_secret now
+        // so compromising RAM mid-epoch cannot re-derive past per-sender chain keys.
+        let mut raw_init = prim::kdf_derive_key(CTX_INIT_SECRET, epoch_secret.as_slice());
+        let init_secret = SecretBytes::from_vec(raw_init.to_vec());
+        zeroize_slice(&mut raw_init);
+        drop(epoch_secret);
+
         Self {
             opus_id,
             octave_id,
@@ -630,7 +703,7 @@ impl StreamSession {
             epoch,
             own_leaf,
             transcript_hash,
-            epoch_secret,
+            init_secret,
             roster,
             chains,
             max_skip,
@@ -885,6 +958,78 @@ mod tests {
             Err(FermataError::DecryptionFailed)
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn stream_rejects_forged_future_generation_without_mutating_ratchet_and_caps_total_skipped()
+    -> Result<(), FermataError> {
+        let opus = OpusId::DEFAULT;
+        let octave = OctaveId::DEFAULT;
+        let group_id = [0x99u8; 16];
+
+        let alice_enc = HybridKeyPair::generate()?;
+        let alice_sig = SigningKeyPair::generate()?;
+        let bob_enc = HybridKeyPair::generate()?;
+        let bob_sig = SigningKeyPair::generate()?;
+
+        let m_alice = StreamMember {
+            leaf_index: 0,
+            encryption_key: alice_enc.public_key().clone(),
+            signing_key: alice_sig.verifying_key(),
+        };
+        let m_bob = StreamMember {
+            leaf_index: 1,
+            encryption_key: bob_enc.public_key().clone(),
+            signing_key: bob_sig.verifying_key(),
+        };
+
+        let (mut alice, genesis) =
+            StreamSession::create(opus, octave, group_id, 0, &alice_sig, vec![m_alice, m_bob])?;
+        let mut bob = StreamSession::join_from_commit(&genesis, 1, &bob_enc)?.with_max_skip(4);
+
+        let genuine0 = alice.seal_message(b"legit-zero", PaddingProfile::Exact)?;
+
+        // Craft a well-formed wire envelope claiming future generation = 3 with forged ciphertext.
+        let forged_header = StreamEnvelopeHeader {
+            version: ENVELOPE_VERSION,
+            mode: EnvelopeMode::Stream,
+            cipher_suite: CipherSuite::XChaCha20Poly1305X25519MlKem768Blake3,
+            group_id,
+            epoch: 1,
+            sender_leaf: 0,
+            generation: 3,
+        };
+        let forged_header_bytes = forged_header.encode()?;
+        let mut enc = WireEncoder::new();
+        enc.write_bytes(&forged_header_bytes)?;
+        enc.write_bytes(&[0xAAu8; 40])?;
+        let forged = enc.finish();
+
+        // Forged packet MUST fail AEAD verification AND MUST NOT mutate Bob's receiver ratchet!
+        assert_eq!(
+            bob.open_message(&forged),
+            Err(FermataError::DecryptionFailed)
+        );
+
+        // Genuine generation 0 still opens cleanly afterward.
+        let (hdr0, pt0) = bob.open_message(&genuine0)?;
+        assert_eq!(hdr0.generation, 0);
+        assert_eq!(pt0, b"legit-zero");
+
+        // Now test cumulative skipped-key cap (`max_skip = 4`):
+        // Seal gen 1, 2, 3, 4, 5, 6, 7. Opening gen 4 skips {1, 2, 3} (3 skipped keys).
+        let _g1 = alice.seal_message(b"m1", PaddingProfile::Exact)?;
+        let _g2 = alice.seal_message(b"m2", PaddingProfile::Exact)?;
+        let _g3 = alice.seal_message(b"m3", PaddingProfile::Exact)?;
+        let g4 = alice.seal_message(b"m4", PaddingProfile::Exact)?;
+        let _g5 = alice.seal_message(b"m5", PaddingProfile::Exact)?;
+        let _g6 = alice.seal_message(b"m6", PaddingProfile::Exact)?;
+        let g7 = alice.seal_message(b"m7", PaddingProfile::Exact)?;
+
+        assert_eq!(bob.open_message(&g4)?.1, b"m4");
+        // Opening gen 7 would skip {5, 6} -> total skipped = 3 + 2 = 5 > max_skip (4) -> rejected!
+        assert_eq!(bob.open_message(&g7), Err(FermataError::DecryptionFailed));
         Ok(())
     }
 }

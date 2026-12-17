@@ -1,6 +1,9 @@
 //! Core `ClefService` orchestrating registration, zero-knowledge login, MFA, Passkeys,
 //! signed group epoch rotation, Octave Admin Escrow, and offline recovery.
 
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
 use cantus_core::secret::ct_eq;
 use cantus_core::{GroupId, OctaveId, OpusId, RecordId, SecretBytes, UserId};
 use cantus_fermata::{
@@ -29,7 +32,106 @@ use crate::ports::store::ClefStore;
 
 const DEFAULT_TOKEN_TTL_MS: u64 = 60 * 60 * 1_000; // 1 hour
 const DEFAULT_CHALLENGE_TTL_MS: u64 = 2 * 60 * 1_000; // 2 minutes
+const DEFAULT_MAX_AUTH_FAILURES: u32 = 5;
+const DEFAULT_AUTH_RATE_WINDOW_MS: u64 = 60 * 1_000; // 1 minute
+const MAX_AUTH_LOCKOUT_MS: u64 = 60 * 60 * 1_000; // 1 hour cap
+const MAX_RATE_LIMIT_BUCKETS: usize = 16_384;
 const TOTP_RECOVERY_CODE_CTX: &[u8] = b"cantus.clef.v1.totp-recovery-code\0";
+
+#[derive(Debug, Clone, Copy)]
+struct AuthRateBucket {
+    failures: u32,
+    window_start_ms: u64,
+    locked_until_ms: u64,
+}
+
+struct AuthRateLimiter {
+    max_failures: u32,
+    window_ms: u64,
+    buckets: Mutex<BTreeMap<[u8; 32], AuthRateBucket>>,
+}
+
+impl AuthRateLimiter {
+    const fn new(max_failures: u32, window_ms: u64) -> Self {
+        Self {
+            max_failures,
+            window_ms,
+            buckets: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn user_key(user_id: UserId) -> [u8; 32] {
+        let mut key = [0u8; 32];
+        key[0] = 0x01;
+        key[1..17].copy_from_slice(user_id.as_bytes());
+        key
+    }
+
+    fn check_allowed(&self, key: [u8; 32], now_ms: u64) -> Result<(), ClefError> {
+        if self.max_failures == 0 {
+            return Ok(());
+        }
+        let guard = self
+            .buckets
+            .lock()
+            .map_err(|_| ClefError::Storage("auth rate-limiter mutex poisoned".to_owned()))?;
+        if let Some(bucket) = guard.get(&key)
+            && now_ms < bucket.locked_until_ms
+        {
+            return Err(ClefError::RateLimited);
+        }
+        Ok(())
+    }
+
+    fn record_failure(&self, key: [u8; 32], now_ms: u64) {
+        if self.max_failures == 0 {
+            return;
+        }
+        let Ok(mut guard) = self.buckets.lock() else {
+            return;
+        };
+        if !guard.contains_key(&key) && guard.len() >= MAX_RATE_LIMIT_BUCKETS {
+            let window = self.window_ms;
+            guard.retain(|_, b| {
+                now_ms < b.locked_until_ms || now_ms.saturating_sub(b.window_start_ms) < window
+            });
+            if guard.len() >= MAX_RATE_LIMIT_BUCKETS
+                && let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, b)| b.window_start_ms)
+                    .map(|(k, _)| *k)
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        let entry = guard.entry(key).or_insert(AuthRateBucket {
+            failures: 0,
+            window_start_ms: now_ms,
+            locked_until_ms: 0,
+        });
+        if now_ms >= entry.locked_until_ms
+            && now_ms.saturating_sub(entry.window_start_ms) >= self.window_ms
+        {
+            entry.failures = 0;
+            entry.window_start_ms = now_ms;
+        }
+        entry.failures = entry.failures.saturating_add(1);
+        if entry.failures >= self.max_failures {
+            let exponent = (entry.failures - self.max_failures).min(10);
+            let lockout = self
+                .window_ms
+                .saturating_mul(1u64 << exponent)
+                .min(MAX_AUTH_LOCKOUT_MS);
+            entry.locked_until_ms = now_ms.saturating_add(lockout);
+        }
+    }
+
+    fn reset(&self, key: [u8; 32]) {
+        if let Ok(mut guard) = self.buckets.lock() {
+            guard.remove(&key);
+        }
+    }
+}
 
 /// Input parameters for registering a new user account.
 pub struct RegisterUserRequest {
@@ -269,6 +371,7 @@ pub struct ClefService<S: ClefStore> {
     argon2_params: Argon2Params,
     totp_config: TotpConfig,
     token_ttl_ms: u64,
+    rate_limiter: AuthRateLimiter,
 }
 
 impl<S: ClefStore> ClefService<S> {
@@ -282,7 +385,19 @@ impl<S: ClefStore> ClefService<S> {
             argon2_params: Argon2Params::INTERACTIVE,
             totp_config: TotpConfig::default(),
             token_ttl_ms: DEFAULT_TOKEN_TTL_MS,
+            rate_limiter: AuthRateLimiter::new(
+                DEFAULT_MAX_AUTH_FAILURES,
+                DEFAULT_AUTH_RATE_WINDOW_MS,
+            ),
         }
+    }
+
+    /// Configures per-account failed authentication rate limiting (`max_failures` within
+    /// `window_ms` triggers exponential lockout; pass `0` to disable in synthetic benchmarks).
+    #[must_use]
+    pub fn with_auth_rate_limit(mut self, max_failures: u32, window_ms: u64) -> Self {
+        self.rate_limiter = AuthRateLimiter::new(max_failures, window_ms);
+        self
     }
 
     /// Configures a custom [`PasswordPolicy`] (e.g., [`PasswordPolicy::enterprise`]).
@@ -425,6 +540,7 @@ impl<S: ClefStore> ClefService<S> {
         if payload.credential.user_id != payload.user.user_id {
             return Err(ClefError::Unauthorized);
         }
+        payload.credential.argon2_params.validate_bounds()?;
         if self
             .store
             .find_user_by_lookup_hash(payload.user.opus_id, &payload.user.username_lookup_hash)?
@@ -469,6 +585,9 @@ impl<S: ClefStore> ClefService<S> {
 
     /// Blind Mode 3 equivalent of [`Self::begin_login`]: accepts a client-computed `lookup_hash`
     /// so plaintext usernames never cross the wire to a network broker.
+    ///
+    /// Returns uniform [`ClefError::AuthenticationFailed`] for both unknown and disabled accounts
+    /// to prevent account-status enumeration.
     pub fn begin_login_by_lookup_hash(
         &self,
         opus_id: OpusId,
@@ -480,8 +599,10 @@ impl<S: ClefStore> ClefService<S> {
             .find_user_by_lookup_hash(opus_id, lookup_hash)?
             .ok_or(ClefError::AuthenticationFailed)?;
         if user.disabled {
-            return Err(ClefError::Unauthorized);
+            return Err(ClefError::AuthenticationFailed);
         }
+        self.rate_limiter
+            .check_allowed(AuthRateLimiter::user_key(user.user_id), now_ms)?;
         let cred = self
             .store
             .get_password_credential(user.user_id)?
@@ -512,7 +633,10 @@ impl<S: ClefStore> ClefService<S> {
             .store
             .take_challenge(&proof.challenge_id)?
             .ok_or(ClefError::AuthenticationFailed)?;
+        let rate_key = AuthRateLimiter::user_key(challenge.user_id);
+        self.rate_limiter.check_allowed(rate_key, now_ms)?;
         if now_ms >= challenge.expires_at_ms {
+            self.rate_limiter.record_failure(rate_key, now_ms);
             return Err(ClefError::AuthenticationFailed);
         }
 
@@ -521,7 +645,7 @@ impl<S: ClefStore> ClefService<S> {
             .get_user(challenge.user_id)?
             .ok_or(ClefError::AuthenticationFailed)?;
         if user.disabled {
-            return Err(ClefError::Unauthorized);
+            return Err(ClefError::AuthenticationFailed);
         }
         let cred = self
             .store
@@ -529,9 +653,14 @@ impl<S: ClefStore> ClefService<S> {
             .ok_or(ClefError::AuthenticationFailed)?;
 
         let transcript = build_login_transcript(&challenge, &proof.client_nonce)?;
-        cred.auth_verifying_key
+        if cred
+            .auth_verifying_key
             .verify(&transcript, &proof.signature)
-            .map_err(|_| ClefError::AuthenticationFailed)?;
+            .is_err()
+        {
+            self.rate_limiter.record_failure(rate_key, now_ms);
+            return Err(ClefError::AuthenticationFailed);
+        }
 
         // Enforce TOTP MFA (or single-use hyphenated TOTP recovery code) if enabled on this user.
         if let Some(totp_rec) = self.store.get_totp_credential(user.user_id)?
@@ -539,22 +668,31 @@ impl<S: ClefStore> ClefService<S> {
         {
             if let Some(code) = proof.totp_code {
                 let secret = self.unseal_totp_secret(&user, &totp_rec)?;
-                let matched_step = secret.verify_code(
+                let matched_step = match secret.verify_code(
                     code,
                     now_ms / 1_000,
                     totp_rec.last_used_step,
                     self.totp_config,
-                )?;
+                ) {
+                    Ok(step) => step,
+                    Err(e) => {
+                        self.rate_limiter.record_failure(rate_key, now_ms);
+                        return Err(e);
+                    }
+                };
                 self.store
                     .update_totp_last_step(user.user_id, matched_step)?;
             } else if let Some(ref raw_recovery_code) = proof.totp_recovery_code {
-                let parsed = RecoveryCode::from_printable(raw_recovery_code)
-                    .map_err(|_| ClefError::InvalidTotpCode)?;
+                let Ok(parsed) = RecoveryCode::from_printable(raw_recovery_code) else {
+                    self.rate_limiter.record_failure(rate_key, now_ms);
+                    return Err(ClefError::InvalidTotpCode);
+                };
                 let code_hash = self.totp_recovery_code_hash(user.user_id, &parsed)?;
                 if !self
                     .store
                     .consume_totp_recovery_code(user.user_id, &code_hash)?
                 {
+                    self.rate_limiter.record_failure(rate_key, now_ms);
                     return Err(ClefError::InvalidTotpCode);
                 }
             } else {
@@ -562,6 +700,7 @@ impl<S: ClefStore> ClefService<S> {
             }
         }
 
+        self.rate_limiter.reset(rate_key);
         let token = self.issue_identity_token(&user, now_ms)?;
         Ok(AuthenticatedSession {
             token,
@@ -848,12 +987,36 @@ impl<S: ClefStore> ClefService<S> {
         Ok(code.keyed_digest(&key, &ctx))
     }
 
-    /// Registers a WebAuthn / Passkey credential (with optional PRF-wrapped `UserMasterKey`).
+    /// Registers a WebAuthn / Passkey credential locally (Mode 1 embedded calls).
+    ///
+    /// Rejects empty or duplicate `credential_id` values with [`ClefError::PasskeyInvalid`] or
+    /// [`ClefError::AlreadyExists`] so existing passkeys cannot be silently overwritten.
+    /// Network callers must use [`Self::register_passkey_authenticated`].
     pub fn register_passkey(&self, passkey: &PasskeyCredentialRecord) -> Result<(), ClefError> {
+        if passkey.credential_id.is_empty() {
+            return Err(ClefError::PasskeyInvalid);
+        }
         if self.store.get_user(passkey.user_id)?.is_none() {
             return Err(ClefError::NotFound);
         }
         self.store.save_passkey(passkey)
+    }
+
+    /// Registers a WebAuthn / Passkey credential strictly after verifying that `session_token` is
+    /// a valid, non-revoked session belonging to `passkey.user_id`.
+    ///
+    /// Rejects duplicate `credential_id` values with [`ClefError::AlreadyExists`].
+    pub fn register_passkey_authenticated(
+        &self,
+        session_token: &IdentityToken,
+        passkey: &PasskeyCredentialRecord,
+        now_ms: u64,
+    ) -> Result<(), ClefError> {
+        self.verify_session_token(session_token, now_ms)?;
+        if session_token.claims.user_id != passkey.user_id {
+            return Err(ClefError::Unauthorized);
+        }
+        self.register_passkey(passkey)
     }
 
     /// Issues a one-time [`LoginChallenge`] directly from a Passkey `credential_id` for
@@ -870,10 +1033,12 @@ impl<S: ClefStore> ClefService<S> {
         let user = self
             .store
             .get_user(passkey.user_id)?
-            .ok_or(ClefError::NotFound)?;
+            .ok_or(ClefError::PasskeyInvalid)?;
         if user.disabled {
-            return Err(ClefError::Unauthorized);
+            return Err(ClefError::PasskeyInvalid);
         }
+        self.rate_limiter
+            .check_allowed(AuthRateLimiter::user_key(user.user_id), now_ms)?;
         let challenge = LoginChallenge {
             challenge_id: random_array::<16>()?,
             user_id: user.user_id,
@@ -899,18 +1064,19 @@ impl<S: ClefStore> ClefService<S> {
             .store
             .take_challenge(&assertion.challenge_id)?
             .ok_or(ClefError::PasskeyInvalid)?;
+        let rate_key = AuthRateLimiter::user_key(challenge.user_id);
+        self.rate_limiter.check_allowed(rate_key, now_ms)?;
         if now_ms >= challenge.expires_at_ms {
+            self.rate_limiter.record_failure(rate_key, now_ms);
             return Err(ClefError::PasskeyInvalid);
         }
 
-        let passkey = self
-            .store
-            .get_passkey(&assertion.credential_id)?
-            .ok_or(ClefError::PasskeyInvalid)?;
-        if passkey.user_id != challenge.user_id {
+        let Some(passkey) = self.store.get_passkey(&assertion.credential_id)? else {
+            self.rate_limiter.record_failure(rate_key, now_ms);
             return Err(ClefError::PasskeyInvalid);
-        }
-        if assertion.sign_count <= passkey.sign_count {
+        };
+        if passkey.user_id != challenge.user_id || assertion.sign_count <= passkey.sign_count {
+            self.rate_limiter.record_failure(rate_key, now_ms);
             return Err(ClefError::PasskeyInvalid);
         }
 
@@ -920,19 +1086,24 @@ impl<S: ClefStore> ClefService<S> {
             &assertion.client_nonce,
             assertion.sign_count,
         )?;
-        passkey
+        if passkey
             .public_key
             .verify(&transcript, &assertion.signature)
-            .map_err(|_| ClefError::PasskeyInvalid)?;
+            .is_err()
+        {
+            self.rate_limiter.record_failure(rate_key, now_ms);
+            return Err(ClefError::PasskeyInvalid);
+        }
 
         let user = self
             .store
             .get_user(passkey.user_id)?
-            .ok_or(ClefError::NotFound)?;
+            .ok_or(ClefError::PasskeyInvalid)?;
         if user.disabled {
-            return Err(ClefError::Unauthorized);
+            return Err(ClefError::PasskeyInvalid);
         }
 
+        self.rate_limiter.reset(rate_key);
         self.store
             .update_passkey_sign_count(&passkey.credential_id, assertion.sign_count)?;
         let token = self.issue_identity_token(&user, now_ms)?;

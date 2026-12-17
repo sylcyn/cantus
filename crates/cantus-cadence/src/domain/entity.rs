@@ -135,10 +135,10 @@ pub trait FromFieldValue: Sized {
     /// Converts a stored [`FieldValue`] into `Self`.
     fn from_field_value(val: &FieldValue) -> Result<Self, CadenceError>;
 
-    /// Value returned when a field is absent from `RecordState::fields` (defaults to `NotFound`,
-    /// overridden by `Option<T>` to return `Ok(None)`).
-    fn from_missing_field() -> Result<Self, CadenceError> {
-        Err(CadenceError::NotFound)
+    /// Value returned when a field is absent from `RecordState::fields` (defaults to
+    /// [`CadenceError::MissingField`], overridden by `Option<T>` to return `Ok(None)`).
+    fn from_missing_field(field: &str) -> Result<Self, CadenceError> {
+        Err(CadenceError::MissingField(field.to_owned()))
     }
 }
 
@@ -290,7 +290,7 @@ impl<T: FromFieldValue> FromFieldValue for Option<T> {
         }
     }
 
-    fn from_missing_field() -> Result<Self, CadenceError> {
+    fn from_missing_field(_field: &str) -> Result<Self, CadenceError> {
         Ok(None)
     }
 }
@@ -382,11 +382,22 @@ impl<'a> EntityReader<'a> {
         self.record
     }
 
-    /// Extracts a typed field value (returns `Ok(None)` automatically when `T = Option<_>` and absent).
+    /// Extracts a typed field value (returns `Ok(None)` automatically when `T = Option<_>` and absent,
+    /// or [`CadenceError::MissingField`] naming the absent required field).
     pub fn get<T: FromFieldValue>(&self, field: &str) -> Result<T, CadenceError> {
         match self.record.fields.get(field) {
             Some(cell) => T::from_field_value(&cell.value),
-            None => T::from_missing_field(),
+            None => T::from_missing_field(field),
+        }
+    }
+
+    /// Extracts a typed field value or falls back to `fallback` if the field is absent or `Null`.
+    pub fn get_or<T: FromFieldValue>(&self, field: &str, fallback: T) -> Result<T, CadenceError> {
+        match self.record.fields.get(field) {
+            Some(cell) if !matches!(cell.value, FieldValue::Null) => {
+                T::from_field_value(&cell.value)
+            }
+            _ => Ok(fallback),
         }
     }
 
@@ -452,8 +463,9 @@ pub trait CantusEntity: Sized {
 
 /// Zero-dependency declarative macro implementing [`CantusEntity`] for a Rust struct.
 ///
-/// Supports standard LWW fields, `[preserve_conflicts]` fields, `[collab]` UTF-8 strings backed
-/// by `TextCrdt`, and `[collab_crdt]` raw [`TextCrdt`] fields.
+/// Supports standard LWW fields, `[preserve_conflicts]` fields, `[default]` / `[default = expr]`
+/// schema-evolution fallbacks, `[preserve_conflicts, default]` / `[preserve_conflicts, default = expr]`,
+/// `[collab]` UTF-8 strings backed by `TextCrdt`, and `[collab_crdt]` raw [`TextCrdt`] fields.
 ///
 /// # Example
 /// ```ignore
@@ -470,8 +482,8 @@ pub trait CantusEntity: Sized {
 /// cantus_entity! {
 ///     TodoItem, collection = "todos", id = id {
 ///         title: String,
-///         done: bool,
-///         priority: i64,
+///         done: bool [default],
+///         priority: i64 [default = 1],
 ///         due_ms: Option<i64>,
 ///         status: String [preserve_conflicts],
 ///         notes: String [collab],
@@ -482,7 +494,7 @@ pub trait CantusEntity: Sized {
 macro_rules! cantus_entity {
     (
         $ty:ty, collection = $col:expr, id = $id_field:ident {
-            $( $field:ident : $ftype:ty $( [ $attr:ident ] )? ),* $(,)?
+            $( $field:ident : $ftype:ty $( [ $($attr:tt)+ ] )? ),* $(,)?
         }
     ) => {
         impl $crate::CantusEntity for $ty {
@@ -494,7 +506,7 @@ macro_rules! cantus_entity {
 
             fn write_fields(&self, writer: &mut $crate::EntityWriter) {
                 $(
-                    $crate::__cantus_entity_write_field!(writer, self.$field, stringify!($field) $(, $attr)?);
+                    $crate::__cantus_entity_write_field!(writer, self.$field, stringify!($field) $(, $($attr)+)?);
                 )*
             }
 
@@ -502,7 +514,7 @@ macro_rules! cantus_entity {
                 Ok(Self {
                     $id_field: reader.record_id(),
                     $(
-                        $field: $crate::__cantus_entity_read_field!(reader, $ftype, stringify!($field) $(, $attr)?),
+                        $field: $crate::__cantus_entity_read_field!(reader, $ftype, stringify!($field) $(, $($attr)+)?),
                     )*
                 })
             }
@@ -516,7 +528,27 @@ macro_rules! __cantus_entity_write_field {
     ($writer:expr, $val:expr, $name:expr) => {
         $writer.set($name, $val.clone());
     };
+    ($writer:expr, $val:expr, $name:expr, default) => {
+        $writer.set($name, $val.clone());
+    };
+    ($writer:expr, $val:expr, $name:expr, default = $_default:expr) => {
+        $writer.set($name, $val.clone());
+    };
     ($writer:expr, $val:expr, $name:expr, preserve_conflicts) => {
+        $writer.set_with_policy(
+            $name,
+            $val.clone(),
+            $crate::ConflictPolicy::PreserveConflicts,
+        );
+    };
+    ($writer:expr, $val:expr, $name:expr, preserve_conflicts, default) => {
+        $writer.set_with_policy(
+            $name,
+            $val.clone(),
+            $crate::ConflictPolicy::PreserveConflicts,
+        );
+    };
+    ($writer:expr, $val:expr, $name:expr, preserve_conflicts, default = $_default:expr) => {
         $writer.set_with_policy(
             $name,
             $val.clone(),
@@ -537,8 +569,20 @@ macro_rules! __cantus_entity_read_field {
     ($reader:expr, $ftype:ty, $name:expr) => {
         $reader.get::<$ftype>($name)?
     };
+    ($reader:expr, $ftype:ty, $name:expr, default) => {
+        $reader.get_or_default::<$ftype>($name)?
+    };
+    ($reader:expr, $ftype:ty, $name:expr, default = $default:expr) => {
+        $reader.get_or::<$ftype>($name, $default)?
+    };
     ($reader:expr, $ftype:ty, $name:expr, preserve_conflicts) => {
         $reader.get::<$ftype>($name)?
+    };
+    ($reader:expr, $ftype:ty, $name:expr, preserve_conflicts, default) => {
+        $reader.get_or_default::<$ftype>($name)?
+    };
+    ($reader:expr, $ftype:ty, $name:expr, preserve_conflicts, default = $default:expr) => {
+        $reader.get_or::<$ftype>($name, $default)?
     };
     ($reader:expr, $ftype:ty, $name:expr, collab) => {
         $reader.get_collab_text($name)?

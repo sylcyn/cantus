@@ -427,7 +427,12 @@ fn live_mode3_remote_blind_registration_passkey_and_signed_roster_rpcs() -> Resu
     )?;
     client.register_blind_user(&payload)?;
 
-    // 2. Register a Passkey with WebAuthn PRF vault unlock over TCP, then perform passwordless login!
+    // 2. Authenticate Bob first, then register a Passkey with WebAuthn PRF vault unlock over TCP
+    //    and perform passwordless login!
+    let bob_ch = client.begin_password_login(opus, &Username::parse("remote_bob")?, t0 + 5)?;
+    let (bob_proof, _) = prove_password_login(&bob_ch, b"Remote!Password99#Valid", None)?;
+    let bob_sess = client.finish_password_login(&bob_proof, t0 + 8)?;
+
     let pk_kp = SigningKeyPair::generate()?;
     let prf_output = random_array::<32>()?;
     let prf_wrapped = wrap_umk_with_passkey_prf(
@@ -438,15 +443,19 @@ fn live_mode3_remote_blind_registration_passkey_and_signed_roster_rpcs() -> Resu
         &prf_output,
     )?;
     let cred_id = b"passkey-bob-001".to_vec();
-    client.register_passkey(&PasskeyCredentialRecord {
-        credential_id: cred_id.clone(),
-        user_id: registered.user_id,
-        rp_id: "cantus.home".to_owned(),
-        public_key: pk_kp.verifying_key(),
-        sign_count: 1,
-        prf_wrapped_umk: Some(prf_wrapped),
-        created_at_ms: t0 + 10,
-    })?;
+    client.register_passkey(
+        &bob_sess.token,
+        &PasskeyCredentialRecord {
+            credential_id: cred_id.clone(),
+            user_id: registered.user_id,
+            rp_id: "cantus.home".to_owned(),
+            public_key: pk_kp.verifying_key(),
+            sign_count: 1,
+            prf_wrapped_umk: Some(prf_wrapped),
+            created_at_ms: t0 + 10,
+        },
+        t0 + 10,
+    )?;
 
     let pk_ch = client.begin_passkey_login(&cred_id, t0 + 20)?;
     let client_nonce = random_array::<32>()?;
@@ -715,6 +724,109 @@ fn live_broker_watcher_delivers_non_blocking_push_events_and_stops_cleanly()
 
     watcher.stop();
     drop(pusher);
+    broker.shutdown();
+    Ok(())
+}
+
+#[test]
+fn broker_client_requires_pinned_key_by_default_and_passkey_rpc_enforces_auth_and_uniqueness()
+-> Result<(), BrokerError> {
+    use cantus_clef::{PasskeyCredentialRecord, PasswordPolicy, prepare_blind_registration};
+
+    let mut broker = BrokerServer::builder()
+        .bind("127.0.0.1:0")
+        .with_sqlite_in_memory()
+        .with_argon2_params(FAST_ARGON2)
+        .start()?;
+    let opus = OpusId::DEFAULT;
+    let t0: u64 = 1_767_200_000_000;
+    broker.clef().bootstrap_default_workspace(t0)?;
+
+    // 1. Unpinned FermataChannel connect MUST fail closed!
+    let unpinned = BrokerClient::builder()
+        .connect_to(broker.local_addr())
+        .connect();
+    assert!(matches!(unpinned, Err(BrokerError::Config(_))));
+
+    // Explicit TOFU opt-in connects and exposes the server's verifying key for pinning.
+    let tofu_client = BrokerClient::builder()
+        .connect_to(broker.local_addr())
+        .allow_unpinned_tofu(true)
+        .connect()?;
+    assert_eq!(
+        tofu_client.server_verifying_key(),
+        Some(broker.node_verifying_key())
+    );
+    drop(tofu_client);
+
+    // 2. Register two users over pinned connection and prove Bob cannot attach/overwrite Alice's passkey!
+    let client = BrokerClient::builder()
+        .connect_to(broker.local_addr())
+        .expect_server_key(broker.node_verifying_key())
+        .connect()?;
+
+    let alice_name = Username::parse("pin_alice")?;
+    let bob_name = Username::parse("pin_bob")?;
+    let (alice_payload, reg_a) = prepare_blind_registration(
+        &RegisterUserRequest::new(alice_name.clone(), "Pinned!Alice99#Ok"),
+        &PasswordPolicy::standard(),
+        FAST_ARGON2,
+        t0,
+    )?;
+    let (bob_payload, reg_b) = prepare_blind_registration(
+        &RegisterUserRequest::new(bob_name.clone(), "Pinned!Bob88#Ok"),
+        &PasswordPolicy::standard(),
+        FAST_ARGON2,
+        t0 + 1,
+    )?;
+    client.register_blind_user(&alice_payload)?;
+    client.register_blind_user(&bob_payload)?;
+
+    let ch_a = client.begin_password_login(opus, &alice_name, t0 + 10)?;
+    let (alice_proof, _) = prove_password_login(&ch_a, b"Pinned!Alice99#Ok", None)?;
+    let sess_a = client.finish_password_login(&alice_proof, t0 + 15)?;
+
+    let ch_b = client.begin_password_login(opus, &bob_name, t0 + 20)?;
+    let (bob_proof, _) = prove_password_login(&ch_b, b"Pinned!Bob88#Ok", None)?;
+    let sess_b = client.finish_password_login(&bob_proof, t0 + 25)?;
+
+    let alice_passkey = PasskeyCredentialRecord {
+        credential_id: b"alice-unique-cred".to_vec(),
+        user_id: reg_a.user_id,
+        rp_id: "cantus.local".to_owned(),
+        public_key: SigningKeyPair::generate()?.verifying_key(),
+        sign_count: 1,
+        prf_wrapped_umk: None,
+        created_at_ms: t0 + 30,
+    };
+
+    // Bob's valid session token CANNOT register a passkey on Alice's user_id!
+    assert!(
+        client
+            .register_passkey(&sess_b.token, &alice_passkey, t0 + 30)
+            .is_err()
+    );
+
+    // Alice registers cleanly with her own token, then a duplicate credential_id fails!
+    client.register_passkey(&sess_a.token, &alice_passkey, t0 + 35)?;
+    assert!(
+        client
+            .register_passkey(&sess_a.token, &alice_passkey, t0 + 40)
+            .is_err()
+    );
+
+    // Even Bob registering a passkey on his own account with Alice's credential_id is rejected!
+    let hijack = PasskeyCredentialRecord {
+        user_id: reg_b.user_id,
+        ..alice_passkey
+    };
+    assert!(
+        client
+            .register_passkey(&sess_b.token, &hijack, t0 + 45)
+            .is_err()
+    );
+
+    drop(client);
     broker.shutdown();
     Ok(())
 }

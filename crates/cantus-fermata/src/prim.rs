@@ -56,6 +56,48 @@ impl Argon2Params {
         lanes: 1,
     };
 
+    /// Minimum recommended production floor (16 MiB memory, 2 iterations, 1 lane).
+    pub const MIN_PRODUCTION: Self = Self {
+        memory_kib: 16_384,
+        iterations: 2,
+        lanes: 1,
+    };
+
+    /// Absolute safety floor enforced by [`pwhash_argon2id`] (1 MiB memory).
+    pub const MIN_SAFE_MEMORY_KIB: u32 = 1_024;
+    /// Absolute safety ceiling enforced by [`pwhash_argon2id`] (512 MiB memory) to block OOM `DoS`.
+    pub const MAX_SAFE_MEMORY_KIB: u32 = 524_288;
+    /// Maximum permitted iteration count to block CPU-exhaustion `DoS` from untrusted servers/blobs.
+    pub const MAX_SAFE_ITERATIONS: u32 = 32;
+    /// Maximum permitted parallelism lanes.
+    pub const MAX_SAFE_LANES: u32 = 16;
+
+    /// Validates that these parameters lie within safe anti-downgrade and anti-DoS bounds.
+    pub const fn validate_bounds(self) -> Result<(), FermataError> {
+        if self.memory_kib < Self::MIN_SAFE_MEMORY_KIB
+            || self.memory_kib > Self::MAX_SAFE_MEMORY_KIB
+            || self.iterations == 0
+            || self.iterations > Self::MAX_SAFE_ITERATIONS
+            || self.lanes == 0
+            || self.lanes > Self::MAX_SAFE_LANES
+        {
+            return Err(FermataError::PasswordKdfFailed);
+        }
+        Ok(())
+    }
+
+    /// Validates that these parameters are both within safe bounds and meet or exceed `min_floor`.
+    pub fn meets_floor(self, min_floor: Self) -> Result<(), FermataError> {
+        self.validate_bounds()?;
+        if self.memory_kib < min_floor.memory_kib
+            || self.iterations < min_floor.iterations
+            || self.lanes < min_floor.lanes
+        {
+            return Err(FermataError::PasswordKdfFailed);
+        }
+        Ok(())
+    }
+
     /// Lightweight preset strictly for fast unit tests.
     #[cfg(test)]
     pub const TEST_FAST: Self = Self {
@@ -138,6 +180,7 @@ pub fn pwhash_argon2id(
     salt: &[u8; 16],
     params: Argon2Params,
 ) -> Result<SecretBytes, FermataError> {
+    params.validate_bounds()?;
     let argon_params = Params::new(
         params.memory_kib,
         params.iterations,
@@ -372,4 +415,65 @@ pub fn hybrid_kem_decap(
     zeroize_slice(&mut mlkem_ss_arr);
 
     Ok(shared_secret)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn argon2_params_enforce_anti_dos_and_production_floor() {
+        assert!(Argon2Params::INTERACTIVE.validate_bounds().is_ok());
+        assert!(Argon2Params::MIN_PRODUCTION.validate_bounds().is_ok());
+        assert!(
+            Argon2Params::INTERACTIVE
+                .meets_floor(Argon2Params::MIN_PRODUCTION)
+                .is_ok()
+        );
+        assert!(
+            Argon2Params::TEST_FAST
+                .meets_floor(Argon2Params::MIN_PRODUCTION)
+                .is_err()
+        );
+
+        let invalid = [
+            Argon2Params {
+                memory_kib: 0,
+                iterations: 2,
+                lanes: 1,
+            },
+            Argon2Params {
+                memory_kib: 512,
+                iterations: 2,
+                lanes: 1,
+            },
+            Argon2Params {
+                memory_kib: 1_000_000,
+                iterations: 2,
+                lanes: 1,
+            },
+            Argon2Params {
+                memory_kib: 16_384,
+                iterations: 0,
+                lanes: 1,
+            },
+            Argon2Params {
+                memory_kib: 16_384,
+                iterations: 64,
+                lanes: 1,
+            },
+            Argon2Params {
+                memory_kib: 16_384,
+                iterations: 2,
+                lanes: 0,
+            },
+        ];
+        for p in invalid {
+            assert_eq!(p.validate_bounds(), Err(FermataError::PasswordKdfFailed));
+            assert_eq!(
+                pwhash_argon2id(b"pw", &[7u8; 16], p),
+                Err(FermataError::PasswordKdfFailed)
+            );
+        }
+    }
 }

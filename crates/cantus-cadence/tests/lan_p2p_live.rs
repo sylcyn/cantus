@@ -170,3 +170,27 @@ fn offline_lan_blinded_discovery_and_direct_p2p_sync_without_broker() -> Result<
     node_b.shutdown();
     Ok(())
 }
+
+#[test]
+fn lan_peer_node_fails_closed_without_allow_list_unless_explicitly_opted_in()
+-> Result<(), CadenceError> {
+    let opus = OpusId::DEFAULT;
+    let octave = OctaveId::DEFAULT;
+    let node_id = SigningKeyPair::generate()?;
+
+    // Default builder with no allow_peer(...) MUST fail closed!
+    let failed = LanPeerNode::builder(opus, octave, node_id)
+        .bind("127.0.0.1:0")
+        .start();
+    assert!(matches!(failed, Err(CadenceError::Transport(_))));
+
+    // Explicit opt-in succeeds cleanly.
+    let node_id2 = SigningKeyPair::generate()?;
+    let mut open_node = LanPeerNode::builder(opus, octave, node_id2)
+        .bind("127.0.0.1:0")
+        .allow_any_peer_insecure(true)
+        .with_max_connections(8)
+        .start()?;
+    open_node.shutdown();
+    Ok(())
+}

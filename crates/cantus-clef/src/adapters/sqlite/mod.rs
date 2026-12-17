@@ -712,10 +712,7 @@ impl ClefStore for SqliteClefStore {
         conn.execute(
             "INSERT INTO clef_passkey_credentials (
                 credential_id, user_id, rp_id, public_key, sign_count, prf_wrapped_umk, created_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(credential_id) DO UPDATE SET
-               sign_count = excluded.sign_count,
-               prf_wrapped_umk = excluded.prf_wrapped_umk",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 passkey.credential_id.as_slice(),
                 passkey.user_id.as_bytes().as_slice(),

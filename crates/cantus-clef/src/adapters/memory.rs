@@ -219,8 +219,11 @@ impl ClefStore for MemoryClefStore {
     }
 
     fn save_passkey(&self, passkey: &PasskeyCredentialRecord) -> Result<(), ClefError> {
-        self.write_state()?
-            .passkeys
+        let mut s = self.write_state()?;
+        if s.passkeys.contains_key(&passkey.credential_id) {
+            return Err(ClefError::AlreadyExists);
+        }
+        s.passkeys
             .insert(passkey.credential_id.clone(), passkey.clone());
         Ok(())
     }
