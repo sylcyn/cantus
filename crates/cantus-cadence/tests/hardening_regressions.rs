@@ -12,7 +12,7 @@
 use cantus_cadence::{
     ArchiveExportOptions, ArchiveKey, BlindRelayHub, CadenceEngine, CadenceError, ConflictPolicy,
     DeviceId, EncryptedOpEnvelope, FieldValue, ImportMode, MemoryCadenceStore, OctaveId, OpId,
-    RecordId, RecordState, SyncOp, SyncOpKind, SyncTransport, TextCrdt, cantus_entity,
+    OpusId, RecordId, RecordState, SyncOp, SyncOpKind, SyncTransport, TextCrdt, cantus_entity,
 };
 use cantus_core::Hlc;
 use cantus_fermata::{EpochKey, PaddingProfile};
@@ -519,5 +519,88 @@ fn preserve_conflicts_distinguishes_sequential_causal_overwrites_from_true_confl
         FieldValue::Text("finalized".to_owned())
     );
     assert_eq!(resolved_b.fields["status"].conflicts.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn shred_record_sync_purges_historical_ops_on_blind_relay_while_preserving_tombstone()
+-> Result<(), CadenceError> {
+    let opus = OpusId::from_bytes([0x11; 16]);
+    let octave = OctaveId::from_bytes([0x22; 16]);
+    let key = EpochKey::generate(1)?;
+    let t0 = 1_767_500_000_000_u64;
+    let relay = BlindRelayHub::new();
+
+    let mut dev_a = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        opus,
+        octave,
+        DeviceId::from_bytes([1; 16]),
+        t0,
+    );
+    let mut dev_b = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        opus,
+        octave,
+        DeviceId::from_bytes([2; 16]),
+        t0,
+    );
+
+    let secret_id = RecordId::from_bytes([0xaa; 16]);
+    let keep_id = RecordId::from_bytes([0xbb; 16]);
+
+    dev_a.set_field(
+        secret_id,
+        "notes",
+        "title",
+        FieldValue::Text("v1 secret".to_owned()),
+        ConflictPolicy::LastWriteWins,
+        &key,
+        t0 + 10,
+    )?;
+    dev_a.set_field(
+        secret_id,
+        "notes",
+        "title",
+        FieldValue::Text("v2 secret".to_owned()),
+        ConflictPolicy::LastWriteWins,
+        &key,
+        t0 + 20,
+    )?;
+    dev_a.set_field(
+        keep_id,
+        "notes",
+        "title",
+        FieldValue::Text("unrelated record".to_owned()),
+        ConflictPolicy::LastWriteWins,
+        &key,
+        t0 + 30,
+    )?;
+    dev_a.sync_with(&relay, "relay", &key, t0 + 40)?;
+    dev_b.sync_with(&relay, "relay", &key, t0 + 45)?;
+    assert_eq!(relay.raw_durable_payloads(opus, octave)?.len(), 3);
+
+    // Device A permanently shreds `secret_id` and syncs -> relay purges both historical ops for
+    // `secret_id` while retaining the ShredRecord tombstone AND the unrelated `keep_id` op!
+    dev_a.shred_record(secret_id, "notes", &key, t0 + 50)?;
+    dev_a.sync_with(&relay, "relay", &key, t0 + 60)?;
+    assert_eq!(relay.raw_durable_payloads(opus, octave)?.len(), 2);
+
+    // Offline Device B later syncs and converges to permanently shredded state for `secret_id`,
+    // while `keep_id` remains untouched.
+    dev_b.sync_with(&relay, "relay", &key, t0 + 70)?;
+    assert!(
+        dev_b
+            .get_record(secret_id, &key)?
+            .is_some_and(|r| r.is_shredded())
+    );
+    assert_eq!(
+        dev_b
+            .get_record(keep_id, &key)?
+            .ok_or(CadenceError::NotFound)?
+            .fields["title"]
+            .value,
+        FieldValue::Text("unrelated record".to_owned())
+    );
     Ok(())
 }

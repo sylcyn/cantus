@@ -6,22 +6,33 @@
 //! 1. Their offline-verifiable signed [`IdentityToken`].
 //! 2. An isolated [`AppKey`] derived strictly for `(opus_id, octave_id, app_id)`.
 //!
-//! Cross-process transport runs over Unix Domain Sockets on Unix and authenticated loopback TCP
-//! on Windows, always wrapped in a mutually-authenticated `cantus-fermata::channel` Noise session
-//! plus a 256-bit constant-time local IPC bearer token.
+//! ## Transport & Per-App Isolation
+//! * **Unix**: Listens on a Unix Domain Socket restricted strictly to mode `0600` (errors fail
+//!   closed).
+//! * **Windows**: Listens on loopback TCP (`127.0.0.1:<ephemeral>`) authenticated by a pinned
+//!   `Ed25519` `cantus-fermata::channel` Noise session plus per-app 256-bit bearer tokens
+//!   (descriptor files must be kept in a user-private directory).
+//! * **Per-app least privilege**: Each application receives its own [`IpcTokenScope::App`]
+//!   descriptor from [`LocalIpcServer::issue_app_descriptor`] and can ONLY request keys for its
+//!   bound `app_id`. Only the privileged [`IpcTokenScope::Controller`] descriptor may invoke
+//!   [`LocalIpcClient::lock`].
+//! * **Server-side wall clock**: Token expiration is always evaluated against the daemon's own
+//!   clock (never a client-supplied timestamp).
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::BTreeMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::{Read, Write};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex, RwLock};
 #[cfg(not(target_arch = "wasm32"))]
 use std::thread::{self, JoinHandle};
 #[cfg(not(target_arch = "wasm32"))]
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(not(target_arch = "wasm32"))]
 use cantus_core::codec::{WireDecoder, WireEncoder};
@@ -122,11 +133,18 @@ impl LocalIdentityBroker {
 #[cfg(not(target_arch = "wasm32"))]
 const IPC_MAGIC: &[u8; 4] = b"CLIC";
 #[cfg(not(target_arch = "wasm32"))]
-const IPC_VERSION: u8 = 1;
+const IPC_VERSION: u8 = 2;
 #[cfg(not(target_arch = "wasm32"))]
-const IPC_PROLOGUE: &[u8] = b"cantus.clef.local-ipc.v1";
+const IPC_PROLOGUE: &[u8] = b"cantus.clef.local-ipc.v2";
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_IPC_FRAME_LEN: usize = 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const DEFAULT_MAX_IPC_CONNECTIONS: usize = 64;
+
+#[cfg(not(target_arch = "wasm32"))]
+const SCOPE_CONTROLLER: u8 = 0x00;
+#[cfg(not(target_arch = "wasm32"))]
+const SCOPE_APP: u8 = 0x01;
 
 #[cfg(not(target_arch = "wasm32"))]
 const IPC_REQ_STATUS: u8 = 0x01;
@@ -144,6 +162,17 @@ const IPC_RESP_OK: u8 = 0x83;
 #[cfg(not(target_arch = "wasm32"))]
 const IPC_RESP_ERR: u8 = 0xff;
 
+/// Privilege scope bound to a Mode 2 [`LocalIpcDescriptor`] bearer token.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IpcTokenScope {
+    /// Privileged vault controller (authorized to query status and invoke `lock()`).
+    Controller,
+    /// Strictly isolated application scope (authorized ONLY to request `AppSessionGrant` for
+    /// this exact `app_id` and query status; cannot access sibling apps or invoke `lock()`).
+    App(String),
+}
+
 /// Local endpoint descriptor persisted for sibling OS processes on the same workstation.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,11 +183,13 @@ pub struct LocalIpcDescriptor {
     pub server_verifying_key: VerifyingKey,
     /// Random 256-bit local session token verified in constant time on every request.
     pub session_token: [u8; 32],
+    /// Privilege scope bound to `session_token` (`Controller` vs single `App(app_id)`).
+    pub scope: IpcTokenScope,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl LocalIpcDescriptor {
-    /// Encodes the descriptor into canonical binary bytes.
+    /// Encodes the descriptor into canonical binary bytes (`CLIC` v2).
     pub fn to_bytes(&self) -> Result<Vec<u8>, ClefError> {
         let mut enc = WireEncoder::new();
         enc.write_bytes(IPC_MAGIC)?;
@@ -166,10 +197,17 @@ impl LocalIpcDescriptor {
         enc.write_str(&self.endpoint)?;
         enc.write_bytes(self.server_verifying_key.as_bytes())?;
         enc.write_bytes(&self.session_token)?;
+        match &self.scope {
+            IpcTokenScope::Controller => enc.write_u8(SCOPE_CONTROLLER),
+            IpcTokenScope::App(app_id) => {
+                enc.write_u8(SCOPE_APP);
+                enc.write_str(app_id)?;
+            }
+        }
         Ok(enc.finish())
     }
 
-    /// Decodes a [`LocalIpcDescriptor`] from canonical binary bytes.
+    /// Decodes a [`LocalIpcDescriptor`] from canonical binary bytes (`CLIC` v2).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ClefError> {
         let mut dec = WireDecoder::new(bytes);
         if dec.read_bytes()? != IPC_MAGIC || dec.read_u8()? != IPC_VERSION {
@@ -184,14 +222,63 @@ impl LocalIpcDescriptor {
             .read_bytes()?
             .try_into()
             .map_err(|_| ClefError::Storage("invalid IPC token".to_owned()))?;
+        let scope = match dec.read_u8()? {
+            SCOPE_CONTROLLER => IpcTokenScope::Controller,
+            SCOPE_APP => {
+                let app_id = dec.read_str()?.to_owned();
+                if app_id.is_empty() {
+                    return Err(ClefError::Storage("empty IPC app scope".to_owned()));
+                }
+                IpcTokenScope::App(app_id)
+            }
+            _ => return Err(ClefError::Storage("invalid IPC scope tag".to_owned())),
+        };
         dec.finish()?;
         Ok(Self {
             endpoint,
             server_verifying_key: VerifyingKey::from_bytes(vk),
             session_token: token,
+            scope,
         })
     }
+
+    /// Persists this descriptor to `path`, enforcing mode `0600` on Unix (errors fail closed).
+    pub fn write_restricted(&self, path: &Path) -> Result<(), ClefError> {
+        let mut bytes = self.to_bytes()?;
+        let write_res = write_restricted_ipc_file(path, &bytes);
+        zeroize_slice(&mut bytes);
+        write_res
+    }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_restricted_ipc_file(path: &Path, bytes: &[u8]) -> Result<(), ClefError> {
+    std::fs::write(path, bytes)
+        .map_err(|e| ClefError::Storage(format!("write IPC descriptor failed: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
+            let _ = std::fs::remove_file(path);
+            ClefError::Storage(format!(
+                "failed to restrict IPC descriptor permissions to 0600: {e}"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn system_wall_clock_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type ClockFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 /// Fluent builder for [`LocalIpcServer`] (Mode 2 cross-process local vault daemon).
 #[cfg(not(target_arch = "wasm32"))]
@@ -201,11 +288,14 @@ pub struct LocalIpcServerBuilder {
     #[cfg(unix)]
     unix_socket_path: Option<PathBuf>,
     io_timeout: Duration,
+    max_connections: usize,
+    allow_controller_app_grants: bool,
+    clock: ClockFn,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl LocalIpcServerBuilder {
-    /// Writes a [`LocalIpcDescriptor`] file at `path` so sibling apps can discover & pin the daemon.
+    /// Writes the controller [`LocalIpcDescriptor`] file at `path` (mode `0600` on Unix).
     #[must_use]
     pub fn with_descriptor_file(mut self, path: impl Into<PathBuf>) -> Self {
         self.descriptor_path = Some(path.into());
@@ -227,17 +317,53 @@ impl LocalIpcServerBuilder {
         self
     }
 
+    /// Configures maximum concurrent IPC connections (defaults to `64`).
+    #[must_use]
+    pub const fn with_max_connections(mut self, max_connections: usize) -> Self {
+        self.max_connections = if max_connections == 0 {
+            1
+        } else {
+            max_connections
+        };
+        self
+    }
+
+    /// Overrides the server-side wall clock used to evaluate `IdentityToken` expiry (defaults to
+    /// `SystemTime::now()`). Primarily intended for deterministic tests.
+    #[must_use]
+    pub fn with_clock<F>(mut self, clock: F) -> Self
+    where
+        F: Fn() -> u64 + Send + Sync + 'static,
+    {
+        self.clock = Arc::new(clock);
+        self
+    }
+
+    /// Explicitly permits the [`IpcTokenScope::Controller`] token to request app session grants
+    /// directly (`false` by default — callers should issue per-app tokens via
+    /// [`LocalIpcServer::issue_app_descriptor`]).
+    #[must_use]
+    pub const fn allow_controller_app_grants(mut self, allow: bool) -> Self {
+        self.allow_controller_app_grants = allow;
+        self
+    }
+
     /// Starts the Mode 2 local OS IPC listener thread and returns a running [`LocalIpcServer`].
     pub fn start(self) -> Result<LocalIpcServer, ClefError> {
         let server_identity = SigningKeyPair::generate()?;
         let server_vk = server_identity.verifying_key();
-        let session_token = random_array::<32>()?;
+        let controller_token = random_array::<32>()?;
+        let app_tokens = Arc::new(RwLock::new(BTreeMap::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
         let state = Arc::new(IpcSharedState {
             broker: Arc::clone(&self.broker),
             server_identity,
-            session_token,
+            controller_token,
+            app_tokens: Arc::clone(&app_tokens),
+            allow_controller_app_grants: self.allow_controller_app_grants,
+            clock: self.clock,
             io_timeout: self.io_timeout,
+            max_connections: self.max_connections,
         });
 
         let (endpoint, accept_thread) = spawn_platform_ipc_listener(
@@ -248,19 +374,19 @@ impl LocalIpcServerBuilder {
         )?;
 
         let descriptor = LocalIpcDescriptor {
-            endpoint: endpoint.clone(),
+            endpoint,
             server_verifying_key: server_vk,
-            session_token,
+            session_token: controller_token,
+            scope: IpcTokenScope::Controller,
         };
         if let Some(ref desc_path) = self.descriptor_path {
-            let bytes = descriptor.to_bytes()?;
-            std::fs::write(desc_path, bytes)
-                .map_err(|e| ClefError::Storage(format!("write IPC descriptor failed: {e}")))?;
+            descriptor.write_restricted(desc_path)?;
         }
 
         Ok(LocalIpcServer {
             descriptor,
             descriptor_path: self.descriptor_path,
+            app_tokens,
             broker: self.broker,
             shutdown,
             accept_thread: Some(accept_thread),
@@ -272,8 +398,48 @@ impl LocalIpcServerBuilder {
 struct IpcSharedState {
     broker: Arc<RwLock<LocalIdentityBroker>>,
     server_identity: SigningKeyPair,
-    session_token: [u8; 32],
+    controller_token: [u8; 32],
+    app_tokens: Arc<RwLock<BTreeMap<String, [u8; 32]>>>,
+    allow_controller_app_grants: bool,
+    clock: ClockFn,
     io_timeout: Duration,
+    max_connections: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl IpcSharedState {
+    fn authenticate_token(&self, presented: &[u8; 32]) -> Result<IpcTokenScope, ClefError> {
+        let is_controller = ct_eq(presented, &self.controller_token);
+        let guard = self
+            .app_tokens
+            .read()
+            .map_err(|_| ClefError::Storage("IPC app token registry poisoned".to_owned()))?;
+        let mut matched_app: Option<String> = None;
+        for (app_id, expected) in guard.iter() {
+            if ct_eq(presented, expected) {
+                matched_app = Some(app_id.clone());
+            }
+        }
+        drop(guard);
+
+        if is_controller {
+            Ok(IpcTokenScope::Controller)
+        } else if let Some(app_id) = matched_app {
+            Ok(IpcTokenScope::App(app_id))
+        } else {
+            Err(ClefError::Unauthorized)
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct IpcConnGuard(Arc<AtomicUsize>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for IpcConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 #[cfg(windows)]
@@ -287,6 +453,7 @@ fn spawn_platform_ipc_listener(
         .local_addr()
         .map_err(|e| ClefError::Storage(format!("local_addr failed: {e}")))?;
     let loop_state = Arc::clone(state);
+    let active = Arc::new(AtomicUsize::new(0));
     let handle = thread::spawn(move || {
         for incoming in listener.incoming() {
             if shutdown.load(Ordering::Acquire) {
@@ -295,10 +462,17 @@ fn spawn_platform_ipc_listener(
             let Ok(stream) = incoming else {
                 continue;
             };
+            if active.fetch_add(1, Ordering::AcqRel) >= loop_state.max_connections {
+                active.fetch_sub(1, Ordering::AcqRel);
+                drop(stream);
+                continue;
+            }
             let _ = stream.set_read_timeout(Some(loop_state.io_timeout));
             let _ = stream.set_write_timeout(Some(loop_state.io_timeout));
             let conn_state = Arc::clone(&loop_state);
+            let counter = Arc::clone(&active);
             thread::spawn(move || {
+                let _guard = IpcConnGuard(counter);
                 let _ = handle_ipc_stream(stream, &conn_state);
             });
         }
@@ -325,9 +499,15 @@ fn spawn_platform_ipc_listener(
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path)
         .map_err(|e| ClefError::Storage(format!("Unix IPC bind failed: {e}")))?;
-    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
+        let _ = std::fs::remove_file(&path);
+        ClefError::Storage(format!(
+            "failed to restrict Unix IPC socket permissions to 0600: {e}"
+        ))
+    })?;
     let endpoint = path.to_string_lossy().into_owned();
     let loop_state = Arc::clone(state);
+    let active = Arc::new(AtomicUsize::new(0));
     let handle = thread::spawn(move || {
         for incoming in listener.incoming() {
             if shutdown.load(Ordering::Acquire) {
@@ -336,10 +516,17 @@ fn spawn_platform_ipc_listener(
             let Ok(stream) = incoming else {
                 continue;
             };
+            if active.fetch_add(1, Ordering::AcqRel) >= loop_state.max_connections {
+                active.fetch_sub(1, Ordering::AcqRel);
+                drop(stream);
+                continue;
+            }
             let _ = stream.set_read_timeout(Some(loop_state.io_timeout));
             let _ = stream.set_write_timeout(Some(loop_state.io_timeout));
             let conn_state = Arc::clone(&loop_state);
+            let counter = Arc::clone(&active);
             thread::spawn(move || {
+                let _guard = IpcConnGuard(counter);
                 let _ = handle_ipc_stream(stream, &conn_state);
             });
         }
@@ -401,9 +588,7 @@ fn handle_ipc_request_inner(
         .read_bytes()?
         .try_into()
         .map_err(|_| ClefError::Unauthorized)?;
-    if !ct_eq(&token, &state.session_token) {
-        return Err(ClefError::Unauthorized);
-    }
+    let scope = state.authenticate_token(&token)?;
 
     let tag = dec.read_u8()?;
     let mut enc = WireEncoder::new();
@@ -423,13 +608,18 @@ fn handle_ipc_request_inner(
         }
         IPC_REQ_APP_SESSION => {
             let app_id = dec.read_str()?.to_owned();
-            let now_ms = dec.read_u64()?;
             dec.finish()?;
+            match &scope {
+                IpcTokenScope::App(bound) if bound == &app_id => {}
+                IpcTokenScope::Controller if state.allow_controller_app_grants => {}
+                _ => return Err(ClefError::Unauthorized),
+            }
+            let server_now_ms = (state.clock)();
             let guard = state
                 .broker
                 .read()
                 .map_err(|_| ClefError::Storage("IPC broker lock poisoned".to_owned()))?;
-            let grant = guard.request_app_session(&app_id, now_ms)?;
+            let grant = guard.request_app_session(&app_id, server_now_ms)?;
             enc.write_u8(IPC_RESP_APP_SESSION);
             enc.write_bytes(&grant.token.to_bytes()?)?;
             enc.write_id16(grant.app_key.key_id().as_bytes());
@@ -439,6 +629,9 @@ fn handle_ipc_request_inner(
         }
         IPC_REQ_LOCK => {
             dec.finish()?;
+            if scope != IpcTokenScope::Controller {
+                return Err(ClefError::Unauthorized);
+            }
             let mut guard = state
                 .broker
                 .write()
@@ -457,6 +650,7 @@ fn handle_ipc_request_inner(
 pub struct LocalIpcServer {
     descriptor: LocalIpcDescriptor,
     descriptor_path: Option<PathBuf>,
+    app_tokens: Arc<RwLock<BTreeMap<String, [u8; 32]>>>,
     broker: Arc<RwLock<LocalIdentityBroker>>,
     shutdown: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
@@ -472,12 +666,69 @@ impl LocalIpcServer {
             #[cfg(unix)]
             unix_socket_path: None,
             io_timeout: Duration::from_secs(5),
+            max_connections: DEFAULT_MAX_IPC_CONNECTIONS,
+            allow_controller_app_grants: false,
+            clock: Arc::new(system_wall_clock_ms),
         }
     }
 
-    /// Returns the live [`LocalIpcDescriptor`] needed by client apps to connect and authenticate.
+    /// Returns the privileged [`IpcTokenScope::Controller`] descriptor for daemon administration.
+    pub const fn controller_descriptor(&self) -> &LocalIpcDescriptor {
+        &self.descriptor
+    }
+
+    /// Alias for [`Self::controller_descriptor`].
     pub const fn descriptor(&self) -> &LocalIpcDescriptor {
         &self.descriptor
+    }
+
+    /// Mints a dedicated 256-bit bearer [`LocalIpcDescriptor`] strictly scoped to `app_id`.
+    ///
+    /// A client authenticating with this descriptor can ONLY obtain `AppKey`s for `app_id`;
+    /// requesting any sibling `app_id` or calling [`LocalIpcClient::lock`] fails with
+    /// [`ClefError::Unauthorized`]. Calling this again for the same `app_id` rotates its token.
+    pub fn issue_app_descriptor(&self, app_id: &str) -> Result<LocalIpcDescriptor, ClefError> {
+        if app_id.is_empty() {
+            return Err(ClefError::Unauthorized);
+        }
+        let token = random_array::<32>()?;
+        let mut guard = self
+            .app_tokens
+            .write()
+            .map_err(|_| ClefError::Storage("IPC app token registry poisoned".to_owned()))?;
+        if let Some(mut old) = guard.insert(app_id.to_owned(), token) {
+            zeroize_slice(&mut old);
+        }
+        drop(guard);
+        Ok(LocalIpcDescriptor {
+            endpoint: self.descriptor.endpoint.clone(),
+            server_verifying_key: self.descriptor.server_verifying_key,
+            session_token: token,
+            scope: IpcTokenScope::App(app_id.to_owned()),
+        })
+    }
+
+    /// Mints a per-app [`LocalIpcDescriptor`] for `app_id` and writes it to `path` (`0600` on Unix).
+    pub fn issue_app_descriptor_file(
+        &self,
+        app_id: &str,
+        path: &Path,
+    ) -> Result<LocalIpcDescriptor, ClefError> {
+        let desc = self.issue_app_descriptor(app_id)?;
+        desc.write_restricted(path)?;
+        Ok(desc)
+    }
+
+    /// Revokes the per-app bearer token for `app_id`, immediately rejecting further IPC requests.
+    pub fn revoke_app_token(&self, app_id: &str) -> Result<bool, ClefError> {
+        let mut guard = self
+            .app_tokens
+            .write()
+            .map_err(|_| ClefError::Storage("IPC app token registry poisoned".to_owned()))?;
+        Ok(guard.remove(app_id).is_some_and(|mut tok| {
+            zeroize_slice(&mut tok);
+            true
+        }))
     }
 
     /// Returns a shared handle to the underlying [`LocalIdentityBroker`] (for unlocking/locking).
@@ -582,10 +833,11 @@ impl LocalIpcClient {
 
     /// Reads a [`LocalIpcDescriptor`] file written by [`LocalIpcServer`] and connects to it.
     pub fn connect_from_descriptor_file(path: &Path, timeout: Duration) -> Result<Self, ClefError> {
-        let bytes = std::fs::read(path)
+        let mut bytes = std::fs::read(path)
             .map_err(|e| ClefError::Storage(format!("read IPC descriptor failed: {e}")))?;
-        let desc = LocalIpcDescriptor::from_bytes(&bytes)?;
-        Self::connect(&desc, timeout)
+        let desc = LocalIpcDescriptor::from_bytes(&bytes);
+        zeroize_slice(&mut bytes);
+        Self::connect(&desc?, timeout)
     }
 
     fn rpc(
@@ -642,15 +894,12 @@ impl LocalIpcClient {
     }
 
     /// Requests an isolated [`AppSessionGrant`] scoped strictly to `app_id` over encrypted local IPC.
-    pub fn request_app_session(
-        &self,
-        app_id: &str,
-        now_ms: u64,
-    ) -> Result<AppSessionGrant, ClefError> {
+    ///
+    /// Token expiration is always enforced by the daemon's own server-side clock.
+    pub fn request_app_session(&self, app_id: &str) -> Result<AppSessionGrant, ClefError> {
         let mut resp = self.rpc(|enc| {
             enc.write_u8(IPC_REQ_APP_SESSION);
             enc.write_str(app_id)?;
-            enc.write_u64(now_ms);
             Ok(())
         })?;
         let parsed = (|| -> Result<AppSessionGrant, ClefError> {
@@ -680,6 +929,8 @@ impl LocalIpcClient {
     }
 
     /// Locks the local broker immediately, wiping its in-memory `UserMasterKey`.
+    ///
+    /// Requires a [`IpcTokenScope::Controller`] descriptor; per-app tokens are rejected.
     pub fn lock(&self) -> Result<(), ClefError> {
         let resp = self.rpc(|enc| {
             enc.write_u8(IPC_REQ_LOCK);
@@ -742,12 +993,14 @@ fn ipc_read_frame<R: Read>(r: &mut R) -> Result<Option<Vec<u8>>, ClefError> {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
+    use std::sync::atomic::AtomicU64;
+
     use super::*;
     use crate::domain::token::IdentityClaims;
     use cantus_core::UserId;
 
     #[test]
-    fn mode2_local_ipc_daemon_serves_isolated_app_keys_and_enforces_token_and_lock()
+    fn mode2_local_ipc_enforces_per_app_isolation_controller_lock_and_server_clock()
     -> Result<(), ClefError> {
         let auth_kp = SigningKeyPair::generate()?;
         let umk = UserMasterKey::generate()?;
@@ -768,51 +1021,86 @@ mod tests {
         let mut broker = LocalIdentityBroker::new(auth_kp.verifying_key());
         broker.unlock(token, umk, now_ms)?;
 
+        let clock = Arc::new(AtomicU64::new(now_ms + 100));
+        let clock_reader = Arc::clone(&clock);
         let suffix = u64::from_be_bytes(random_array::<8>()?);
-        let desc_path = std::env::temp_dir().join(format!("cantus_ipc_desc_{suffix:016x}.bin"));
+        let ctrl_path = std::env::temp_dir().join(format!("cantus_ipc_ctrl_{suffix:016x}.bin"));
+        let todo_path = std::env::temp_dir().join(format!("cantus_ipc_todo_{suffix:016x}.bin"));
+
         let mut server = LocalIpcServer::builder(broker)
-            .with_descriptor_file(&desc_path)
+            .with_descriptor_file(&ctrl_path)
+            .with_clock(move || clock_reader.load(Ordering::Acquire))
             .with_io_timeout(Duration::from_secs(5))
             .start()?;
 
-        // App 1 ("todo") and App 2 ("contacts") connect independently from the descriptor file.
+        // Issue strictly isolated per-app descriptors for "todo" and "contacts".
+        let _todo_desc = server.issue_app_descriptor_file("todo", &todo_path)?;
+        let contacts_desc = server.issue_app_descriptor("contacts")?;
+
+        let ctrl_client =
+            LocalIpcClient::connect_from_descriptor_file(&ctrl_path, Duration::from_secs(5))?;
         let todo_client =
-            LocalIpcClient::connect_from_descriptor_file(&desc_path, Duration::from_secs(5))?;
-        let contacts_client =
-            LocalIpcClient::connect_from_descriptor_file(&desc_path, Duration::from_secs(5))?;
+            LocalIpcClient::connect_from_descriptor_file(&todo_path, Duration::from_secs(5))?;
+        let contacts_client = LocalIpcClient::connect(&contacts_desc, Duration::from_secs(5))?;
 
         let (unlocked, vk) = todo_client.status()?;
         assert!(unlocked);
         assert_eq!(vk, auth_kp.verifying_key());
 
-        let todo_grant = todo_client.request_app_session("todo", now_ms + 100)?;
-        let contacts_grant = contacts_client.request_app_session("contacts", now_ms + 100)?;
+        // Each app receives ONLY its own isolated AppKey!
+        let todo_grant = todo_client.request_app_session("todo")?;
+        let contacts_grant = contacts_client.request_app_session("contacts")?;
         assert_ne!(todo_grant.app_key.key_id(), contacts_grant.app_key.key_id());
         todo_grant
             .token
             .verify(&auth_kp.verifying_key(), now_ms + 200)?;
 
+        // Cross-app escalation MUST fail closed: "todo" cannot request "contacts" key!
+        assert!(matches!(
+            todo_client.request_app_session("contacts"),
+            Err(ClefError::Unauthorized)
+        ));
+        // App token CANNOT lock the daemon (Controller-only privilege)!
+        assert!(matches!(todo_client.lock(), Err(ClefError::Unauthorized)));
+        // Controller token cannot request app keys by default (strict separation)!
+        assert!(matches!(
+            ctrl_client.request_app_session("todo"),
+            Err(ClefError::Unauthorized)
+        ));
+
+        // Revoking "contacts" token immediately rejects subsequent requests from contacts_client!
+        assert!(server.revoke_app_token("contacts")?);
+        assert!(matches!(
+            contacts_client.request_app_session("contacts"),
+            Err(ClefError::Unauthorized)
+        ));
+
         // Rogue process with wrong 256-bit IPC token is rejected even on localhost!
-        let mut bad_desc = server.descriptor().clone();
+        let mut bad_desc = server.controller_descriptor().clone();
         bad_desc.session_token[0] ^= 0xff;
         let rogue = LocalIpcClient::connect(&bad_desc, Duration::from_secs(5))?;
+        assert!(matches!(rogue.status(), Err(ClefError::Unauthorized)));
+
+        // Server-side clock expiry rejects requests even though client cannot pass a fake clock!
+        clock.store(now_ms + 120_000, Ordering::Release);
         assert!(matches!(
-            rogue.request_app_session("todo", now_ms + 100),
+            todo_client.request_app_session("todo"),
+            Err(ClefError::Unauthorized)
+        ));
+        clock.store(now_ms + 200, Ordering::Release);
+        assert!(todo_client.request_app_session("todo").is_ok());
+
+        // Privileged controller locks the vault -> UMK wiped, status reports locked, grants denied!
+        ctrl_client.lock()?;
+        assert!(!ctrl_client.status()?.0);
+        assert!(matches!(
+            todo_client.request_app_session("todo"),
             Err(ClefError::Unauthorized)
         ));
 
-        // Locking wipes UMK in broker RAM -> subsequent requests fail closed!
-        todo_client.lock()?;
-        assert!(matches!(
-            contacts_client.request_app_session("contacts", now_ms + 200),
-            Err(ClefError::Unauthorized)
-        ));
-
-        drop(todo_client);
-        drop(contacts_client);
-        drop(rogue);
+        let _ = std::fs::remove_file(&todo_path);
         server.shutdown();
-        assert!(!desc_path.exists());
+        assert!(!ctrl_path.exists());
         Ok(())
     }
 }

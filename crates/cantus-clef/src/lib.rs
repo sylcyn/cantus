@@ -21,25 +21,30 @@ pub mod service;
 pub use adapters::ipc::{AppSessionGrant, LocalIdentityBroker};
 #[cfg(not(target_arch = "wasm32"))]
 pub use adapters::ipc::{
-    LocalIpcClient, LocalIpcDescriptor, LocalIpcServer, LocalIpcServerBuilder,
+    IpcTokenScope, LocalIpcClient, LocalIpcDescriptor, LocalIpcServer, LocalIpcServerBuilder,
 };
 pub use adapters::memory::MemoryClefStore;
 #[cfg(feature = "sqlite")]
 pub use adapters::sqlite::{SharedSqliteConnection, SqliteClefStore};
 pub use cantus_core::{GroupId, OctaveId, OpusId, UserId};
-pub use cantus_fermata::{EnvelopeMode, RecoveryCode};
+pub use cantus_fermata::{
+    EnvelopeMode, OpaqueLoginFinish, OpaqueLoginRequest, OpaqueLoginResponse,
+    OpaqueRegistrationRecord, OpaqueRegistrationRequest, OpaqueRegistrationResponse,
+    OpaqueServerSetup, RecoveryCode,
+};
 pub use domain::auth::{
-    LoginChallenge, LoginProof, PasskeyAssertion, PasskeyCredentialRecord,
-    PasswordCredentialRecord, TotpCredentialRecord, build_passkey_transcript, prove_password_login,
-    prove_password_login_with_floor, unwrap_umk_with_passkey_prf, wrap_umk_with_passkey_prf,
+    BlindRegistrationStartRequest, BlindRegistrationStartResponse, LoginChallenge, LoginProof,
+    OpaqueLoginChallenge, PasskeyAssertion, PasskeyCredentialRecord, PasswordCredentialRecord,
+    PendingPasswordLogin, StoredOpaqueChallenge, TotpCredentialRecord, build_passkey_transcript,
+    opaque_credential_id, unwrap_umk_with_passkey_prf, wrap_umk_with_passkey_prf,
 };
 pub use domain::entities::{
     AttributeValue, GroupRecord, OctaveRecord, OpusRecord, UserProfile, UserRecord, Username,
 };
 pub use domain::password::{PasswordPolicy, PasswordViolation};
 pub use domain::roster::{
-    RosterEventKind, SignedRosterEvent, WrappedEpochGrant, unwrap_epoch_key_grant,
-    verify_roster_chain,
+    RosterEventKind, SignedRosterEvent, VerifiedRosterState, WrappedEpochGrant,
+    replay_and_verify_roster, unwrap_epoch_key_grant, verify_roster_chain,
 };
 pub use domain::token::{IdentityClaims, IdentityToken};
 pub use domain::totp::{TotpConfig, TotpSecret};
@@ -51,7 +56,7 @@ pub use federation::{
 pub use ports::store::ClefStore;
 pub use service::clef_service::{
     AuthenticatedSession, BlindRegistrationPayload, ClefService, CreateGroupRequest, CreatedGroup,
-    RegisterUserRequest, RegisteredUser, RotatedGroupEpoch, prepare_blind_registration,
+    OpaqueRegistrationClient, RegisterUserRequest, RegisteredUser, RotatedGroupEpoch,
 };
 
 /// Operating mode for the `Clef` identity provider.

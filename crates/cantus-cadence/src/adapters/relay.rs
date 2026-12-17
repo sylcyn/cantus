@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::RwLock;
 
-use cantus_core::{DeviceId, OctaveId, OpusId};
+use cantus_core::{DeviceId, OctaveId, OpusId, RecordId};
 
 use crate::domain::blobs::EncryptedBlobChunk;
 use crate::domain::ops::{EncryptedOpEnvelope, OpId};
@@ -221,5 +221,33 @@ impl SyncTransport for BlindRelayHub {
         Ok(scopes
             .get(&(opus_id, octave_id))
             .and_then(|log| log.blobs.get(chunk_hash).cloned()))
+    }
+
+    fn purge_record_ops(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        record_id: RecordId,
+        keep_op_id: OpId,
+    ) -> Result<usize, CadenceError> {
+        let mut scopes = self
+            .scopes
+            .write()
+            .map_err(|_| CadenceError::Transport("relay lock poisoned".to_owned()))?;
+        let Some(log) = scopes.get_mut(&(opus_id, octave_id)) else {
+            return Ok(0);
+        };
+        let mut removed_ids = Vec::new();
+        log.ops.retain(|op| {
+            let should_purge = op.record_id == record_id && op.op_id != keep_op_id;
+            if should_purge {
+                removed_ids.push(op.op_id);
+            }
+            !should_purge
+        });
+        for id in &removed_ids {
+            log.op_index.remove(id);
+        }
+        Ok(removed_ids.len())
     }
 }

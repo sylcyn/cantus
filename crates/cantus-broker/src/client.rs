@@ -15,10 +15,13 @@ use cantus_cadence::{
     SyncTransport, SyncWireRequest, SyncWireResponse, read_length_prefixed, write_length_prefixed,
 };
 use cantus_clef::{
-    AuthenticatedSession, BlindRegistrationPayload, GroupRecord, IdentityToken, LoginChallenge,
-    LoginProof, PasskeyAssertion, PasskeyCredentialRecord, SignedRosterEvent, Username,
+    AuthenticatedSession, BlindRegistrationPayload, BlindRegistrationStartRequest,
+    BlindRegistrationStartResponse, GroupRecord, IdentityToken, LoginChallenge, LoginProof,
+    OpaqueLoginChallenge, OpaqueLoginRequest, OpaqueRegistrationClient, PasskeyAssertion,
+    PasskeyCredentialRecord, PasswordPolicy, RegisterUserRequest, RegisteredUser,
+    SignedRosterEvent, Username,
 };
-use cantus_core::{DeviceId, GroupId, OctaveId, OpusId, UserId};
+use cantus_core::{DeviceId, GroupId, OctaveId, OpusId, RecordId};
 use cantus_fermata::{ChannelInitiator, SigningKeyPair, TransportSession, VerifyingKey};
 
 use crate::error::BrokerError;
@@ -294,6 +297,28 @@ impl BrokerClient {
         }
     }
 
+    /// Authenticates this TCP connection using an already-issued signed [`IdentityToken`].
+    ///
+    /// Required for sibling connections (e.g., dedicated watcher connections or post-restart
+    /// reconnects) before calling scoped `Sync`, `WatchOctave`, `RegisterPresencePeer`, or roster
+    /// RPCs. Connections that complete [`Self::finish_password_login`] or
+    /// [`Self::finish_passkey_login`] are automatically authenticated on the server.
+    pub fn authenticate_session(
+        &self,
+        token: &IdentityToken,
+        now_ms: u64,
+    ) -> Result<(), BrokerError> {
+        match self.rpc(&BrokerRequest::AuthenticateSession {
+            token: token.clone(),
+            now_ms,
+        })? {
+            BrokerResponse::OkEmpty => Ok(()),
+            _ => Err(BrokerError::Protocol(
+                "unexpected AuthenticateSession response".to_owned(),
+            )),
+        }
+    }
+
     /// Subscribes `device_id` to in-memory ephemeral live cursor broadcasts on this broker.
     pub fn register_presence_peer(
         &self,
@@ -313,29 +338,32 @@ impl BrokerClient {
         }
     }
 
-    /// Blind Mode 3 password login Step 1: hashes `username` locally so plaintext never crosses
-    /// the wire, returning a one-time [`LoginChallenge`].
+    /// Blind Mode 3 RFC 9807 `OPAQUE` password login Step 1: sends only the client-hashed username
+    /// digest and blinded `KE1` point, returning an [`OpaqueLoginChallenge`] (`KE2` or fake `KE2`).
     pub fn begin_password_login(
         &self,
         opus_id: OpusId,
         username: &Username,
+        ke1: &OpaqueLoginRequest,
         now_ms: u64,
-    ) -> Result<LoginChallenge, BrokerError> {
+    ) -> Result<OpaqueLoginChallenge, BrokerError> {
         let lookup_hash = username.lookup_hash(opus_id);
         match self.rpc(&BrokerRequest::BeginPasswordLogin {
             opus_id,
             username_lookup_hash: lookup_hash,
+            ke1: *ke1,
             now_ms,
         })? {
-            BrokerResponse::LoginChallenge(ch) => Ok(ch),
+            BrokerResponse::OpaqueLoginChallenge(ch) => Ok(*ch),
             _ => Err(BrokerError::Protocol(
                 "unexpected BeginPasswordLogin response".to_owned(),
             )),
         }
     }
 
-    /// Blind Mode 3 password login Step 2: submits the zero-knowledge `Ed25519` proof (plus
-    /// optional TOTP code) and receives an offline-verifiable `IdentityToken` + encrypted UMK.
+    /// Blind Mode 3 RFC 9807 `OPAQUE` password login Step 2: submits the `KE3` mutual AKE proof
+    /// (plus optional TOTP / recovery code), binds this connection's session, and returns an
+    /// offline-verifiable `IdentityToken` + encrypted UMK.
     pub fn finish_password_login(
         &self,
         proof: &LoginProof,
@@ -352,18 +380,49 @@ impl BrokerClient {
         }
     }
 
-    /// Blind Mode 3 remote user registration: transmits a pre-sealed [`BlindRegistrationPayload`]
-    /// created strictly on the client via `cantus_clef::prepare_blind_registration`.
-    pub fn register_blind_user(
+    /// Blind Mode 3 RFC 9807 `OPAQUE` registration Step 1: sends the blinded password element for
+    /// server OPRF evaluation.
+    pub fn begin_blind_registration(
+        &self,
+        req: &BlindRegistrationStartRequest,
+    ) -> Result<BlindRegistrationStartResponse, BrokerError> {
+        match self.rpc(&BrokerRequest::BeginBlindRegistration(req.clone()))? {
+            BrokerResponse::BlindRegistrationStart(resp) => Ok(resp),
+            _ => Err(BrokerError::Protocol(
+                "unexpected BeginBlindRegistration response".to_owned(),
+            )),
+        }
+    }
+
+    /// Blind Mode 3 RFC 9807 `OPAQUE` registration Step 2: commits the client-constructed blind
+    /// user record and `OpaqueRegistrationRecord` to the broker.
+    pub fn finish_blind_registration(
         &self,
         payload: &BlindRegistrationPayload,
     ) -> Result<(), BrokerError> {
-        match self.rpc(&BrokerRequest::RegisterBlindUser(payload.clone()))? {
+        match self.rpc(&BrokerRequest::FinishBlindRegistration(Box::new(
+            payload.clone(),
+        )))? {
             BrokerResponse::OkEmpty => Ok(()),
             _ => Err(BrokerError::Protocol(
-                "unexpected RegisterBlindUser response".to_owned(),
+                "unexpected FinishBlindRegistration response".to_owned(),
             )),
         }
+    }
+
+    /// High-level fluent helper executing the complete 2-step RFC 9807 `OPAQUE` blind registration
+    /// strictly client-side (plaintext username, email, password, and UMK never cross the wire).
+    pub fn register_blind_user_opaque(
+        &self,
+        req: &RegisterUserRequest,
+        password_policy: &PasswordPolicy,
+        now_ms: u64,
+    ) -> Result<RegisteredUser, BrokerError> {
+        let (client_state, start_req) = OpaqueRegistrationClient::start(req, password_policy)?;
+        let start_resp = self.begin_blind_registration(&start_req)?;
+        let (payload, registered) = client_state.finish(&start_resp, now_ms)?;
+        self.finish_blind_registration(&payload)?;
+        Ok(registered)
     }
 
     /// Registers a WebAuthn / Passkey public credential over encrypted TCP using an authenticated
@@ -421,15 +480,15 @@ impl BrokerClient {
     }
 
     /// Commits a client-signed `seq == 1` cryptographic group creation event over encrypted TCP.
+    ///
+    /// Founding membership and epoch are derived server-side strictly from the signed event.
     pub fn commit_group_create(
         &self,
         group: &GroupRecord,
-        members: &[UserId],
         event: &SignedRosterEvent,
     ) -> Result<(), BrokerError> {
         match self.rpc(&BrokerRequest::CommitGroupCreate {
             group: group.clone(),
-            members: members.to_vec(),
             event: event.clone(),
         })? {
             BrokerResponse::OkEmpty => Ok(()),
@@ -440,17 +499,15 @@ impl BrokerClient {
     }
 
     /// Commits a client-signed hash-chained group roster update or rotation over encrypted TCP.
+    ///
+    /// Resulting epoch and active membership are derived server-side strictly from the verified chain.
     pub fn commit_roster_update(
         &self,
         group_id: GroupId,
-        new_epoch: u32,
-        members: &[UserId],
         event: &SignedRosterEvent,
     ) -> Result<(), BrokerError> {
         match self.rpc(&BrokerRequest::CommitRosterUpdate {
             group_id,
-            new_epoch,
-            members: members.to_vec(),
             event: event.clone(),
         })? {
             BrokerResponse::OkEmpty => Ok(()),
@@ -583,6 +640,28 @@ impl SyncTransport for BrokerClient {
             SyncWireResponse::BlobChunkData { chunk } => Ok(chunk),
             _ => Err(CadenceError::Transport(
                 "unexpected FetchBlobChunk response".to_owned(),
+            )),
+        }
+    }
+
+    fn purge_record_ops(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        record_id: RecordId,
+        keep_op_id: OpId,
+    ) -> Result<usize, CadenceError> {
+        match self.sync_rpc(SyncWireRequest::PurgeRecordOps {
+            opus_id,
+            octave_id,
+            record_id,
+            keep_op_id,
+        })? {
+            SyncWireResponse::PurgeRecordOpsAck { purged } => {
+                Ok(usize::try_from(purged).unwrap_or(usize::MAX))
+            }
+            _ => Err(CadenceError::Transport(
+                "unexpected PurgeRecordOps response".to_owned(),
             )),
         }
     }

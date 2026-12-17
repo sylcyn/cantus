@@ -87,8 +87,15 @@ impl BrokerRelayStore {
     /// component-namespaced pure-Rust migrations.
     pub fn attach(clef_store: &SqliteClefStore) -> Result<Self, BrokerError> {
         clef_store.apply_component_migrations(BROKER_MIGRATION_COMPONENT, BROKER_MIGRATIONS)?;
+        let shared = clef_store.shared_connection();
+        {
+            let conn = shared
+                .lock()
+                .map_err(|_| BrokerError::Storage("SQLite lock poisoned".to_owned()))?;
+            let _ = conn.execute_batch("PRAGMA secure_delete = ON;");
+        }
         Ok(Self {
-            conn: clef_store.shared_connection(),
+            conn: shared,
             presence: RwLock::new(BTreeMap::new()),
         })
     }
@@ -386,5 +393,31 @@ impl SyncTransport for BrokerRelayStore {
             octave_id,
             fermata_envelope,
         }))
+    }
+
+    fn purge_record_ops(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        record_id: RecordId,
+        keep_op_id: OpId,
+    ) -> Result<usize, CadenceError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| CadenceError::Storage("SQLite lock poisoned".to_owned()))?;
+        let deleted = conn
+            .execute(
+                "DELETE FROM broker_durable_ops
+                 WHERE opus_id = ?1 AND octave_id = ?2 AND record_id = ?3 AND op_id != ?4",
+                params![
+                    opus_id.as_bytes().as_slice(),
+                    octave_id.as_bytes().as_slice(),
+                    record_id.as_bytes().as_slice(),
+                    keep_op_id.as_bytes().as_slice(),
+                ],
+            )
+            .map_err(|e| CadenceError::Storage(format!("purge_record_ops failed: {e}")))?;
+        Ok(deleted)
     }
 }

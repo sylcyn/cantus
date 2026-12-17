@@ -26,12 +26,14 @@ const REQ_BROADCAST_PRESENCE: u8 = 0x03;
 const REQ_POLL_PRESENCE: u8 = 0x04;
 const REQ_PUT_BLOB_CHUNK: u8 = 0x05;
 const REQ_FETCH_BLOB_CHUNK: u8 = 0x06;
+const REQ_PURGE_RECORD_OPS: u8 = 0x07;
 
 const RESP_PUSH_OPS_ACK: u8 = 0x81;
 const RESP_PULL_OPS_DATA: u8 = 0x82;
 const RESP_OK_EMPTY: u8 = 0x83;
 const RESP_POLL_PRESENCE_DATA: u8 = 0x84;
 const RESP_BLOB_CHUNK_DATA: u8 = 0x85;
+const RESP_PURGE_RECORD_OPS_ACK: u8 = 0x86;
 const RESP_ERROR: u8 = 0xff;
 
 /// Canonical wire RPC request corresponding to [`SyncTransport`] methods.
@@ -85,6 +87,17 @@ pub enum SyncWireRequest {
         /// Content-addressed chunk digest.
         chunk_hash: [u8; 32],
     },
+    /// Purge all historical encrypted ops for `record_id` except the `ShredRecord` tombstone `keep_op_id`.
+    PurgeRecordOps {
+        /// Target `Opus` identifier.
+        opus_id: OpusId,
+        /// Target `Octave` identifier.
+        octave_id: OctaveId,
+        /// Permanently shredded record identifier.
+        record_id: RecordId,
+        /// `OpId` of the permanent `ShredRecord` tombstone to retain for offline peers.
+        keep_op_id: OpId,
+    },
 }
 
 /// Canonical wire RPC response for a [`SyncWireRequest`].
@@ -111,6 +124,11 @@ pub enum SyncWireResponse {
     BlobChunkData {
         /// Returned chunk if present on the relay/peer.
         chunk: Option<EncryptedBlobChunk>,
+    },
+    /// Count of historical encrypted ops purged from the blind relay for a shredded record.
+    PurgeRecordOpsAck {
+        /// Number of historical encrypted op rows removed.
+        purged: u64,
     },
     /// Structured remote error message.
     Error {
@@ -174,6 +192,19 @@ pub fn dispatch_sync_request<T: SyncTransport>(
             chunk_hash,
         } => match transport.fetch_blob_chunk(*opus_id, *octave_id, chunk_hash) {
             Ok(chunk) => SyncWireResponse::BlobChunkData { chunk },
+            Err(err) => SyncWireResponse::Error {
+                message: err.to_string(),
+            },
+        },
+        SyncWireRequest::PurgeRecordOps {
+            opus_id,
+            octave_id,
+            record_id,
+            keep_op_id,
+        } => match transport.purge_record_ops(*opus_id, *octave_id, *record_id, *keep_op_id) {
+            Ok(purged) => SyncWireResponse::PurgeRecordOpsAck {
+                purged: purged as u64,
+            },
             Err(err) => SyncWireResponse::Error {
                 message: err.to_string(),
             },
@@ -336,6 +367,18 @@ impl SyncWireRequest {
                 enc.write_id16(octave_id.as_bytes());
                 enc.write_bytes(chunk_hash)?;
             }
+            Self::PurgeRecordOps {
+                opus_id,
+                octave_id,
+                record_id,
+                keep_op_id,
+            } => {
+                enc.write_u8(REQ_PURGE_RECORD_OPS);
+                enc.write_id16(opus_id.as_bytes());
+                enc.write_id16(octave_id.as_bytes());
+                enc.write_id16(record_id.as_bytes());
+                enc.write_id16(keep_op_id.as_bytes());
+            }
         }
         Ok(enc.finish())
     }
@@ -392,6 +435,12 @@ impl SyncWireRequest {
                     chunk_hash,
                 }
             }
+            REQ_PURGE_RECORD_OPS => Self::PurgeRecordOps {
+                opus_id: OpusId::from_bytes(dec.read_id16()?),
+                octave_id: OctaveId::from_bytes(dec.read_id16()?),
+                record_id: RecordId::from_bytes(dec.read_id16()?),
+                keep_op_id: OpId::from_bytes(dec.read_id16()?),
+            },
             _ => return Err(CadenceError::InvalidOperation),
         };
         dec.finish()?;
@@ -443,6 +492,10 @@ impl SyncWireResponse {
                     }
                     None => enc.write_bool(false),
                 }
+            }
+            Self::PurgeRecordOpsAck { purged } => {
+                enc.write_u8(RESP_PURGE_RECORD_OPS_ACK);
+                enc.write_u64(*purged);
             }
             Self::Error { message } => {
                 enc.write_u8(RESP_ERROR);
@@ -497,6 +550,9 @@ impl SyncWireResponse {
                 };
                 Self::BlobChunkData { chunk }
             }
+            RESP_PURGE_RECORD_OPS_ACK => Self::PurgeRecordOpsAck {
+                purged: dec.read_u64()?,
+            },
             RESP_ERROR => Self::Error {
                 message: dec.read_str()?.to_owned(),
             },

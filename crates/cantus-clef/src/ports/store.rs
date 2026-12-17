@@ -3,7 +3,8 @@
 use cantus_core::{GroupId, OctaveId, OpusId, UserId};
 
 use crate::domain::auth::{
-    LoginChallenge, PasskeyCredentialRecord, PasswordCredentialRecord, TotpCredentialRecord,
+    LoginChallenge, PasskeyCredentialRecord, PasswordCredentialRecord, StoredOpaqueChallenge,
+    TotpCredentialRecord,
 };
 use crate::domain::entities::{GroupRecord, OctaveRecord, OpusRecord, UserRecord};
 use crate::domain::roster::SignedRosterEvent;
@@ -102,10 +103,18 @@ pub trait ClefStore {
     /// Removes a Passkey credential owned by `user_id`, returning `true` if deleted.
     fn delete_passkey(&self, user_id: UserId, credential_id: &[u8]) -> Result<bool, ClefError>;
 
-    /// Stores a short-lived one-time login challenge.
+    /// Stores a short-lived one-time Passkey login challenge.
     fn save_challenge(&self, challenge: &LoginChallenge) -> Result<(), ClefError>;
-    /// Atomically removes and returns a one-time login challenge (preventing replay).
+    /// Atomically removes and returns a one-time Passkey login challenge (preventing replay).
     fn take_challenge(&self, challenge_id: &[u8; 16]) -> Result<Option<LoginChallenge>, ClefError>;
+
+    /// Stores a short-lived one-time `OPAQUE` server login state between `KE2` and `KE3`.
+    fn save_opaque_challenge(&self, challenge: &StoredOpaqueChallenge) -> Result<(), ClefError>;
+    /// Atomically removes and returns a one-time `OPAQUE` server login state (preventing replay).
+    fn take_opaque_challenge(
+        &self,
+        challenge_id: &[u8; 16],
+    ) -> Result<Option<StoredOpaqueChallenge>, ClefError>;
 
     /// Atomically creates a group, its initial member list, and its `seq = 1` signed roster event.
     fn save_group_with_event(

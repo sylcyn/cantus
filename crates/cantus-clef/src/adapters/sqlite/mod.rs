@@ -6,12 +6,15 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use cantus_core::{GroupId, MigrationReport, MigrationSpec, OctaveId, OpusId, UserId};
-use cantus_fermata::{Argon2Params, HybridPublicKey, VerifyingKey};
+use cantus_fermata::{
+    Argon2Params, HybridPublicKey, OpaqueRegistrationRecord, OpaqueServerLoginState, VerifyingKey,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::adapters::migrations::{MIGRATION_COMPONENT, MIGRATIONS};
 use crate::domain::auth::{
-    LoginChallenge, PasskeyCredentialRecord, PasswordCredentialRecord, TotpCredentialRecord,
+    LoginChallenge, PasskeyCredentialRecord, PasswordCredentialRecord, StoredOpaqueChallenge,
+    TotpCredentialRecord,
 };
 use crate::domain::entities::{GroupRecord, OctaveRecord, OpusRecord, UserRecord};
 use crate::domain::roster::SignedRosterEvent;
@@ -103,14 +106,22 @@ impl SqliteClefStore {
         migrations::rollback_last_component_migration(&mut conn, component, specs)
     }
 
-    /// Purges expired one-time login challenges older than or equal to `now_ms`.
+    /// Purges expired one-time Passkey and `OPAQUE` login challenges older than or equal to `now_ms`.
     pub fn purge_expired_challenges(&self, now_ms: u64) -> Result<usize, ClefError> {
         let conn = self.lock_conn()?;
-        conn.execute(
-            "DELETE FROM clef_login_challenges WHERE expires_at_ms <= ?1",
-            params![u64_to_i64(now_ms)],
-        )
-        .map_err(map_sql_err)
+        let c1 = conn
+            .execute(
+                "DELETE FROM clef_login_challenges WHERE expires_at_ms <= ?1",
+                params![u64_to_i64(now_ms)],
+            )
+            .map_err(map_sql_err)?;
+        let c2 = conn
+            .execute(
+                "DELETE FROM clef_opaque_challenges WHERE expires_at_ms <= ?1",
+                params![u64_to_i64(now_ms)],
+            )
+            .map_err(map_sql_err)?;
+        Ok(c1 + c2)
     }
 
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, ClefError> {
@@ -377,20 +388,22 @@ impl ClefStore for SqliteClefStore {
         )
         .map_err(map_sql_err)?;
 
+        let opaque_bytes = cred.opaque_record.to_bytes();
         tx.execute(
             "INSERT INTO clef_password_credentials (
                 user_id, pw_salt, argon2_memory_kib, argon2_iterations, argon2_lanes,
-                auth_verifying_key, encrypted_umk, credential_version
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                auth_verifying_key, encrypted_umk, credential_version, opaque_record
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 cred.user_id.as_bytes().as_slice(),
-                cred.pw_salt.as_slice(),
+                [0u8; 16].as_slice(),
                 i64::from(cred.argon2_params.memory_kib),
                 i64::from(cred.argon2_params.iterations),
                 i64::from(cred.argon2_params.lanes),
-                cred.auth_verifying_key.as_bytes().as_slice(),
+                [0u8; 32].as_slice(),
                 cred.encrypted_umk.as_slice(),
                 u64_to_i64(cred.credential_version),
+                opaque_bytes.as_slice(),
             ],
         )
         .map_err(map_sql_err)?;
@@ -476,38 +489,39 @@ impl ClefStore for SqliteClefStore {
         let conn = self.lock_conn()?;
         let row_opt = conn
             .query_row(
-                "SELECT user_id, pw_salt, argon2_memory_kib, argon2_iterations, argon2_lanes,
-                        auth_verifying_key, encrypted_umk, credential_version
+                "SELECT user_id, argon2_memory_kib, argon2_iterations, argon2_lanes,
+                        opaque_record, encrypted_umk, credential_version
                  FROM clef_password_credentials WHERE user_id = ?1",
                 params![user_id.as_bytes().as_slice()],
                 |row| {
                     Ok((
                         row.get::<_, Vec<u8>>(0)?,
-                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, i64>(1)?,
                         row.get::<_, i64>(2)?,
                         row.get::<_, i64>(3)?,
-                        row.get::<_, i64>(4)?,
+                        row.get::<_, Option<Vec<u8>>>(4)?,
                         row.get::<_, Vec<u8>>(5)?,
-                        row.get::<_, Vec<u8>>(6)?,
-                        row.get::<_, i64>(7)?,
+                        row.get::<_, i64>(6)?,
                     ))
                 },
             )
             .optional()
             .map_err(map_sql_err)?;
 
-        let Some((uid_b, salt_b, mem, iter, lanes, vk_b, enc_umk, ver)) = row_opt else {
+        let Some((uid_b, mem, iter, lanes, opaque_opt, enc_umk, ver)) = row_opt else {
             return Ok(None);
         };
+        let opaque_raw = opaque_opt
+            .ok_or_else(|| ClefError::Storage("missing OPAQUE credential record".to_owned()))?;
+        let opaque_record = OpaqueRegistrationRecord::from_bytes(&opaque_raw)?;
         Ok(Some(PasswordCredentialRecord {
             user_id: UserId::from_bytes(to_arr::<16>(&uid_b)?),
-            pw_salt: to_arr::<16>(&salt_b)?,
             argon2_params: Argon2Params {
                 memory_kib: u32_from_i64(mem)?,
                 iterations: u32_from_i64(iter)?,
                 lanes: u32_from_i64(lanes)?,
             },
-            auth_verifying_key: VerifyingKey::from_bytes(to_arr::<32>(&vk_b)?),
+            opaque_record,
             encrypted_umk: enc_umk,
             credential_version: i64_to_u64(ver),
         }))
@@ -515,6 +529,7 @@ impl ClefStore for SqliteClefStore {
 
     fn update_password_credential(&self, cred: &PasswordCredentialRecord) -> Result<(), ClefError> {
         let conn = self.lock_conn()?;
+        let opaque_bytes = cred.opaque_record.to_bytes();
         let changed = conn
             .execute(
                 "UPDATE clef_password_credentials SET
@@ -523,16 +538,18 @@ impl ClefStore for SqliteClefStore {
                     argon2_iterations = ?4,
                     argon2_lanes = ?5,
                     auth_verifying_key = ?6,
-                    encrypted_umk = ?7,
-                    credential_version = ?8
+                    opaque_record = ?7,
+                    encrypted_umk = ?8,
+                    credential_version = ?9
                  WHERE user_id = ?1",
                 params![
                     cred.user_id.as_bytes().as_slice(),
-                    cred.pw_salt.as_slice(),
+                    [0u8; 16].as_slice(),
                     i64::from(cred.argon2_params.memory_kib),
                     i64::from(cred.argon2_params.iterations),
                     i64::from(cred.argon2_params.lanes),
-                    cred.auth_verifying_key.as_bytes().as_slice(),
+                    [0u8; 32].as_slice(),
+                    opaque_bytes.as_slice(),
                     cred.encrypted_umk.as_slice(),
                     u64_to_i64(cred.credential_version),
                 ],
@@ -909,6 +926,71 @@ impl ClefStore for SqliteClefStore {
                 lanes: u32_from_i64(lanes)?,
             },
             server_nonce: to_arr::<32>(&nonce)?,
+            expires_at_ms: i64_to_u64(exp),
+        }))
+    }
+
+    fn save_opaque_challenge(&self, challenge: &StoredOpaqueChallenge) -> Result<(), ClefError> {
+        let conn = self.lock_conn()?;
+        let state_bytes = challenge.state.to_bytes();
+        conn.execute(
+            "INSERT INTO clef_opaque_challenges (
+                challenge_id, user_id, opus_id, octave_id, opaque_state, expires_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                challenge.challenge_id.as_slice(),
+                challenge.user_id.as_bytes().as_slice(),
+                challenge.opus_id.as_bytes().as_slice(),
+                challenge.octave_id.as_bytes().as_slice(),
+                state_bytes.as_slice(),
+                u64_to_i64(challenge.expires_at_ms),
+            ],
+        )
+        .map_err(map_sql_err)?;
+        Ok(())
+    }
+
+    fn take_opaque_challenge(
+        &self,
+        challenge_id: &[u8; 16],
+    ) -> Result<Option<StoredOpaqueChallenge>, ClefError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(map_sql_err)?;
+        let row_opt = tx
+            .query_row(
+                "SELECT challenge_id, user_id, opus_id, octave_id, opaque_state, expires_at_ms
+                 FROM clef_opaque_challenges WHERE challenge_id = ?1",
+                params![challenge_id.as_slice()],
+                |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                        row.get::<_, Vec<u8>>(3)?,
+                        row.get::<_, Vec<u8>>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+
+        let Some((cid, uid, oid, oct, state_b, exp)) = row_opt else {
+            return Ok(None);
+        };
+        tx.execute(
+            "DELETE FROM clef_opaque_challenges WHERE challenge_id = ?1",
+            params![challenge_id.as_slice()],
+        )
+        .map_err(map_sql_err)?;
+        tx.commit().map_err(map_sql_err)?;
+
+        Ok(Some(StoredOpaqueChallenge {
+            challenge_id: to_arr::<16>(&cid)?,
+            user_id: UserId::from_bytes(to_arr::<16>(&uid)?),
+            opus_id: OpusId::from_bytes(to_arr::<16>(&oid)?),
+            octave_id: OctaveId::from_bytes(to_arr::<16>(&oct)?),
+            state: OpaqueServerLoginState::from_bytes(&state_b)?,
             expires_at_ms: i64_to_u64(exp),
         }))
     }

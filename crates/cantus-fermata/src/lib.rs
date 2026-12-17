@@ -14,6 +14,7 @@ pub mod channel;
 pub mod envelope;
 pub mod error;
 pub mod keys;
+pub mod opaque;
 pub mod padding;
 pub(crate) mod prim;
 pub mod recovery;
@@ -30,6 +31,11 @@ pub use error::FermataError;
 pub use keys::{
     AppKey, EpochKey, HybridKeyPair, HybridPublicKey, KeyId, RecordDek, SigningKeyPair,
     UserMasterKey, VerifyingKey,
+};
+pub use opaque::{
+    OPAQUE_MASKED_RESPONSE_LEN, OpaqueClientLogin, OpaqueClientRegistration, OpaqueLoginFinish,
+    OpaqueLoginRequest, OpaqueLoginResponse, OpaqueRegistrationRecord, OpaqueRegistrationRequest,
+    OpaqueRegistrationResponse, OpaqueServerLoginState, OpaqueServerSetup,
 };
 pub use padding::PaddingProfile;
 pub use prim::Argon2Params;

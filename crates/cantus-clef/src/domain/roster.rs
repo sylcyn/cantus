@@ -4,6 +4,8 @@
 //! `Ed25519` key and hash-chained via `BLAKE3`. Clients verify the entire chain before trusting
 //! any membership update, preventing a hostile cloud server from silently injecting ghost keys.
 
+use std::collections::BTreeSet;
+
 use cantus_core::codec::WireEncoder;
 use cantus_core::{GroupId, OctaveId, OpusId, RecordId, SecretBytes, UserId};
 use cantus_fermata::{
@@ -293,6 +295,25 @@ fn decode_single_grant(
     })
 }
 
+/// Authoritative group state derived strictly by replaying a verified Admin-signed roster chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedRosterState {
+    /// Group identifier verified across every event in the chain.
+    pub group_id: GroupId,
+    /// Owning `Opus` identifier.
+    pub opus_id: OpusId,
+    /// Owning `Octave` identifier.
+    pub octave_id: OctaveId,
+    /// Current active cryptographic epoch derived from the signed chain.
+    pub current_epoch: u32,
+    /// Deterministic sorted active member set derived strictly from signed grants/revocations.
+    pub members: Vec<UserId>,
+    /// Sequence number of the head (latest) signed roster event.
+    pub head_seq: u64,
+    /// `BLAKE3` hash of the head signed roster event (for client chain-head pinning).
+    pub head_hash: [u8; 32],
+}
+
 /// Verifies an entire sequence of [`SignedRosterEvent`]s for unbroken numbering, hash linkage,
 /// and valid `Ed25519` Admin signatures.
 pub fn verify_roster_chain(
@@ -312,6 +333,96 @@ pub fn verify_roster_chain(
         expected_prev = event.event_hash()?;
     }
     Ok(expected_prev)
+}
+
+/// Client- and server-side authoritative roster replay: verifies every `BLAKE3` link and Admin
+/// `Ed25519` signature against `pinned_admin_vk`, rejects tail-truncation rollbacks below
+/// `min_seq`, and derives `(current_epoch, members)` **solely** from the signed event payloads.
+pub fn replay_and_verify_roster(
+    events: &[SignedRosterEvent],
+    pinned_admin_vk: &VerifyingKey,
+    min_seq: u64,
+) -> Result<VerifiedRosterState, ClefError> {
+    let Some(first) = events.first() else {
+        return Err(ClefError::RosterChainInvalid);
+    };
+    let head_seq = events.len() as u64;
+    if head_seq < min_seq {
+        return Err(ClefError::RosterChainInvalid);
+    }
+
+    let head_hash = verify_roster_chain(events, pinned_admin_vk)?;
+    let nil_user = UserId::from_bytes([0u8; 16]);
+    let mut members: BTreeSet<UserId> = BTreeSet::new();
+    let mut current_epoch = 0u32;
+
+    for (idx, event) in events.iter().enumerate() {
+        if event.group_id != first.group_id
+            || event.opus_id != first.opus_id
+            || event.octave_id != first.octave_id
+        {
+            return Err(ClefError::RosterChainInvalid);
+        }
+        match &event.kind {
+            RosterEventKind::GroupCreated {
+                initial_epoch,
+                grants,
+            } => {
+                if idx != 0 || *initial_epoch == 0 {
+                    return Err(ClefError::RosterChainInvalid);
+                }
+                current_epoch = *initial_epoch;
+                for grant in grants {
+                    if grant.epoch != current_epoch {
+                        return Err(ClefError::RosterChainInvalid);
+                    }
+                    if grant.recipient_user_id != nil_user {
+                        members.insert(grant.recipient_user_id);
+                    }
+                }
+            }
+            RosterEventKind::MemberAdded {
+                user_id,
+                epoch,
+                grant,
+            } => {
+                if idx == 0
+                    || *user_id == nil_user
+                    || *epoch != current_epoch
+                    || grant.epoch != current_epoch
+                    || grant.recipient_user_id != *user_id
+                {
+                    return Err(ClefError::RosterChainInvalid);
+                }
+                members.insert(*user_id);
+            }
+            RosterEventKind::MemberRevokedAndRotated {
+                revoked_user_id,
+                new_epoch,
+                grants,
+            } => {
+                if idx == 0 || *new_epoch <= current_epoch || !members.remove(revoked_user_id) {
+                    return Err(ClefError::RosterChainInvalid);
+                }
+                for grant in grants {
+                    if grant.epoch != *new_epoch || grant.recipient_user_id == *revoked_user_id {
+                        return Err(ClefError::RosterChainInvalid);
+                    }
+                }
+                current_epoch = *new_epoch;
+            }
+        }
+    }
+
+    Ok(VerifiedRosterState {
+        group_id: first.group_id,
+        opus_id: first.opus_id,
+        octave_id: first.octave_id,
+        current_epoch,
+        members: members.into_iter().collect(),
+        head_seq,
+        head_hash,
+    })
 }
 
 /// Seals an [`EpochKey`] into a hybrid post-quantum `Fermata` envelope for a member or Octave Escrow.

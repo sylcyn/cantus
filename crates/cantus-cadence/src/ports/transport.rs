@@ -4,7 +4,7 @@
 //! transport—allowing Phase 1 Blind Relays (`cantus-broker`), Phase 2 Local LAN P2P (blinded mDNS
 //! + Noise), and air-gapped file exchange to share the exact same sync logic.
 
-use cantus_core::{DeviceId, OctaveId, OpusId};
+use cantus_core::{DeviceId, OctaveId, OpusId, RecordId};
 
 use crate::domain::blobs::EncryptedBlobChunk;
 use crate::domain::ops::{EncryptedOpEnvelope, OpId};
@@ -54,4 +54,20 @@ pub trait SyncTransport {
         octave_id: OctaveId,
         chunk_hash: &[u8; 32],
     ) -> Result<Option<EncryptedBlobChunk>, CadenceError>;
+
+    /// Purges all historical encrypted durable ops for `(opus_id, octave_id, record_id)` on a
+    /// blind relay except `keep_op_id` (the permanent `ShredRecord` tombstone so offline peers
+    /// still converge to the shredded state).
+    ///
+    /// Returns the number of historical op envelopes removed. Defaults to `Ok(0)` for transports
+    /// without a durable relay log.
+    fn purge_record_ops(
+        &self,
+        _opus_id: OpusId,
+        _octave_id: OctaveId,
+        _record_id: RecordId,
+        _keep_op_id: OpId,
+    ) -> Result<usize, CadenceError> {
+        Ok(0)
+    }
 }

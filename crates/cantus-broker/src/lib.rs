@@ -1,6 +1,6 @@
 //! `cantus-broker` — Standalone zero-knowledge `Clef` identity node and blind `Cadence` relay.
 //!
-//! Uses fluent `.NET`-inspired builders ([`BrokerServer::builder`] and [`BrokerClient::builder`])
+//! Uses fluent builders ([`BrokerServer::builder`] and [`BrokerClient::builder`])
 //! over standard `std::net` TCP streams encrypted by `cantus-fermata::channel` with zero external
 //! async runtimes or TLS certificate setup required.
 

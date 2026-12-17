@@ -4,26 +4,28 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use cantus_core::secret::ct_eq;
+use cantus_core::secret::zeroize_slice;
 use cantus_core::{GroupId, OctaveId, OpusId, RecordId, SecretBytes, UserId};
 use cantus_fermata::{
-    Argon2Params, EnvelopeContext, EpochKey, HybridKeyPair, HybridPublicKey, PaddingProfile,
-    RecoveryCode, RecoveryKit, SigningKeyPair, UserMasterKey, VaultEnvelope, VaultRecipient,
-    VerifyingKey, random_array,
+    Argon2Params, EnvelopeContext, EpochKey, HybridKeyPair, HybridPublicKey, OpaqueClientLogin,
+    OpaqueClientRegistration, OpaqueLoginRequest, OpaqueServerSetup, PaddingProfile, RecoveryCode,
+    RecoveryKit, SigningKeyPair, UserMasterKey, VaultEnvelope, VaultRecipient, VerifyingKey,
+    kdf_derive_key, random_array,
 };
 
 use crate::domain::auth::{
-    LoginChallenge, LoginProof, PasskeyAssertion, PasskeyCredentialRecord,
-    PasswordCredentialRecord, TotpCredentialRecord, build_login_transcript,
-    build_passkey_transcript, derive_client_password_material, umk_envelope_context,
+    BlindRegistrationStartRequest, BlindRegistrationStartResponse, LoginChallenge, LoginProof,
+    OpaqueLoginChallenge, PasskeyAssertion, PasskeyCredentialRecord, PasswordCredentialRecord,
+    StoredOpaqueChallenge, TotpCredentialRecord, build_passkey_transcript,
+    derive_vault_kek_from_export_key, opaque_credential_id, umk_envelope_context,
 };
 use crate::domain::entities::{
     GroupRecord, OctaveRecord, OpusRecord, UserProfile, UserRecord, Username,
 };
 use crate::domain::password::PasswordPolicy;
 use crate::domain::roster::{
-    RosterEventKind, SignedRosterEvent, WrappedEpochGrant, verify_roster_chain,
-    wrap_epoch_key_for_recipient,
+    RosterEventKind, SignedRosterEvent, WrappedEpochGrant, replay_and_verify_roster,
+    verify_roster_chain, wrap_epoch_key_for_recipient,
 };
 use crate::domain::token::{IdentityClaims, IdentityToken};
 use crate::domain::totp::{TotpConfig, TotpSecret};
@@ -204,103 +206,144 @@ impl RegisterUserRequest {
     }
 }
 
-/// Zero-knowledge registration payload constructed strictly client-side for Mode 3 network nodes.
+/// Zero-knowledge RFC 9807 `OPAQUE` registration payload constructed strictly client-side for
+/// Mode 3 network nodes.
 ///
-/// Contains only blinded username hashes, public keys, and `Fermata`-encrypted envelopes—never
-/// plaintext usernames, emails, passwords, or master keys.
+/// Contains only blinded username hashes, public keys, `OPAQUE` registration records, and
+/// `Fermata`-encrypted envelopes—never plaintext usernames, emails, passwords, or master keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlindRegistrationPayload {
     /// Blind user identity record.
     pub user: UserRecord,
-    /// Zero-knowledge split-key password verifier record.
+    /// RFC 9807 `OPAQUE` password credential record (zero offline-crackable verifier).
     pub credential: PasswordCredentialRecord,
 }
 
-/// Client-side Mode 3 helper: validates password policy, runs `Argon2id`, generates all client
-/// keys and Personal Recovery Kit, seals the profile and `UserMasterKey`, and returns a zero-knowledge
-/// [`BlindRegistrationPayload`] ready to transmit to `cantus-broker`.
-pub fn prepare_blind_registration(
-    req: &RegisterUserRequest,
-    password_policy: &PasswordPolicy,
-    argon2_params: Argon2Params,
-    now_ms: u64,
-) -> Result<(BlindRegistrationPayload, RegisteredUser), ClefError> {
-    password_policy
-        .validate(&req.password, Some(&req.username))
-        .map_err(ClefError::PasswordPolicyViolation)?;
+/// Client-side ephemeral state for two-step Mode 3 blind `OPAQUE` registration.
+pub struct OpaqueRegistrationClient {
+    opus_id: OpusId,
+    octave_id: OctaveId,
+    lookup_hash: [u8; 32],
+    profile: UserProfile,
+    inner: OpaqueClientRegistration,
+}
 
-    let lookup_hash = req.username.lookup_hash(req.opus_id);
-    let user_id = UserId::from_bytes(random_array::<16>()?);
-    let master_key = UserMasterKey::generate()?;
-    let recovery_kit = RecoveryKit::generate()?;
-    let encryption_keypair = HybridKeyPair::generate()?;
-    let signing_keypair = SigningKeyPair::generate()?;
+impl OpaqueRegistrationClient {
+    /// Step 1 (client-side): validates password policy, blinds the password onto Ristretto255,
+    /// and returns `(client_state, BlindRegistrationStartRequest)` for the server/broker.
+    pub fn start(
+        req: &RegisterUserRequest,
+        password_policy: &PasswordPolicy,
+    ) -> Result<(Self, BlindRegistrationStartRequest), ClefError> {
+        password_policy
+            .validate(&req.password, Some(&req.username))
+            .map_err(ClefError::PasswordPolicyViolation)?;
 
-    let pw_salt = random_array::<16>()?;
-    let derived =
-        derive_client_password_material(req.password.as_bytes(), &pw_salt, argon2_params)?;
+        let lookup_hash = req.username.lookup_hash(req.opus_id);
+        let (inner, opaque_request) = OpaqueClientRegistration::start(req.password.as_bytes())?;
+        Ok((
+            Self {
+                opus_id: req.opus_id,
+                octave_id: req.octave_id,
+                lookup_hash,
+                profile: req.profile.clone(),
+                inner,
+            },
+            BlindRegistrationStartRequest {
+                opus_id: req.opus_id,
+                octave_id: req.octave_id,
+                username_lookup_hash: lookup_hash,
+                opaque_request,
+            },
+        ))
+    }
 
-    let umk_ctx = umk_envelope_context(req.opus_id, req.octave_id, user_id, 1);
-    let encrypted_umk = VaultEnvelope::seal(
-        &umk_ctx,
-        master_key.as_bytes(),
-        &[VaultRecipient::Epoch(&derived.vault_kek)],
-        PaddingProfile::Bucket256,
-    )?;
+    /// Step 2 (client-side): unblinds the server's OPRF evaluation, stretches via `Argon2id`,
+    /// generates client keys and Personal Recovery Kit, seals `UserMasterKey` under the `OPAQUE`
+    /// `export_key`, and returns `(BlindRegistrationPayload, RegisteredUser)`.
+    pub fn finish(
+        self,
+        resp: &BlindRegistrationStartResponse,
+        now_ms: u64,
+    ) -> Result<(BlindRegistrationPayload, RegisteredUser), ClefError> {
+        if resp.opus_id != self.opus_id || resp.octave_id != self.octave_id {
+            return Err(ClefError::Unauthorized);
+        }
+        resp.argon2_params.validate_bounds()?;
 
-    let recovery_wrapped_umk = recovery_kit.wrap_master_key(&master_key)?;
+        let user_id = resp.user_id;
+        let cred_id = opaque_credential_id(self.opus_id, self.octave_id, user_id);
+        let (opaque_record, export_key) =
+            self.inner
+                .finish(&resp.opaque_response, &cred_id, resp.argon2_params)?;
+        let vault_kek = derive_vault_kek_from_export_key(&export_key)?;
 
-    let profile_app_key =
-        master_key.derive_app_key(req.opus_id, req.octave_id, "cantus.clef.profile")?;
-    let profile_ctx = EnvelopeContext {
-        opus_id: req.opus_id,
-        octave_id: req.octave_id,
-        record_id: RecordId::from_bytes(*user_id.as_bytes()),
-        version: 1,
-    };
-    let mut profile_bytes = req.profile.to_canonical_bytes()?;
-    let encrypted_profile = VaultEnvelope::seal_for_app(
-        &profile_ctx,
-        &profile_bytes,
-        &profile_app_key,
-        PaddingProfile::Bucket256,
-    );
-    cantus_core::secret::zeroize_slice(&mut profile_bytes);
-    let encrypted_profile = encrypted_profile?;
+        let master_key = UserMasterKey::generate()?;
+        let recovery_kit = RecoveryKit::generate()?;
+        let encryption_keypair = HybridKeyPair::generate()?;
+        let signing_keypair = SigningKeyPair::generate()?;
 
-    let user = UserRecord {
-        user_id,
-        opus_id: req.opus_id,
-        octave_id: req.octave_id,
-        username_lookup_hash: lookup_hash,
-        encryption_public_key: encryption_keypair.public_key().clone(),
-        signing_verifying_key: signing_keypair.verifying_key(),
-        encrypted_profile,
-        recovery_wrapped_umk,
-        disabled: false,
-        min_token_issued_at_ms: 0,
-        created_at_ms: now_ms,
-    };
+        let umk_ctx = umk_envelope_context(self.opus_id, self.octave_id, user_id, 1);
+        let encrypted_umk = VaultEnvelope::seal(
+            &umk_ctx,
+            master_key.as_bytes(),
+            &[VaultRecipient::Epoch(&vault_kek)],
+            PaddingProfile::Bucket256,
+        )?;
 
-    let credential = PasswordCredentialRecord {
-        user_id,
-        pw_salt,
-        argon2_params,
-        auth_verifying_key: derived.auth_keypair.verifying_key(),
-        encrypted_umk,
-        credential_version: 1,
-    };
+        let recovery_wrapped_umk = recovery_kit.wrap_master_key(&master_key)?;
 
-    Ok((
-        BlindRegistrationPayload { user, credential },
-        RegisteredUser {
+        let profile_app_key =
+            master_key.derive_app_key(self.opus_id, self.octave_id, "cantus.clef.profile")?;
+        let profile_ctx = EnvelopeContext {
+            opus_id: self.opus_id,
+            octave_id: self.octave_id,
+            record_id: RecordId::from_bytes(*user_id.as_bytes()),
+            version: 1,
+        };
+        let mut profile_bytes = self.profile.to_canonical_bytes()?;
+        let encrypted_profile = VaultEnvelope::seal_for_app(
+            &profile_ctx,
+            &profile_bytes,
+            &profile_app_key,
+            PaddingProfile::Bucket256,
+        );
+        zeroize_slice(&mut profile_bytes);
+        let encrypted_profile = encrypted_profile?;
+
+        let user = UserRecord {
             user_id,
-            master_key,
-            recovery_kit,
-            encryption_keypair,
-            signing_keypair,
-        },
-    ))
+            opus_id: self.opus_id,
+            octave_id: self.octave_id,
+            username_lookup_hash: self.lookup_hash,
+            encryption_public_key: encryption_keypair.public_key().clone(),
+            signing_verifying_key: signing_keypair.verifying_key(),
+            encrypted_profile,
+            recovery_wrapped_umk,
+            disabled: false,
+            min_token_issued_at_ms: 0,
+            created_at_ms: now_ms,
+        };
+
+        let credential = PasswordCredentialRecord {
+            user_id,
+            argon2_params: resp.argon2_params,
+            opaque_record,
+            encrypted_umk,
+            credential_version: 1,
+        };
+
+        Ok((
+            BlindRegistrationPayload { user, credential },
+            RegisteredUser {
+                user_id,
+                master_key,
+                recovery_kit,
+                encryption_keypair,
+                signing_keypair,
+            },
+        ))
+    }
 }
 
 /// Client-side output from user registration, containing secrets that stay strictly on the client.
@@ -367,6 +410,7 @@ pub struct ClefService<S: ClefStore> {
     store: S,
     authority_keypair: SigningKeyPair,
     totp_seal_key: EpochKey,
+    opaque_setup: Option<OpaqueServerSetup>,
     password_policy: PasswordPolicy,
     argon2_params: Argon2Params,
     totp_config: TotpConfig,
@@ -381,6 +425,7 @@ impl<S: ClefStore> ClefService<S> {
             store,
             authority_keypair,
             totp_seal_key,
+            opaque_setup: None,
             password_policy: PasswordPolicy::standard(),
             argon2_params: Argon2Params::INTERACTIVE,
             totp_config: TotpConfig::default(),
@@ -390,6 +435,14 @@ impl<S: ClefStore> ClefService<S> {
                 DEFAULT_AUTH_RATE_WINDOW_MS,
             ),
         }
+    }
+
+    /// Configures a dedicated [`OpaqueServerSetup`] (`oprf_seed` + `X25519` AKE keypair) kept
+    /// separate from the SQLite database so DB dumps cannot mount offline password attacks.
+    #[must_use]
+    pub fn with_opaque_setup(mut self, setup: OpaqueServerSetup) -> Self {
+        self.opaque_setup = Some(setup);
+        self
     }
 
     /// Configures per-account failed authentication rate limiting (`max_failures` within
@@ -512,20 +565,57 @@ impl<S: ClefStore> ClefService<S> {
     }
 
     /// Registers a new user with password policy enforcement, zero-knowledge split-key credential,
-    /// encrypted optional profile attributes, and a Personal Recovery Kit.
+    /// Registers a new user with password policy enforcement, RFC 9807 `OPAQUE` credential
+    /// registration, encrypted optional profile attributes, and a Personal Recovery Kit.
     pub fn register_user(
         &self,
         req: &RegisterUserRequest,
         now_ms: u64,
     ) -> Result<RegisteredUser, ClefError> {
-        let (payload, registered) =
-            prepare_blind_registration(req, &self.password_policy, self.argon2_params, now_ms)?;
+        let (reg_client, start_req) = OpaqueRegistrationClient::start(req, &self.password_policy)?;
+        let start_resp = self.begin_blind_registration(&start_req)?;
+        let (payload, registered) = reg_client.finish(&start_resp, now_ms)?;
         self.commit_blind_registration(&payload)?;
         Ok(registered)
     }
 
-    /// Blind Mode 3 server-side counterpart to [`prepare_blind_registration`]: validates scope
-    /// existence and uniqueness, then atomically persists the encrypted user + password verifier.
+    /// Blind Mode 3 server-side Step 1 of `OPAQUE` registration: validates scope existence and
+    /// username uniqueness, allocates an opaque `UserId`, evaluates the blinded Ristretto255
+    /// password element, and returns [`BlindRegistrationStartResponse`].
+    pub fn begin_blind_registration(
+        &self,
+        req: &BlindRegistrationStartRequest,
+    ) -> Result<BlindRegistrationStartResponse, ClefError> {
+        let octave = self
+            .store
+            .get_octave(req.octave_id)?
+            .ok_or(ClefError::NotFound)?;
+        if octave.opus_id != req.opus_id {
+            return Err(ClefError::NotFound);
+        }
+        if self
+            .store
+            .find_user_by_lookup_hash(req.opus_id, &req.username_lookup_hash)?
+            .is_some()
+        {
+            return Err(ClefError::AlreadyExists);
+        }
+        let user_id = UserId::from_bytes(random_array::<16>()?);
+        let cred_id = opaque_credential_id(req.opus_id, req.octave_id, user_id);
+        let opaque_response = self.with_resolved_opaque_setup(|setup| {
+            Ok(setup.evaluate_registration(&req.opaque_request, &cred_id)?)
+        })?;
+        Ok(BlindRegistrationStartResponse {
+            user_id,
+            opus_id: req.opus_id,
+            octave_id: req.octave_id,
+            argon2_params: self.argon2_params,
+            opaque_response,
+        })
+    }
+
+    /// Blind Mode 3 server-side Step 2 of `OPAQUE` registration: validates scope existence and
+    /// uniqueness, then atomically persists the encrypted user + `OPAQUE` credential record.
     pub fn commit_blind_registration(
         &self,
         payload: &BlindRegistrationPayload,
@@ -572,77 +662,114 @@ impl<S: ClefStore> ClefService<S> {
         UserProfile::from_canonical_bytes(&raw)
     }
 
-    /// Step 1 of zero-knowledge login: issues a one-time [`LoginChallenge`] for `username`.
+    /// Step 1 of RFC 9807 `OPAQUE` password login (`KE1 -> KE2`) for `username`.
+    ///
+    /// Unknown or disabled accounts receive an RFC 9807 fake `KE2` indistinguishable on the wire
+    /// from an active account, preventing username and status enumeration.
     pub fn begin_login(
         &self,
         opus_id: OpusId,
         username: &Username,
+        ke1: &OpaqueLoginRequest,
         now_ms: u64,
-    ) -> Result<LoginChallenge, ClefError> {
+    ) -> Result<OpaqueLoginChallenge, ClefError> {
         let lookup_hash = username.lookup_hash(opus_id);
-        self.begin_login_by_lookup_hash(opus_id, &lookup_hash, now_ms)
+        self.begin_login_by_lookup_hash(opus_id, &lookup_hash, ke1, now_ms)
     }
 
     /// Blind Mode 3 equivalent of [`Self::begin_login`]: accepts a client-computed `lookup_hash`
-    /// so plaintext usernames never cross the wire to a network broker.
+    /// and `OPAQUE` `KE1` so neither plaintext usernames nor passwords cross the wire.
     ///
-    /// Returns uniform [`ClefError::AuthenticationFailed`] for both unknown and disabled accounts
-    /// to prevent account-status enumeration.
+    /// Returns an RFC 9807 fake `KE2` for unknown or disabled accounts (zero DB write and zero
+    /// account enumeration). Active accounts locked by the rate limiter return
+    /// [`ClefError::RateLimited`].
     pub fn begin_login_by_lookup_hash(
         &self,
         opus_id: OpusId,
         lookup_hash: &[u8; 32],
+        ke1: &OpaqueLoginRequest,
         now_ms: u64,
-    ) -> Result<LoginChallenge, ClefError> {
-        let user = self
-            .store
-            .find_user_by_lookup_hash(opus_id, lookup_hash)?
-            .ok_or(ClefError::AuthenticationFailed)?;
-        if user.disabled {
-            return Err(ClefError::AuthenticationFailed);
-        }
-        self.rate_limiter
-            .check_allowed(AuthRateLimiter::user_key(user.user_id), now_ms)?;
-        let cred = self
-            .store
-            .get_password_credential(user.user_id)?
-            .ok_or(ClefError::AuthenticationFailed)?;
+    ) -> Result<OpaqueLoginChallenge, ClefError> {
+        let expires_at_ms = now_ms.saturating_add(DEFAULT_CHALLENGE_TTL_MS);
+        let challenge_id = random_array::<16>()?;
 
-        let challenge = LoginChallenge {
-            challenge_id: random_array::<16>()?,
-            user_id: user.user_id,
-            opus_id: user.opus_id,
-            octave_id: user.octave_id,
-            pw_salt: cred.pw_salt,
-            argon2_params: cred.argon2_params,
-            server_nonce: random_array::<32>()?,
-            expires_at_ms: now_ms.saturating_add(DEFAULT_CHALLENGE_TTL_MS),
-        };
-        self.store.save_challenge(&challenge)?;
-        Ok(challenge)
+        if let Some(user) = self.store.find_user_by_lookup_hash(opus_id, lookup_hash)?
+            && !user.disabled
+            && let Some(cred) = self.store.get_password_credential(user.user_id)?
+        {
+            self.rate_limiter
+                .check_allowed(AuthRateLimiter::user_key(user.user_id), now_ms)?;
+            let cred_id = opaque_credential_id(user.opus_id, user.octave_id, user.user_id);
+            let (ke2, state) = self.with_resolved_opaque_setup(|setup| {
+                Ok(setup.start_login(ke1, &cred.opaque_record, &cred_id, cred.argon2_params)?)
+            })?;
+            self.store.save_opaque_challenge(&StoredOpaqueChallenge {
+                challenge_id,
+                user_id: user.user_id,
+                opus_id: user.opus_id,
+                octave_id: user.octave_id,
+                state,
+                expires_at_ms,
+            })?;
+            return Ok(OpaqueLoginChallenge {
+                challenge_id,
+                user_id: user.user_id,
+                opus_id: user.opus_id,
+                octave_id: user.octave_id,
+                ke2,
+                expires_at_ms,
+            });
+        }
+
+        // Unknown or disabled account: emit a deterministic-ID RFC 9807 fake KE2 without writing
+        // to SQLite (prevents both user enumeration and challenge-table write flooding).
+        let (fake_user_id, ke2) = self.with_resolved_opaque_setup(|setup| {
+            let mut uid_in = Vec::with_capacity(setup.oprf_seed_bytes().len() + 48);
+            uid_in.extend_from_slice(setup.oprf_seed_bytes());
+            uid_in.extend_from_slice(opus_id.as_bytes());
+            uid_in.extend_from_slice(lookup_hash);
+            let uid_digest = kdf_derive_key("cantus.clef.v1.opaque.fake-uid", &uid_in);
+            zeroize_slice(&mut uid_in);
+            let mut uid_bytes = [0u8; 16];
+            uid_bytes.copy_from_slice(&uid_digest[..16]);
+            let fake_uid = UserId::from_bytes(uid_bytes);
+            let fake_cred_id = opaque_credential_id(opus_id, OctaveId::DEFAULT, fake_uid);
+            let (fake_ke2, _fake_state) =
+                setup.start_fake_login(ke1, &fake_cred_id, self.argon2_params)?;
+            Ok((fake_uid, fake_ke2))
+        })?;
+        Ok(OpaqueLoginChallenge {
+            challenge_id,
+            user_id: fake_user_id,
+            opus_id,
+            octave_id: OctaveId::DEFAULT,
+            ke2,
+            expires_at_ms,
+        })
     }
 
-    /// Step 2 of zero-knowledge password login: verifies the client's `Ed25519` proof and optional
-    /// TOTP MFA code, then issues an offline-verifiable [`IdentityToken`] and releases `encrypted_umk`.
+    /// Step 2 of RFC 9807 `OPAQUE` password login (`KE3`): verifies the client's `3DH` MAC and
+    /// optional TOTP / recovery code, then issues an offline-verifiable [`IdentityToken`] and
+    /// releases `encrypted_umk`.
     pub fn finish_password_login(
         &self,
         proof: &LoginProof,
         now_ms: u64,
     ) -> Result<AuthenticatedSession, ClefError> {
-        let challenge = self
+        let stored = self
             .store
-            .take_challenge(&proof.challenge_id)?
+            .take_opaque_challenge(&proof.challenge_id)?
             .ok_or(ClefError::AuthenticationFailed)?;
-        let rate_key = AuthRateLimiter::user_key(challenge.user_id);
+        let rate_key = AuthRateLimiter::user_key(stored.user_id);
         self.rate_limiter.check_allowed(rate_key, now_ms)?;
-        if now_ms >= challenge.expires_at_ms {
+        if now_ms >= stored.expires_at_ms {
             self.rate_limiter.record_failure(rate_key, now_ms);
             return Err(ClefError::AuthenticationFailed);
         }
 
         let user = self
             .store
-            .get_user(challenge.user_id)?
+            .get_user(stored.user_id)?
             .ok_or(ClefError::AuthenticationFailed)?;
         if user.disabled {
             return Err(ClefError::AuthenticationFailed);
@@ -652,12 +779,7 @@ impl<S: ClefStore> ClefService<S> {
             .get_password_credential(user.user_id)?
             .ok_or(ClefError::AuthenticationFailed)?;
 
-        let transcript = build_login_transcript(&challenge, &proof.client_nonce)?;
-        if cred
-            .auth_verifying_key
-            .verify(&transcript, &proof.signature)
-            .is_err()
-        {
+        if stored.state.finish(&proof.ke3).is_err() {
             self.rate_limiter.record_failure(rate_key, now_ms);
             return Err(ClefError::AuthenticationFailed);
         }
@@ -826,8 +948,9 @@ impl<S: ClefStore> ClefService<S> {
         self.store.delete_passkey(user_id, credential_id)
     }
 
-    /// Changes a user's password after verifying `current_password`, re-wrapping their existing
-    /// [`UserMasterKey`] under a fresh `Argon2id` salt and incremented `credential_version`.
+    /// Changes a user's password after verifying `current_password` via `OPAQUE`, re-wrapping
+    /// their existing [`UserMasterKey`] under a fresh `OPAQUE` registration record and incremented
+    /// `credential_version`.
     pub fn change_password(
         &self,
         user_id: UserId,
@@ -845,17 +968,23 @@ impl<S: ClefStore> ClefService<S> {
             .get_password_credential(user_id)?
             .ok_or(ClefError::NotFound)?;
 
-        let current_derived = derive_client_password_material(
-            current_password.as_bytes(),
-            &current_cred.pw_salt,
-            current_cred.argon2_params,
-        )?;
-        if !ct_eq(
-            current_derived.auth_keypair.verifying_key().as_bytes(),
-            current_cred.auth_verifying_key.as_bytes(),
-        ) {
-            return Err(ClefError::AuthenticationFailed);
-        }
+        let cred_id = opaque_credential_id(user.opus_id, user.octave_id, user.user_id);
+        let (login_client, ke1) = OpaqueClientLogin::start(current_password.as_bytes())?;
+        let (ke2, srv_state) = self.with_resolved_opaque_setup(|setup| {
+            Ok(setup.start_login(
+                &ke1,
+                &current_cred.opaque_record,
+                &cred_id,
+                current_cred.argon2_params,
+            )?)
+        })?;
+        let (ke3, old_export_key, _) = login_client
+            .finish(&ke2, &cred_id, None)
+            .map_err(|_| ClefError::AuthenticationFailed)?;
+        srv_state
+            .finish(&ke3)
+            .map_err(|_| ClefError::AuthenticationFailed)?;
+        let old_vault_kek = derive_vault_kek_from_export_key(&old_export_key)?;
 
         let old_ctx = umk_envelope_context(
             user.opus_id,
@@ -863,37 +992,18 @@ impl<S: ClefStore> ClefService<S> {
             user.user_id,
             current_cred.credential_version,
         );
-        let raw_umk = VaultEnvelope::open_with_epoch(
-            &old_ctx,
-            &current_cred.encrypted_umk,
-            &current_derived.vault_kek,
-        )
-        .map_err(|_| ClefError::AuthenticationFailed)?;
+        let raw_umk =
+            VaultEnvelope::open_with_epoch(&old_ctx, &current_cred.encrypted_umk, &old_vault_kek)
+                .map_err(|_| ClefError::AuthenticationFailed)?;
         let umk = UserMasterKey::from_bytes(SecretBytes::from_vec(raw_umk))?;
 
         let new_version = current_cred.credential_version.saturating_add(1);
-        let new_salt = random_array::<16>()?;
-        let new_derived = derive_client_password_material(
+        let updated = self.build_rotated_opaque_credential(
+            &user,
             new_password.as_bytes(),
-            &new_salt,
-            self.argon2_params,
+            &umk,
+            new_version,
         )?;
-        let new_ctx = umk_envelope_context(user.opus_id, user.octave_id, user.user_id, new_version);
-        let encrypted_umk = VaultEnvelope::seal(
-            &new_ctx,
-            umk.as_bytes(),
-            &[VaultRecipient::Epoch(&new_derived.vault_kek)],
-            PaddingProfile::Bucket256,
-        )?;
-
-        let updated = PasswordCredentialRecord {
-            user_id,
-            pw_salt: new_salt,
-            argon2_params: self.argon2_params,
-            auth_verifying_key: new_derived.auth_keypair.verifying_key(),
-            encrypted_umk,
-            credential_version: new_version,
-        };
         self.store.update_password_credential(&updated)?;
         Ok(umk)
     }
@@ -1116,7 +1226,7 @@ impl<S: ClefStore> ClefService<S> {
     }
 
     /// Offline account recovery: unwraps the user's `UserMasterKey` using their Personal
-    /// [`RecoveryKit`], validates `new_password`, and rotates the zero-knowledge password verifier.
+    /// [`RecoveryKit`], validates `new_password`, and rotates the `OPAQUE` password credential.
     pub fn recover_account_with_kit(
         &self,
         user_id: UserId,
@@ -1136,29 +1246,12 @@ impl<S: ClefStore> ClefService<S> {
 
         let umk = recovery_kit.unwrap_master_key(&user.recovery_wrapped_umk)?;
         let new_version = current_cred.credential_version.saturating_add(1);
-        let new_salt = random_array::<16>()?;
-        let derived = derive_client_password_material(
+        let updated = self.build_rotated_opaque_credential(
+            &user,
             new_password.as_bytes(),
-            &new_salt,
-            self.argon2_params,
+            &umk,
+            new_version,
         )?;
-
-        let ctx = umk_envelope_context(user.opus_id, user.octave_id, user.user_id, new_version);
-        let encrypted_umk = VaultEnvelope::seal(
-            &ctx,
-            umk.as_bytes(),
-            &[VaultRecipient::Epoch(&derived.vault_kek)],
-            PaddingProfile::Bucket256,
-        )?;
-
-        let updated = PasswordCredentialRecord {
-            user_id,
-            pw_salt: new_salt,
-            argon2_params: self.argon2_params,
-            auth_verifying_key: derived.auth_keypair.verifying_key(),
-            encrypted_umk,
-            credential_version: new_version,
-        };
         self.store.update_password_credential(&updated)?;
         Ok(umk)
     }
@@ -1363,42 +1456,101 @@ impl<S: ClefStore> ClefService<S> {
     }
 
     /// Blind Mode 3 group creation: verifies the client-signed `seq == 1` Admin roster event
-    /// before storing `group` and its initial encrypted grants.
+    /// and derives initial `current_epoch` and `members` **solely** by replaying `event`.
     pub fn commit_signed_group_create(
         &self,
         group: &GroupRecord,
-        members: &[UserId],
         event: &SignedRosterEvent,
     ) -> Result<(), ClefError> {
         let octave = self
             .store
             .get_octave(group.octave_id)?
             .ok_or(ClefError::NotFound)?;
-        if octave.opus_id != group.opus_id || event.group_id != group.group_id || event.seq != 1 {
+        if octave.opus_id != group.opus_id
+            || event.group_id != group.group_id
+            || event.opus_id != group.opus_id
+            || event.octave_id != group.octave_id
+            || event.seq != 1
+        {
             return Err(ClefError::RosterChainInvalid);
         }
-        let _ = verify_roster_chain(std::slice::from_ref(event), &group.admin_verifying_key)?;
-        self.store.save_group_with_event(group, members, event)
+        let verified =
+            replay_and_verify_roster(std::slice::from_ref(event), &group.admin_verifying_key, 1)?;
+        let mut canonical_group = group.clone();
+        canonical_group.current_epoch = verified.current_epoch;
+        self.store
+            .save_group_with_event(&canonical_group, &verified.members, event)
     }
 
     /// Blind Mode 3 roster update: verifies that appending `event` maintains a valid `BLAKE3`
-    /// hash chain and Admin `Ed25519` signature before committing.
+    /// hash chain and Admin `Ed25519` signature, deriving `(new_epoch, members)` **solely** by
+    /// replaying the verified chain.
     pub fn commit_signed_roster_update(
         &self,
         group_id: GroupId,
-        new_epoch: u32,
-        members: &[UserId],
         event: &SignedRosterEvent,
     ) -> Result<(), ClefError> {
         let group = self.store.get_group(group_id)?.ok_or(ClefError::NotFound)?;
-        if event.group_id != group_id {
+        if event.group_id != group_id
+            || event.opus_id != group.opus_id
+            || event.octave_id != group.octave_id
+        {
             return Err(ClefError::RosterChainInvalid);
         }
         let mut chain = self.store.list_roster_events(group_id)?;
+        let expected_min_seq = (chain.len() as u64) + 1;
         chain.push(event.clone());
-        let _ = verify_roster_chain(&chain, &group.admin_verifying_key)?;
+        let verified =
+            replay_and_verify_roster(&chain, &group.admin_verifying_key, expected_min_seq)?;
         self.store
-            .commit_roster_event(group_id, new_epoch, members, event)
+            .commit_roster_event(group_id, verified.current_epoch, &verified.members, event)
+    }
+
+    fn with_resolved_opaque_setup<T>(
+        &self,
+        f: impl FnOnce(&OpaqueServerSetup) -> Result<T, ClefError>,
+    ) -> Result<T, ClefError> {
+        if let Some(ref setup) = self.opaque_setup {
+            f(setup)
+        } else {
+            let mut seed_mat = Vec::with_capacity(64);
+            seed_mat.extend_from_slice(self.authority_keypair.seed_bytes());
+            seed_mat.extend_from_slice(self.totp_seal_key.as_bytes());
+            let derived = OpaqueServerSetup::derive_deterministic(&seed_mat);
+            zeroize_slice(&mut seed_mat);
+            f(&derived?)
+        }
+    }
+
+    fn build_rotated_opaque_credential(
+        &self,
+        user: &UserRecord,
+        new_password: &[u8],
+        umk: &UserMasterKey,
+        new_version: u64,
+    ) -> Result<PasswordCredentialRecord, ClefError> {
+        let cred_id = opaque_credential_id(user.opus_id, user.octave_id, user.user_id);
+        let (reg_client, reg_req) = OpaqueClientRegistration::start(new_password)?;
+        let reg_resp = self.with_resolved_opaque_setup(|setup| {
+            Ok(setup.evaluate_registration(&reg_req, &cred_id)?)
+        })?;
+        let (opaque_record, export_key) =
+            reg_client.finish(&reg_resp, &cred_id, self.argon2_params)?;
+        let vault_kek = derive_vault_kek_from_export_key(&export_key)?;
+        let ctx = umk_envelope_context(user.opus_id, user.octave_id, user.user_id, new_version);
+        let encrypted_umk = VaultEnvelope::seal(
+            &ctx,
+            umk.as_bytes(),
+            &[VaultRecipient::Epoch(&vault_kek)],
+            PaddingProfile::Bucket256,
+        )?;
+        Ok(PasswordCredentialRecord {
+            user_id: user.user_id,
+            argon2_params: self.argon2_params,
+            opaque_record,
+            encrypted_umk,
+            credential_version: new_version,
+        })
     }
 
     /// Issues an offline-verifiable [`IdentityToken`] for an active user already authenticated

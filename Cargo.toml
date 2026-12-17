@@ -31,6 +31,7 @@ cantus-broker = { path = "crates/cantus-broker" }
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 blake3 = { version = "1.8.9", default-features = false, features = ["pure"] }
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
+curve25519-dalek = { version = "5.1.0", default-features = false, features = ["zeroize"] }
 ed25519-compact = { version = "2.6.1", default-features = false, features = ["x25519"] }
 getrandom = { version = "0.4.4", default-features = false }
 ml-kem = { version = "0.3.8", default-features = false, features = ["alloc", "zeroize"] }

@@ -18,7 +18,7 @@ use cantus_cadence::{
 };
 use cantus_clef::{
     AuthenticatedSession, ClefService, MemoryClefStore, OctaveId, OpusId, PasswordPolicy,
-    RegisterUserRequest, UserProfile, Username, prepare_blind_registration, prove_password_login,
+    PendingPasswordLogin, RegisterUserRequest, UserProfile, Username,
 };
 use cantus_fermata::{Argon2Params, EpochKey, VerifyingKey, random_array};
 
@@ -65,7 +65,7 @@ fn register_login_and_push(
         .connect()?;
     let username = Username::parse("sovereign_alice")?;
     let password = "Broker!Sovereign99#Ok";
-    let (blind_payload, _) = prepare_blind_registration(
+    let _registered = client.register_blind_user_opaque(
         &RegisterUserRequest {
             opus_id: OpusId::DEFAULT,
             octave_id: OctaveId::DEFAULT,
@@ -74,13 +74,12 @@ fn register_login_and_push(
             profile: UserProfile::new(&username),
         },
         &PasswordPolicy::standard(),
-        DEMO_ARGON2,
         t0,
     )?;
-    client.register_blind_user(&blind_payload)?;
 
-    let challenge = client.begin_password_login(OpusId::DEFAULT, &username, t0 + 10)?;
-    let (proof, vault_kek) = prove_password_login(&challenge, password.as_bytes(), None)?;
+    let (pending, ke1) = PendingPasswordLogin::start(password.as_bytes())?;
+    let challenge = client.begin_password_login(OpusId::DEFAULT, &username, &ke1, t0 + 10)?;
+    let (proof, vault_kek) = pending.finish(&challenge, None)?;
     let session = client.finish_password_login(&proof, t0 + 20)?;
     let umk = ClefService::<MemoryClefStore>::unwrap_session_master_key(&session, &vault_kek)?;
     let epoch_key = umk
@@ -170,6 +169,7 @@ fn main() -> Result<(), BrokerError> {
         .connect_to(broker2.local_addr())
         .expect_server_key(node_vk)
         .connect()?;
+    client2.authenticate_session(&session.token, t0 + 55)?;
     let mut dev_b = CadenceEngine::new(
         MemoryCadenceStore::new(),
         OpusId::DEFAULT,

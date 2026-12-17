@@ -6,7 +6,8 @@ use std::sync::RwLock;
 use cantus_core::{GroupId, OctaveId, OpusId, UserId};
 
 use crate::domain::auth::{
-    LoginChallenge, PasskeyCredentialRecord, PasswordCredentialRecord, TotpCredentialRecord,
+    LoginChallenge, PasskeyCredentialRecord, PasswordCredentialRecord, StoredOpaqueChallenge,
+    TotpCredentialRecord,
 };
 use crate::domain::entities::{GroupRecord, OctaveRecord, OpusRecord, UserRecord};
 use crate::domain::roster::SignedRosterEvent;
@@ -24,6 +25,7 @@ struct InnerState {
     totp_recovery_codes: BTreeMap<UserId, Vec<[u8; 32]>>,
     passkeys: BTreeMap<Vec<u8>, PasskeyCredentialRecord>,
     challenges: BTreeMap<[u8; 16], LoginChallenge>,
+    opaque_challenges: BTreeMap<[u8; 16], StoredOpaqueChallenge>,
     groups: BTreeMap<GroupId, GroupRecord>,
     group_members: BTreeMap<GroupId, Vec<UserId>>,
     roster_events: BTreeMap<GroupId, Vec<SignedRosterEvent>>,
@@ -284,6 +286,20 @@ impl ClefStore for MemoryClefStore {
 
     fn take_challenge(&self, challenge_id: &[u8; 16]) -> Result<Option<LoginChallenge>, ClefError> {
         Ok(self.write_state()?.challenges.remove(challenge_id))
+    }
+
+    fn save_opaque_challenge(&self, challenge: &StoredOpaqueChallenge) -> Result<(), ClefError> {
+        self.write_state()?
+            .opaque_challenges
+            .insert(challenge.challenge_id, challenge.clone());
+        Ok(())
+    }
+
+    fn take_opaque_challenge(
+        &self,
+        challenge_id: &[u8; 16],
+    ) -> Result<Option<StoredOpaqueChallenge>, ClefError> {
+        Ok(self.write_state()?.opaque_challenges.remove(challenge_id))
     }
 
     fn save_group_with_event(

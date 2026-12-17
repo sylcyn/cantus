@@ -653,6 +653,21 @@ impl<S: CadenceStore> CadenceEngine<S> {
                 self.store.mark_op_synced(op_id, seq)?;
                 pushed_ops += 1;
             }
+            // For any pushed op belonging to a locally shredded record, purge prior historical
+            // ciphertexts on the blind relay while keeping the ShredRecord tombstone op_id so
+            // offline peers still learn the record was permanently shredded.
+            for env in &unsynced {
+                if let Some(row) = self.store.get_record_snapshot(env.record_id)?
+                    && row.shredded
+                {
+                    let _ = transport.purge_record_ops(
+                        self.opus_id,
+                        self.octave_id,
+                        env.record_id,
+                        env.op_id,
+                    )?;
+                }
+            }
         }
 
         // 2. Pull remote encrypted ops past our cursor and merge deterministically.

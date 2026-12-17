@@ -4,10 +4,11 @@
 
 use cantus_clef::{
     AttributeValue, ClefError, ClefService, ClefStore, CreateGroupRequest, LocalIdentityBroker,
-    MemoryClefStore, OctaveId, OpusId, PasskeyAssertion, PasskeyCredentialRecord, PasswordPolicy,
-    RegisterUserRequest, RosterEventKind, TotpConfig, UserId, UserProfile, Username,
-    build_passkey_transcript, prove_password_login, unwrap_epoch_key_grant,
-    unwrap_umk_with_passkey_prf, wrap_umk_with_passkey_prf,
+    LoginProof, MemoryClefStore, OctaveId, OpaqueLoginFinish, OpusId, PasskeyAssertion,
+    PasskeyCredentialRecord, PasswordPolicy, PendingPasswordLogin, RegisterUserRequest,
+    RosterEventKind, TotpConfig, UserId, UserProfile, Username, build_passkey_transcript,
+    replay_and_verify_roster, unwrap_epoch_key_grant, unwrap_umk_with_passkey_prf,
+    wrap_umk_with_passkey_prf,
 };
 use cantus_core::RecordId;
 use cantus_fermata::{
@@ -90,10 +91,11 @@ fn run_full_multi_app_scenario<S: ClefStore>(store: S) -> Result<(), ClefError> 
     let enroll_code = totp_secret.generate_code(now_ms / 1_000, TotpConfig::default());
     svc.confirm_totp(alice.user_id, enroll_code, now_ms / 1_000)?;
 
-    // 3. Zero-knowledge password login (password never sent to ClefService)
+    // 3. Zero-knowledge RFC 9807 OPAQUE password login (password never sent to ClefService)
     let login_time_ms = now_ms + 30_000; // Next 30s TOTP step
-    let ch1 = svc.begin_login(OpusId::DEFAULT, &alice_name, login_time_ms)?;
-    let (proof_no_totp, _kek1) = prove_password_login(&ch1, alice_pw.as_bytes(), None)?;
+    let (pending1, ke1_1) = PendingPasswordLogin::start(alice_pw.as_bytes())?;
+    let ch1 = svc.begin_login(OpusId::DEFAULT, &alice_name, &ke1_1, login_time_ms)?;
+    let (proof_no_totp, _kek1) = pending1.finish(&ch1, None)?;
     assert_eq!(
         svc.finish_password_login(&proof_no_totp, login_time_ms),
         Err(ClefError::TotpRequired)
@@ -106,9 +108,10 @@ fn run_full_multi_app_scenario<S: ClefStore>(store: S) -> Result<(), ClefError> 
     );
 
     // Fresh challenge with valid TOTP code succeeds and releases encrypted UMK
-    let ch2 = svc.begin_login(OpusId::DEFAULT, &alice_name, login_time_ms)?;
+    let (pending2, ke1_2) = PendingPasswordLogin::start(alice_pw.as_bytes())?;
+    let ch2 = svc.begin_login(OpusId::DEFAULT, &alice_name, &ke1_2, login_time_ms)?;
     let login_totp = totp_secret.generate_code(login_time_ms / 1_000, TotpConfig::default());
-    let (proof_ok, vault_kek) = prove_password_login(&ch2, alice_pw.as_bytes(), Some(login_totp))?;
+    let (proof_ok, vault_kek) = pending2.finish(&ch2, Some(login_totp))?;
     let session = svc.finish_password_login(&proof_ok, login_time_ms)?;
     let unlocked_umk = ClefService::<S>::unwrap_session_master_key(&session, &vault_kek)?;
 
@@ -172,7 +175,7 @@ fn run_full_multi_app_scenario<S: ClefStore>(store: S) -> Result<(), ClefError> 
         created_at_ms: login_time_ms,
     })?;
 
-    let pk_ch = svc.begin_login(OpusId::DEFAULT, &alice_name, login_time_ms + 1_000)?;
+    let pk_ch = svc.begin_passkey_login(&cred_id, login_time_ms + 1_000)?;
     let pk_nonce = random_array::<32>()?;
     let pk_transcript = build_passkey_transcript("cantus.local", &pk_ch, &pk_nonce, 2)?;
     let pk_sig = passkey_kp.sign(&pk_transcript)?;
@@ -327,9 +330,10 @@ fn run_full_multi_app_scenario<S: ClefStore>(store: S) -> Result<(), ClefError> 
 
     // Login with the new password succeeds (next TOTP step)
     let recovery_login_ms = login_time_ms + 60_000;
-    let ch3 = svc.begin_login(OpusId::DEFAULT, &alice_name, recovery_login_ms)?;
+    let (pending3, ke1_3) = PendingPasswordLogin::start(new_pw.as_bytes())?;
+    let ch3 = svc.begin_login(OpusId::DEFAULT, &alice_name, &ke1_3, recovery_login_ms)?;
     let totp3 = totp_secret.generate_code(recovery_login_ms / 1_000, TotpConfig::default());
-    let (proof3, kek3) = prove_password_login(&ch3, new_pw.as_bytes(), Some(totp3))?;
+    let (proof3, kek3) = pending3.finish(&ch3, Some(totp3))?;
     let session3 = svc.finish_password_login(&proof3, recovery_login_ms)?;
     let umk3 = ClefService::<S>::unwrap_session_master_key(&session3, &kek3)?;
     assert_eq!(
@@ -457,12 +461,12 @@ fn shared_sqlite_db_coexists_with_app_migrations_and_supports_rollback() -> Resu
         Err(ClefError::MigrationFailed(_))
     ));
 
-    // Roll back `cantus-clef` latest migration (v2) cleanly via `down()` and re-apply `up()` without error
+    // Roll back `cantus-clef` latest migration (v3) cleanly via `down()` and re-apply `up()` without error
     let rolled = store.rollback_last_component_migration(
         cantus_clef::adapters::migrations::MIGRATION_COMPONENT,
         cantus_clef::adapters::migrations::MIGRATIONS,
     )?;
-    assert_eq!(rolled, Some(2));
+    assert_eq!(rolled, Some(3));
     store.apply_component_migrations(
         cantus_clef::adapters::migrations::MIGRATION_COMPONENT,
         cantus_clef::adapters::migrations::MIGRATIONS,
@@ -477,12 +481,13 @@ fn shared_sqlite_db_coexists_with_app_migrations_and_supports_rollback() -> Resu
 #[test]
 fn clef_schema_snapshot_describes_all_tables_and_indexes() -> Result<(), ClefError> {
     let snap = cantus_clef::adapters::migrations::schema_snapshot()?;
-    assert_eq!(snap.tables().len(), 11);
+    assert_eq!(snap.tables().len(), 12);
     assert_eq!(snap.indexes().len(), 4);
     assert!(snap.tables().contains_key("clef_opuses"));
     assert!(snap.tables().contains_key("clef_octaves"));
     assert!(snap.tables().contains_key("clef_users"));
     assert!(snap.tables().contains_key("clef_totp_recovery_codes"));
+    assert!(snap.tables().contains_key("clef_opaque_challenges"));
     assert!(snap.tables().contains_key("clef_roster_events"));
 
     let summary = snap.to_string();
@@ -524,9 +529,10 @@ fn inspect_migrations_and_shared_connection_work_end_to_end() -> Result<(), Clef
     // 1. Create a SQLite store and inspect both Clef (Applied) and app-notes (Pending)
     let primary_store = cantus_clef::SqliteClefStore::open_in_memory()?;
     let clef_reports = primary_store.inspect_migrations()?;
-    assert_eq!(clef_reports.len(), 2);
+    assert_eq!(clef_reports.len(), 3);
     assert_eq!(clef_reports[0].status, MigrationStatus::Applied);
     assert_eq!(clef_reports[1].status, MigrationStatus::Applied);
+    assert_eq!(clef_reports[2].status, MigrationStatus::Applied);
     assert_eq!(
         clef_reports[0].to_string(),
         "[APPLIED] cantus-clef v1 (m0001_init)"
@@ -534,6 +540,10 @@ fn inspect_migrations_and_shared_connection_work_end_to_end() -> Result<(), Clef
     assert_eq!(
         clef_reports[1].to_string(),
         "[APPLIED] cantus-clef v2 (m0002_lifecycle_and_recovery_codes)"
+    );
+    assert_eq!(
+        clef_reports[2].to_string(),
+        "[APPLIED] cantus-clef v3 (m0003_opaque_credentials)"
     );
 
     let pending_notes = primary_store.inspect_component_migrations("app-notes", NOTES_SPECS)?;
@@ -681,15 +691,17 @@ fn run_day2_lifecycle_suite<S: ClefStore>(svc: &ClefService<S>) -> Result<(), Cl
     }
 
     // Login using a lowercase/space-formatted hyphenated recovery code (no authenticator needed!).
-    let ch1 = svc.begin_login(OpusId::DEFAULT, &username, t0 + 1_000)?;
-    let (proof1, _) = prove_password_login(&ch1, b"Final!Pass77#Ok", None)?;
+    let (pending1, ke1_1) = PendingPasswordLogin::start(b"Final!Pass77#Ok")?;
+    let ch1 = svc.begin_login(OpusId::DEFAULT, &username, &ke1_1, t0 + 1_000)?;
+    let (proof1, _) = pending1.finish(&ch1, None)?;
     let messy_rc = recovery_codes[0].to_lowercase().replace('-', " ");
     let sess1 = svc.finish_password_login(&proof1.with_recovery_code(messy_rc), t0 + 1_100)?;
     assert_eq!(svc.remaining_totp_recovery_codes(reg.user_id)?, 3);
 
     // Replaying the exact same burned single-use recovery code MUST fail!
-    let ch2 = svc.begin_login(OpusId::DEFAULT, &username, t0 + 2_000)?;
-    let (proof2, _) = prove_password_login(&ch2, b"Final!Pass77#Ok", None)?;
+    let (pending2, ke1_2) = PendingPasswordLogin::start(b"Final!Pass77#Ok")?;
+    let ch2 = svc.begin_login(OpusId::DEFAULT, &username, &ke1_2, t0 + 2_000)?;
+    let (proof2, _) = pending2.finish(&ch2, None)?;
     assert_eq!(
         svc.finish_password_login(&proof2.with_recovery_code(&recovery_codes[0]), t0 + 2_100),
         Err(ClefError::InvalidTotpCode)
@@ -706,8 +718,9 @@ fn run_day2_lifecycle_suite<S: ClefStore>(svc: &ClefService<S>) -> Result<(), Cl
     // Disable TOTP, re-login cleanly -> fresh token passes verify_session_token!
     assert!(svc.disable_totp(reg.user_id)?);
     assert_eq!(svc.remaining_totp_recovery_codes(reg.user_id)?, 0);
-    let ch3 = svc.begin_login(OpusId::DEFAULT, &username, t0 + 3_200)?;
-    let (proof3, _) = prove_password_login(&ch3, b"Final!Pass77#Ok", None)?;
+    let (pending3, ke1_3) = PendingPasswordLogin::start(b"Final!Pass77#Ok")?;
+    let ch3 = svc.begin_login(OpusId::DEFAULT, &username, &ke1_3, t0 + 3_200)?;
+    let (proof3, _) = pending3.finish(&ch3, None)?;
     let sess3 = svc.finish_password_login(&proof3, t0 + 3_300)?;
     svc.verify_session_token(&sess3.token, t0 + 3_400)?;
 
@@ -768,35 +781,55 @@ fn run_security_hardening_suite<S: cantus_clef::ClefStore>(
         t0 + 10,
     )?;
 
-    // 1. Uniform AuthenticationFailed error for unknown AND disabled users (no enumeration!).
+    // 1. RFC 9807 Fake-KE2 anti-enumeration: unknown AND disabled users return structurally valid
+    //    fake KE2 responses on Step 1 and fail uniformly during client verification / Step 2!
     let ghost = Username::parse("no_such_user")?;
+    let (ghost_pending, ghost_ke1) = PendingPasswordLogin::start(b"Any!Password99#Ok")?;
+    let ghost_ch = svc.begin_login(OpusId::DEFAULT, &ghost, &ghost_ke1, t0 + 20)?;
     assert_eq!(
-        svc.begin_login(OpusId::DEFAULT, &ghost, t0 + 20),
+        ghost_pending.finish(&ghost_ch, None).err(),
+        Some(ClefError::AuthenticationFailed)
+    );
+    // Submitting a forged KE3 for a fake challenge fails uniformly without DB persistence.
+    assert_eq!(
+        svc.finish_password_login(
+            &LoginProof {
+                challenge_id: ghost_ch.challenge_id,
+                ke3: OpaqueLoginFinish {
+                    client_mac: [0x11; 32],
+                },
+                totp_code: None,
+                totp_recovery_code: None,
+            },
+            t0 + 21,
+        ),
         Err(ClefError::AuthenticationFailed)
     );
+
     svc.set_user_disabled(bob.user_id, true)?;
+    let (dis_pending, dis_ke1) = PendingPasswordLogin::start(b"Hardened!Bob88#Ok")?;
+    let dis_ch = svc.begin_login(OpusId::DEFAULT, &bob_name, &dis_ke1, t0 + 25)?;
     assert_eq!(
-        svc.begin_login(OpusId::DEFAULT, &bob_name, t0 + 25),
-        Err(ClefError::AuthenticationFailed)
+        dis_pending.finish(&dis_ch, None).err(),
+        Some(ClefError::AuthenticationFailed)
     );
     svc.set_user_disabled(bob.user_id, false)?;
 
     // 2. Authenticated passkey registration enforces ownership AND rejects duplicate credential_id!
-    let ch_a = svc.begin_login(OpusId::DEFAULT, &alice_name, t0 + 30)?;
+    let (pending_floor, ke1_floor) = PendingPasswordLogin::start(b"Hardened!Alice99#Ok")?;
+    let ch_floor = svc.begin_login(OpusId::DEFAULT, &alice_name, &ke1_floor, t0 + 28)?;
     // Verify production Argon2 floor rejects downgraded FAST_ARGON2 challenge!
     assert_eq!(
-        cantus_clef::prove_password_login_with_floor(
-            &ch_a,
-            b"Hardened!Alice99#Ok",
-            None,
-            Argon2Params::MIN_PRODUCTION,
-        )
-        .err(),
+        pending_floor
+            .finish_with_floor(&ch_floor, None, Argon2Params::MIN_PRODUCTION)
+            .err(),
         Some(ClefError::Fermata(
             cantus_fermata::FermataError::PasswordKdfFailed
         ))
     );
-    let (proof_a, _) = prove_password_login(&ch_a, b"Hardened!Alice99#Ok", None)?;
+    let (pending_a, ke1_a) = PendingPasswordLogin::start(b"Hardened!Alice99#Ok")?;
+    let ch_a = svc.begin_login(OpusId::DEFAULT, &alice_name, &ke1_a, t0 + 30)?;
+    let (proof_a, _) = pending_a.finish(&ch_a, None)?;
     let sess_a = svc.finish_password_login(&proof_a, t0 + 40)?;
 
     let pk_kp = SigningKeyPair::generate()?;
@@ -832,26 +865,79 @@ fn run_security_hardening_suite<S: cantus_clef::ClefStore>(
         Err(ClefError::Unauthorized)
     );
 
-    // 3. Per-account rate limiting blocks brute force after 5 failed password proofs, then clears
-    //    after the lockout window and resets on successful authentication.
+    // 3. Per-account rate limiting blocks brute force after 5 failed OPAQUE KE3 attempts,
+    //    then clears after the lockout window and resets on successful authentication.
     for i in 0..5u64 {
-        let ch = svc.begin_login(OpusId::DEFAULT, &bob_name, t0 + 1_000 + i * 100)?;
-        let (bad_proof, _) = prove_password_login(&ch, b"Wrong!Pass99#Bad", None)?;
+        let (pending_bad, ke1_bad) = PendingPasswordLogin::start(b"Wrong!Pass99#Bad")?;
+        let ch = svc.begin_login(OpusId::DEFAULT, &bob_name, &ke1_bad, t0 + 1_000 + i * 100)?;
+        // Honest client detects wrong password locally during KE2 envelope/MAC verification.
         assert_eq!(
-            svc.finish_password_login(&bad_proof, t0 + 1_050 + i * 100),
+            pending_bad.finish(&ch, None).err(),
+            Some(ClefError::AuthenticationFailed)
+        );
+        // Active attacker sending forged KE3 is rejected and increments the server rate limiter.
+        let forged_proof = LoginProof {
+            challenge_id: ch.challenge_id,
+            ke3: OpaqueLoginFinish {
+                client_mac: [0xaa; 32],
+            },
+            totp_code: None,
+            totp_recovery_code: None,
+        };
+        assert_eq!(
+            svc.finish_password_login(&forged_proof, t0 + 1_050 + i * 100),
             Err(ClefError::AuthenticationFailed)
         );
     }
+    let (_pending_rl, ke1_rl) = PendingPasswordLogin::start(b"Hardened!Bob88#Ok")?;
     assert_eq!(
-        svc.begin_login(OpusId::DEFAULT, &bob_name, t0 + 2_000),
+        svc.begin_login(OpusId::DEFAULT, &bob_name, &ke1_rl, t0 + 2_000),
         Err(ClefError::RateLimited)
     );
 
     // After the 60s lockout window elapses, Bob can log in normally again.
-    let ch_ok = svc.begin_login(OpusId::DEFAULT, &bob_name, t0 + 100_000)?;
-    let (proof_ok, _) = prove_password_login(&ch_ok, b"Hardened!Bob88#Ok", None)?;
+    let (pending_ok, ke1_ok) = PendingPasswordLogin::start(b"Hardened!Bob88#Ok")?;
+    let ch_ok = svc.begin_login(OpusId::DEFAULT, &bob_name, &ke1_ok, t0 + 100_000)?;
+    let (proof_ok, _) = pending_ok.finish(&ch_ok, None)?;
     let sess_ok = svc.finish_password_login(&proof_ok, t0 + 100_010)?;
     svc.verify_session_token(&sess_ok.token, t0 + 100_020)?;
+
+    // 4. Authoritative client-side roster replay verifies pinned admin key & min_seq anti-rollback.
+    let grp = svc.create_group(
+        &CreateGroupRequest {
+            opus_id: OpusId::DEFAULT,
+            octave_id: OctaveId::DEFAULT,
+            admin_user_id: alice.user_id,
+            admin_signing_keypair: &alice.signing_keypair,
+            initial_members: &[alice.user_id],
+            encrypted_metadata: b"hardened-group".to_vec(),
+        },
+        t0 + 100_030,
+    )?;
+    let _added = svc.add_group_member(
+        grp.group.group_id,
+        alice.user_id,
+        &alice.signing_keypair,
+        bob.user_id,
+        &grp.epoch_key,
+        t0 + 100_040,
+    )?;
+    let events = svc.verify_group_roster(grp.group.group_id)?;
+    let verified = replay_and_verify_roster(&events, &alice.signing_keypair.verifying_key(), 2)?;
+    assert_eq!(verified.current_epoch, 1);
+    assert_eq!(verified.head_seq, 2);
+    assert!(verified.members.contains(&alice.user_id));
+    assert!(verified.members.contains(&bob.user_id));
+    // Swapping pinned admin key MUST fail!
+    assert_eq!(
+        replay_and_verify_roster(&events, &bob.signing_keypair.verifying_key(), 1),
+        Err(ClefError::RosterChainInvalid)
+    );
+    // Tail-truncation rollback (min_seq = 3 when server only sent 2 events) MUST fail!
+    assert_eq!(
+        replay_and_verify_roster(&events, &alice.signing_keypair.verifying_key(), 3),
+        Err(ClefError::RosterChainInvalid)
+    );
     Ok(())
 }
 

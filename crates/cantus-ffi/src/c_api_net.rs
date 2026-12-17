@@ -6,7 +6,7 @@
 #![allow(unsafe_code)]
 
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cantus_broker::{BrokerClient, BrokerError, BrokerServer};
 use cantus_clef::{
@@ -70,6 +70,7 @@ pub extern "C" fn cantus_broker_start_in_memory(
         let bind_addr = read_str(bind_ptr, bind_len)?;
         let server = BrokerServer::builder()
             .bind(bind_addr)
+            .allow_unauthenticated_relay_dev(true)
             .start()
             .map_err(map_broker_err)?;
 
@@ -226,7 +227,13 @@ pub extern "C" fn cantus_ipc_server_start_unlocked(
             .unlock(token, mk_copy, now_ms)
             .map_err(map_clef_err)?;
 
+        let started = Instant::now();
         let server = LocalIpcServer::builder(broker)
+            .allow_controller_app_grants(true)
+            .with_clock(move || {
+                let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                now_ms.saturating_add(elapsed)
+            })
             .start()
             .map_err(map_clef_err)?;
         let desc_bytes = server.descriptor().to_bytes().map_err(map_clef_err)?;
@@ -264,7 +271,7 @@ pub extern "C" fn cantus_ipc_client_request_app_key(
     client_handle: CantusHandle,
     app_id_ptr: *const u8,
     app_id_len: usize,
-    now_ms: u64,
+    _now_ms: u64,
     out_app_key_handle: *mut CantusHandle,
     out_token_bytes: *mut CantusBuffer,
 ) -> i32 {
@@ -273,10 +280,10 @@ pub extern "C" fn cantus_ipc_client_request_app_key(
         let app_id = read_str(app_id_ptr, app_id_len)?;
 
         // Never insert into the arena while holding the read lock!
-        let grant =
-            arena::with_ipc_client(client_handle, |c| c.request_app_session(app_id, now_ms))
-                .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))?
-                .map_err(map_clef_err)?;
+        // Token expiry is enforced strictly against the IPC daemon's server-side clock.
+        let grant = arena::with_ipc_client(client_handle, |c| c.request_app_session(app_id))
+            .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))?
+            .map_err(map_clef_err)?;
 
         let token_bytes = grant.token.to_bytes().map_err(map_clef_err)?;
         let ak_handle = arena::insert(ManagedObject::AppKey(grant.app_key))

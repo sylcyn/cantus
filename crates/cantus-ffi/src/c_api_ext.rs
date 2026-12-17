@@ -12,8 +12,8 @@ use cantus_cadence::{
 #[cfg(not(target_arch = "wasm32"))]
 use cantus_clef::SqliteClefStore;
 use cantus_clef::{
-    ClefError, ClefService, ClefStore, IdentityToken, MemoryClefStore, RegisterUserRequest,
-    UserProfile, Username, prove_password_login,
+    ClefError, ClefService, ClefStore, IdentityToken, MemoryClefStore, PendingPasswordLogin,
+    RegisterUserRequest, UserProfile, Username,
 };
 use cantus_core::{DeviceId, OctaveId, OpusId, RecordId, UserId};
 use cantus_fermata::{
@@ -301,10 +301,13 @@ fn clef_login_impl<S: ClefStore>(
     now_ms: u64,
 ) -> Result<(Vec<u8>, cantus_fermata::UserMasterKey), (CantusStatus, String)> {
     let username = Username::parse(username_str).map_err(map_clef_err)?;
+    let (pending, ke1) =
+        PendingPasswordLogin::start(password_str.as_bytes()).map_err(map_clef_err)?;
     let challenge = svc
-        .begin_login(opus, &username, now_ms)
+        .begin_login(opus, &username, &ke1, now_ms)
         .map_err(map_clef_err)?;
-    let (proof, vault_kek) = prove_password_login(&challenge, password_str.as_bytes(), totp_code)
+    let (proof, vault_kek) = pending
+        .finish(&challenge, totp_code)
         .map_err(map_clef_err)?;
     let session = svc
         .finish_password_login(&proof, now_ms)

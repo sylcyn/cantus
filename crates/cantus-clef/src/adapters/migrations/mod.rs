@@ -6,6 +6,7 @@
 
 pub mod m0001_init;
 pub mod m0002_lifecycle_and_recovery_codes;
+pub mod m0003_opaque_credentials;
 
 use core::fmt::Write;
 
@@ -16,8 +17,11 @@ use cantus_core::migration::{MigrationSpec, SchemaSnapshot, SqlDialect};
 pub const MIGRATION_COMPONENT: &str = "cantus-clef";
 
 /// Ordered list of all `cantus-clef` schema migrations.
-pub const MIGRATIONS: &[MigrationSpec] =
-    &[m0001_init::SPEC, m0002_lifecycle_and_recovery_codes::SPEC];
+pub const MIGRATIONS: &[MigrationSpec] = &[
+    m0001_init::SPEC,
+    m0002_lifecycle_and_recovery_codes::SPEC,
+    m0003_opaque_credentials::SPEC,
+];
 
 /// Computes the live [`SchemaSnapshot`] for `cantus-clef` by replaying [`MIGRATIONS`].
 pub fn schema_snapshot() -> Result<SchemaSnapshot, CoreError> {

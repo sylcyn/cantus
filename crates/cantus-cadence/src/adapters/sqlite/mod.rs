@@ -28,6 +28,7 @@ impl SqliteCadenceStore {
     /// Opens or creates a persistent SQLite database at `path` and applies `cantus-cadence` migrations.
     pub fn open_file(path: impl AsRef<Path>) -> Result<Self, CadenceError> {
         let mut conn = Connection::open(path).map_err(|e| CadenceError::Storage(e.to_string()))?;
+        let _ = conn.execute_batch("PRAGMA secure_delete = ON;");
         migrations::run_migrations(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -38,6 +39,7 @@ impl SqliteCadenceStore {
     pub fn open_in_memory() -> Result<Self, CadenceError> {
         let mut conn =
             Connection::open_in_memory().map_err(|e| CadenceError::Storage(e.to_string()))?;
+        let _ = conn.execute_batch("PRAGMA secure_delete = ON;");
         migrations::run_migrations(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -51,6 +53,7 @@ impl SqliteCadenceStore {
             let mut guard = conn
                 .lock()
                 .map_err(|_| CadenceError::Storage("sqlite mutex poisoned".to_owned()))?;
+            let _ = guard.execute_batch("PRAGMA secure_delete = ON;");
             migrations::run_migrations(&mut guard)?;
         }
         Ok(Self { conn })

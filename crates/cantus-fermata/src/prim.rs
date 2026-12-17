@@ -6,6 +6,9 @@
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use curve25519_dalek::ristretto::{CompressedRistretto, RistrettoPoint};
+use curve25519_dalek::scalar::Scalar;
+use curve25519_dalek::traits::IsIdentity;
 use ed25519_compact::x25519;
 use ml_kem::array::Array;
 use ml_kem::kem::{Decapsulate, KeyExport};
@@ -134,6 +137,13 @@ pub fn kdf_derive_key(context: &str, key_material: &[u8]) -> [u8; SYMMETRIC_KEY_
     blake3::derive_key(context, key_material)
 }
 
+/// Expands arbitrary-length domain-separated key material via `BLAKE3` XOF.
+pub fn kdf_expand_xof(context: &str, key_material: &[u8], out: &mut [u8]) {
+    let mut hasher = blake3::Hasher::new_derive_key(context);
+    hasher.update(key_material);
+    hasher.finalize_xof().fill(out);
+}
+
 /// Encrypts and authenticates `plaintext` under `XChaCha20-Poly1305` with associated data `aad`.
 pub fn aead_seal(
     key: &[u8; SYMMETRIC_KEY_LEN],
@@ -248,6 +258,19 @@ pub fn x25519_keygen() -> Result<(SecretBytes, [u8; X25519_KEY_LEN]), FermataErr
     let secret = SecretBytes::from_vec(raw_sk.to_vec());
     zeroize_slice(&mut raw_sk);
     Ok((secret, *pk))
+}
+
+/// Derives the `X25519` public key corresponding to a 32-byte secret key.
+pub fn x25519_public_from_secret(secret: &[u8]) -> Result<[u8; X25519_KEY_LEN], FermataError> {
+    let mut raw_sk: [u8; X25519_KEY_LEN] = secret
+        .try_into()
+        .map_err(|_| FermataError::InvalidKeyMaterial)?;
+    let sk = x25519::SecretKey::new(raw_sk);
+    zeroize_slice(&mut raw_sk);
+    let pk = sk
+        .recover_public_key()
+        .map_err(|_| FermataError::InvalidKeyMaterial)?;
+    Ok(*pk)
 }
 
 /// Computes an `X25519` Diffie-Hellman shared secret, rejecting low-order public keys.
@@ -415,6 +438,119 @@ pub fn hybrid_kem_decap(
     zeroize_slice(&mut mlkem_ss_arr);
 
     Ok(shared_secret)
+}
+
+// =========================================================================
+// Ristretto255 Oblivious Pseudorandom Function (OPRF) Primitives (RFC 9497/9807)
+// =========================================================================
+
+const OPRF_HASH_TO_GROUP_CTX: &str = "cantus.fermata.v1.oprf-ristretto255.hash-to-group";
+const OPRF_DERIVE_KEY_CTX: &str = "cantus.fermata.v1.oprf-ristretto255.derive-key";
+
+fn scalar_from_bytes_nonzero(bytes: &[u8]) -> Result<Scalar, FermataError> {
+    let mut arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| FermataError::InvalidKeyMaterial)?;
+    let opt = Scalar::from_canonical_bytes(arr);
+    zeroize_slice(&mut arr);
+    if bool::from(opt.is_none()) {
+        return Err(FermataError::InvalidKeyMaterial);
+    }
+    let scalar = opt.unwrap_or(Scalar::ZERO);
+    if scalar == Scalar::ZERO {
+        return Err(FermataError::InvalidKeyMaterial);
+    }
+    Ok(scalar)
+}
+
+/// Deterministically derives a non-zero Ristretto255 OPRF scalar from `(oprf_seed, info)`.
+pub fn oprf_derive_key_scalar(oprf_seed: &[u8], info: &[u8]) -> SecretBytes {
+    let mut counter = 0u32;
+    loop {
+        let mut input = Vec::with_capacity(oprf_seed.len() + info.len() + 8);
+        input.extend_from_slice(oprf_seed);
+        input.extend_from_slice(info);
+        input.extend_from_slice(&counter.to_be_bytes());
+        let mut wide = [0u8; 64];
+        kdf_expand_xof(OPRF_DERIVE_KEY_CTX, &input, &mut wide);
+        zeroize_slice(&mut input);
+        let scalar = Scalar::from_bytes_mod_order_wide(&wide);
+        zeroize_slice(&mut wide);
+        if scalar != Scalar::ZERO {
+            let mut raw = scalar.to_bytes();
+            let out = SecretBytes::from_vec(raw.to_vec());
+            zeroize_slice(&mut raw);
+            return out;
+        }
+        counter = counter.wrapping_add(1);
+    }
+}
+
+/// Blinds `input` (e.g., user password) onto Ristretto255 using a fresh CSPRNG non-zero scalar `r`,
+/// returning `(blind_scalar_bytes, compressed_blinded_element)`.
+pub fn oprf_blind(input: &[u8]) -> Result<(SecretBytes, [u8; 32]), FermataError> {
+    let mut uniform = [0u8; 64];
+    kdf_expand_xof(OPRF_HASH_TO_GROUP_CTX, input, &mut uniform);
+    let point = RistrettoPoint::from_uniform_bytes(&uniform);
+    zeroize_slice(&mut uniform);
+    if point.is_identity() {
+        return Err(FermataError::InvalidKeyMaterial);
+    }
+
+    let blind = loop {
+        let mut wide = random_array::<64>()?;
+        let candidate = Scalar::from_bytes_mod_order_wide(&wide);
+        zeroize_slice(&mut wide);
+        if candidate != Scalar::ZERO {
+            break candidate;
+        }
+    };
+
+    let blinded = (blind * point).compress().to_bytes();
+    let mut raw_blind = blind.to_bytes();
+    let secret_blind = SecretBytes::from_vec(raw_blind.to_vec());
+    zeroize_slice(&mut raw_blind);
+    Ok((secret_blind, blinded))
+}
+
+/// Server-side Ristretto255 OPRF evaluation: multiplies a validated non-identity `blinded_element`
+/// by the user's non-zero OPRF scalar `key_scalar`.
+pub fn oprf_evaluate(
+    key_scalar: &[u8],
+    blinded_element: &[u8; 32],
+) -> Result<[u8; 32], FermataError> {
+    let k = scalar_from_bytes_nonzero(key_scalar)?;
+    let Some(point) = CompressedRistretto(*blinded_element).decompress() else {
+        return Err(FermataError::HandshakeFailed);
+    };
+    if point.is_identity() {
+        return Err(FermataError::HandshakeFailed);
+    }
+    let evaluated = k * point;
+    if evaluated.is_identity() {
+        return Err(FermataError::HandshakeFailed);
+    }
+    Ok(evaluated.compress().to_bytes())
+}
+
+/// Client-side Ristretto255 OPRF unblinding: computes `blind^{-1} * evaluated_element`, rejecting
+/// invalid encodings and identity points.
+pub fn oprf_unblind(
+    blind_scalar: &[u8],
+    evaluated_element: &[u8; 32],
+) -> Result<[u8; 32], FermataError> {
+    let r = scalar_from_bytes_nonzero(blind_scalar)?;
+    let Some(point) = CompressedRistretto(*evaluated_element).decompress() else {
+        return Err(FermataError::HandshakeFailed);
+    };
+    if point.is_identity() {
+        return Err(FermataError::HandshakeFailed);
+    }
+    let unblinded = r.invert() * point;
+    if unblinded.is_identity() {
+        return Err(FermataError::HandshakeFailed);
+    }
+    Ok(unblinded.compress().to_bytes())
 }
 
 #[cfg(test)]

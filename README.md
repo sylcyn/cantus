@@ -1,13 +1,13 @@
 # Cantus (`syl-cantus-rs`)
 
-A zero-knowledge, local-first identity, encryption, policy, and synchronization toolkit for sovereign applications.
+A zero-knowledge, local-first identity, encryption, policy, audit, and synchronization toolkit for sovereign applications.
 
 ## Design Goals
 
-* **Hostile-Cloud Security:** Assumes cloud hosts, hypervisors, VMs, and networks can be inspected at any time. All user data, metadata, and keys stay client-side; servers operate strictly as blind encrypted relays.
-* **Offline-First & Multi-App Ready:** Works standalone with embedded SQLite, across multiple apps on one device via a local IPC broker, over direct offline LAN P2P, or through a self-hosted `cantus-broker` node.
+* **Hostile-Cloud Security:** Assumes cloud hosts, hypervisors, VMs, and networks can be inspected at any time. All user data, metadata, and keys stay client-side; servers operate strictly as blind encrypted relays, and passwords are protected against both wire eavesdropping and offline database-dump cracking via RFC 9807 `OPAQUE`.
+* **Offline-First & Multi-App Ready:** Works standalone with embedded SQLite, across multiple apps on one device via a per-app isolated local IPC daemon, over direct offline LAN P2P, or through a self-hosted `cantus-broker` node.
 * **Zero Bloat & Sans-I/O Core:** Core libraries are pure synchronous state machines with zero async runtime, ORM, or serialization-framework bloat and **0 duplicate crate versions**, producing a single unified native FFI binary for `.NET`, Python, Go, Java, and TypeScript.
-* **Fluent Ergonomics & Pure-Rust Migrations:** Dialect-aware `MigrationSpec`s (`cantus-core::migration`), shared SQLite handles (`SharedSqliteConnection`), global soft-delete filtering (`RecordFilter`), and fluent builders across server, transport, and federation components.
+* **Fluent Ergonomics & Pure-Rust Migrations:** Dialect-aware `MigrationSpec`s (`cantus-core::migration`), shared SQLite handles (`SharedSqliteConnection`), global soft-delete filtering (`RecordFilter`), and fluent builders across server, transport, logging, and federation components.
 
 ## Domain Model
 
@@ -20,17 +20,17 @@ Single-`Opus` and single-`Octave` workspaces are assumed by default (`OpusId::DE
 | Crate | Purpose |
 | :--- | :--- |
 | `cantus-core` | Zero-dependency typed IDs, Hybrid Logical Clock (`Hlc`), canonical binary codec, zeroizing `SecretBytes` (with opt-in `os-mlock` RAM page locking via `VirtualLock`/`mlock`), 4-part compile-time `VersionInfo`, `RecordFilter`, and pure-Rust dialect migrations. |
-| `cantus-fermata` | End-to-end encrypted `Vault` (`0x01`) and continuous Hybrid PQ forward-secret `Stream` (`0x02`) envelopes (`XChaCha20-Poly1305` + `X25519 + ML-KEM-768` + `BLAKE3` + `Argon2id`), Recovery Kits, and mutually authenticated `channel` (Noise-style encrypted transport with zero TLS cert setup). |
-| `cantus-clef` | Three-mode zero-knowledge identity & auth library (split-key password auth, RFC 6238 TOTP, Passkey PRF, Admin-signed roster chains, Mode 2 cross-process OS IPC daemon, optional Octave Admin Escrow, SQLite adapter, and optional `federation` feature for OIDC + SAML 2.0 + SCIM 2.0). |
-| `cantus-keysig` | Strictly optional offline RBAC / ABAC / ReBAC policy evaluation engine with explicit-deny precedence and cycle-safe graph traversal. |
-| `cantus-cadence` | Offline-first field & RGA collaborative `TextCrdt` engine, `cantus_entity!` typed collections, fluent query builders (`where_*`, `select`, `group_by`, `page`), atomic `UnitOfWork`, device-local $O(1)$ equality + full-text search indexes, framed streaming `OctaveArchive` backup/restore + JSON escape hatch + `GfsRetentionPolicy`, two-stage Trash/Shred, presence, chunked blobs, and `lan-p2p`. |
+| `cantus-fermata` | End-to-end encrypted `Vault` (`0x01`) and continuous Hybrid PQ forward-secret `Stream` (`0x02`) envelopes (`XChaCha20-Poly1305` + `X25519 + ML-KEM-768` + `BLAKE3` + `Argon2id`), RFC 9807-aligned `OPAQUE` (`Ristretto255-OPRF + Argon2id + 3DH` AKE with fake-KE2 anti-enumeration), Recovery Kits & hyphenated recovery codes, and mutually authenticated `channel` (Noise-style encrypted TCP framing with zero TLS cert setup). |
+| `cantus-clef` | Three-mode zero-knowledge identity & auth library (RFC 9807 `OPAQUE` password auth, RFC 6238 TOTP + single-use recovery codes, Passkey PRF, authoritative Admin-signed roster replay, Mode 2 cross-process OS IPC daemon with per-app token isolation & server-side clock, optional Octave Admin Escrow, SQLite adapter, and optional `federation` feature for OIDC + SAML 2.0 + SCIM 2.0). |
+| `cantus-keysig` | Strictly optional offline in-memory RBAC / ABAC / ReBAC policy evaluation engine with explicit-deny precedence and cycle-safe graph traversal. |
+| `cantus-cadence` | Offline-first field & RGA collaborative `TextCrdt` engine, causal `PreserveConflicts` ancestry, `cantus_entity!` typed collections with minimal `[collab]` diffing, fluent query builders (`where_*`, `select`, `group_by`, `page`), atomic `UnitOfWork`, device-local $O(1)$ equality + full-text search indexes, framed streaming `OctaveArchive` backup/restore + JSON escape hatch + `GfsRetentionPolicy`, two-stage Trash/Shred with automatic blind-relay op purge, ephemeral presence, chunked blobs, and `lan-p2p`. |
 | `cantus-score` | Strictly optional tamper-evident cryptographic audit log (`ScoreLogger::builder()`, `ScoreRegistry`, `AuditQuery`) with pluggable sync/async sinks (`Memory`, `SQLite`, `Console`, `FileColdBundleStore`), encrypted-by-default (`Fermata`) or opt-in plaintext mode, offline chain/rollback verification, and `Hot -> Cold Bundles -> Hard Expiry` compaction. |
-| `cantus-ffi` | Unified native (`cantus_ffi.dll` / `.so` / `.dylib`) and WebAssembly (`cantus_ffi.wasm`, ~848 KB) C-ABI binary trapping secrets behind opaque `u64` handles across `Fermata` (`Vault` + `Stream`), `Clef` (including Mode 2 local OS IPC), `Keysig`, `Cadence`, and live encrypted TCP `BrokerServer`/`BrokerClient`, with `include/cantus.h`. |
-| `cantus-broker` | Standalone executable and library (`BrokerServer::builder()`, `BrokerClient::builder()`, `BrokerConfig`, `BrokerKeyBundle`) hosting persistent sealed keys, zero-dependency `cantus-broker.toml` configuration, full blind Mode 3 `Clef` auth/registration/Passkey/roster RPCs, live `WatchOctave` push wake-ups, and persistent SQLite `Cadence` relay over `cantus-fermata::channel`. |
+| `cantus-ffi` | Unified native (`cantus_ffi.dll` / `.so` / `.dylib`) and WebAssembly (`cantus_ffi.wasm`) C-ABI binary trapping secrets behind opaque `u64` handles across `Fermata` (`Vault` + `Stream`), `Clef` (including Mode 2 local OS IPC), `Keysig`, `Cadence`, and live encrypted TCP `BrokerServer`/`BrokerClient`, with `include/cantus.h`. |
+| `cantus-broker` | Standalone executable and library (`BrokerServer::builder()`, `BrokerClient::builder()`, `BrokerConfig`, `BrokerKeyBundle`) hosting persistent sealed keys (including off-DB `OpaqueServerSetup`), zero-dependency `cantus-broker.toml` configuration, session-authorized blind Mode 3 `Clef` OPAQUE/Passkey/roster RPCs, live `WatchOctave` push wake-ups, and persistent SQLite `Cadence` relay (`PRAGMA secure_delete = ON` + `PurgeRecordOps`) over `cantus-fermata::channel`. |
 
 ## Multi-Language Bindings
 
-All five host-language bindings load the single `cantus-ffi` native binary and enforce deterministic handle zeroization (`SafeHandle`/`IDisposable`, context managers, `Close()`, `AutoCloseable`, `dispose()`):
+All five host-language bindings load the single `cantus-ffi` native or WebAssembly binary and enforce deterministic handle zeroization (`SafeHandle`/`IDisposable`, context managers, `Close()`, `AutoCloseable`, `dispose()`):
 
 | Language | Path | Verified Toolchain |
 | :--- | :--- | :--- |

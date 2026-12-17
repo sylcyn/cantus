@@ -1,51 +1,44 @@
-//! Zero-knowledge split-key password authentication and Passkey (WebAuthn + PRF) credentials.
+//! RFC 9807 `OPAQUE` password authentication (`Ristretto255-OPRF + Argon2id + 3DH`) and
+//! Passkey (`WebAuthn + PRF`) credentials.
 //!
-//! Plaintext passwords never cross the wire and never exist in server memory. The client derives
-//! two independent keys locally via `Argon2id` + `BLAKE3`:
-//! * `auth_signing_key` (`Ed25519`) — proves knowledge of the password via signed challenge-response.
-//! * `vault_kek` (`EpochKey`) — unwraps the user's `UserMasterKey` strictly on the client after
-//!   the server verifies the proof and optional TOTP MFA.
+//! Plaintext passwords never cross the wire, never exist in server memory, and persisted database
+//! rows contain **zero** offline-testable password verifiers without the server's separate
+//! `oprf_seed`. Unknown or disabled accounts receive RFC 9807 fake `KE2` responses to eliminate
+//! account enumeration.
 
 use cantus_core::codec::WireEncoder;
 use cantus_core::secret::zeroize_slice;
 use cantus_core::{OctaveId, OpusId, RecordId, SecretBytes, UserId};
 use cantus_fermata::{
-    Argon2Params, EnvelopeContext, EpochKey, KeyId, PaddingProfile, SigningKeyPair, UserMasterKey,
-    VaultEnvelope, VaultRecipient, VerifyingKey, derive_password_key, kdf_derive_key, random_array,
+    Argon2Params, EnvelopeContext, EpochKey, KeyId, OpaqueClientLogin, OpaqueLoginFinish,
+    OpaqueLoginRequest, OpaqueLoginResponse, OpaqueRegistrationRecord, OpaqueRegistrationRequest,
+    OpaqueRegistrationResponse, OpaqueServerLoginState, PaddingProfile, UserMasterKey,
+    VaultEnvelope, VaultRecipient, VerifyingKey, kdf_derive_key,
 };
 
 use crate::error::ClefError;
 
-const AUTH_SEED_CTX: &str = "cantus.clef.v1.zk-auth.ed25519-seed";
-const VAULT_KEK_CTX: &str = "cantus.clef.v1.zk-auth.vault-kek";
-const VAULT_KEK_ID_CTX: &str = "cantus.clef.v1.zk-auth.vault-kek-id";
-const CHALLENGE_DOMAIN: &[u8] = b"cantus.clef.v1.login-challenge";
+const OPAQUE_VAULT_KEK_CTX: &str = "cantus.clef.v1.opaque.vault-kek";
+const OPAQUE_VAULT_KEK_ID_CTX: &str = "cantus.clef.v1.opaque.vault-kek-id";
 const PASSKEY_CHALLENGE_DOMAIN: &[u8] = b"cantus.clef.v1.passkey-assertion";
 const PASSKEY_PRF_CTX: &str = "cantus.clef.v1.passkey-prf-kek";
 const PASSKEY_PRF_ID_CTX: &str = "cantus.clef.v1.passkey-prf-kek-id";
 
-/// Client-side derived key pair for zero-knowledge password authentication and vault unlocking.
-pub struct DerivedPasswordMaterial {
-    /// `Ed25519` keypair used strictly to sign server login challenges.
-    pub auth_keypair: SigningKeyPair,
-    /// Independent symmetric wrapping key used strictly to wrap/unwrap the `UserMasterKey`.
-    pub vault_kek: EpochKey,
+/// Constructs the canonical 48-byte domain-bound `credential_id` binding `(OpusId, OctaveId, UserId)`
+/// into every `OPAQUE` OPRF key, internal envelope MAC, and `3DH` transcript.
+pub fn opaque_credential_id(opus_id: OpusId, octave_id: OctaveId, user_id: UserId) -> [u8; 48] {
+    let mut out = [0u8; 48];
+    out[0..16].copy_from_slice(opus_id.as_bytes());
+    out[16..32].copy_from_slice(octave_id.as_bytes());
+    out[32..48].copy_from_slice(user_id.as_bytes());
+    out
 }
 
-/// Derives independent authentication and vault-wrapping keys strictly on the client device.
-pub fn derive_client_password_material(
-    password: &[u8],
-    salt: &[u8; 16],
-    params: Argon2Params,
-) -> Result<DerivedPasswordMaterial, ClefError> {
-    let pw_root = derive_password_key(password, salt, params)?;
-
-    let mut auth_seed = kdf_derive_key(AUTH_SEED_CTX, pw_root.as_slice());
-    let auth_keypair = SigningKeyPair::from_seed(SecretBytes::from_vec(auth_seed.to_vec()))?;
-    zeroize_slice(&mut auth_seed);
-
-    let mut kek_bytes = kdf_derive_key(VAULT_KEK_CTX, pw_root.as_slice());
-    let kek_id_digest = kdf_derive_key(VAULT_KEK_ID_CTX, pw_root.as_slice());
+/// Derives the client-only `vault_kek` (`EpochKey`) used to wrap/unwrap `UserMasterKey` from an
+/// `OPAQUE` client `export_key`.
+pub fn derive_vault_kek_from_export_key(export_key: &SecretBytes) -> Result<EpochKey, ClefError> {
+    let mut kek_bytes = kdf_derive_key(OPAQUE_VAULT_KEK_CTX, export_key.as_slice());
+    let kek_id_digest = kdf_derive_key(OPAQUE_VAULT_KEK_ID_CTX, export_key.as_slice());
     let mut kek_id = [0u8; 16];
     kek_id.copy_from_slice(&kek_id_digest[..16]);
     let vault_kek = EpochKey::from_bytes(
@@ -54,11 +47,7 @@ pub fn derive_client_password_material(
         SecretBytes::from_vec(kek_bytes.to_vec()),
     )?;
     zeroize_slice(&mut kek_bytes);
-
-    Ok(DerivedPasswordMaterial {
-        auth_keypair,
-        vault_kek,
-    })
+    Ok(vault_kek)
 }
 
 /// Constructs the canonical `EnvelopeContext` binding a user's wrapped `UserMasterKey`.
@@ -76,26 +65,75 @@ pub const fn umk_envelope_context(
     }
 }
 
-/// Persisted server-side zero-knowledge password verifier (contains zero plaintext or raw keys).
+/// Persisted server-side RFC 9807 `OPAQUE` password credential record.
+///
+/// Contains zero plaintext passwords and zero offline-testable password verifiers without the
+/// server's separate `oprf_seed`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PasswordCredentialRecord {
     /// Owning user identifier.
     pub user_id: UserId,
-    /// Random 16-byte `Argon2id` salt.
-    pub pw_salt: [u8; 16],
-    /// `Argon2id` cost parameters used during registration.
+    /// `Argon2id` cost parameters bound into the user's `OPAQUE` record.
     pub argon2_params: Argon2Params,
-    /// Public `Ed25519` verifying key derived from the client's password.
-    pub auth_verifying_key: VerifyingKey,
+    /// 128-byte RFC 9807 `OPAQUE` registration record (`client_pk`, `masking_key`, envelope).
+    pub opaque_record: OpaqueRegistrationRecord,
     /// `UserMasterKey` sealed in a `Fermata` Vault envelope under client-only `vault_kek`.
     pub encrypted_umk: Vec<u8>,
     /// Monotonic credential version bound into the `encrypted_umk` AAD.
     pub credential_version: u64,
 }
 
-/// Short-lived challenge issued by the authority during Step 1 of zero-knowledge login.
+/// Mode 3 blind `OPAQUE` registration Step 1 request sent from client to server.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LoginChallenge {
+pub struct BlindRegistrationStartRequest {
+    /// Target `Opus` identifier.
+    pub opus_id: OpusId,
+    /// Target `Octave` identifier.
+    pub octave_id: OctaveId,
+    /// Client-computed `BLAKE3` lookup hash of `(opus_id, lowercase_username)`.
+    pub username_lookup_hash: [u8; 32],
+    /// Blinded Ristretto255 password element `r * H(password)`.
+    pub opaque_request: OpaqueRegistrationRequest,
+}
+
+/// Mode 3 blind `OPAQUE` registration Step 1 response returned by the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlindRegistrationStartResponse {
+    /// Newly allocated opaque 128-bit `UserId` bound into the `OPAQUE` credential ID.
+    pub user_id: UserId,
+    /// Target `Opus` identifier.
+    pub opus_id: OpusId,
+    /// Target `Octave` identifier.
+    pub octave_id: OctaveId,
+    /// `Argon2id` parameters configured by the server.
+    pub argon2_params: Argon2Params,
+    /// Server-evaluated Ristretto255 element & static `X25519` AKE public key.
+    pub opaque_response: OpaqueRegistrationResponse,
+}
+
+/// Server-to-client `OPAQUE` login challenge (`KE2`) returned during Step 1 of password login.
+///
+/// For unknown or disabled users, the server returns an RFC 9807 fake `KE2` with identical
+/// structure so Step 1 cannot enumerate accounts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpaqueLoginChallenge {
+    /// Unique 16-byte challenge identifier.
+    pub challenge_id: [u8; 16],
+    /// Target opaque `UserId` (deterministic fake ID for unknown/disabled accounts).
+    pub user_id: UserId,
+    /// Owning `Opus` identifier.
+    pub opus_id: OpusId,
+    /// Owning `Octave` identifier.
+    pub octave_id: OctaveId,
+    /// RFC 9807 `KE2` message (`evaluated_element`, `masked_response`, `server_mac`, etc.).
+    pub ke2: OpaqueLoginResponse,
+    /// Challenge expiration timestamp in Unix milliseconds.
+    pub expires_at_ms: u64,
+}
+
+/// Short-lived server state stored between `KE2` and `KE3` in `ClefStore`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredOpaqueChallenge {
     /// Unique 16-byte challenge identifier.
     pub challenge_id: [u8; 16],
     /// Target user identifier.
@@ -104,25 +142,80 @@ pub struct LoginChallenge {
     pub opus_id: OpusId,
     /// Owning `Octave` identifier.
     pub octave_id: OctaveId,
-    /// User's `Argon2id` salt.
-    pub pw_salt: [u8; 16],
-    /// User's `Argon2id` cost parameters.
-    pub argon2_params: Argon2Params,
-    /// Fresh 32-byte server challenge nonce.
-    pub server_nonce: [u8; 32],
+    /// Persisted `OpaqueServerLoginState` (`expected_client_mac` + fake flag).
+    pub state: OpaqueServerLoginState,
     /// Challenge expiration timestamp in Unix milliseconds.
     pub expires_at_ms: u64,
 }
 
-/// Client-signed zero-knowledge proof submitted during Step 2 of login.
+/// Client-side ephemeral state for two-step RFC 9807 `OPAQUE` password login (`KE1 -> KE3`).
+pub struct PendingPasswordLogin {
+    inner: OpaqueClientLogin,
+}
+
+impl PendingPasswordLogin {
+    /// Step 1 (client-side): blinds `password` onto Ristretto255 and produces `(state, KE1)`.
+    pub fn start(password: &[u8]) -> Result<(Self, OpaqueLoginRequest), ClefError> {
+        let (inner, ke1) = OpaqueClientLogin::start(password)?;
+        Ok((Self { inner }, ke1))
+    }
+
+    /// Step 2 (client-side): verifies `challenge.ke2` (envelope MAC + `server_mac`), derives the
+    /// client-only `vault_kek`, and produces the `KE3` [`LoginProof`].
+    pub fn finish(
+        self,
+        challenge: &OpaqueLoginChallenge,
+        totp_code: Option<u32>,
+    ) -> Result<(LoginProof, EpochKey), ClefError> {
+        self.finish_internal(challenge, totp_code, None)
+    }
+
+    /// Step 2 (client-side) enforcing a minimum acceptable [`Argon2Params`] floor (e.g.,
+    /// [`Argon2Params::MIN_PRODUCTION`]) before stretching the password.
+    pub fn finish_with_floor(
+        self,
+        challenge: &OpaqueLoginChallenge,
+        totp_code: Option<u32>,
+        min_params: Argon2Params,
+    ) -> Result<(LoginProof, EpochKey), ClefError> {
+        self.finish_internal(challenge, totp_code, Some(min_params))
+    }
+
+    fn finish_internal(
+        self,
+        challenge: &OpaqueLoginChallenge,
+        totp_code: Option<u32>,
+        min_params: Option<Argon2Params>,
+    ) -> Result<(LoginProof, EpochKey), ClefError> {
+        let cred_id =
+            opaque_credential_id(challenge.opus_id, challenge.octave_id, challenge.user_id);
+        let (ke3, export_key, _session_key) = self
+            .inner
+            .finish(&challenge.ke2, &cred_id, min_params)
+            .map_err(|err| match err {
+                cantus_fermata::FermataError::PasswordKdfFailed => ClefError::Fermata(err),
+                _ => ClefError::AuthenticationFailed,
+            })?;
+        let vault_kek = derive_vault_kek_from_export_key(&export_key)?;
+        Ok((
+            LoginProof {
+                challenge_id: challenge.challenge_id,
+                ke3,
+                totp_code,
+                totp_recovery_code: None,
+            },
+            vault_kek,
+        ))
+    }
+}
+
+/// Client `OPAQUE` `KE3` proof submitted during Step 2 of password login.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginProof {
-    /// Identifier matching the issued [`LoginChallenge`].
+    /// Identifier matching the issued [`OpaqueLoginChallenge`].
     pub challenge_id: [u8; 16],
-    /// Fresh 32-byte client nonce mixed into the signed transcript.
-    pub client_nonce: [u8; 32],
-    /// `Ed25519` signature produced by the client's password-derived `auth_keypair`.
-    pub signature: [u8; 64],
+    /// `3DH` mutual-authentication `client_mac` proving password & envelope key knowledge.
+    pub ke3: OpaqueLoginFinish,
     /// Optional 6-digit TOTP MFA code (required if TOTP is enrolled and no recovery code is supplied).
     pub totp_code: Option<u32>,
     /// Optional single-use 28-character hyphenated TOTP recovery code
@@ -146,57 +239,25 @@ impl LoginProof {
     }
 }
 
-/// Builds the canonical transcript bytes signed during zero-knowledge password login.
-pub fn build_login_transcript(
-    challenge: &LoginChallenge,
-    client_nonce: &[u8; 32],
-) -> Result<Vec<u8>, ClefError> {
-    let mut enc = WireEncoder::with_capacity(160);
-    enc.write_bytes(CHALLENGE_DOMAIN)?;
-    enc.write_bytes(&challenge.challenge_id)?;
-    enc.write_id16(challenge.opus_id.as_bytes());
-    enc.write_id16(challenge.octave_id.as_bytes());
-    enc.write_id16(challenge.user_id.as_bytes());
-    enc.write_bytes(&challenge.server_nonce)?;
-    enc.write_bytes(client_nonce)?;
-    Ok(enc.finish())
-}
-
-/// Client-side helper: computes a [`LoginProof`] and retains the client-only `vault_kek`.
-pub fn prove_password_login(
-    challenge: &LoginChallenge,
-    password: &[u8],
-    totp_code: Option<u32>,
-) -> Result<(LoginProof, EpochKey), ClefError> {
-    let derived =
-        derive_client_password_material(password, &challenge.pw_salt, challenge.argon2_params)?;
-    let client_nonce = random_array::<32>()?;
-    let transcript = build_login_transcript(challenge, &client_nonce)?;
-    let signature = derived.auth_keypair.sign(&transcript)?;
-
-    Ok((
-        LoginProof {
-            challenge_id: challenge.challenge_id,
-            client_nonce,
-            signature,
-            totp_code,
-            totp_recovery_code: None,
-        },
-        derived.vault_kek,
-    ))
-}
-
-/// Client-side helper enforcing a minimum acceptable [`Argon2Params`] floor (e.g.,
-/// [`Argon2Params::MIN_PRODUCTION`]) against a potentially untrusted server's [`LoginChallenge`]
-/// before deriving password keys and signing.
-pub fn prove_password_login_with_floor(
-    challenge: &LoginChallenge,
-    password: &[u8],
-    totp_code: Option<u32>,
-    min_params: Argon2Params,
-) -> Result<(LoginProof, EpochKey), ClefError> {
-    challenge.argon2_params.meets_floor(min_params)?;
-    prove_password_login(challenge, password, totp_code)
+/// Short-lived challenge issued by the authority during Step 1 of Passkey login.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginChallenge {
+    /// Unique 16-byte challenge identifier.
+    pub challenge_id: [u8; 16],
+    /// Target user identifier.
+    pub user_id: UserId,
+    /// Owning `Opus` identifier.
+    pub opus_id: OpusId,
+    /// Owning `Octave` identifier.
+    pub octave_id: OctaveId,
+    /// Reserved salt field (zeroed for Passkey challenges).
+    pub pw_salt: [u8; 16],
+    /// Server `Argon2id` preset metadata.
+    pub argon2_params: Argon2Params,
+    /// Fresh 32-byte server challenge nonce.
+    pub server_nonce: [u8; 32],
+    /// Challenge expiration timestamp in Unix milliseconds.
+    pub expires_at_ms: u64,
 }
 
 /// Persisted TOTP multi-factor record (shared secret sealed under a vault/broker key).

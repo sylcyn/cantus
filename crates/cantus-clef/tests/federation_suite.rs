@@ -199,11 +199,13 @@ fn enterprise_oidc_saml_and_scim_lifecycle_with_group_rotation() -> Result<(), C
         service.verify_session_token(&oidc_sess.token, t_ms + 51_000),
         Err(ClefError::Unauthorized)
     );
-    // Direct password login is also blocked because the underlying Clef user is disabled!
+    // Direct password login is also blocked (returns fake OPAQUE KE2 that fails client finish!).
     let alice_username = cantus_clef::Username::parse("alice_corp")?;
+    let (dis_cli, dis_ke1) = cantus_clef::PendingPasswordLogin::start(b"Any!Pass99#Attempt")?;
+    let fake_ch = service.begin_login(opus, &alice_username, &dis_ke1, t_ms + 52_000)?;
     assert_eq!(
-        service.begin_login(opus, &alice_username, t_ms + 52_000),
-        Err(ClefError::AuthenticationFailed)
+        dis_cli.finish(&fake_ch, None).err(),
+        Some(ClefError::AuthenticationFailed)
     );
     let blocked = gateway.authenticate_oidc(
         &service,

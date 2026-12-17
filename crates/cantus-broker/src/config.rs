@@ -11,14 +11,15 @@ use cantus_core::codec::{WireDecoder, WireEncoder};
 use cantus_core::secret::zeroize_slice;
 use cantus_core::{OctaveId, OpusId, RecordId, SecretBytes};
 use cantus_fermata::{
-    Argon2Params, EnvelopeContext, EpochKey, KeyId, PaddingProfile, SigningKeyPair, VaultEnvelope,
-    VaultRecipient, derive_password_key, random_array,
+    Argon2Params, EnvelopeContext, EpochKey, KeyId, OpaqueServerSetup, PaddingProfile,
+    SigningKeyPair, VaultEnvelope, VaultRecipient, derive_password_key, random_array,
 };
 
 use crate::error::BrokerError;
 
 const KEY_BUNDLE_MAGIC: &[u8; 4] = b"CNKB";
-const KEY_BUNDLE_VERSION: u8 = 1;
+const KEY_BUNDLE_VERSION_V1: u8 = 1;
+const KEY_BUNDLE_VERSION_V2: u8 = 2;
 const SEALED_BUNDLE_MAGIC: &[u8; 4] = b"CNSK";
 const SEALED_BUNDLE_VERSION: u8 = 1;
 
@@ -30,6 +31,9 @@ pub struct BrokerKeyBundle {
     pub authority_keypair: SigningKeyPair,
     /// Symmetric `EpochKey` sealing enrolled TOTP secrets inside SQLite.
     pub totp_seal_key: EpochKey,
+    /// Long-term RFC 9807 `OPAQUE` server secret setup (`oprf_seed` + static `X25519` AKE keypair),
+    /// kept strictly outside the SQLite database to defeat offline password cracking on DB dumps.
+    pub opaque_setup: OpaqueServerSetup,
 }
 
 impl BrokerKeyBundle {
@@ -39,28 +43,39 @@ impl BrokerKeyBundle {
             node_identity: SigningKeyPair::generate()?,
             authority_keypair: SigningKeyPair::generate()?,
             totp_seal_key: EpochKey::generate(1)?,
+            opaque_setup: OpaqueServerSetup::generate()?,
         })
     }
 
-    /// Encodes the bundle into canonical binary bytes (`CNKB` v1).
+    /// Encodes the bundle into canonical binary bytes (`CNKB` v2).
     pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, BrokerError> {
-        let mut enc = WireEncoder::with_capacity(160);
+        let mut opaque_bytes = self.opaque_setup.to_canonical_bytes()?;
+        let mut enc = WireEncoder::with_capacity(256);
         enc.write_bytes(KEY_BUNDLE_MAGIC)?;
-        enc.write_u8(KEY_BUNDLE_VERSION);
+        enc.write_u8(KEY_BUNDLE_VERSION_V2);
         enc.write_bytes(self.node_identity.seed_bytes())?;
         enc.write_bytes(self.authority_keypair.seed_bytes())?;
         enc.write_id16(self.totp_seal_key.key_id().as_bytes());
         enc.write_u32(self.totp_seal_key.epoch());
         enc.write_bytes(self.totp_seal_key.as_bytes())?;
+        let res = enc.write_bytes(&opaque_bytes);
+        zeroize_slice(&mut opaque_bytes);
+        res?;
         Ok(enc.finish())
     }
 
-    /// Decodes a canonical binary `CNKB` v1 key bundle.
+    /// Decodes a canonical binary `CNKB` v1 or v2 key bundle.
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, BrokerError> {
         let mut dec = WireDecoder::new(bytes);
-        if dec.read_bytes()? != KEY_BUNDLE_MAGIC || dec.read_u8()? != KEY_BUNDLE_VERSION {
+        if dec.read_bytes()? != KEY_BUNDLE_MAGIC {
             return Err(BrokerError::Config(
                 "invalid broker key bundle header".to_owned(),
+            ));
+        }
+        let version = dec.read_u8()?;
+        if version != KEY_BUNDLE_VERSION_V1 && version != KEY_BUNDLE_VERSION_V2 {
+            return Err(BrokerError::Config(
+                "unsupported broker key bundle version".to_owned(),
             ));
         }
         let node_seed = SecretBytes::from_vec(dec.read_bytes()?.to_vec());
@@ -68,12 +83,28 @@ impl BrokerKeyBundle {
         let totp_id = KeyId::from_bytes(dec.read_id16()?);
         let totp_epoch = dec.read_u32()?;
         let totp_secret = SecretBytes::from_vec(dec.read_bytes()?.to_vec());
+
+        let node_identity = SigningKeyPair::from_seed(node_seed)?;
+        let authority_keypair = SigningKeyPair::from_seed(auth_seed)?;
+        let totp_seal_key = EpochKey::from_bytes(totp_id, totp_epoch, totp_secret)?;
+
+        let opaque_setup = if version == KEY_BUNDLE_VERSION_V2 {
+            OpaqueServerSetup::from_canonical_bytes(dec.read_bytes()?)?
+        } else {
+            let mut seed_mat = Vec::with_capacity(64);
+            seed_mat.extend_from_slice(authority_keypair.seed_bytes());
+            seed_mat.extend_from_slice(totp_seal_key.as_bytes());
+            let derived = OpaqueServerSetup::derive_deterministic(&seed_mat);
+            zeroize_slice(&mut seed_mat);
+            derived?
+        };
         dec.finish()?;
 
         Ok(Self {
-            node_identity: SigningKeyPair::from_seed(node_seed)?,
-            authority_keypair: SigningKeyPair::from_seed(auth_seed)?,
-            totp_seal_key: EpochKey::from_bytes(totp_id, totp_epoch, totp_secret)?,
+            node_identity,
+            authority_keypair,
+            totp_seal_key,
+            opaque_setup,
         })
     }
 
@@ -472,6 +503,10 @@ mod tests {
         assert_eq!(
             restored.totp_seal_key.key_id(),
             bundle.totp_seal_key.key_id()
+        );
+        assert_eq!(
+            restored.opaque_setup.server_public_key(),
+            bundle.opaque_setup.server_public_key()
         );
         // Wrong passphrase fails closed.
         assert!(BrokerKeyBundle::unseal_with_passphrase(&sealed, b"wrong-pass").is_err());

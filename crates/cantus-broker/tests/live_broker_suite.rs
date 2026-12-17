@@ -1,7 +1,7 @@
 //! End-to-end live integration tests for `cantus-broker`:
-//! * Fluent `.NET`-inspired `BrokerServer::builder()` & `BrokerClient::builder()`
+//! * Fluent `BrokerServer::builder()` & `BrokerClient::builder()`
 //! * Mutual `cantus-fermata::channel` encrypted TCP framing (with MITM key-pinning rejection)
-//! * Blind Mode 3 password login (plaintext username/password never cross the wire)
+//! * Blind Mode 3 RFC 9807 `OPAQUE` password auth & per-connection session authorization
 //! * Live multi-device `CadenceEngine` sync (fields, collaborative text, live cursors, attachments)
 //! * Hostile Cloud zero-knowledge verification directly on raw SQLite database file bytes
 //! * Opt-in `--allow-plaintext-dev` local debugging mode
@@ -14,7 +14,7 @@ use cantus_cadence::{
     OctaveId, OpusId, PresenceUpdate, RecordId,
 };
 use cantus_clef::{
-    AttributeValue, RegisterUserRequest, UserProfile, Username, prove_password_login,
+    AttributeValue, PendingPasswordLogin, RegisterUserRequest, UserProfile, Username,
 };
 use cantus_core::{MigrationStatus, UserId};
 use cantus_fermata::{
@@ -61,9 +61,10 @@ fn live_tcp_broker_blind_auth_sync_presence_blobs_and_zero_plaintext_on_disk()
 
     // Inspect pure-Rust migrations for both components.
     let (clef_migs, broker_migs) = broker.inspect_migrations()?;
-    assert_eq!(clef_migs.len(), 2);
+    assert_eq!(clef_migs.len(), 3);
     assert_eq!(clef_migs[0].status, MigrationStatus::Applied);
     assert_eq!(clef_migs[1].status, MigrationStatus::Applied);
+    assert_eq!(clef_migs[2].status, MigrationStatus::Applied);
     assert_eq!(broker_migs.len(), 1);
     assert_eq!(broker_migs[0].status, MigrationStatus::Applied);
 
@@ -125,10 +126,14 @@ fn live_tcp_broker_blind_auth_sync_presence_blobs_and_zero_plaintext_on_disk()
         cantus_core::version_info().four_part
     );
 
-    // 4. Blind Mode 3 zero-knowledge password login over live TCP.
-    let challenge = laptop_client.begin_password_login(opus, &alice_username, t0 + 100)?;
-    let (proof, vault_kek) = prove_password_login(&challenge, alice_password.as_bytes(), None)?;
+    // 4. Blind Mode 3 zero-knowledge RFC 9807 OPAQUE password login over live TCP.
+    let (pending, ke1) = PendingPasswordLogin::start(alice_password.as_bytes())?;
+    let challenge = laptop_client.begin_password_login(opus, &alice_username, &ke1, t0 + 100)?;
+    let (proof, vault_kek) = pending.finish(&challenge, None)?;
     let session = laptop_client.finish_password_login(&proof, t0 + 200)?;
+
+    // Authenticate phone_client connection with Alice's signed IdentityToken.
+    phone_client.authenticate_session(&session.token, t0 + 220)?;
 
     // Offline verification of the Ed25519-signed IdentityToken using the broker's authority key.
     session
@@ -350,8 +355,9 @@ fn broker_restart_with_toml_config_and_sealed_keys_preserves_identities_and_toke
         .connect_to(broker1.local_addr())
         .expect_server_key(node_vk_1)
         .connect()?;
-    let ch1 = c1.begin_password_login(OpusId::DEFAULT, &username, t0 + 10)?;
-    let (proof1, _) = prove_password_login(&ch1, password.as_bytes(), None)?;
+    let (p1, ke1) = PendingPasswordLogin::start(password.as_bytes())?;
+    let ch1 = c1.begin_password_login(OpusId::DEFAULT, &username, &ke1, t0 + 10)?;
+    let (proof1, _) = p1.finish(&ch1, None)?;
     let sess1 = c1.finish_password_login(&proof1, t0 + 20)?;
     drop(c1);
     let shutdown_handle = broker1.shutdown_handle();
@@ -359,7 +365,8 @@ fn broker_restart_with_toml_config_and_sealed_keys_preserves_identities_and_toke
     broker1.shutdown();
     assert!(shutdown_handle.is_triggered());
 
-    // Boot #2: reloads the exact same sealed keys & SQLite DB -> pinned keys & prior tokens still valid!
+    // Boot #2: reloads the exact same sealed keys (including OPAQUE setup!) & SQLite DB ->
+    // pinned keys, prior tokens, AND fresh OPAQUE password logins all stay valid!
     let bundle2 = BrokerKeyBundle::load_or_create_sealed(&key_path, pass, FAST_ARGON2)?;
     let mut broker2 = BrokerServer::builder()
         .with_config(&loaded_cfg)
@@ -377,6 +384,13 @@ fn broker_restart_with_toml_config_and_sealed_keys_preserves_identities_and_toke
         .expect_server_key(node_vk_1)
         .connect()?;
     assert_eq!(c2.server_info()?.node_verifying_key, node_vk_1);
+    let (p2, ke1_2) = PendingPasswordLogin::start(password.as_bytes())?;
+    let ch2 = c2.begin_password_login(OpusId::DEFAULT, &username, &ke1_2, t0 + 40)?;
+    let (proof2, _) = p2.finish(&ch2, None)?;
+    let sess2 = c2.finish_password_login(&proof2, t0 + 50)?;
+    sess2
+        .token
+        .verify(&broker2.authority_verifying_key(), t0 + 55)?;
     drop(c2);
     broker2.shutdown();
     Ok(())
@@ -388,8 +402,8 @@ fn live_mode3_remote_blind_registration_passkey_and_signed_roster_rpcs() -> Resu
 {
     use cantus_clef::{
         GroupRecord, PasskeyAssertion, PasskeyCredentialRecord, PasswordPolicy, RosterEventKind,
-        SignedRosterEvent, build_passkey_transcript, prepare_blind_registration,
-        unwrap_umk_with_passkey_prf, verify_roster_chain, wrap_umk_with_passkey_prf,
+        SignedRosterEvent, build_passkey_transcript, replay_and_verify_roster,
+        unwrap_umk_with_passkey_prf, wrap_umk_with_passkey_prf,
     };
     use cantus_core::GroupId;
 
@@ -409,11 +423,11 @@ fn live_mode3_remote_blind_registration_passkey_and_signed_roster_rpcs() -> Resu
         .connect()?;
     let info = client.server_info()?;
 
-    // 1. Client prepares 100% blind registration locally and submits over encrypted TCP!
+    // 1. Client executes 2-step RFC 9807 OPAQUE blind registration strictly client-side!
     let username = Username::parse("remote_bob")?;
     let mut profile = UserProfile::new(&username);
     profile.set_attribute("email", AttributeValue::Text("bob@remote.local".to_owned()));
-    let (payload, registered) = prepare_blind_registration(
+    let registered = client.register_blind_user_opaque(
         &RegisterUserRequest {
             opus_id: opus,
             octave_id: octave,
@@ -422,15 +436,15 @@ fn live_mode3_remote_blind_registration_passkey_and_signed_roster_rpcs() -> Resu
             profile,
         },
         &PasswordPolicy::standard(),
-        FAST_ARGON2,
         t0,
     )?;
-    client.register_blind_user(&payload)?;
 
-    // 2. Authenticate Bob first, then register a Passkey with WebAuthn PRF vault unlock over TCP
-    //    and perform passwordless login!
-    let bob_ch = client.begin_password_login(opus, &Username::parse("remote_bob")?, t0 + 5)?;
-    let (bob_proof, _) = prove_password_login(&bob_ch, b"Remote!Password99#Valid", None)?;
+    // 2. Authenticate Bob first via OPAQUE, then register a Passkey with WebAuthn PRF vault unlock
+    //    over TCP and perform passwordless login!
+    let (bob_pending, bob_ke1) = PendingPasswordLogin::start(b"Remote!Password99#Valid")?;
+    let bob_ch =
+        client.begin_password_login(opus, &Username::parse("remote_bob")?, &bob_ke1, t0 + 5)?;
+    let (bob_proof, _) = bob_pending.finish(&bob_ch, None)?;
     let bob_sess = client.finish_password_login(&bob_proof, t0 + 8)?;
 
     let pk_kp = SigningKeyPair::generate()?;
@@ -512,7 +526,7 @@ fn live_mode3_remote_blind_registration_passkey_and_signed_roster_rpcs() -> Resu
         },
         &registered.signing_keypair,
     )?;
-    client.commit_group_create(&group_rec, &[registered.user_id], &ev1)?;
+    client.commit_group_create(&group_rec, &ev1)?;
 
     // Forged event signed by a rogue key must be rejected by the broker!
     let rogue_kp = SigningKeyPair::generate()?;
@@ -531,16 +545,15 @@ fn live_mode3_remote_blind_registration_passkey_and_signed_roster_rpcs() -> Resu
         },
         &rogue_kp,
     )?;
-    assert!(
-        client
-            .commit_roster_update(group_id, 2, &[], &forged)
-            .is_err()
-    );
+    assert!(client.commit_roster_update(group_id, &forged).is_err());
 
-    // Client pulls full roster over TCP and verifies Ed25519 + BLAKE3 chain offline!
+    // Client pulls full roster over TCP and replays Ed25519 + BLAKE3 chain with pinned admin key & min_seq!
     let fetched = client.list_group_roster(group_id)?;
     assert_eq!(fetched.len(), 1);
-    let _ = verify_roster_chain(&fetched, &registered.signing_keypair.verifying_key())?;
+    let verified =
+        replay_and_verify_roster(&fetched, &registered.signing_keypair.verifying_key(), 1)?;
+    assert_eq!(verified.current_epoch, 1);
+    assert_eq!(verified.head_seq, 1);
 
     drop(client);
     broker.shutdown();
@@ -563,12 +576,22 @@ fn live_watch_octave_wakes_immediately_on_op_push_presence_and_times_out_cleanly
     let octave = OctaveId::DEFAULT;
     let t0: u64 = 1_766_800_000_000;
     let key = EpochKey::generate(1)?;
+    broker.clef().bootstrap_default_workspace(t0)?;
+    let watcher_user = Username::parse("watcher_user")?;
+    broker.clef().register_user(
+        &RegisterUserRequest::new(watcher_user.clone(), "Watcher!Pass99#Ok"),
+        t0,
+    )?;
 
-    // 1. Watching with no incoming activity returns `timed_out: true`.
+    // 1. Watching with no incoming activity returns `timed_out: true` (after authenticating session).
     let watcher_client = BrokerClient::builder()
         .connect_to(addr)
         .expect_server_key(node_vk)
         .connect()?;
+    let (wp, wke1) = PendingPasswordLogin::start(b"Watcher!Pass99#Ok")?;
+    let wch = watcher_client.begin_password_login(opus, &watcher_user, &wke1, t0 + 1)?;
+    let (wproof, _) = wp.finish(&wch, None)?;
+    let wsess = watcher_client.finish_password_login(&wproof, t0 + 2)?;
     let idle = watcher_client.watch_octave(opus, octave, 0, 0, Duration::from_millis(60))?;
     assert!(idle.timed_out);
     assert!(!idle.has_new_ops);
@@ -584,6 +607,7 @@ fn live_watch_octave_wakes_immediately_on_op_push_presence_and_times_out_cleanly
         .connect_to(addr)
         .expect_server_key(node_vk)
         .connect()?;
+    pusher_client.authenticate_session(&wsess.token, t0 + 5)?;
     let mut eng_a = CadenceEngine::new(
         MemoryCadenceStore::new(),
         opus,
@@ -662,12 +686,22 @@ fn live_broker_watcher_delivers_non_blocking_push_events_and_stops_cleanly()
     let octave = OctaveId::DEFAULT;
     let t0: u64 = 1_766_900_000_000;
     let key = EpochKey::generate(1)?;
+    broker.clef().bootstrap_default_workspace(t0)?;
+    let push_user = Username::parse("push_user")?;
+    broker.clef().register_user(
+        &RegisterUserRequest::new(push_user.clone(), "Push!User99#Ok"),
+        t0,
+    )?;
 
-    // Spawn a non-blocking background push watcher on its own encrypted TCP connection.
+    // Spawn a non-blocking background push watcher on its own authenticated encrypted TCP connection.
     let watcher_client = BrokerClient::builder()
         .connect_to(addr)
         .expect_server_key(node_vk)
         .connect()?;
+    let (pp, pke1) = PendingPasswordLogin::start(b"Push!User99#Ok")?;
+    let pch = watcher_client.begin_password_login(opus, &push_user, &pke1, t0 + 1)?;
+    let (pproof, _) = pp.finish(&pch, None)?;
+    let psess = watcher_client.finish_password_login(&pproof, t0 + 2)?;
     let (ev_tx, ev_rx) = mpsc::channel();
     let mut watcher =
         watcher_client.spawn_watcher(opus, octave, 0, Duration::from_millis(40), move |ev| {
@@ -679,6 +713,7 @@ fn live_broker_watcher_delivers_non_blocking_push_events_and_stops_cleanly()
         .connect_to(addr)
         .expect_server_key(node_vk)
         .connect()?;
+    pusher.authenticate_session(&psess.token, t0 + 5)?;
     let mut eng = CadenceEngine::new(
         MemoryCadenceStore::new(),
         opus,
@@ -731,7 +766,7 @@ fn live_broker_watcher_delivers_non_blocking_push_events_and_stops_cleanly()
 #[test]
 fn broker_client_requires_pinned_key_by_default_and_passkey_rpc_enforces_auth_and_uniqueness()
 -> Result<(), BrokerError> {
-    use cantus_clef::{PasskeyCredentialRecord, PasswordPolicy, prepare_blind_registration};
+    use cantus_clef::{PasskeyCredentialRecord, PasswordPolicy};
 
     let mut broker = BrokerServer::builder()
         .bind("127.0.0.1:0")
@@ -767,27 +802,25 @@ fn broker_client_requires_pinned_key_by_default_and_passkey_rpc_enforces_auth_an
 
     let alice_name = Username::parse("pin_alice")?;
     let bob_name = Username::parse("pin_bob")?;
-    let (alice_payload, reg_a) = prepare_blind_registration(
+    let reg_a = client.register_blind_user_opaque(
         &RegisterUserRequest::new(alice_name.clone(), "Pinned!Alice99#Ok"),
         &PasswordPolicy::standard(),
-        FAST_ARGON2,
         t0,
     )?;
-    let (bob_payload, reg_b) = prepare_blind_registration(
+    let reg_b = client.register_blind_user_opaque(
         &RegisterUserRequest::new(bob_name.clone(), "Pinned!Bob88#Ok"),
         &PasswordPolicy::standard(),
-        FAST_ARGON2,
         t0 + 1,
     )?;
-    client.register_blind_user(&alice_payload)?;
-    client.register_blind_user(&bob_payload)?;
 
-    let ch_a = client.begin_password_login(opus, &alice_name, t0 + 10)?;
-    let (alice_proof, _) = prove_password_login(&ch_a, b"Pinned!Alice99#Ok", None)?;
+    let (pa, ke1_a) = PendingPasswordLogin::start(b"Pinned!Alice99#Ok")?;
+    let ch_a = client.begin_password_login(opus, &alice_name, &ke1_a, t0 + 10)?;
+    let (alice_proof, _) = pa.finish(&ch_a, None)?;
     let sess_a = client.finish_password_login(&alice_proof, t0 + 15)?;
 
-    let ch_b = client.begin_password_login(opus, &bob_name, t0 + 20)?;
-    let (bob_proof, _) = prove_password_login(&ch_b, b"Pinned!Bob88#Ok", None)?;
+    let (pb, ke1_b) = PendingPasswordLogin::start(b"Pinned!Bob88#Ok")?;
+    let ch_b = client.begin_password_login(opus, &bob_name, &ke1_b, t0 + 20)?;
+    let (bob_proof, _) = pb.finish(&ch_b, None)?;
     let sess_b = client.finish_password_login(&bob_proof, t0 + 25)?;
 
     let alice_passkey = PasskeyCredentialRecord {
@@ -824,6 +857,211 @@ fn broker_client_requires_pinned_key_by_default_and_passkey_rpc_enforces_auth_an
         client
             .register_passkey(&sess_b.token, &hijack, t0 + 45)
             .is_err()
+    );
+
+    drop(client);
+    broker.shutdown();
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn broker_enforces_rpc_session_authz_cross_octave_isolation_and_revocation()
+-> Result<(), BrokerError> {
+    use cantus_cadence::SyncTransport;
+    use cantus_clef::{GroupRecord, RosterEventKind, SignedRosterEvent};
+    use cantus_core::GroupId;
+
+    let mut broker = BrokerServer::builder()
+        .bind("127.0.0.1:0")
+        .with_sqlite_in_memory()
+        .with_argon2_params(FAST_ARGON2)
+        .start()?;
+    let t0: u64 = 1_767_300_000_000;
+    broker.clef().bootstrap_default_workspace(t0)?;
+    let opus_a = OpusId::DEFAULT;
+    let octave_a = OctaveId::DEFAULT;
+    let opus_b = broker
+        .clef()
+        .create_opus(b"second-org".to_vec(), t0)?
+        .opus_id;
+    let octave_b = broker
+        .clef()
+        .create_octave(opus_b, None, b"second-branch".to_vec(), t0)?
+        .octave_id;
+
+    let alice_name = Username::parse("authz_alice")?;
+    let alice = broker.clef().register_user(
+        &RegisterUserRequest {
+            opus_id: opus_a,
+            octave_id: octave_a,
+            username: alice_name.clone(),
+            password: "Authz!Alice99#Ok".to_owned(),
+            profile: UserProfile::new(&alice_name),
+        },
+        t0,
+    )?;
+
+    // 1. Unauthenticated connection is rejected on Sync, WatchOctave, RegisterPresencePeer, and Roster RPCs!
+    let unauth = BrokerClient::builder()
+        .connect_to(broker.local_addr())
+        .expect_server_key(broker.node_verifying_key())
+        .connect()?;
+    assert!(unauth.pull_ops(opus_a, octave_a, 0, 10).is_err());
+    assert!(
+        unauth
+            .watch_octave(opus_a, octave_a, 0, 0, Duration::from_millis(50))
+            .is_err()
+    );
+    assert!(
+        unauth
+            .register_presence_peer(opus_a, octave_a, DeviceId::from_bytes([1; 16]))
+            .is_err()
+    );
+
+    let grp_id = GroupId::from_bytes(random_array::<16>()?);
+    let grp = GroupRecord {
+        group_id: grp_id,
+        opus_id: opus_a,
+        octave_id: octave_a,
+        admin_verifying_key: alice.signing_keypair.verifying_key(),
+        current_epoch: 1,
+        encrypted_metadata: b"enc-meta".to_vec(),
+        created_at_ms: t0,
+    };
+    let ev1 = SignedRosterEvent::create_signed(
+        grp_id,
+        opus_a,
+        octave_a,
+        1,
+        [0u8; 32],
+        alice.user_id,
+        t0,
+        RosterEventKind::GroupCreated {
+            initial_epoch: 1,
+            grants: Vec::new(),
+        },
+        &alice.signing_keypair,
+    )?;
+    assert!(unauth.commit_group_create(&grp, &ev1).is_err());
+
+    // 2. Authenticate Alice on (opus_a, octave_a) -> own Octave succeeds, cross-Opus/Octave fails!
+    let (pa, ke1) = PendingPasswordLogin::start(b"Authz!Alice99#Ok")?;
+    let ch = unauth.begin_password_login(opus_a, &alice_name, &ke1, t0 + 10)?;
+    let (proof, _) = pa.finish(&ch, None)?;
+    let _sess = unauth.finish_password_login(&proof, t0 + 20)?;
+
+    assert!(unauth.pull_ops(opus_a, octave_a, 0, 10).is_ok());
+    unauth.commit_group_create(&grp, &ev1)?;
+    assert_eq!(unauth.list_group_roster(grp_id)?.len(), 1);
+
+    // Cross-tenant (opus_b, octave_b) MUST be rejected!
+    assert!(unauth.pull_ops(opus_b, octave_b, 0, 10).is_err());
+    assert!(
+        unauth
+            .watch_octave(opus_b, octave_b, 0, 0, Duration::from_millis(50))
+            .is_err()
+    );
+    assert!(
+        unauth
+            .register_presence_peer(opus_b, octave_b, DeviceId::from_bytes([1; 16]))
+            .is_err()
+    );
+
+    // 3. Revoking Alice's sessions immediately blocks further RPCs on her ALREADY-OPEN connection!
+    broker
+        .clef()
+        .revoke_user_sessions(alice.user_id, t0 + 100)?;
+    assert!(unauth.pull_ops(opus_a, octave_a, 0, 10).is_err());
+    assert!(unauth.list_group_roster(grp_id).is_err());
+
+    drop(unauth);
+    broker.shutdown();
+    Ok(())
+}
+
+#[test]
+fn broker_shred_record_sync_purges_historical_ciphertexts_from_sqlite_relay()
+-> Result<(), BrokerError> {
+    use cantus_cadence::SyncTransport;
+
+    let mut broker = BrokerServer::builder()
+        .bind("127.0.0.1:0")
+        .with_sqlite_in_memory()
+        .with_argon2_params(FAST_ARGON2)
+        .start()?;
+    let opus = OpusId::DEFAULT;
+    let octave = OctaveId::DEFAULT;
+    let t0: u64 = 1_767_400_000_000;
+    broker.clef().bootstrap_default_workspace(t0)?;
+
+    let username = Username::parse("shred_user")?;
+    broker.clef().register_user(
+        &RegisterUserRequest::new(username.clone(), "Shred!Pass99#Ok"),
+        t0,
+    )?;
+
+    let client = BrokerClient::builder()
+        .connect_to(broker.local_addr())
+        .expect_server_key(broker.node_verifying_key())
+        .connect()?;
+    let (p, ke1) = PendingPasswordLogin::start(b"Shred!Pass99#Ok")?;
+    let ch = client.begin_password_login(opus, &username, &ke1, t0 + 1)?;
+    let (proof, _) = p.finish(&ch, None)?;
+    let _sess = client.finish_password_login(&proof, t0 + 2)?;
+
+    let key = EpochKey::generate(1)?;
+    let rec_id = RecordId::from_bytes([0xcc; 16]);
+    let mut dev_a = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        opus,
+        octave,
+        DeviceId::from_bytes([1; 16]),
+        t0,
+    );
+    let mut dev_b = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        opus,
+        octave,
+        DeviceId::from_bytes([2; 16]),
+        t0,
+    );
+
+    dev_a.set_field(
+        rec_id,
+        "secrets",
+        "body",
+        FieldValue::Text("secret draft 1".to_owned()),
+        ConflictPolicy::LastWriteWins,
+        &key,
+        t0 + 10,
+    )?;
+    dev_a.set_field(
+        rec_id,
+        "secrets",
+        "body",
+        FieldValue::Text("secret draft 2".to_owned()),
+        ConflictPolicy::LastWriteWins,
+        &key,
+        t0 + 20,
+    )?;
+    dev_a.sync_with(&client, "broker", &key, t0 + 30)?;
+    assert_eq!(broker.relay().pull_ops(opus, octave, 0, 100)?.len(), 2);
+
+    // Shred on Device A and sync -> broker SQLite deletes both prior ciphertext rows and retains
+    // ONLY the permanent ShredRecord tombstone!
+    dev_a.shred_record(rec_id, "secrets", &key, t0 + 40)?;
+    dev_a.sync_with(&client, "broker", &key, t0 + 50)?;
+    let remaining = broker.relay().pull_ops(opus, octave, 0, 100)?;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].record_id, rec_id);
+
+    // Offline Device B syncs later and learns `rec_id` is permanently shredded!
+    dev_b.sync_with(&client, "broker", &key, t0 + 60)?;
+    assert!(
+        dev_b
+            .get_record(rec_id, &key)?
+            .is_some_and(|r| r.is_shredded())
     );
 
     drop(client);

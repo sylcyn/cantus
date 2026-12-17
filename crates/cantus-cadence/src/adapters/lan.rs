@@ -15,7 +15,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cantus_core::secret::ct_eq;
-use cantus_core::{DeviceId, OctaveId, OpusId, SecretBytes};
+use cantus_core::{DeviceId, OctaveId, OpusId, RecordId, SecretBytes};
 use cantus_fermata::{
     ChannelInitiator, ChannelResponder, SigningKeyPair, TransportSession, VerifyingKey,
     blake3_keyed_hash, kdf_derive_key, random_array,
@@ -699,6 +699,28 @@ impl SyncTransport for LanPeerTransport {
             chunk_hash: *chunk_hash,
         })? {
             SyncWireResponse::BlobChunkData { chunk } => Ok(chunk),
+            _ => Err(CadenceError::Transport(
+                "unexpected RPC response".to_owned(),
+            )),
+        }
+    }
+
+    fn purge_record_ops(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        record_id: RecordId,
+        keep_op_id: OpId,
+    ) -> Result<usize, CadenceError> {
+        match self.rpc(&SyncWireRequest::PurgeRecordOps {
+            opus_id,
+            octave_id,
+            record_id,
+            keep_op_id,
+        })? {
+            SyncWireResponse::PurgeRecordOpsAck { purged } => {
+                Ok(usize::try_from(purged).unwrap_or(usize::MAX))
+            }
             _ => Err(CadenceError::Transport(
                 "unexpected RPC response".to_owned(),
             )),
