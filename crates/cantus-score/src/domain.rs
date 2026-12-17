@@ -1,0 +1,956 @@
+//! Pure cryptographic audit ledger primitives: [`AuditEvent`], [`SignedAuditEntry`],
+//! [`AuditCheckpoint`], [`AuditBundle`], [`PrunedRangeSummary`], and offline chain verification.
+
+use std::collections::BTreeMap;
+
+use cantus_core::codec::{WireDecoder, WireEncoder};
+use cantus_core::secret::ct_eq;
+use cantus_core::{DeviceId, OctaveId, OpusId, RecordId, UserId};
+use cantus_fermata::{
+    EnvelopeContext, EpochKey, KeyId, PaddingProfile, SigningKeyPair, VaultEnvelope,
+    VaultRecipient, VerifyingKey, blake3_hash,
+};
+
+use crate::error::ScoreError;
+
+const ENTRY_HASH_DOMAIN: &[u8] = b"cantus.score.v1.entry-hash\0";
+const CHECKPOINT_DOMAIN: &[u8] = b"cantus.score.v1.checkpoint\0";
+const BUNDLE_DOMAIN: &[u8] = b"cantus.score.v1.bundle\0";
+const PRUNED_DOMAIN: &[u8] = b"cantus.score.v1.pruned-range\0";
+const ENTRY_MAGIC: &[u8; 4] = b"SCOR";
+const ENTRY_VERSION: u8 = 1;
+const BUNDLE_MAGIC: &[u8; 4] = b"SCBD";
+
+/// Severity tier mirroring Serilog levels for configurable sink filtering.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum AuditSeverity {
+    /// Low-level security diagnostics.
+    Debug = 1,
+    /// Standard operational security event (e.g., successful login, token issuance).
+    #[default]
+    Info = 2,
+    /// Notable administrative change (e.g., role assigned, group created).
+    Notice = 3,
+    /// Suspicious or sensitive event (e.g., failed MFA, password reset, role revocation).
+    Warning = 4,
+    /// High-impact sovereignty event (e.g., Admin Escrow unwrap, rollback alarm, key compromise).
+    Critical = 5,
+}
+
+impl AuditSeverity {
+    const fn from_u8(b: u8) -> Result<Self, ScoreError> {
+        match b {
+            1 => Ok(Self::Debug),
+            2 => Ok(Self::Info),
+            3 => Ok(Self::Notice),
+            4 => Ok(Self::Warning),
+            5 => Ok(Self::Critical),
+            _ => Err(ScoreError::InvalidEncoding),
+        }
+    }
+}
+
+/// Encoding mode of [`SignedAuditEntry::payload_bytes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum AuditPayloadMode {
+    /// Default hostile-cloud mode: payload is a `Fermata` Vault (`0x01`) ciphertext envelope.
+    EncryptedFermata = 1,
+    /// Explicit opt-in mode for trusted self-hosted environments: canonical plaintext event bytes.
+    PlaintextOptIn = 2,
+}
+
+impl AuditPayloadMode {
+    const fn from_u8(b: u8) -> Result<Self, ScoreError> {
+        match b {
+            1 => Ok(Self::EncryptedFermata),
+            2 => Ok(Self::PlaintextOptIn),
+            _ => Err(ScoreError::InvalidEncoding),
+        }
+    }
+}
+
+/// Extensible structured audit event usable by `Clef`, `Broker`, or any downstream application.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditEvent {
+    /// Severity level for sink filtering.
+    pub severity: AuditSeverity,
+    /// Dotted event category (e.g., `"clef.auth.login_failed"`, `"billing.invoice.exported"`).
+    pub action: String,
+    /// Optional acting user identifier.
+    pub actor_user: Option<UserId>,
+    /// Optional acting device identifier.
+    pub actor_device: Option<DeviceId>,
+    /// Optional target resource type (e.g., `"user"`, `"document"`, `"escrow"`).
+    pub target_kind: Option<String>,
+    /// Optional target resource identifier string.
+    pub target_id: Option<String>,
+    /// Extensible structured key-value attributes.
+    pub attributes: BTreeMap<String, String>,
+}
+
+impl AuditEvent {
+    /// Starts a fluent [`AuditEvent`] with `severity` and dotted `action` name.
+    pub fn new(severity: AuditSeverity, action: impl Into<String>) -> Self {
+        Self {
+            severity,
+            action: action.into(),
+            actor_user: None,
+            actor_device: None,
+            target_kind: None,
+            target_id: None,
+            attributes: BTreeMap::new(),
+        }
+    }
+
+    /// Attaches the acting [`UserId`].
+    #[must_use]
+    pub const fn with_actor_user(mut self, user_id: UserId) -> Self {
+        self.actor_user = Some(user_id);
+        self
+    }
+
+    /// Attaches the acting [`DeviceId`].
+    #[must_use]
+    pub const fn with_actor_device(mut self, device_id: DeviceId) -> Self {
+        self.actor_device = Some(device_id);
+        self
+    }
+
+    /// Attaches the target resource kind and identifier.
+    #[must_use]
+    pub fn with_target(mut self, kind: impl Into<String>, id: impl Into<String>) -> Self {
+        self.target_kind = Some(kind.into());
+        self.target_id = Some(id.into());
+        self
+    }
+
+    /// Attaches a custom structured attribute pair.
+    #[must_use]
+    pub fn with_attr(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.attributes.insert(key.into(), value.into());
+        self
+    }
+
+    /// Encodes this event into canonical binary bytes.
+    pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, ScoreError> {
+        let mut enc = WireEncoder::new();
+        enc.write_u8(ENTRY_VERSION);
+        enc.write_u8(self.severity as u8);
+        enc.write_str(&self.action)?;
+        write_opt_id16(&mut enc, self.actor_user.map(|u| *u.as_bytes()));
+        write_opt_id16(&mut enc, self.actor_device.map(|d| *d.as_bytes()));
+        write_opt_str(&mut enc, self.target_kind.as_deref())?;
+        write_opt_str(&mut enc, self.target_id.as_deref())?;
+        let count =
+            u32::try_from(self.attributes.len()).map_err(|_| ScoreError::InvalidEncoding)?;
+        enc.write_array_header(count);
+        for (k, v) in &self.attributes {
+            enc.write_str(k)?;
+            enc.write_str(v)?;
+        }
+        Ok(enc.finish())
+    }
+
+    /// Decodes a canonical binary [`AuditEvent`].
+    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, ScoreError> {
+        let mut dec = WireDecoder::new(bytes);
+        if dec.read_u8()? != ENTRY_VERSION {
+            return Err(ScoreError::InvalidEncoding);
+        }
+        let severity = AuditSeverity::from_u8(dec.read_u8()?)?;
+        let action = dec.read_str()?.to_owned();
+        let actor_user = read_opt_id16(&mut dec)?.map(UserId::from_bytes);
+        let actor_device = read_opt_id16(&mut dec)?.map(DeviceId::from_bytes);
+        let target_kind = read_opt_str(&mut dec)?;
+        let target_id = read_opt_str(&mut dec)?;
+        let count = dec.enter_array()? as usize;
+        let mut attributes = BTreeMap::new();
+        for _ in 0..count {
+            let k = dec.read_str()?.to_owned();
+            let v = dec.read_str()?.to_owned();
+            attributes.insert(k, v);
+        }
+        dec.exit_array();
+        dec.finish()?;
+        Ok(Self {
+            severity,
+            action,
+            actor_user,
+            actor_device,
+            target_kind,
+            target_id,
+            attributes,
+        })
+    }
+}
+
+/// One hash-chained, `Ed25519`-signed entry in a tamper-evident Cantus audit log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedAuditEntry {
+    /// Strictly monotonic sequence number (`1, 2, 3, ...`) per `(OpusId, OctaveId)`.
+    pub seq: u64,
+    /// Owning `OpusId`.
+    pub opus_id: OpusId,
+    /// Owning `OctaveId`.
+    pub octave_id: OctaveId,
+    /// Event timestamp in Unix milliseconds.
+    pub timestamp_ms: u64,
+    /// Outer severity level (visible for sink routing even when payload is encrypted).
+    pub severity: AuditSeverity,
+    /// Whether `payload_bytes` is `Fermata`-encrypted or explicit opt-in plaintext.
+    pub payload_mode: AuditPayloadMode,
+    /// `BLAKE3` `entry_hash` of entry `seq - 1` (`[0u8; 32]` for `seq == 1`).
+    pub prev_hash: [u8; 32],
+    /// Fingerprint of the `Ed25519` key that signed this entry.
+    pub signer_key_id: KeyId,
+    /// Sealed `Fermata` envelope (default) or canonical `AuditEvent` bytes (plaintext opt-in).
+    pub payload_bytes: Vec<u8>,
+    /// `BLAKE3` digest binding every field above (including `payload_bytes`).
+    pub entry_hash: [u8; 32],
+    /// `Ed25519` signature over `entry_hash`.
+    pub signature: [u8; 64],
+}
+
+impl SignedAuditEntry {
+    /// Builds, optionally encrypts, hashes, and signs a new [`SignedAuditEntry`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        seq: u64,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        timestamp_ms: u64,
+        prev_hash: [u8; 32],
+        event: &AuditEvent,
+        encrypt_key: Option<&EpochKey>,
+        signer: &SigningKeyPair,
+    ) -> Result<Self, ScoreError> {
+        let mut raw_event = event.to_canonical_bytes()?;
+        let (payload_mode, payload_bytes) = if let Some(ek) = encrypt_key {
+            let ctx = audit_envelope_ctx(opus_id, octave_id, seq);
+            let sealed = VaultEnvelope::seal(
+                &ctx,
+                &raw_event,
+                &[VaultRecipient::Epoch(ek)],
+                PaddingProfile::Bucket256,
+            );
+            cantus_core::secret::zeroize_slice(&mut raw_event);
+            (AuditPayloadMode::EncryptedFermata, sealed?)
+        } else {
+            (AuditPayloadMode::PlaintextOptIn, raw_event)
+        };
+
+        let signer_key_id = signer.verifying_key().key_id();
+        let entry_hash = compute_entry_hash(
+            seq,
+            opus_id,
+            octave_id,
+            timestamp_ms,
+            event.severity,
+            payload_mode,
+            &prev_hash,
+            signer_key_id,
+            &payload_bytes,
+        )?;
+        let signature = signer.sign(&entry_hash)?;
+
+        Ok(Self {
+            seq,
+            opus_id,
+            octave_id,
+            timestamp_ms,
+            severity: event.severity,
+            payload_mode,
+            prev_hash,
+            signer_key_id,
+            payload_bytes,
+            entry_hash,
+            signature,
+        })
+    }
+
+    /// Verifies this entry's `BLAKE3` hash and `Ed25519` signature against `verifying_key`.
+    pub fn verify(&self, verifying_key: &VerifyingKey) -> Result<(), ScoreError> {
+        if verifying_key.key_id() != self.signer_key_id {
+            return Err(ScoreError::ChainIntegrityViolation(format!(
+                "entry {} signer key_id mismatch",
+                self.seq
+            )));
+        }
+        let expected_hash = compute_entry_hash(
+            self.seq,
+            self.opus_id,
+            self.octave_id,
+            self.timestamp_ms,
+            self.severity,
+            self.payload_mode,
+            &self.prev_hash,
+            self.signer_key_id,
+            &self.payload_bytes,
+        )?;
+        if !ct_eq(&expected_hash, &self.entry_hash) {
+            return Err(ScoreError::ChainIntegrityViolation(format!(
+                "entry {} hash mismatch",
+                self.seq
+            )));
+        }
+        verifying_key
+            .verify(&self.entry_hash, &self.signature)
+            .map_err(|_| {
+                ScoreError::ChainIntegrityViolation(format!("entry {} invalid signature", self.seq))
+            })
+    }
+
+    /// Decrypts (when `EncryptedFermata`) or decodes (when `PlaintextOptIn`) the inner [`AuditEvent`].
+    pub fn open_event(&self, decrypt_key: Option<&EpochKey>) -> Result<AuditEvent, ScoreError> {
+        match self.payload_mode {
+            AuditPayloadMode::EncryptedFermata => {
+                let ek = decrypt_key.ok_or_else(|| {
+                    ScoreError::Config(
+                        "decrypt_key required to open encrypted audit entry".to_owned(),
+                    )
+                })?;
+                let ctx = audit_envelope_ctx(self.opus_id, self.octave_id, self.seq);
+                let mut pt = VaultEnvelope::open_with_epoch(&ctx, &self.payload_bytes, ek)?;
+                let res = AuditEvent::from_canonical_bytes(&pt);
+                cantus_core::secret::zeroize_slice(&mut pt);
+                res
+            }
+            AuditPayloadMode::PlaintextOptIn => {
+                AuditEvent::from_canonical_bytes(&self.payload_bytes)
+            }
+        }
+    }
+
+    /// Encodes this entry into canonical binary bytes.
+    pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, ScoreError> {
+        let mut enc = WireEncoder::new();
+        enc.write_bytes(ENTRY_MAGIC)?;
+        enc.write_u8(ENTRY_VERSION);
+        enc.write_u64(self.seq);
+        enc.write_id16(self.opus_id.as_bytes());
+        enc.write_id16(self.octave_id.as_bytes());
+        enc.write_u64(self.timestamp_ms);
+        enc.write_u8(self.severity as u8);
+        enc.write_u8(self.payload_mode as u8);
+        enc.write_bytes(&self.prev_hash)?;
+        enc.write_id16(self.signer_key_id.as_bytes());
+        enc.write_bytes(&self.payload_bytes)?;
+        enc.write_bytes(&self.entry_hash)?;
+        enc.write_bytes(&self.signature)?;
+        Ok(enc.finish())
+    }
+
+    /// Decodes a canonical binary [`SignedAuditEntry`].
+    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, ScoreError> {
+        let mut dec = WireDecoder::new(bytes);
+        if dec.read_bytes()? != ENTRY_MAGIC || dec.read_u8()? != ENTRY_VERSION {
+            return Err(ScoreError::InvalidEncoding);
+        }
+        let seq = dec.read_u64()?;
+        let opus_id = OpusId::from_bytes(dec.read_id16()?);
+        let octave_id = OctaveId::from_bytes(dec.read_id16()?);
+        let timestamp_ms = dec.read_u64()?;
+        let severity = AuditSeverity::from_u8(dec.read_u8()?)?;
+        let payload_mode = AuditPayloadMode::from_u8(dec.read_u8()?)?;
+        let prev_hash: [u8; 32] = dec
+            .read_bytes()?
+            .try_into()
+            .map_err(|_| ScoreError::InvalidEncoding)?;
+        let signer_key_id = KeyId::from_bytes(dec.read_id16()?);
+        let payload_bytes = dec.read_bytes()?.to_vec();
+        let entry_hash: [u8; 32] = dec
+            .read_bytes()?
+            .try_into()
+            .map_err(|_| ScoreError::InvalidEncoding)?;
+        let signature: [u8; 64] = dec
+            .read_bytes()?
+            .try_into()
+            .map_err(|_| ScoreError::InvalidEncoding)?;
+        dec.finish()?;
+        Ok(Self {
+            seq,
+            opus_id,
+            octave_id,
+            timestamp_ms,
+            severity,
+            payload_mode,
+            prev_hash,
+            signer_key_id,
+            payload_bytes,
+            entry_hash,
+            signature,
+        })
+    }
+}
+
+/// Signed anchor summarizing the chain up through `end_seq` (enables hot-table compaction and
+/// client-side tail-truncation / rollback detection).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditCheckpoint {
+    /// Owning `OpusId`.
+    pub opus_id: OpusId,
+    /// Owning `OctaveId`.
+    pub octave_id: OctaveId,
+    /// Highest sequence number covered by this checkpoint.
+    pub end_seq: u64,
+    /// `entry_hash` of entry `end_seq`.
+    pub end_hash: [u8; 32],
+    /// Checkpoint issuance timestamp in Unix milliseconds.
+    pub created_at_ms: u64,
+    /// Optional `BLAKE3` digest of the cold [`AuditBundle`] archived up through `end_seq`.
+    pub bundle_hash: Option<[u8; 32]>,
+    /// Fingerprint of the authority key signing this checkpoint.
+    pub signer_key_id: KeyId,
+    /// `Ed25519` signature over the canonical checkpoint digest.
+    pub signature: [u8; 64],
+}
+
+impl AuditCheckpoint {
+    /// Signs a new [`AuditCheckpoint`] with `signer`.
+    pub fn sign(
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        end_seq: u64,
+        end_hash: [u8; 32],
+        created_at_ms: u64,
+        bundle_hash: Option<[u8; 32]>,
+        signer: &SigningKeyPair,
+    ) -> Result<Self, ScoreError> {
+        let signer_key_id = signer.verifying_key().key_id();
+        let digest = compute_checkpoint_digest(
+            opus_id,
+            octave_id,
+            end_seq,
+            &end_hash,
+            created_at_ms,
+            bundle_hash.as_ref(),
+            signer_key_id,
+        )?;
+        let signature = signer.sign(&digest)?;
+        Ok(Self {
+            opus_id,
+            octave_id,
+            end_seq,
+            end_hash,
+            created_at_ms,
+            bundle_hash,
+            signer_key_id,
+            signature,
+        })
+    }
+
+    /// Verifies this checkpoint's `Ed25519` signature.
+    pub fn verify(&self, vk: &VerifyingKey) -> Result<(), ScoreError> {
+        if vk.key_id() != self.signer_key_id {
+            return Err(ScoreError::ChainIntegrityViolation(
+                "checkpoint signer key_id mismatch".to_owned(),
+            ));
+        }
+        let digest = compute_checkpoint_digest(
+            self.opus_id,
+            self.octave_id,
+            self.end_seq,
+            &self.end_hash,
+            self.created_at_ms,
+            self.bundle_hash.as_ref(),
+            self.signer_key_id,
+        )?;
+        vk.verify(&digest, &self.signature).map_err(|_| {
+            ScoreError::ChainIntegrityViolation("checkpoint signature invalid".to_owned())
+        })
+    }
+}
+
+/// Signed attestation recording an intentionally policy-thinned cold window without breaking the
+/// surrounding chain's cryptographic verifiability.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrunedRangeSummary {
+    /// Owning `OpusId`.
+    pub opus_id: OpusId,
+    /// Owning `OctaveId`.
+    pub octave_id: OctaveId,
+    /// First pruned sequence number (inclusive).
+    pub from_seq: u64,
+    /// Last pruned sequence number (inclusive).
+    pub to_seq: u64,
+    /// `prev_hash` entering `from_seq`.
+    pub prev_hash: [u8; 32],
+    /// `entry_hash` leaving `to_seq`.
+    pub end_hash: [u8; 32],
+    /// Number of entries removed in this thinned window.
+    pub entry_count: u64,
+    /// `BLAKE3` digest of the pruned bundle.
+    pub bundle_hash: [u8; 32],
+    /// Timestamp when retention thinning executed.
+    pub pruned_at_ms: u64,
+    /// Signing key fingerprint.
+    pub signer_key_id: KeyId,
+    /// `Ed25519` signature attesting that this gap was intentional retention thinning.
+    pub signature: [u8; 64],
+}
+
+impl PrunedRangeSummary {
+    /// Signs a [`PrunedRangeSummary`] attesting the legitimate thinning of `bundle`.
+    pub fn from_bundle(
+        bundle: &AuditBundle,
+        pruned_at_ms: u64,
+        signer: &SigningKeyPair,
+    ) -> Result<Self, ScoreError> {
+        let signer_key_id = signer.verifying_key().key_id();
+        let entry_count = bundle.entries.len() as u64;
+        let digest = compute_pruned_digest(
+            bundle.opus_id,
+            bundle.octave_id,
+            bundle.from_seq,
+            bundle.to_seq,
+            &bundle.prev_hash,
+            &bundle.end_hash,
+            entry_count,
+            &bundle.bundle_hash,
+            pruned_at_ms,
+            signer_key_id,
+        )?;
+        let signature = signer.sign(&digest)?;
+        Ok(Self {
+            opus_id: bundle.opus_id,
+            octave_id: bundle.octave_id,
+            from_seq: bundle.from_seq,
+            to_seq: bundle.to_seq,
+            prev_hash: bundle.prev_hash,
+            end_hash: bundle.end_hash,
+            entry_count,
+            bundle_hash: bundle.bundle_hash,
+            pruned_at_ms,
+            signer_key_id,
+            signature,
+        })
+    }
+
+    /// Verifies the signed retention attestation.
+    pub fn verify(&self, vk: &VerifyingKey) -> Result<(), ScoreError> {
+        if vk.key_id() != self.signer_key_id {
+            return Err(ScoreError::ChainIntegrityViolation(
+                "pruned summary key_id mismatch".to_owned(),
+            ));
+        }
+        let digest = compute_pruned_digest(
+            self.opus_id,
+            self.octave_id,
+            self.from_seq,
+            self.to_seq,
+            &self.prev_hash,
+            &self.end_hash,
+            self.entry_count,
+            &self.bundle_hash,
+            self.pruned_at_ms,
+            self.signer_key_id,
+        )?;
+        vk.verify(&digest, &self.signature).map_err(|_| {
+            ScoreError::ChainIntegrityViolation("pruned summary signature invalid".to_owned())
+        })
+    }
+}
+
+/// Immutable cold-storage archive window bundling a contiguous range of [`SignedAuditEntry`]s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditBundle {
+    /// Owning `OpusId`.
+    pub opus_id: OpusId,
+    /// Owning `OctaveId`.
+    pub octave_id: OctaveId,
+    /// First entry sequence in this bundle.
+    pub from_seq: u64,
+    /// Last entry sequence in this bundle.
+    pub to_seq: u64,
+    /// Timestamp of earliest entry in this bundle.
+    pub first_timestamp_ms: u64,
+    /// Timestamp of latest entry in this bundle.
+    pub last_timestamp_ms: u64,
+    /// `prev_hash` entering `from_seq`.
+    pub prev_hash: [u8; 32],
+    /// `entry_hash` of `to_seq`.
+    pub end_hash: [u8; 32],
+    /// Contiguous signed entries contained in this window.
+    pub entries: Vec<SignedAuditEntry>,
+    /// `BLAKE3` digest committing to the entire bundle.
+    pub bundle_hash: [u8; 32],
+    /// Signer key fingerprint.
+    pub signer_key_id: KeyId,
+    /// `Ed25519` signature over `bundle_hash`.
+    pub signature: [u8; 64],
+}
+
+impl AuditBundle {
+    /// Packs and signs a contiguous non-empty window of [`SignedAuditEntry`]s into a cold bundle.
+    pub fn seal_window(
+        entries: Vec<SignedAuditEntry>,
+        signer: &SigningKeyPair,
+    ) -> Result<Self, ScoreError> {
+        let first = entries
+            .first()
+            .ok_or_else(|| ScoreError::Config("cannot create empty audit bundle".to_owned()))?;
+        let last = entries
+            .last()
+            .ok_or_else(|| ScoreError::Config("cannot create empty audit bundle".to_owned()))?;
+
+        let opus_id = first.opus_id;
+        let octave_id = first.octave_id;
+        let from_seq = first.seq;
+        let to_seq = last.seq;
+        let first_timestamp_ms = first.timestamp_ms;
+        let last_timestamp_ms = last.timestamp_ms;
+        let prev_hash = first.prev_hash;
+        let end_hash = last.entry_hash;
+
+        let mut enc = WireEncoder::new();
+        enc.write_bytes(BUNDLE_DOMAIN)?;
+        enc.write_id16(opus_id.as_bytes());
+        enc.write_id16(octave_id.as_bytes());
+        enc.write_u64(from_seq);
+        enc.write_u64(to_seq);
+        enc.write_bytes(&prev_hash)?;
+        enc.write_bytes(&end_hash)?;
+        for e in &entries {
+            enc.write_bytes(&e.entry_hash)?;
+        }
+        let bundle_hash = blake3_hash(&enc.finish());
+        let signer_key_id = signer.verifying_key().key_id();
+        let signature = signer.sign(&bundle_hash)?;
+
+        Ok(Self {
+            opus_id,
+            octave_id,
+            from_seq,
+            to_seq,
+            first_timestamp_ms,
+            last_timestamp_ms,
+            prev_hash,
+            end_hash,
+            entries,
+            bundle_hash,
+            signer_key_id,
+            signature,
+        })
+    }
+
+    /// Serializes this cold bundle into canonical binary bytes for archival storage.
+    pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, ScoreError> {
+        let mut enc = WireEncoder::new();
+        enc.write_bytes(BUNDLE_MAGIC)?;
+        enc.write_u8(ENTRY_VERSION);
+        enc.write_id16(self.opus_id.as_bytes());
+        enc.write_id16(self.octave_id.as_bytes());
+        enc.write_u64(self.from_seq);
+        enc.write_u64(self.to_seq);
+        enc.write_u64(self.first_timestamp_ms);
+        enc.write_u64(self.last_timestamp_ms);
+        enc.write_bytes(&self.prev_hash)?;
+        enc.write_bytes(&self.end_hash)?;
+        let count = u32::try_from(self.entries.len()).map_err(|_| ScoreError::InvalidEncoding)?;
+        enc.write_array_header(count);
+        for e in &self.entries {
+            enc.write_bytes(&e.to_canonical_bytes()?)?;
+        }
+        enc.write_bytes(&self.bundle_hash)?;
+        enc.write_id16(self.signer_key_id.as_bytes());
+        enc.write_bytes(&self.signature)?;
+        Ok(enc.finish())
+    }
+
+    /// Decodes a canonical binary [`AuditBundle`].
+    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, ScoreError> {
+        let mut dec = WireDecoder::new(bytes);
+        if dec.read_bytes()? != BUNDLE_MAGIC || dec.read_u8()? != ENTRY_VERSION {
+            return Err(ScoreError::InvalidEncoding);
+        }
+        let opus_id = OpusId::from_bytes(dec.read_id16()?);
+        let octave_id = OctaveId::from_bytes(dec.read_id16()?);
+        let from_seq = dec.read_u64()?;
+        let to_seq = dec.read_u64()?;
+        let first_timestamp_ms = dec.read_u64()?;
+        let last_timestamp_ms = dec.read_u64()?;
+        let prev_hash: [u8; 32] = dec
+            .read_bytes()?
+            .try_into()
+            .map_err(|_| ScoreError::InvalidEncoding)?;
+        let end_hash: [u8; 32] = dec
+            .read_bytes()?
+            .try_into()
+            .map_err(|_| ScoreError::InvalidEncoding)?;
+        let count = dec.enter_array()? as usize;
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            entries.push(SignedAuditEntry::from_canonical_bytes(dec.read_bytes()?)?);
+        }
+        dec.exit_array();
+        let bundle_hash: [u8; 32] = dec
+            .read_bytes()?
+            .try_into()
+            .map_err(|_| ScoreError::InvalidEncoding)?;
+        let signer_key_id = KeyId::from_bytes(dec.read_id16()?);
+        let signature: [u8; 64] = dec
+            .read_bytes()?
+            .try_into()
+            .map_err(|_| ScoreError::InvalidEncoding)?;
+        dec.finish()?;
+
+        Ok(Self {
+            opus_id,
+            octave_id,
+            from_seq,
+            to_seq,
+            first_timestamp_ms,
+            last_timestamp_ms,
+            prev_hash,
+            end_hash,
+            entries,
+            bundle_hash,
+            signer_key_id,
+            signature,
+        })
+    }
+}
+
+/// Verified tip summary returned by [`verify_audit_chain`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditChainTip {
+    /// Highest verified sequence number (`0` when empty with no checkpoint).
+    pub tip_seq: u64,
+    /// Hash of `tip_seq` (`[0u8; 32]` when empty with no checkpoint).
+    pub tip_hash: [u8; 32],
+    /// Number of individual entries verified.
+    pub verified_entries: usize,
+}
+
+/// Verifies a sequence of [`SignedAuditEntry`]s offline, optionally anchored to a prior
+/// [`AuditCheckpoint`] (from hot compaction) and/or known [`PrunedRangeSummary`] attestations.
+pub fn verify_audit_chain(
+    entries: &[SignedAuditEntry],
+    anchor: Option<&AuditCheckpoint>,
+    pruned_ranges: &[PrunedRangeSummary],
+    resolve_vk: impl Fn(KeyId) -> Option<VerifyingKey>,
+) -> Result<AuditChainTip, ScoreError> {
+    let (mut expected_seq, mut expected_prev_hash) = if let Some(cp) = anchor {
+        let cp_vk = resolve_vk(cp.signer_key_id).ok_or_else(|| {
+            ScoreError::ChainIntegrityViolation("unknown checkpoint signing key".to_owned())
+        })?;
+        cp.verify(&cp_vk)?;
+        (cp.end_seq + 1, cp.end_hash)
+    } else {
+        (1, [0u8; 32])
+    };
+
+    for summary in pruned_ranges {
+        let vk = resolve_vk(summary.signer_key_id).ok_or_else(|| {
+            ScoreError::ChainIntegrityViolation("unknown pruned summary signing key".to_owned())
+        })?;
+        summary.verify(&vk)?;
+    }
+
+    for entry in entries {
+        // Bridge any legitimately signed thinned range immediately preceding `entry.seq`.
+        while entry.seq > expected_seq {
+            let Some(bridge) = pruned_ranges
+                .iter()
+                .find(|p| p.from_seq == expected_seq && ct_eq(&p.prev_hash, &expected_prev_hash))
+            else {
+                return Err(ScoreError::ChainIntegrityViolation(format!(
+                    "missing audit entry at seq {expected_seq} (found {})",
+                    entry.seq
+                )));
+            };
+            expected_seq = bridge.to_seq + 1;
+            expected_prev_hash = bridge.end_hash;
+        }
+
+        if entry.seq != expected_seq {
+            return Err(ScoreError::ChainIntegrityViolation(format!(
+                "expected seq {expected_seq}, got {}",
+                entry.seq
+            )));
+        }
+        if !ct_eq(&entry.prev_hash, &expected_prev_hash) {
+            return Err(ScoreError::ChainIntegrityViolation(format!(
+                "broken prev_hash link at seq {}",
+                entry.seq
+            )));
+        }
+        let vk = resolve_vk(entry.signer_key_id).ok_or_else(|| {
+            ScoreError::ChainIntegrityViolation(format!(
+                "unknown signer key for entry {}",
+                entry.seq
+            ))
+        })?;
+        entry.verify(&vk)?;
+
+        expected_seq = entry.seq + 1;
+        expected_prev_hash = entry.entry_hash;
+    }
+
+    Ok(AuditChainTip {
+        tip_seq: expected_seq.saturating_sub(1),
+        tip_hash: expected_prev_hash,
+        verified_entries: entries.len(),
+    })
+}
+
+/// Checks a newly observed chain tip against a client's previously cached `(seq, hash)` checkpoint
+/// to catch server tail-truncation or history forks immediately.
+pub fn verify_no_rollback(
+    last_seen_seq: u64,
+    last_seen_hash: [u8; 32],
+    entries: &[SignedAuditEntry],
+    current_tip: AuditChainTip,
+) -> Result<(), ScoreError> {
+    if current_tip.tip_seq < last_seen_seq {
+        return Err(ScoreError::RollbackDetected {
+            expected_min_seq: last_seen_seq,
+            observed_seq: current_tip.tip_seq,
+        });
+    }
+    if last_seen_seq == current_tip.tip_seq && !ct_eq(&last_seen_hash, &current_tip.tip_hash) {
+        return Err(ScoreError::ChainIntegrityViolation(format!(
+            "split-view fork detected at seq {last_seen_seq}"
+        )));
+    }
+    if let Some(entry) = entries.iter().find(|e| e.seq == last_seen_seq)
+        && !ct_eq(&entry.entry_hash, &last_seen_hash)
+    {
+        return Err(ScoreError::ChainIntegrityViolation(format!(
+            "history rewritten at seq {last_seen_seq}"
+        )));
+    }
+    Ok(())
+}
+
+fn audit_envelope_ctx(opus_id: OpusId, octave_id: OctaveId, seq: u64) -> EnvelopeContext {
+    let mut rec = [0u8; 16];
+    rec[..4].copy_from_slice(ENTRY_MAGIC);
+    rec[8..].copy_from_slice(&seq.to_be_bytes());
+    EnvelopeContext {
+        opus_id,
+        octave_id,
+        record_id: RecordId::from_bytes(rec),
+        version: seq,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_entry_hash(
+    seq: u64,
+    opus_id: OpusId,
+    octave_id: OctaveId,
+    timestamp_ms: u64,
+    severity: AuditSeverity,
+    payload_mode: AuditPayloadMode,
+    prev_hash: &[u8; 32],
+    signer_key_id: KeyId,
+    payload_bytes: &[u8],
+) -> Result<[u8; 32], ScoreError> {
+    let mut enc = WireEncoder::new();
+    enc.write_bytes(ENTRY_HASH_DOMAIN)?;
+    enc.write_u64(seq);
+    enc.write_id16(opus_id.as_bytes());
+    enc.write_id16(octave_id.as_bytes());
+    enc.write_u64(timestamp_ms);
+    enc.write_u8(severity as u8);
+    enc.write_u8(payload_mode as u8);
+    enc.write_bytes(prev_hash)?;
+    enc.write_id16(signer_key_id.as_bytes());
+    enc.write_bytes(payload_bytes)?;
+    Ok(blake3_hash(&enc.finish()))
+}
+
+fn compute_checkpoint_digest(
+    opus_id: OpusId,
+    octave_id: OctaveId,
+    end_seq: u64,
+    end_hash: &[u8; 32],
+    created_at_ms: u64,
+    bundle_hash: Option<&[u8; 32]>,
+    signer_key_id: KeyId,
+) -> Result<[u8; 32], ScoreError> {
+    let mut enc = WireEncoder::new();
+    enc.write_bytes(CHECKPOINT_DOMAIN)?;
+    enc.write_id16(opus_id.as_bytes());
+    enc.write_id16(octave_id.as_bytes());
+    enc.write_u64(end_seq);
+    enc.write_bytes(end_hash)?;
+    enc.write_u64(created_at_ms);
+    match bundle_hash {
+        Some(h) => {
+            enc.write_bool(true);
+            enc.write_bytes(h)?;
+        }
+        None => enc.write_bool(false),
+    }
+    enc.write_id16(signer_key_id.as_bytes());
+    Ok(blake3_hash(&enc.finish()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_pruned_digest(
+    opus_id: OpusId,
+    octave_id: OctaveId,
+    from_seq: u64,
+    to_seq: u64,
+    prev_hash: &[u8; 32],
+    end_hash: &[u8; 32],
+    entry_count: u64,
+    bundle_hash: &[u8; 32],
+    pruned_at_ms: u64,
+    signer_key_id: KeyId,
+) -> Result<[u8; 32], ScoreError> {
+    let mut enc = WireEncoder::new();
+    enc.write_bytes(PRUNED_DOMAIN)?;
+    enc.write_id16(opus_id.as_bytes());
+    enc.write_id16(octave_id.as_bytes());
+    enc.write_u64(from_seq);
+    enc.write_u64(to_seq);
+    enc.write_bytes(prev_hash)?;
+    enc.write_bytes(end_hash)?;
+    enc.write_u64(entry_count);
+    enc.write_bytes(bundle_hash)?;
+    enc.write_u64(pruned_at_ms);
+    enc.write_id16(signer_key_id.as_bytes());
+    Ok(blake3_hash(&enc.finish()))
+}
+
+fn write_opt_id16(enc: &mut WireEncoder, id: Option<[u8; 16]>) {
+    match id {
+        Some(bytes) => {
+            enc.write_bool(true);
+            enc.write_id16(&bytes);
+        }
+        None => enc.write_bool(false),
+    }
+}
+
+fn read_opt_id16(dec: &mut WireDecoder<'_>) -> Result<Option<[u8; 16]>, ScoreError> {
+    if dec.read_bool()? {
+        Ok(Some(dec.read_id16()?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn write_opt_str(enc: &mut WireEncoder, s: Option<&str>) -> Result<(), ScoreError> {
+    match s {
+        Some(v) => {
+            enc.write_bool(true);
+            enc.write_str(v)?;
+        }
+        None => enc.write_bool(false),
+    }
+    Ok(())
+}
+
+fn read_opt_str(dec: &mut WireDecoder<'_>) -> Result<Option<String>, ScoreError> {
+    if dec.read_bool()? {
+        Ok(Some(dec.read_str()?.to_owned()))
+    } else {
+        Ok(None)
+    }
+}

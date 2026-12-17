@@ -14,7 +14,9 @@ pub mod storage;
 pub use client::{BrokerClient, BrokerClientBuilder};
 pub use config::{BrokerConfig, BrokerKeyBundle, PasswordPolicyPreset};
 pub use error::BrokerError;
-pub use protocol::{BrokerRequest, BrokerResponse, BrokerServerInfo, TransportSecurity};
+pub use protocol::{
+    BrokerRequest, BrokerResponse, BrokerServerInfo, OctaveWatchEvent, TransportSecurity,
+};
 pub use server::{
     BROKER_CHANNEL_PROLOGUE, BrokerServer, BrokerServerBuilder, BrokerShutdownHandle,
 };

@@ -69,6 +69,19 @@ pub trait CadenceStore {
         collection: Option<&str>,
         filter: RecordFilter,
     ) -> Result<Vec<StoredRecordRow>, CadenceError>;
+    /// Lists every record snapshot row for `(opus_id, octave_id)` including trashed and shredded
+    /// tombstones (used by [`crate::OctaveArchive`] export).
+    fn list_all_record_snapshots(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+    ) -> Result<Vec<StoredRecordRow>, CadenceError>;
+    /// Lists all locally stored encrypted attachment chunks for `(opus_id, octave_id)`.
+    fn list_all_blobs(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+    ) -> Result<Vec<EncryptedBlobChunk>, CadenceError>;
 
     /// Reads the last pulled relay sequence watermark for `cursor_key` (`0` if never synced).
     fn get_sync_cursor(&self, cursor_key: &str) -> Result<u64, CadenceError>;

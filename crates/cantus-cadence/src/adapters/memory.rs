@@ -142,6 +142,32 @@ impl CadenceStore for MemoryCadenceStore {
         Ok(out)
     }
 
+    fn list_all_record_snapshots(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+    ) -> Result<Vec<StoredRecordRow>, CadenceError> {
+        let s = self.read()?;
+        Ok(s.records
+            .values()
+            .filter(|row| row.opus_id == opus_id && row.octave_id == octave_id)
+            .cloned()
+            .collect())
+    }
+
+    fn list_all_blobs(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+    ) -> Result<Vec<EncryptedBlobChunk>, CadenceError> {
+        let s = self.read()?;
+        Ok(s.blobs
+            .values()
+            .filter(|b| b.opus_id == opus_id && b.octave_id == octave_id)
+            .cloned()
+            .collect())
+    }
+
     fn get_sync_cursor(&self, cursor_key: &str) -> Result<u64, CadenceError> {
         Ok(self.read()?.cursors.get(cursor_key).copied().unwrap_or(0))
     }

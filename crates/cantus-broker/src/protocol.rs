@@ -18,6 +18,7 @@ const BROKER_WIRE_VERSION: u8 = 1;
 const REQ_SERVER_INFO: u8 = 0x01;
 const REQ_SYNC: u8 = 0x02;
 const REQ_REGISTER_PRESENCE_PEER: u8 = 0x03;
+const REQ_WATCH_OCTAVE: u8 = 0x04;
 const REQ_BEGIN_LOGIN: u8 = 0x10;
 const REQ_FINISH_LOGIN: u8 = 0x11;
 const REQ_REGISTER_BLIND_USER: u8 = 0x12;
@@ -31,6 +32,7 @@ const REQ_LIST_GROUP_ROSTER: u8 = 0x22;
 const RESP_SERVER_INFO: u8 = 0x81;
 const RESP_SYNC: u8 = 0x82;
 const RESP_OK_EMPTY: u8 = 0x83;
+const RESP_WATCH_UPDATE: u8 = 0x84;
 const RESP_LOGIN_CHALLENGE: u8 = 0x90;
 const RESP_AUTH_SESSION: u8 = 0x91;
 const RESP_GROUP_ROSTER: u8 = 0xa0;
@@ -59,6 +61,21 @@ pub struct BrokerServerInfo {
     pub authority_verifying_key: VerifyingKey,
 }
 
+/// Push / long-poll wake-up event returned by [`BrokerRequest::WatchOctave`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OctaveWatchEvent {
+    /// Highest server-assigned op sequence observed for this `Octave`.
+    pub latest_op_seq: u64,
+    /// Monotonic ephemeral presence notification counter for this `Octave`.
+    pub presence_version: u64,
+    /// `true` when new encrypted ops arrived past `after_op_seq`.
+    pub has_new_ops: bool,
+    /// `true` when new ephemeral presence frames arrived past `after_presence_version`.
+    pub has_new_presence: bool,
+    /// `true` when the wait elapsed with no new changes.
+    pub timed_out: bool,
+}
+
 /// Top-level canonical RPC request sent from a client to `cantus-broker`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrokerRequest {
@@ -74,6 +91,20 @@ pub enum BrokerRequest {
         octave_id: OctaveId,
         /// Subscribing client device identifier.
         device_id: DeviceId,
+    },
+    /// Blocks until new encrypted ops or presence frames arrive for `(opus_id, octave_id)` or
+    /// `timeout_ms` elapses (capped at 30 seconds server-side).
+    WatchOctave {
+        /// Target `Opus` identifier.
+        opus_id: OpusId,
+        /// Target `Octave` identifier.
+        octave_id: OctaveId,
+        /// Last op sequence number already synced by the caller.
+        after_op_seq: u64,
+        /// Last presence notification version observed by the caller.
+        after_presence_version: u64,
+        /// Maximum wait duration in milliseconds.
+        timeout_ms: u64,
     },
     /// Blind Mode 3 password login Step 1 (receives only the client-hashed username digest).
     BeginPasswordLogin {
@@ -145,6 +176,8 @@ pub enum BrokerResponse {
     Sync(SyncWireResponse),
     /// Empty acknowledgment.
     OkEmpty,
+    /// Push / long-poll wake-up event for an `Octave`.
+    WatchUpdate(OctaveWatchEvent),
     /// One-time zero-knowledge login challenge.
     LoginChallenge(LoginChallenge),
     /// Authenticated session carrying offline-verifiable `IdentityToken` + encrypted UMK envelope.
@@ -411,6 +444,20 @@ impl BrokerRequest {
                 enc.write_u8(REQ_LIST_GROUP_ROSTER);
                 enc.write_id16(group_id.as_bytes());
             }
+            Self::WatchOctave {
+                opus_id,
+                octave_id,
+                after_op_seq,
+                after_presence_version,
+                timeout_ms,
+            } => {
+                enc.write_u8(REQ_WATCH_OCTAVE);
+                enc.write_id16(opus_id.as_bytes());
+                enc.write_id16(octave_id.as_bytes());
+                enc.write_u64(*after_op_seq);
+                enc.write_u64(*after_presence_version);
+                enc.write_u64(*timeout_ms);
+            }
         }
         Ok(enc.finish())
     }
@@ -431,6 +478,13 @@ impl BrokerRequest {
                 opus_id: OpusId::from_bytes(dec.read_id16()?),
                 octave_id: OctaveId::from_bytes(dec.read_id16()?),
                 device_id: DeviceId::from_bytes(dec.read_id16()?),
+            },
+            REQ_WATCH_OCTAVE => Self::WatchOctave {
+                opus_id: OpusId::from_bytes(dec.read_id16()?),
+                octave_id: OctaveId::from_bytes(dec.read_id16()?),
+                after_op_seq: dec.read_u64()?,
+                after_presence_version: dec.read_u64()?,
+                timeout_ms: dec.read_u64()?,
             },
             REQ_BEGIN_LOGIN => {
                 let opus_id = OpusId::from_bytes(dec.read_id16()?);
@@ -576,6 +630,14 @@ impl BrokerResponse {
                 enc.write_bytes(&sync_resp.encode()?)?;
             }
             Self::OkEmpty => enc.write_u8(RESP_OK_EMPTY),
+            Self::WatchUpdate(ev) => {
+                enc.write_u8(RESP_WATCH_UPDATE);
+                enc.write_u64(ev.latest_op_seq);
+                enc.write_u64(ev.presence_version);
+                enc.write_bool(ev.has_new_ops);
+                enc.write_bool(ev.has_new_presence);
+                enc.write_bool(ev.timed_out);
+            }
             Self::LoginChallenge(ch) => {
                 enc.write_u8(RESP_LOGIN_CHALLENGE);
                 enc.write_bytes(&ch.challenge_id)?;
@@ -645,6 +707,13 @@ impl BrokerResponse {
             }
             RESP_SYNC => Self::Sync(SyncWireResponse::decode(dec.read_bytes()?)?),
             RESP_OK_EMPTY => Self::OkEmpty,
+            RESP_WATCH_UPDATE => Self::WatchUpdate(OctaveWatchEvent {
+                latest_op_seq: dec.read_u64()?,
+                presence_version: dec.read_u64()?,
+                has_new_ops: dec.read_bool()?,
+                has_new_presence: dec.read_bool()?,
+                timed_out: dec.read_bool()?,
+            }),
             RESP_LOGIN_CHALLENGE => {
                 let challenge_id: [u8; 16] = dec
                     .read_bytes()?

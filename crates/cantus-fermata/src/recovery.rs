@@ -80,6 +80,16 @@ impl RecoveryKit {
         Ok(Self { secret })
     }
 
+    /// Derives a domain-separated 256-bit [`crate::EpochKey`] (`epoch = 1`) from this recovery kit
+    /// without exposing raw recovery key bytes (e.g., for standalone Signal-style encrypted backups).
+    pub fn derive_subkey(&self, context: &str) -> Result<crate::keys::EpochKey, FermataError> {
+        let mut derived = prim::kdf_derive_key(context, self.secret.as_slice());
+        let key_id = crate::keys::KeyId::derive(context, &derived);
+        let secret = SecretBytes::from_vec(derived.to_vec());
+        zeroize_slice(&mut derived);
+        crate::keys::EpochKey::from_bytes(key_id, 1, secret)
+    }
+
     /// Wraps a [`UserMasterKey`] so it can later be recovered offline with this kit.
     pub fn wrap_master_key(&self, master_key: &UserMasterKey) -> Result<Vec<u8>, FermataError> {
         let mut wrap_key = prim::kdf_derive_key(RECOVERY_WRAP_CTX, self.secret.as_slice());

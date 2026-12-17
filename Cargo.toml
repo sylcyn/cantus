@@ -6,6 +6,7 @@ members = [
     "crates/cantus-clef",
     "crates/cantus-keysig",
     "crates/cantus-cadence",
+    "crates/cantus-score",
     "crates/cantus-ffi",
     "crates/cantus-broker",
 ]

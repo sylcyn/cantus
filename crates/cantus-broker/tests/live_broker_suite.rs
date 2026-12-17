@@ -536,3 +536,103 @@ fn live_mode3_remote_blind_registration_passkey_and_signed_roster_rpcs() -> Resu
     broker.shutdown();
     Ok(())
 }
+
+#[test]
+fn live_watch_octave_wakes_immediately_on_op_push_presence_and_times_out_cleanly()
+-> Result<(), BrokerError> {
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let mut broker = BrokerServer::builder()
+        .bind("127.0.0.1:0")
+        .with_argon2_params(FAST_ARGON2)
+        .start()?;
+    let addr = broker.local_addr();
+    let node_vk = broker.node_verifying_key();
+    let opus = OpusId::DEFAULT;
+    let octave = OctaveId::DEFAULT;
+    let t0: u64 = 1_766_800_000_000;
+    let key = EpochKey::generate(1)?;
+
+    // 1. Watching with no incoming activity returns `timed_out: true`.
+    let watcher_client = BrokerClient::builder()
+        .connect_to(addr)
+        .expect_server_key(node_vk)
+        .connect()?;
+    let idle = watcher_client.watch_octave(opus, octave, 0, 0, Duration::from_millis(60))?;
+    assert!(idle.timed_out);
+    assert!(!idle.has_new_ops);
+
+    // 2. Start blocking `watch_octave` on a background thread, then push an encrypted op from Peer A.
+    let started = Instant::now();
+    let watcher_handle = thread::spawn(move || {
+        watcher_client.watch_octave(opus, octave, 0, 0, Duration::from_secs(5))
+    });
+
+    thread::sleep(Duration::from_millis(40));
+    let pusher_client = BrokerClient::builder()
+        .connect_to(addr)
+        .expect_server_key(node_vk)
+        .connect()?;
+    let mut eng_a = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        opus,
+        octave,
+        DeviceId::from_bytes([1; 16]),
+        t0,
+    );
+    eng_a.set_field(
+        RecordId::from_bytes([0xde; 16]),
+        "tasks",
+        "title",
+        FieldValue::Text("Instant push wake-up".to_owned()),
+        ConflictPolicy::LastWriteWins,
+        &key,
+        t0 + 10,
+    )?;
+    let _ = eng_a.sync_with(&pusher_client, "broker", &key, t0 + 20)?;
+
+    let wake_ev = watcher_handle
+        .join()
+        .map_err(|_| BrokerError::Io("watcher thread panicked".to_owned()))??;
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(wake_ev.has_new_ops);
+    assert!(!wake_ev.timed_out);
+    assert!(wake_ev.latest_op_seq >= 1);
+
+    // 3. Presence broadcast also wakes a watcher cleanly!
+    let dev_a = DeviceId::from_bytes([1; 16]);
+    let dev_b = DeviceId::from_bytes([2; 16]);
+    pusher_client.register_presence_peer(opus, octave, dev_a)?;
+    pusher_client.register_presence_peer(opus, octave, dev_b)?;
+    eng_a.publish_presence(
+        &pusher_client,
+        &PresenceUpdate {
+            opus_id: opus,
+            octave_id: octave,
+            user_id: cantus_core::UserId::from_bytes([0x11; 16]),
+            device_id: dev_a,
+            record_id: RecordId::from_bytes([0xde; 16]),
+            field_name: "title".to_owned(),
+            cursor_anchor: cantus_cadence::CursorAnchor { after: None },
+            selection_end: None,
+            typing: true,
+            updated_at_ms: t0 + 30,
+        },
+        &key,
+    )?;
+
+    let pres_ev = pusher_client.watch_octave(
+        opus,
+        octave,
+        wake_ev.latest_op_seq,
+        0,
+        Duration::from_millis(500),
+    )?;
+    assert!(pres_ev.has_new_presence);
+    assert!(!pres_ev.timed_out);
+
+    drop(pusher_client);
+    broker.shutdown();
+    Ok(())
+}

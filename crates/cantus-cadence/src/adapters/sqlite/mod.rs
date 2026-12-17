@@ -355,6 +355,69 @@ impl CadenceStore for SqliteCadenceStore {
         Ok(out)
     }
 
+    fn list_all_record_snapshots(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+    ) -> Result<Vec<StoredRecordRow>, CadenceError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT record_id, opus_id, octave_id, collection, trashed_at_hlc, shredded, updated_at_hlc, fermata_snapshot
+                 FROM cadence_records
+                 WHERE opus_id = ?1 AND octave_id = ?2
+                 ORDER BY record_id ASC",
+            )
+            .map_err(map_sql_err)?;
+        let mut rows = stmt
+            .query(params![
+                opus_id.as_bytes().as_slice(),
+                octave_id.as_bytes().as_slice()
+            ])
+            .map_err(map_sql_err)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(map_sql_err)? {
+            out.push(decode_record_row(row)?);
+        }
+        Ok(out)
+    }
+
+    fn list_all_blobs(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+    ) -> Result<Vec<EncryptedBlobChunk>, CadenceError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT chunk_hash, opus_id, octave_id, fermata_envelope
+                 FROM cadence_blobs
+                 WHERE opus_id = ?1 AND octave_id = ?2
+                 ORDER BY chunk_hash ASC",
+            )
+            .map_err(map_sql_err)?;
+        let mut rows = stmt
+            .query(params![
+                opus_id.as_bytes().as_slice(),
+                octave_id.as_bytes().as_slice()
+            ])
+            .map_err(map_sql_err)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(map_sql_err)? {
+            let h: Vec<u8> = row.get(0).map_err(map_sql_err)?;
+            let oid: Vec<u8> = row.get(1).map_err(map_sql_err)?;
+            let oct: Vec<u8> = row.get(2).map_err(map_sql_err)?;
+            let env: Vec<u8> = row.get(3).map_err(map_sql_err)?;
+            out.push(EncryptedBlobChunk {
+                chunk_hash: to_arr::<32>(&h)?,
+                opus_id: OpusId::from_bytes(to_arr::<16>(&oid)?),
+                octave_id: OctaveId::from_bytes(to_arr::<16>(&oct)?),
+                fermata_envelope: env,
+            });
+        }
+        Ok(out)
+    }
+
     fn get_sync_cursor(&self, cursor_key: &str) -> Result<u64, CadenceError> {
         let conn = self.lock_conn()?;
         let seq: Option<i64> = conn

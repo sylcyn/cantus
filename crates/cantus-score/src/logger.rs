@@ -1,0 +1,208 @@
+//! Serilog-style fluent [`ScoreLogger`] pipeline fanning signed, hash-chained audit entries out
+//! to any number of pluggable [`AuditSink`]s.
+
+use std::sync::{Arc, Mutex};
+
+use cantus_core::{OctaveId, OpusId};
+use cantus_fermata::{EpochKey, SigningKeyPair, VerifyingKey};
+
+use crate::domain::{AuditEvent, AuditSeverity, SignedAuditEntry};
+use crate::error::ScoreError;
+use crate::retention::{RetentionPolicy, RetentionReport, execute_retention};
+use crate::sinks::{AuditSink, ColdBundleStore, HotAuditStore};
+
+enum PayloadSecurity {
+    Unconfigured,
+    Encrypted(EpochKey),
+    PlaintextOptIn,
+}
+
+/// Fluent Serilog-style builder for [`ScoreLogger`].
+pub struct ScoreLoggerBuilder {
+    opus_id: OpusId,
+    octave_id: OctaveId,
+    signer: SigningKeyPair,
+    min_severity: AuditSeverity,
+    security: PayloadSecurity,
+    sinks: Vec<Arc<dyn AuditSink>>,
+    retention: RetentionPolicy,
+    initial_tip: (u64, [u8; 32]),
+}
+
+impl ScoreLoggerBuilder {
+    /// Sets the minimum [`AuditSeverity`] recorded (events below this threshold are skipped).
+    #[must_use]
+    pub const fn minimum_severity(mut self, level: AuditSeverity) -> Self {
+        self.min_severity = level;
+        self
+    }
+
+    /// Configures default hostile-cloud `Fermata` encryption using `audit_key`.
+    #[must_use]
+    pub fn encrypted_with(mut self, audit_key: EpochKey) -> Self {
+        self.security = PayloadSecurity::Encrypted(audit_key);
+        self
+    }
+
+    /// Explicitly opts into plaintext audit payloads (e.g., for trusted self-hosted home ops).
+    #[must_use]
+    pub fn allow_plaintext_opt_in(mut self) -> Self {
+        self.security = PayloadSecurity::PlaintextOptIn;
+        self
+    }
+
+    /// Adds a pluggable [`AuditSink`] to the fan-out pipeline (chainable for multiple sinks).
+    #[must_use]
+    pub fn write_to(mut self, sink: Arc<dyn AuditSink>) -> Self {
+        self.sinks.push(sink);
+        self
+    }
+
+    /// Resumes the chain from an existing [`HotAuditStore`]'s persisted tip `(seq, hash)`.
+    pub fn resume_from<H: HotAuditStore>(mut self, store: &H) -> Result<Self, ScoreError> {
+        self.initial_tip = store.latest_tip(self.opus_id, self.octave_id)?;
+        Ok(self)
+    }
+
+    /// Configures tiered retention & cold-bundle compaction rules.
+    #[must_use]
+    pub const fn with_retention(mut self, policy: RetentionPolicy) -> Self {
+        self.retention = policy;
+        self
+    }
+
+    /// Builds the [`ScoreLogger`], failing closed if neither encryption nor explicit plaintext
+    /// opt-in was selected.
+    pub fn build(self) -> Result<ScoreLogger, ScoreError> {
+        let encrypt_key = match self.security {
+            PayloadSecurity::Encrypted(ek) => Some(ek),
+            PayloadSecurity::PlaintextOptIn => None,
+            PayloadSecurity::Unconfigured => {
+                return Err(ScoreError::Config(
+                    "configure either encrypted_with(...) or allow_plaintext_opt_in()".to_owned(),
+                ));
+            }
+        };
+        Ok(ScoreLogger {
+            opus_id: self.opus_id,
+            octave_id: self.octave_id,
+            default_signer: self.signer,
+            min_severity: self.min_severity,
+            encrypt_key,
+            sinks: self.sinks,
+            retention: self.retention,
+            tip: Mutex::new(self.initial_tip),
+        })
+    }
+}
+
+/// Thread-safe, Serilog-style tamper-evident cryptographic audit logger.
+pub struct ScoreLogger {
+    opus_id: OpusId,
+    octave_id: OctaveId,
+    default_signer: SigningKeyPair,
+    min_severity: AuditSeverity,
+    encrypt_key: Option<EpochKey>,
+    sinks: Vec<Arc<dyn AuditSink>>,
+    retention: RetentionPolicy,
+    tip: Mutex<(u64, [u8; 32])>,
+}
+
+impl ScoreLogger {
+    /// Starts a fluent [`ScoreLoggerBuilder`] scoped to `(opus_id, octave_id)`.
+    pub fn builder(
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        default_signer: SigningKeyPair,
+    ) -> ScoreLoggerBuilder {
+        ScoreLoggerBuilder {
+            opus_id,
+            octave_id,
+            signer: default_signer,
+            min_severity: AuditSeverity::Info,
+            security: PayloadSecurity::Unconfigured,
+            sinks: Vec::new(),
+            retention: RetentionPolicy::default(),
+            initial_tip: (0, [0u8; 32]),
+        }
+    }
+
+    /// Returns the default signer's public `Ed25519` [`VerifyingKey`].
+    pub fn verifying_key(&self) -> VerifyingKey {
+        self.default_signer.verifying_key()
+    }
+
+    /// Returns the active [`RetentionPolicy`].
+    pub const fn retention_policy(&self) -> RetentionPolicy {
+        self.retention
+    }
+
+    /// Logs an [`AuditEvent`] signed by the logger's default authority key, fanning out to all sinks.
+    ///
+    /// Returns `Ok(None)` when `event.severity < minimum_severity`.
+    pub fn log(
+        &self,
+        event: &AuditEvent,
+        now_ms: u64,
+    ) -> Result<Option<SignedAuditEntry>, ScoreError> {
+        self.log_signed_by(event, &self.default_signer, now_ms)
+    }
+
+    /// Logs an [`AuditEvent`] signed directly by an acting user or admin's own [`SigningKeyPair`]
+    /// (preventing even a compromised server from forging user-initiated sovereignty actions).
+    pub fn log_signed_by(
+        &self,
+        event: &AuditEvent,
+        actor_signer: &SigningKeyPair,
+        now_ms: u64,
+    ) -> Result<Option<SignedAuditEntry>, ScoreError> {
+        if event.severity < self.min_severity {
+            return Ok(None);
+        }
+
+        let mut tip_guard = self
+            .tip
+            .lock()
+            .map_err(|_| ScoreError::Storage("logger tip lock poisoned".to_owned()))?;
+        let next_seq = tip_guard.0.saturating_add(1);
+        let prev_hash = tip_guard.1;
+
+        let entry = SignedAuditEntry::create(
+            next_seq,
+            self.opus_id,
+            self.octave_id,
+            now_ms,
+            prev_hash,
+            event,
+            self.encrypt_key.as_ref(),
+            actor_signer,
+        )?;
+
+        for sink in &self.sinks {
+            sink.write_entry(&entry)?;
+        }
+
+        *tip_guard = (entry.seq, entry.entry_hash);
+        drop(tip_guard);
+        Ok(Some(entry))
+    }
+
+    /// Executes tiered retention (`Hot -> Cold Bundles -> Hard Expiry` + optional signed thinning)
+    /// signed by this logger's authority key.
+    pub fn compact_and_prune<H: HotAuditStore, C: ColdBundleStore>(
+        &self,
+        hot: &H,
+        cold: &C,
+        now_ms: u64,
+    ) -> Result<RetentionReport, ScoreError> {
+        execute_retention(
+            self.retention,
+            self.opus_id,
+            self.octave_id,
+            hot,
+            cold,
+            &self.default_signer,
+            now_ms,
+        )
+    }
+}

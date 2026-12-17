@@ -20,7 +20,9 @@ use cantus_core::{DeviceId, GroupId, OctaveId, OpusId, UserId};
 use cantus_fermata::{ChannelInitiator, SigningKeyPair, TransportSession, VerifyingKey};
 
 use crate::error::BrokerError;
-use crate::protocol::{BrokerRequest, BrokerResponse, BrokerServerInfo, TransportSecurity};
+use crate::protocol::{
+    BrokerRequest, BrokerResponse, BrokerServerInfo, OctaveWatchEvent, TransportSecurity,
+};
 use crate::server::BROKER_CHANNEL_PROLOGUE;
 
 /// Fluent builder for [`BrokerClient`].
@@ -140,30 +142,79 @@ impl BrokerClient {
     }
 
     fn rpc(&self, req: &BrokerRequest) -> Result<BrokerResponse, BrokerError> {
+        self.rpc_with_read_timeout(req, None)
+    }
+
+    fn rpc_with_read_timeout(
+        &self,
+        req: &BrokerRequest,
+        override_read_timeout: Option<Duration>,
+    ) -> Result<BrokerResponse, BrokerError> {
         let plain_req = req.encode()?;
         let mut guard = self
             .conn
             .lock()
             .map_err(|_| BrokerError::Io("client connection lock poisoned".to_owned()))?;
         let ClientConn { stream, session } = &mut *guard;
-        let raw_resp = if let Some(sess) = session.as_mut() {
+        let prev_timeout = if let Some(t) = override_read_timeout {
+            let old = stream.read_timeout().ok().flatten();
+            let _ = stream.set_read_timeout(Some(t));
+            Some(old)
+        } else {
+            None
+        };
+        let raw_resp_res = if let Some(sess) = session.as_mut() {
             let enc_req = sess.seal_frame(&plain_req)?;
             write_length_prefixed(stream, &enc_req)?;
-            let enc_resp = read_length_prefixed(stream)?
-                .ok_or_else(|| BrokerError::Io("broker closed connection".to_owned()))?;
-            sess.open_frame(&enc_resp)?
+            read_length_prefixed(stream)?.map_or_else(
+                || Err(BrokerError::Io("broker closed connection".to_owned())),
+                |enc| sess.open_frame(&enc).map_err(BrokerError::from),
+            )
         } else {
             write_length_prefixed(stream, &plain_req)?;
             read_length_prefixed(stream)?
-                .ok_or_else(|| BrokerError::Io("broker closed connection".to_owned()))?
+                .ok_or_else(|| BrokerError::Io("broker closed connection".to_owned()))
         };
+        if let Some(old) = prev_timeout {
+            let _ = stream.set_read_timeout(old);
+        }
         drop(guard);
 
+        let raw_resp = raw_resp_res?;
         let resp = BrokerResponse::decode(&raw_resp)?;
         if let BrokerResponse::Error(msg) = resp {
             return Err(BrokerError::Protocol(msg));
         }
         Ok(resp)
+    }
+
+    /// Watches `(opus_id, octave_id)` over the encrypted broker channel, waking up immediately when
+    /// a sibling device pushes new encrypted ops or presence frames (or after `timeout`).
+    pub fn watch_octave(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        after_op_seq: u64,
+        after_presence_version: u64,
+        timeout: Duration,
+    ) -> Result<OctaveWatchEvent, BrokerError> {
+        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        let read_budget = timeout.saturating_add(Duration::from_secs(2));
+        match self.rpc_with_read_timeout(
+            &BrokerRequest::WatchOctave {
+                opus_id,
+                octave_id,
+                after_op_seq,
+                after_presence_version,
+                timeout_ms,
+            },
+            Some(read_budget),
+        )? {
+            BrokerResponse::WatchUpdate(ev) => Ok(ev),
+            _ => Err(BrokerError::Protocol(
+                "unexpected WatchOctave response".to_owned(),
+            )),
+        }
     }
 
     /// Queries the connected broker's 4-part version and public verifying keys.

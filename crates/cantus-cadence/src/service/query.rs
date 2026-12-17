@@ -14,6 +14,7 @@ use crate::domain::record::{FieldValue, RecordState};
 use crate::error::CadenceError;
 use crate::ports::store::CadenceStore;
 use crate::service::engine::CadenceEngine;
+use crate::service::search::{SearchHit, SearchMode};
 use crate::service::unit_of_work::SaveSummary;
 
 /// Sort ordering for fluent query clauses (`order_by_asc` / `order_by_desc`).
@@ -849,6 +850,17 @@ impl<'a, S: CadenceStore, T: CantusEntity> TypedCollection<'a, S, T> {
     /// Counts all active entities in this collection.
     pub fn count_active(&self) -> Result<usize, CadenceError> {
         self.query().count()
+    }
+
+    /// Searches indexed text & collaborative text fields of `T` (exact + prefix ranked).
+    pub fn search(
+        &self,
+        query: &str,
+        mode: SearchMode,
+        limit: usize,
+    ) -> Result<Vec<(T, SearchHit)>, CadenceError> {
+        self.engine
+            .search_entities::<T>(query, mode, limit, self.epoch_key)
     }
 }
 

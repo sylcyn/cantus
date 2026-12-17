@@ -46,11 +46,17 @@ pub use domain::text_crdt::{CharId, CursorAnchor, TextCrdt, TextOp};
 pub use error::CadenceError;
 pub use ports::store::{CadenceStore, StoredRecordRow};
 pub use ports::transport::SyncTransport;
+pub use service::archive::{
+    ArchiveExportOptions, ArchiveHeader, ArchiveKey, ArchiveKeyMode, ArchiveScope,
+    BackupDescriptor, GfsRetentionPolicy, GfsRetentionPolicyBuilder, ImportMode, ImportSummary,
+    OctaveArchive, RetentionPlan,
+};
 pub use service::engine::{CadenceEngine, SyncSummary};
 pub use service::hooks::{ChangeEvent, ChangeKind, ChangeListenerId, ChangeSource};
 pub use service::query::{
     RecordQuery, SortDirection, TypedCollection, TypedCollectionMut, TypedQuery,
 };
+pub use service::search::{SearchHit, SearchMode};
 pub use service::unit_of_work::{SaveSummary, UnitOfWork};
 
 /// Logical sub-channel over a `SyncTransport` connection.

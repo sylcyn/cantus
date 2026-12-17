@@ -3,25 +3,146 @@
 //! Serves both blind `Clef` identity endpoints and blind `Cadence` sync/presence/blob relay
 //! endpoints over `std::net::TcpListener` with zero async runtime dependencies.
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use cantus_cadence::{dispatch_sync_request, read_length_prefixed, write_length_prefixed};
+use cantus_cadence::{
+    SyncTransport, SyncWireRequest, SyncWireResponse, dispatch_sync_request, read_length_prefixed,
+    write_length_prefixed,
+};
 use cantus_clef::{ClefService, PasswordPolicy, SharedSqliteConnection, SqliteClefStore};
 use cantus_core::migration::MigrationReport;
+use cantus_core::{OctaveId, OpusId};
 use cantus_fermata::{Argon2Params, ChannelResponder, EpochKey, SigningKeyPair, VerifyingKey};
 
 use crate::config::{BrokerConfig, BrokerKeyBundle};
 use crate::error::BrokerError;
-use crate::protocol::{BrokerRequest, BrokerResponse, BrokerServerInfo, TransportSecurity};
+use crate::protocol::{
+    BrokerRequest, BrokerResponse, BrokerServerInfo, OctaveWatchEvent, TransportSecurity,
+};
 use crate::storage::BrokerRelayStore;
 
 /// Handshake prologue separating `cantus-broker` connections from LAN P2P or other channels.
 pub const BROKER_CHANNEL_PROLOGUE: &[u8] = b"cantus.broker.v1";
+const MAX_WATCH_TIMEOUT_MS: u64 = 30_000;
+
+#[derive(Default)]
+struct WatchHubInner {
+    octaves: BTreeMap<(OpusId, OctaveId), (u64, u64)>,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct OctaveWatchHub {
+    state: Mutex<WatchHubInner>,
+    cond: Condvar,
+}
+
+impl OctaveWatchHub {
+    fn notify_ops(&self, opus_id: OpusId, octave_id: OctaveId, latest_seq: u64) {
+        if let Ok(mut guard) = self.state.lock() {
+            let entry = guard.octaves.entry((opus_id, octave_id)).or_insert((0, 0));
+            if latest_seq > entry.0 {
+                entry.0 = latest_seq;
+                self.cond.notify_all();
+            }
+        }
+    }
+
+    fn notify_presence(&self, opus_id: OpusId, octave_id: OctaveId) {
+        if let Ok(mut guard) = self.state.lock() {
+            let entry = guard.octaves.entry((opus_id, octave_id)).or_insert((0, 0));
+            entry.1 = entry.1.saturating_add(1);
+            self.cond.notify_all();
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.closed = true;
+            self.cond.notify_all();
+        }
+    }
+
+    fn wait(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        after_op_seq: u64,
+        after_presence_version: u64,
+        timeout: Duration,
+    ) -> OctaveWatchEvent {
+        let deadline = Instant::now() + timeout;
+        let Ok(mut guard) = self.state.lock() else {
+            return OctaveWatchEvent {
+                latest_op_seq: after_op_seq,
+                presence_version: after_presence_version,
+                has_new_ops: false,
+                has_new_presence: false,
+                timed_out: true,
+            };
+        };
+
+        loop {
+            let (cur_op, cur_pres) = guard
+                .octaves
+                .get(&(opus_id, octave_id))
+                .copied()
+                .unwrap_or((0, 0));
+            let has_new_ops = cur_op > after_op_seq;
+            let has_new_presence = cur_pres > after_presence_version;
+            if has_new_ops || has_new_presence || guard.closed {
+                return OctaveWatchEvent {
+                    latest_op_seq: cur_op,
+                    presence_version: cur_pres,
+                    has_new_ops,
+                    has_new_presence,
+                    timed_out: !has_new_ops && !has_new_presence,
+                };
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return OctaveWatchEvent {
+                    latest_op_seq: cur_op,
+                    presence_version: cur_pres,
+                    has_new_ops: false,
+                    has_new_presence: false,
+                    timed_out: true,
+                };
+            };
+            let Ok((next_guard, wait_res)) = self.cond.wait_timeout(guard, remaining) else {
+                return OctaveWatchEvent {
+                    latest_op_seq: cur_op,
+                    presence_version: cur_pres,
+                    has_new_ops: false,
+                    has_new_presence: false,
+                    timed_out: true,
+                };
+            };
+            guard = next_guard;
+            if wait_res.timed_out() {
+                let (fin_op, fin_pres) = guard
+                    .octaves
+                    .get(&(opus_id, octave_id))
+                    .copied()
+                    .unwrap_or((0, 0));
+                let ops = fin_op > after_op_seq;
+                let pres = fin_pres > after_presence_version;
+                return OctaveWatchEvent {
+                    latest_op_seq: fin_op,
+                    presence_version: fin_pres,
+                    has_new_ops: ops,
+                    has_new_presence: pres,
+                    timed_out: !ops && !pres,
+                };
+            }
+        }
+    }
+}
 
 enum SqliteTarget {
     InMemory,
@@ -189,10 +310,12 @@ impl BrokerServerBuilder {
 
         let node_verifying_key = node_identity.verifying_key();
         let authority_verifying_key = clef.authority_verifying_key();
+        let watch_hub = Arc::new(OctaveWatchHub::default());
         let state = Arc::new(BrokerSharedState {
             node_identity,
             clef: Arc::clone(&clef),
             relay: Arc::clone(&relay),
+            watch_hub: Arc::clone(&watch_hub),
             security: self.security,
             io_timeout: self.io_timeout,
         });
@@ -223,6 +346,7 @@ impl BrokerServerBuilder {
             security: self.security,
             clef,
             relay,
+            watch_hub,
             shutdown,
             accept_thread: Some(accept_thread),
         })
@@ -233,6 +357,7 @@ struct BrokerSharedState {
     node_identity: SigningKeyPair,
     clef: Arc<ClefService<SqliteClefStore>>,
     relay: Arc<BrokerRelayStore>,
+    watch_hub: Arc<OctaveWatchHub>,
     security: TransportSecurity,
     io_timeout: Duration,
 }
@@ -277,6 +402,54 @@ fn handle_connection(mut stream: TcpStream, state: &BrokerSharedState) -> Result
     Ok(())
 }
 
+fn handle_sync_request(state: &BrokerSharedState, sync_req: &SyncWireRequest) -> BrokerResponse {
+    let sync_resp = dispatch_sync_request(state.relay.as_ref(), sync_req);
+    match (sync_req, &sync_resp) {
+        (
+            SyncWireRequest::PushOps {
+                opus_id, octave_id, ..
+            },
+            SyncWireResponse::PushOpsAck { acks },
+        ) => {
+            if let Some(max_seq) = acks.iter().map(|(_, seq)| *seq).max() {
+                state.watch_hub.notify_ops(*opus_id, *octave_id, max_seq);
+            }
+        }
+        (SyncWireRequest::BroadcastPresence { frame }, SyncWireResponse::OkEmpty) => {
+            state
+                .watch_hub
+                .notify_presence(frame.opus_id, frame.octave_id);
+        }
+        _ => {}
+    }
+    BrokerResponse::Sync(sync_resp)
+}
+
+fn handle_watch_octave(
+    state: &BrokerSharedState,
+    opus_id: OpusId,
+    octave_id: OctaveId,
+    after_op_seq: u64,
+    after_presence_version: u64,
+    timeout_ms: u64,
+) -> BrokerResponse {
+    if let Ok(existing) = state.relay.pull_ops(opus_id, octave_id, after_op_seq, 1)
+        && let Some(first_seq) = existing.first().and_then(|op| op.server_seq)
+    {
+        state.watch_hub.notify_ops(opus_id, octave_id, first_seq);
+    }
+    let clamped = Duration::from_millis(timeout_ms.min(MAX_WATCH_TIMEOUT_MS));
+    let ev = state.watch_hub.wait(
+        opus_id,
+        octave_id,
+        after_op_seq,
+        after_presence_version,
+        clamped,
+    );
+    BrokerResponse::WatchUpdate(ev)
+}
+
+#[allow(clippy::too_many_lines)]
 fn dispatch_broker_bytes(state: &BrokerSharedState, req_bytes: &[u8]) -> BrokerResponse {
     let req = match BrokerRequest::decode(req_bytes) {
         Ok(r) => r,
@@ -289,9 +462,21 @@ fn dispatch_broker_bytes(state: &BrokerSharedState, req_bytes: &[u8]) -> BrokerR
             node_verifying_key: state.node_identity.verifying_key(),
             authority_verifying_key: state.clef.authority_verifying_key(),
         }),
-        BrokerRequest::Sync(sync_req) => {
-            BrokerResponse::Sync(dispatch_sync_request(state.relay.as_ref(), &sync_req))
-        }
+        BrokerRequest::Sync(sync_req) => handle_sync_request(state, &sync_req),
+        BrokerRequest::WatchOctave {
+            opus_id,
+            octave_id,
+            after_op_seq,
+            after_presence_version,
+            timeout_ms,
+        } => handle_watch_octave(
+            state,
+            opus_id,
+            octave_id,
+            after_op_seq,
+            after_presence_version,
+            timeout_ms,
+        ),
         BrokerRequest::RegisterPresencePeer {
             opus_id,
             octave_id,
@@ -380,11 +565,14 @@ fn dispatch_broker_bytes(state: &BrokerSharedState, req_bytes: &[u8]) -> BrokerR
 pub struct BrokerShutdownHandle {
     local_addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
+    watch_hub: Arc<OctaveWatchHub>,
 }
 
 impl BrokerShutdownHandle {
-    /// Signals the broker accept loop to exit cleanly and wakes the listening socket.
+    /// Signals the broker accept loop to exit cleanly and wakes the listening socket and any
+    /// waiting `WatchOctave` clients.
     pub fn trigger(&self) {
+        self.watch_hub.close();
         if !self.shutdown.swap(true, Ordering::AcqRel) {
             let wake_ip = match self.local_addr.ip() {
                 IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -409,6 +597,7 @@ pub struct BrokerServer {
     security: TransportSecurity,
     clef: Arc<ClefService<SqliteClefStore>>,
     relay: Arc<BrokerRelayStore>,
+    watch_hub: Arc<OctaveWatchHub>,
     shutdown: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
 }
@@ -473,6 +662,7 @@ impl BrokerServer {
         BrokerShutdownHandle {
             local_addr: self.local_addr,
             shutdown: Arc::clone(&self.shutdown),
+            watch_hub: Arc::clone(&self.watch_hub),
         }
     }
 

@@ -14,8 +14,12 @@ use crate::domain::text_crdt::TextCrdt;
 use crate::error::CadenceError;
 use crate::ports::store::{CadenceStore, StoredRecordRow};
 use crate::ports::transport::SyncTransport;
+use crate::service::archive::{
+    ArchiveExportOptions, ArchiveHeader, ArchiveKey, ImportMode, ImportSummary,
+};
 use crate::service::hooks::{ChangeEvent, ChangeHub, ChangeKind, ChangeListenerId, ChangeSource};
 use crate::service::query::{LocalFieldIndex, RecordQuery, TypedCollection, TypedCollectionMut};
+use crate::service::search::{LocalSearchIndex, SearchHit, SearchMode};
 use crate::service::unit_of_work::{SaveSummary, UnitOfWork};
 
 const SNAPSHOT_AAD_VERSION: u64 = 0x534e_4150; // "SNAP"
@@ -42,6 +46,7 @@ pub struct CadenceEngine<S: CadenceStore> {
     max_clock_drift_ms: u64,
     presence: PresenceTracker,
     index: LocalFieldIndex,
+    search_index: LocalSearchIndex,
     hooks: ChangeHub,
 }
 
@@ -63,6 +68,7 @@ impl<S: CadenceStore> CadenceEngine<S> {
             max_clock_drift_ms: DEFAULT_MAX_DRIFT_MS,
             presence: PresenceTracker::default(),
             index: LocalFieldIndex::default(),
+            search_index: LocalSearchIndex::default(),
             hooks: ChangeHub::default(),
         }
     }
@@ -125,6 +131,117 @@ impl<S: CadenceStore> CadenceEngine<S> {
             self.index.upsert_record(rec);
         }
         Ok(count)
+    }
+
+    /// Registers a device-local full-text inverted + prefix search index on `collection` and
+    /// immediately backfills all active records. Passing an empty `fields` slice indexes every
+    /// `Text` and `CollaborativeText` field in `collection`.
+    pub fn index_full_text(
+        &mut self,
+        collection: &str,
+        fields: &[&str],
+        epoch_key: &EpochKey,
+    ) -> Result<usize, CadenceError> {
+        self.search_index.register(collection, fields);
+        let records = self.query_records(Some(collection), RecordFilter::Active, epoch_key)?;
+        let count = records.len();
+        for rec in &records {
+            self.search_index.upsert_record(rec);
+        }
+        Ok(count)
+    }
+
+    /// Searches the device-local full-text index for `collection`, returning ranked [`SearchHit`]s
+    /// without decrypting non-matching records.
+    pub fn search_hits(
+        &self,
+        collection: &str,
+        query: &str,
+        mode: SearchMode,
+        limit: usize,
+    ) -> Vec<SearchHit> {
+        self.search_index.search(collection, query, mode, limit)
+    }
+
+    /// Executes a ranked full-text search on `collection` and decrypts only the matching records.
+    pub fn search_records(
+        &self,
+        collection: &str,
+        query: &str,
+        mode: SearchMode,
+        limit: usize,
+        epoch_key: &EpochKey,
+    ) -> Result<Vec<(RecordState, SearchHit)>, CadenceError> {
+        let hits = self.search_index.search(collection, query, mode, limit);
+        let mut out = Vec::with_capacity(hits.len());
+        for hit in hits {
+            if let Some(rec) = self.get_record(hit.record_id, epoch_key)?
+                && rec.matches_filter(RecordFilter::Active)
+            {
+                out.push((rec, hit));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Executes a ranked full-text search and hydrates matching strongly-typed [`CantusEntity`] items.
+    pub fn search_entities<T: CantusEntity>(
+        &self,
+        query: &str,
+        mode: SearchMode,
+        limit: usize,
+        epoch_key: &EpochKey,
+    ) -> Result<Vec<(T, SearchHit)>, CadenceError> {
+        let matched = self.search_records(T::COLLECTION, query, mode, limit, epoch_key)?;
+        let mut out = Vec::with_capacity(matched.len());
+        for (rec, hit) in matched {
+            out.push((T::from_record(&EntityReader::new(&rec))?, hit));
+        }
+        Ok(out)
+    }
+
+    /// Exports this `Octave` into a framed, independently authenticated `.cantus` [`crate::OctaveArchive`].
+    pub fn export_octave_archive(
+        &self,
+        source_epoch_key: &EpochKey,
+        options: ArchiveExportOptions,
+        seal_key: &ArchiveKey<'_>,
+        now_ms: u64,
+    ) -> Result<(Vec<u8>, ArchiveHeader), CadenceError> {
+        crate::service::archive::export_octave_archive(
+            self,
+            source_epoch_key,
+            options,
+            seal_key,
+            now_ms,
+        )
+    }
+
+    /// Verifies, decrypts, and restores a `.cantus` [`crate::OctaveArchive`] into this engine.
+    pub fn import_octave_archive(
+        &mut self,
+        archive_bytes: &[u8],
+        open_key: &ArchiveKey<'_>,
+        target_epoch_key: &EpochKey,
+        mode: ImportMode,
+    ) -> Result<ImportSummary, CadenceError> {
+        crate::service::archive::import_octave_archive(
+            self,
+            archive_bytes,
+            open_key,
+            target_epoch_key,
+            mode,
+        )
+    }
+
+    /// Exports decrypted records matching `filter` as a clean, zero-lock-in RFC 8259 UTF-8 JSON document.
+    pub fn export_octave_json(
+        &self,
+        epoch_key: &EpochKey,
+        filter: RecordFilter,
+        now_ms: u64,
+    ) -> Result<String, CadenceError> {
+        crate::service::archive::export_octave_json(self, epoch_key, filter, now_ms)
     }
 
     /// Starts a fluent LINQ-like [`RecordQuery`] over `collection` (defaults to `RecordFilter::Active`).
@@ -209,6 +326,7 @@ impl<S: CadenceStore> CadenceEngine<S> {
 
     pub(crate) fn update_index_for_record(&mut self, state: &RecordState) {
         self.index.upsert_record(state);
+        self.search_index.upsert_record(state);
     }
 
     pub(crate) fn emit_change(&self, event: &ChangeEvent) {
@@ -709,6 +827,7 @@ impl<S: CadenceStore> CadenceEngine<S> {
         let row = encode_snapshot_row(&state, epoch_key)?;
         self.store.save_record_snapshot(&row)?;
         self.index.upsert_record(&state);
+        self.search_index.upsert_record(&state);
         self.hooks.emit(&ChangeEvent {
             record_id: state.record_id,
             collection: state.collection,
@@ -764,7 +883,7 @@ pub(crate) fn encode_snapshot_row(
     })
 }
 
-fn decode_snapshot_row(
+pub(crate) fn decode_snapshot_row(
     row: &StoredRecordRow,
     epoch_key: &EpochKey,
 ) -> Result<RecordState, CadenceError> {

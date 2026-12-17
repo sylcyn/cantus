@@ -1,0 +1,20 @@
+[package]
+name = "cantus-score"
+description = "Strictly optional, Serilog-style tamper-evident cryptographic audit log with pluggable sinks and tiered cold-bundle retention."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cantus-core = { workspace = true }
+cantus-fermata = { workspace = true }
+rusqlite = { workspace = true, optional = true }
+
+[features]
+default = []
+sqlite = ["dep:rusqlite"]
+
+[lints]
+workspace = true
