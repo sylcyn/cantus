@@ -372,4 +372,65 @@ internal static class NativeMethods
         ulong nowMs,
         out ulong outPushed,
         out ulong outApplied);
+
+    // Live Encrypted TCP Broker & Mode 2 Local OS IPC
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_broker_start_in_memory(
+        byte[] bindUtf8,
+        nuint bindLen,
+        out ulong outBrokerHandle,
+        ref CantusBuffer outAddrUtf8,
+        byte[] outNodeVk32);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_broker_connect(
+        byte[] addrUtf8,
+        nuint addrLen,
+        byte[]? expectedNodeVk32Nullable,
+        out ulong outClientHandle);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_broker_client_server_version(
+        ulong clientHandle,
+        ref CantusBuffer outVersionUtf8);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_cadence_sync_with_broker(
+        ulong cadenceHandle,
+        ulong brokerClientHandle,
+        byte[] cursorUtf8,
+        nuint cursorLen,
+        ulong appKeyHandle,
+        ulong nowMs,
+        out ulong outPushed,
+        out ulong outApplied);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_ipc_server_start_unlocked(
+        ulong masterKeyHandle,
+        byte[] opusId16,
+        byte[] octaveId16,
+        byte[] userId16,
+        ulong nowMs,
+        ulong ttlMs,
+        out ulong outServerHandle,
+        ref CantusBuffer outDescriptorBytes);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_ipc_client_connect(
+        byte[] descriptorBytes,
+        nuint descriptorLen,
+        out ulong outClientHandle);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_ipc_client_request_app_key(
+        ulong clientHandle,
+        byte[] appIdUtf8,
+        nuint appIdLen,
+        ulong nowMs,
+        out ulong outAppKeyHandle,
+        ref CantusBuffer outTokenBytes);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_ipc_client_lock(ulong clientHandle);
 }

@@ -15,6 +15,7 @@ use cantus_clef::{ClefService, PasswordPolicy, SharedSqliteConnection, SqliteCle
 use cantus_core::migration::MigrationReport;
 use cantus_fermata::{Argon2Params, ChannelResponder, EpochKey, SigningKeyPair, VerifyingKey};
 
+use crate::config::{BrokerConfig, BrokerKeyBundle};
 use crate::error::BrokerError;
 use crate::protocol::{BrokerRequest, BrokerResponse, BrokerServerInfo, TransportSecurity};
 use crate::storage::BrokerRelayStore;
@@ -86,6 +87,34 @@ impl BrokerServerBuilder {
     ) -> Self {
         self.authority_keypair = Some(authority_keypair);
         self.totp_seal_key = Some(totp_seal_key);
+        self
+    }
+
+    /// Applies a persistent [`BrokerKeyBundle`] (node transport key + authority key + TOTP seal key).
+    #[must_use]
+    pub fn with_key_bundle(mut self, bundle: BrokerKeyBundle) -> Self {
+        self.node_identity = Some(bundle.node_identity);
+        self.authority_keypair = Some(bundle.authority_keypair);
+        self.totp_seal_key = Some(bundle.totp_seal_key);
+        self
+    }
+
+    /// Applies a declarative [`BrokerConfig`] loaded from `cantus-broker.toml`.
+    #[must_use]
+    pub fn with_config(mut self, config: &BrokerConfig) -> Self {
+        self.bind_addr.clone_from(&config.bind);
+        if let Some(ref db) = config.db_path {
+            self.sqlite_target = SqliteTarget::File(db.clone());
+        } else {
+            self.sqlite_target = SqliteTarget::InMemory;
+        }
+        self.password_policy = config.password_policy.into_policy();
+        self.io_timeout = Duration::from_secs(config.io_timeout_secs.max(1));
+        self.security = if config.allow_plaintext_dev {
+            TransportSecurity::PlaintextDev
+        } else {
+            TransportSecurity::FermataChannel
+        };
         self
     }
 
@@ -346,6 +375,32 @@ fn dispatch_broker_bytes(state: &BrokerSharedState, req_bytes: &[u8]) -> BrokerR
     }
 }
 
+/// Cloneable handle allowing external threads or OS signal hooks to trigger graceful shutdown.
+#[derive(Clone)]
+pub struct BrokerShutdownHandle {
+    local_addr: SocketAddr,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl BrokerShutdownHandle {
+    /// Signals the broker accept loop to exit cleanly and wakes the listening socket.
+    pub fn trigger(&self) {
+        if !self.shutdown.swap(true, Ordering::AcqRel) {
+            let wake_ip = match self.local_addr.ip() {
+                IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+                other => other,
+            };
+            let _ = TcpStream::connect(SocketAddr::new(wake_ip, self.local_addr.port()));
+        }
+    }
+
+    /// Returns `true` once shutdown has been triggered.
+    pub fn is_triggered(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+    }
+}
+
 /// Running standalone `cantus-broker` server hosting blind `Clef` auth and blind `Cadence` relay.
 pub struct BrokerServer {
     local_addr: SocketAddr,
@@ -413,16 +468,17 @@ impl BrokerServer {
         Ok((clef_report, broker_report))
     }
 
+    /// Returns a cloneable [`BrokerShutdownHandle`] for triggering graceful shutdown asynchronously.
+    pub fn shutdown_handle(&self) -> BrokerShutdownHandle {
+        BrokerShutdownHandle {
+            local_addr: self.local_addr,
+            shutdown: Arc::clone(&self.shutdown),
+        }
+    }
+
     /// Gracefully shuts down the TCP accept loop and joins its background thread.
     pub fn shutdown(&mut self) {
-        if !self.shutdown.swap(true, Ordering::AcqRel) {
-            let wake_ip = match self.local_addr.ip() {
-                IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-                IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
-                other => other,
-            };
-            let _ = TcpStream::connect(SocketAddr::new(wake_ip, self.local_addr.port()));
-        }
+        self.shutdown_handle().trigger();
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }

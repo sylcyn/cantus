@@ -289,6 +289,59 @@ int32_t cantus_cadence_sync_with_relay(
     uint64_t *out_applied
 );
 
+/* Live Encrypted TCP Broker & Mode 2 Cross-Process Local IPC (Native Targets Only) */
+int32_t cantus_broker_start_in_memory(
+    const uint8_t *bind_ptr,
+    size_t bind_len,
+    uint64_t *out_broker_handle,
+    CantusBuffer *out_addr_utf8,
+    uint8_t *out_node_vk_32
+);
+int32_t cantus_broker_connect(
+    const uint8_t *addr_ptr,
+    size_t addr_len,
+    const uint8_t *expected_node_vk_32_nullable,
+    uint64_t *out_client_handle
+);
+int32_t cantus_broker_client_server_version(
+    uint64_t client_handle,
+    CantusBuffer *out_version_utf8
+);
+int32_t cantus_cadence_sync_with_broker(
+    uint64_t cadence_handle,
+    uint64_t broker_client_handle,
+    const uint8_t *cursor_ptr,
+    size_t cursor_len,
+    uint64_t app_key_handle,
+    uint64_t now_ms,
+    uint64_t *out_pushed,
+    uint64_t *out_applied
+);
+int32_t cantus_ipc_server_start_unlocked(
+    uint64_t master_key_handle,
+    const uint8_t *opus_id_16,
+    const uint8_t *octave_id_16,
+    const uint8_t *user_id_16,
+    uint64_t now_ms,
+    uint64_t ttl_ms,
+    uint64_t *out_server_handle,
+    CantusBuffer *out_descriptor_bytes
+);
+int32_t cantus_ipc_client_connect(
+    const uint8_t *descriptor_ptr,
+    size_t descriptor_len,
+    uint64_t *out_client_handle
+);
+int32_t cantus_ipc_client_request_app_key(
+    uint64_t client_handle,
+    const uint8_t *app_id_ptr,
+    size_t app_id_len,
+    uint64_t now_ms,
+    uint64_t *out_app_key_handle,
+    CantusBuffer *out_token_bytes
+);
+int32_t cantus_ipc_client_lock(uint64_t client_handle);
+
 #ifdef __cplusplus
 }
 #endif

@@ -6,11 +6,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 #[cfg(not(target_arch = "wasm32"))]
+use cantus_broker::{BrokerClient, BrokerServer};
+#[cfg(not(target_arch = "wasm32"))]
 use cantus_cadence::SqliteCadenceStore;
 use cantus_cadence::{BlindRelayHub, CadenceEngine, MemoryCadenceStore};
-#[cfg(not(target_arch = "wasm32"))]
-use cantus_clef::SqliteClefStore;
 use cantus_clef::{ClefService, MemoryClefStore};
+#[cfg(not(target_arch = "wasm32"))]
+use cantus_clef::{LocalIpcClient, LocalIpcServer, SqliteClefStore};
 use cantus_fermata::{AppKey, StreamSession, UserMasterKey};
 use cantus_keysig::PolicyEngine;
 
@@ -51,6 +53,18 @@ pub enum ManagedObject {
     CadenceEngine(Box<CadenceHandleState>),
     /// Blind in-memory `Cadence` relay hub.
     BlindRelay(BlindRelayHub),
+    /// Live TCP `cantus-broker` server (native targets only).
+    #[cfg(not(target_arch = "wasm32"))]
+    BrokerServer(BrokerServer),
+    /// Live encrypted TCP `BrokerClient` session (native targets only).
+    #[cfg(not(target_arch = "wasm32"))]
+    BrokerClient(BrokerClient),
+    /// Mode 2 cross-process local OS IPC vault server (native targets only).
+    #[cfg(not(target_arch = "wasm32"))]
+    LocalIpcServer(LocalIpcServer),
+    /// Mode 2 cross-process local OS IPC client (native targets only).
+    #[cfg(not(target_arch = "wasm32"))]
+    LocalIpcClient(LocalIpcClient),
 }
 
 struct ArenaState {
@@ -270,4 +284,76 @@ pub fn with_cadence_relay_and_app_key<R>(
     };
     map.insert(cadence_handle, cadence_obj);
     result
+}
+
+/// Borrows an immutable reference to a [`BrokerClient`] behind `handle`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn with_broker_client<R>(
+    handle: CantusHandle,
+    f: impl FnOnce(&BrokerClient) -> R,
+) -> Result<R, &'static str> {
+    let map = arena()
+        .objects
+        .read()
+        .map_err(|_| "handle arena lock poisoned")?;
+    match map.get(&handle) {
+        Some(ManagedObject::BrokerClient(client)) => Ok(f(client)),
+        _ => Err("invalid or wrong-type BrokerClient handle"),
+    }
+}
+
+/// Runs a `CadenceEngine::sync_with` call borrowing `cadence`, `broker_client`, and `app_key` safely.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn with_cadence_broker_and_app_key<R>(
+    cadence_handle: CantusHandle,
+    broker_client_handle: CantusHandle,
+    app_key_handle: CantusHandle,
+    f: impl FnOnce(&mut CadenceHandleState, &BrokerClient, &AppKey) -> R,
+) -> Result<R, &'static str> {
+    if cadence_handle == broker_client_handle || cadence_handle == app_key_handle {
+        return Err("handles must be distinct");
+    }
+    let mut map = arena()
+        .objects
+        .write()
+        .map_err(|_| "handle arena lock poisoned")?;
+    let Some(ManagedObject::AppKey(ak)) = map.get(&app_key_handle) else {
+        return Err("invalid or wrong-type AppKey handle");
+    };
+    let app_key_copy = cantus_fermata::AppKey::from_bytes(
+        ak.key_id(),
+        ak.opus_id(),
+        ak.octave_id(),
+        cantus_core::SecretBytes::from_vec(ak.as_bytes().to_vec()),
+    )
+    .map_err(|_| "invalid AppKey bytes")?;
+
+    let Some(mut cadence_obj) = map.remove(&cadence_handle) else {
+        return Err("invalid CadenceEngine handle");
+    };
+    let result = match (&mut cadence_obj, map.get(&broker_client_handle)) {
+        (ManagedObject::CadenceEngine(eng), Some(ManagedObject::BrokerClient(client))) => {
+            Ok(f(eng, client, &app_key_copy))
+        }
+        (ManagedObject::CadenceEngine(_), _) => Err("invalid or wrong-type BrokerClient handle"),
+        _ => Err("invalid or wrong-type CadenceEngine handle"),
+    };
+    map.insert(cadence_handle, cadence_obj);
+    result
+}
+
+/// Borrows an immutable reference to a [`LocalIpcClient`] behind `handle`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn with_ipc_client<R>(
+    handle: CantusHandle,
+    f: impl FnOnce(&LocalIpcClient) -> R,
+) -> Result<R, &'static str> {
+    let map = arena()
+        .objects
+        .read()
+        .map_err(|_| "handle arena lock poisoned")?;
+    match map.get(&handle) {
+        Some(ManagedObject::LocalIpcClient(client)) => Ok(f(client)),
+        _ => Err("invalid or wrong-type LocalIpcClient handle"),
+    }
 }

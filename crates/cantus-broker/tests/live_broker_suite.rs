@@ -291,6 +291,96 @@ fn broker_explicit_plaintext_dev_mode_works_when_opted_in() -> Result<(), Broker
     Ok(())
 }
 
+#[test]
+fn broker_restart_with_toml_config_and_sealed_keys_preserves_identities_and_tokens()
+-> Result<(), BrokerError> {
+    use cantus_broker::{BrokerConfig, BrokerKeyBundle, PasswordPolicyPreset};
+
+    let suffix = u64::from_be_bytes(random_array::<8>()?);
+    let tmp = std::env::temp_dir();
+    let db_path = tmp.join(format!("cantus_restart_{suffix:016x}.db"));
+    let key_path = tmp.join(format!("cantus_restart_{suffix:016x}.keys"));
+    let toml_path = tmp.join(format!("cantus_restart_{suffix:016x}.toml"));
+    let _db_guard = TempDbGuard(db_path.clone());
+    let _key_guard = TempDbGuard(key_path.clone());
+    let _toml_guard = TempDbGuard(toml_path.clone());
+
+    let cfg = BrokerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        db_path: Some(db_path),
+        key_file: Some(key_path.clone()),
+        io_timeout_secs: 5,
+        allow_plaintext_dev: false,
+        password_policy: PasswordPolicyPreset::Standard,
+    };
+    std::fs::write(&toml_path, cfg.to_toml_string()).map_err(|e| BrokerError::Io(e.to_string()))?;
+
+    let loaded_cfg = BrokerConfig::from_toml_file(&toml_path)?;
+    assert_eq!(loaded_cfg, cfg);
+
+    let pass = b"sealed-server-passphrase";
+    let t0: u64 = 1_766_100_000_000;
+
+    // Boot #1: creates sealed key file, bootstraps user, mints token.
+    let bundle1 = BrokerKeyBundle::load_or_create_sealed(&key_path, pass, FAST_ARGON2)?;
+    let mut broker1 = BrokerServer::builder()
+        .with_config(&loaded_cfg)
+        .with_key_bundle(bundle1)
+        .with_argon2_params(FAST_ARGON2)
+        .start()?;
+    let node_vk_1 = broker1.node_verifying_key();
+    let auth_vk_1 = broker1.authority_verifying_key();
+
+    broker1.clef().bootstrap_default_workspace(t0)?;
+    let username = Username::parse("persist_carol")?;
+    let password = "Persist!Password88#Ok";
+    broker1.clef().register_user(
+        &RegisterUserRequest {
+            opus_id: OpusId::DEFAULT,
+            octave_id: OctaveId::DEFAULT,
+            username: username.clone(),
+            password: password.to_owned(),
+            profile: UserProfile::new(&username),
+        },
+        t0,
+    )?;
+
+    let c1 = BrokerClient::builder()
+        .connect_to(broker1.local_addr())
+        .expect_server_key(node_vk_1)
+        .connect()?;
+    let ch1 = c1.begin_password_login(OpusId::DEFAULT, &username, t0 + 10)?;
+    let (proof1, _) = prove_password_login(&ch1, password.as_bytes(), None)?;
+    let sess1 = c1.finish_password_login(&proof1, t0 + 20)?;
+    drop(c1);
+    let shutdown_handle = broker1.shutdown_handle();
+    shutdown_handle.trigger();
+    broker1.shutdown();
+    assert!(shutdown_handle.is_triggered());
+
+    // Boot #2: reloads the exact same sealed keys & SQLite DB -> pinned keys & prior tokens still valid!
+    let bundle2 = BrokerKeyBundle::load_or_create_sealed(&key_path, pass, FAST_ARGON2)?;
+    let mut broker2 = BrokerServer::builder()
+        .with_config(&loaded_cfg)
+        .with_key_bundle(bundle2)
+        .with_argon2_params(FAST_ARGON2)
+        .start()?;
+    assert_eq!(broker2.node_verifying_key(), node_vk_1);
+    assert_eq!(broker2.authority_verifying_key(), auth_vk_1);
+    sess1
+        .token
+        .verify(&broker2.authority_verifying_key(), t0 + 30)?;
+
+    let c2 = BrokerClient::builder()
+        .connect_to(broker2.local_addr())
+        .expect_server_key(node_vk_1)
+        .connect()?;
+    assert_eq!(c2.server_info()?.node_verifying_key, node_vk_1);
+    drop(c2);
+    broker2.shutdown();
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 #[test]
 fn live_mode3_remote_blind_registration_passkey_and_signed_roster_rpcs() -> Result<(), BrokerError>

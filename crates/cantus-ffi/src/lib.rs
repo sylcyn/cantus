@@ -5,6 +5,8 @@
 pub mod arena;
 pub mod c_api;
 pub mod c_api_ext;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod c_api_net;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm_rng;
 

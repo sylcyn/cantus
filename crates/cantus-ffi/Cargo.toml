@@ -20,6 +20,7 @@ cantus-cadence = { workspace = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cantus-clef = { workspace = true, features = ["sqlite"] }
 cantus-cadence = { workspace = true, features = ["sqlite"] }
+cantus-broker = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { workspace = true }

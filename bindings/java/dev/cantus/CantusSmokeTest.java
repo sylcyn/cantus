@@ -119,8 +119,46 @@ public final class CantusSmokeTest {
             check(c1.recordStatus(ak, rec) == 1, "active status");
             c1.shred(ak, rec, "notes", t0 + 190);
             check(c1.recordStatus(ak, rec) == 3, "shredded status");
+
+            // Live encrypted TCP BrokerServer + pinned BrokerClient + Cadence TCP sync
+            byte[] tcpRec = fill16((byte) 0xbc);
+            try (CantusNative.BrokerServer srv = CantusNative.BrokerServer.startInMemory("127.0.0.1:0");
+                 CantusNative.BrokerClient bcli = CantusNative.BrokerClient.connect(srv.localAddr(), srv.nodeVerifyingKey());
+                 CantusNative.CadenceEngine ta = CantusNative.CadenceEngine.createInMemory(
+                     CantusNative.DEFAULT_ID, CantusNative.DEFAULT_ID, fill16((byte) 0x01), t0);
+                 CantusNative.CadenceEngine tb = CantusNative.CadenceEngine.createInMemory(
+                     CantusNative.DEFAULT_ID, CantusNative.DEFAULT_ID, fill16((byte) 0x02), t0)) {
+                check(fourPart.equals(bcli.serverVersion()), "broker version over TCP");
+                ta.setTextField(ak, tcpRec, "notes", "title", "Java TCP Sync", t0 + 210);
+                long[] s1 = ta.syncWithBroker(bcli, "java-a", ak, t0 + 220);
+                check(s1[0] == 1L, "expected 1 pushed op over TCP");
+                long[] s2 = tb.syncWithBroker(bcli, "java-b", ak, t0 + 230);
+                check(s2[1] == 1L, "expected 1 applied op over TCP");
+                check("Java TCP Sync".equals(tb.getTextField(ak, tcpRec, "title")), "tcp synced title");
+            }
+
+            // Mode 2 cross-process LocalIpcServer / LocalIpcClient isolation + Lock
+            try (CantusNative.LocalIpcServer ipcSrv = CantusNative.LocalIpcServer.startUnlocked(
+                     login.masterKey(), opus, octHome, alice, t0, 60_000L);
+                 CantusNative.LocalIpcClient ipcCli = CantusNative.LocalIpcClient.connect(ipcSrv.descriptorBytes())) {
+                try (CantusNative.AppSessionGrant todoGrant = ipcCli.requestAppKey("todo", t0 + 50);
+                     CantusNative.AppSessionGrant contactsGrant = ipcCli.requestAppKey("contacts", t0 + 50)) {
+                    check(todoGrant.tokenBytes().length > 0 && contactsGrant.tokenBytes().length > 0, "ipc tokens");
+                    byte[] ipcEnv = todoGrant.appKey().seal(opus, octHome, rec, 1L, pt, CantusNative.PADDING_BUCKET_256);
+                    check(Arrays.equals(todoGrant.appKey().open(opus, octHome, rec, 1L, ipcEnv), pt), "ipc open");
+                    boolean isolated = false;
+                    try { contactsGrant.appKey().open(opus, octHome, rec, 1L, ipcEnv); }
+                    catch (CantusNative.CantusException ex) { isolated = ex.status() == CantusNative.STATUS_NOT_FOUND; }
+                    check(isolated, "ipc cross-app isolation");
+                }
+                ipcCli.lock();
+                boolean lockedOut = false;
+                try (CantusNative.AppSessionGrant _ = ipcCli.requestAppKey("todo", t0 + 90)) {}
+                catch (CantusNative.CantusException ex) { lockedOut = ex.status() == CantusNative.STATUS_DECRYPTION_FAILED; }
+                check(lockedOut, "ipc lock must reject subsequent grants");
+            }
         }
 
-        System.out.println("[Java " + Runtime.version().feature() + " FFM OK] Cantus " + CantusNative.versionInfoString() + " verified (Vault, Stream 0x02, Clef, Keysig, Cadence).");
+        System.out.println("[Java " + Runtime.version().feature() + " FFM OK] Cantus " + CantusNative.versionInfoString() + " verified (Vault, Stream 0x02, Clef, Keysig, Cadence, TCP Broker, Mode 2 IPC).");
     }
 }

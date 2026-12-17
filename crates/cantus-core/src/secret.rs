@@ -33,14 +33,85 @@ pub fn zeroize_slice(buf: &mut [u8]) {
     compiler_fence(Ordering::SeqCst);
 }
 
+#[cfg(all(feature = "os-mlock", windows))]
+#[allow(unsafe_code)]
+mod os_lock {
+    use core::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualLock(lp_address: *const c_void, dw_size: usize) -> i32;
+        fn VirtualUnlock(lp_address: *const c_void, dw_size: usize) -> i32;
+    }
+
+    pub fn try_lock(ptr: *const u8, len: usize) -> bool {
+        if len == 0 {
+            return false;
+        }
+        // SAFETY: `ptr` points to a valid live boxed allocation of `len` bytes.
+        unsafe { VirtualLock(ptr.cast::<c_void>(), len) != 0 }
+    }
+
+    pub fn unlock(ptr: *const u8, len: usize) {
+        if len == 0 {
+            return;
+        }
+        // SAFETY: `ptr` was previously locked by `VirtualLock` for `len` bytes.
+        unsafe {
+            let _ = VirtualUnlock(ptr.cast::<c_void>(), len);
+        }
+    }
+}
+
+#[cfg(all(feature = "os-mlock", unix))]
+#[allow(unsafe_code)]
+mod os_lock {
+    use core::ffi::c_void;
+
+    unsafe extern "C" {
+        fn mlock(addr: *const c_void, len: usize) -> i32;
+        fn munlock(addr: *const c_void, len: usize) -> i32;
+    }
+
+    pub fn try_lock(ptr: *const u8, len: usize) -> bool {
+        if len == 0 {
+            return false;
+        }
+        // SAFETY: `ptr` points to a valid live boxed allocation of `len` bytes.
+        unsafe { mlock(ptr.cast::<c_void>(), len) == 0 }
+    }
+
+    pub fn unlock(ptr: *const u8, len: usize) {
+        if len == 0 {
+            return;
+        }
+        // SAFETY: `ptr` was previously locked by `mlock` for `len` bytes.
+        unsafe {
+            let _ = munlock(ptr.cast::<c_void>(), len);
+        }
+    }
+}
+
+#[cfg(not(all(feature = "os-mlock", any(windows, unix))))]
+mod os_lock {
+    pub const fn try_lock(_ptr: *const u8, _len: usize) -> bool {
+        false
+    }
+
+    pub const fn unlock(_ptr: *const u8, _len: usize) {}
+}
+
 /// Owned byte buffer for cryptographic keys and sensitive material.
 ///
 /// Guarantees:
 /// * Memory is overwritten with zeroes via volatile writes on `Drop`.
 /// * `Debug` and `Display` always emit `[REDACTED]` to prevent accidental log leaks.
 /// * Equality uses constant-time comparison (`ct_eq`).
+/// * When compiled with the `os-mlock` feature on Windows or Unix, pins underlying RAM pages
+///   with `VirtualLock` / `mlock` (unlocked strictly *after* zeroization on drop).
 pub struct SecretBytes {
     inner: Box<[u8]>,
+    locked: bool,
 }
 
 impl SecretBytes {
@@ -50,14 +121,20 @@ impl SecretBytes {
     pub fn from_vec(mut data: Vec<u8>) -> Self {
         let inner = data.as_slice().to_vec().into_boxed_slice();
         zeroize_slice(&mut data);
-        Self { inner }
+        let locked = os_lock::try_lock(inner.as_ptr(), inner.len());
+        Self { inner, locked }
     }
 
     /// Allocates a zero-initialized secret buffer of `len` bytes.
     pub fn zeroed(len: usize) -> Self {
-        Self {
-            inner: vec![0u8; len].into_boxed_slice(),
-        }
+        let inner = vec![0u8; len].into_boxed_slice();
+        let locked = os_lock::try_lock(inner.as_ptr(), inner.len());
+        Self { inner, locked }
+    }
+
+    /// Returns `true` if the backing pages are actively pinned in RAM by the OS (`os-mlock`).
+    pub const fn is_memory_locked(&self) -> bool {
+        self.locked
     }
 
     /// Exposes the secret bytes for tightly scoped cryptographic operations.
@@ -84,6 +161,10 @@ impl SecretBytes {
 impl Drop for SecretBytes {
     fn drop(&mut self) {
         zeroize_slice(&mut self.inner);
+        if self.locked {
+            os_lock::unlock(self.inner.as_ptr(), self.inner.len());
+            self.locked = false;
+        }
     }
 }
 
@@ -134,5 +215,13 @@ mod tests {
         let mut buf = [0xaa_u8; 32];
         zeroize_slice(&mut buf);
         assert!(buf.iter().all(|&b| b == 0));
+    }
+
+    #[cfg(all(feature = "os-mlock", windows))]
+    #[test]
+    fn os_mlock_pins_secret_pages_on_windows() {
+        let secret = SecretBytes::from_vec(vec![0x5a_u8; 32]);
+        assert!(secret.is_memory_locked());
+        drop(secret);
     }
 }

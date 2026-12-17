@@ -201,6 +201,40 @@ class _Native:
         ]
         self.lib.cantus_cadence_sync_with_relay.restype = ctypes.c_int32
 
+        # Live Encrypted TCP Broker & Mode 2 Local OS IPC
+        self.lib.cantus_broker_start_in_memory.argtypes = [
+            u8_p, ctypes.c_size_t, u64_p, buf_p, u8_p,
+        ]
+        self.lib.cantus_broker_start_in_memory.restype = ctypes.c_int32
+        self.lib.cantus_broker_connect.argtypes = [
+            u8_p, ctypes.c_size_t, u8_p, u64_p,
+        ]
+        self.lib.cantus_broker_connect.restype = ctypes.c_int32
+        self.lib.cantus_broker_client_server_version.argtypes = [
+            ctypes.c_uint64, buf_p,
+        ]
+        self.lib.cantus_broker_client_server_version.restype = ctypes.c_int32
+        self.lib.cantus_cadence_sync_with_broker.argtypes = [
+            ctypes.c_uint64, ctypes.c_uint64, u8_p, ctypes.c_size_t,
+            ctypes.c_uint64, ctypes.c_uint64, u64_p, u64_p,
+        ]
+        self.lib.cantus_cadence_sync_with_broker.restype = ctypes.c_int32
+        self.lib.cantus_ipc_server_start_unlocked.argtypes = [
+            ctypes.c_uint64, u8_p, u8_p, u8_p,
+            ctypes.c_uint64, ctypes.c_uint64, u64_p, buf_p,
+        ]
+        self.lib.cantus_ipc_server_start_unlocked.restype = ctypes.c_int32
+        self.lib.cantus_ipc_client_connect.argtypes = [
+            u8_p, ctypes.c_size_t, u64_p,
+        ]
+        self.lib.cantus_ipc_client_connect.restype = ctypes.c_int32
+        self.lib.cantus_ipc_client_request_app_key.argtypes = [
+            ctypes.c_uint64, u8_p, ctypes.c_size_t, ctypes.c_uint64, u64_p, buf_p,
+        ]
+        self.lib.cantus_ipc_client_request_app_key.restype = ctypes.c_int32
+        self.lib.cantus_ipc_client_lock.argtypes = [ctypes.c_uint64]
+        self.lib.cantus_ipc_client_lock.restype = ctypes.c_int32
+
     def take_and_free(self, buf: _CantusBuffer) -> bytes:
         try:
             if not buf.ptr or buf.len == 0:
@@ -654,3 +688,133 @@ class CadenceEngine(_ManagedHandle):
             )
         )
         return int(pushed.value), int(applied.value)
+
+    def sync_with_broker(
+        self, broker_client: "BrokerClient", cursor: str, app_key: AppKey, now_ms: int
+    ) -> tuple[int, int]:
+        n = _native()
+        cb = cursor.encode("utf-8")
+        pushed, applied = ctypes.c_uint64(0), ctypes.c_uint64(0)
+        n.check(
+            n.lib.cantus_cadence_sync_with_broker(
+                self.raw, broker_client.raw, cb, len(cb), app_key.raw, now_ms,
+                ctypes.byref(pushed), ctypes.byref(applied),
+            )
+        )
+        return int(pushed.value), int(applied.value)
+
+
+class BrokerServer(_ManagedHandle):
+    """Live encrypted TCP Cantus BrokerServer (Fermata Noise transport)."""
+
+    def __init__(self, handle: int, local_addr: str, node_verifying_key: bytes) -> None:
+        super().__init__(handle)
+        self.local_addr = local_addr
+        self.node_verifying_key = node_verifying_key
+
+    @classmethod
+    def start_in_memory(cls, bind_addr: str = "127.0.0.1:0") -> "BrokerServer":
+        n = _native()
+        bb = bind_addr.encode("utf-8")
+        out_h = ctypes.c_uint64(0)
+        addr_buf = _CantusBuffer()
+        vk_buf = ctypes.create_string_buffer(32)
+        n.check(
+            n.lib.cantus_broker_start_in_memory(
+                bb, len(bb), ctypes.byref(out_h), ctypes.byref(addr_buf), vk_buf
+            )
+        )
+        addr = n.take_and_free(addr_buf).decode("utf-8")
+        return cls(out_h.value, addr, vk_buf.raw)
+
+
+class BrokerClient(_ManagedHandle):
+    """Live encrypted TCP client connected to a Cantus BrokerServer."""
+
+    @classmethod
+    def connect(
+        cls, addr: str, expected_node_verifying_key: Optional[bytes] = None
+    ) -> "BrokerClient":
+        n = _native()
+        if expected_node_verifying_key is not None and len(expected_node_verifying_key) != 32:
+            raise ValueError("expected_node_verifying_key must be exactly 32 bytes")
+        ab = addr.encode("utf-8")
+        out_h = ctypes.c_uint64(0)
+        n.check(
+            n.lib.cantus_broker_connect(
+                ab, len(ab), expected_node_verifying_key, ctypes.byref(out_h)
+            )
+        )
+        return cls(out_h.value)
+
+    def server_version(self) -> str:
+        n = _native()
+        out = _CantusBuffer()
+        n.check(n.lib.cantus_broker_client_server_version(self.raw, ctypes.byref(out)))
+        return n.take_and_free(out).decode("utf-8")
+
+
+class LocalIpcServer(_ManagedHandle):
+    """Mode 2 cross-process local OS IPC vault daemon holding an unlocked UserMasterKey."""
+
+    def __init__(self, handle: int, descriptor_bytes: bytes) -> None:
+        super().__init__(handle)
+        self.descriptor_bytes = descriptor_bytes
+
+    @classmethod
+    def start_unlocked(
+        cls,
+        master_key: MasterKey,
+        opus_id: bytes,
+        octave_id: bytes,
+        user_id: bytes,
+        now_ms: int,
+        ttl_ms: int = 3_600_000,
+    ) -> "LocalIpcServer":
+        n = _native()
+        out_h = ctypes.c_uint64(0)
+        desc_buf = _CantusBuffer()
+        n.check(
+            n.lib.cantus_ipc_server_start_unlocked(
+                master_key.raw,
+                _check_id16(opus_id, "opus_id"),
+                _check_id16(octave_id, "octave_id"),
+                _check_id16(user_id, "user_id"),
+                now_ms,
+                ttl_ms,
+                ctypes.byref(out_h),
+                ctypes.byref(desc_buf),
+            )
+        )
+        return cls(out_h.value, n.take_and_free(desc_buf))
+
+
+class LocalIpcClient(_ManagedHandle):
+    """Mode 2 cross-process local OS IPC client requesting isolated AppKeys."""
+
+    @classmethod
+    def connect(cls, descriptor_bytes: bytes) -> "LocalIpcClient":
+        n = _native()
+        out_h = ctypes.c_uint64(0)
+        n.check(
+            n.lib.cantus_ipc_client_connect(
+                descriptor_bytes, len(descriptor_bytes), ctypes.byref(out_h)
+            )
+        )
+        return cls(out_h.value)
+
+    def request_app_key(self, app_id: str, now_ms: int) -> tuple[AppKey, bytes]:
+        n = _native()
+        ab = app_id.encode("utf-8")
+        out_ak = ctypes.c_uint64(0)
+        tok_buf = _CantusBuffer()
+        n.check(
+            n.lib.cantus_ipc_client_request_app_key(
+                self.raw, ab, len(ab), now_ms, ctypes.byref(out_ak), ctypes.byref(tok_buf)
+            )
+        )
+        return AppKey(out_ak.value), n.take_and_free(tok_buf)
+
+    def lock(self) -> None:
+        n = _native()
+        n.check(n.lib.cantus_ipc_client_lock(self.raw))

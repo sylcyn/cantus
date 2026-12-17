@@ -91,6 +91,39 @@ class TestCantusFfi(unittest.TestCase):
                         c1.shred(ak, rec, "notes", t0 + 200)
                         self.assertEqual(c1.record_status(ak, rec), 3)
 
+                        # Live encrypted TCP BrokerServer + pinned BrokerClient + Cadence TCP sync
+                        tcp_rec = bytes([0xBC] * 16)
+                        with cantus.BrokerServer.start_in_memory("127.0.0.1:0") as srv, \
+                             cantus.BrokerClient.connect(srv.local_addr, srv.node_verifying_key) as bcli, \
+                             cantus.CadenceEngine.create_in_memory(cantus.DEFAULT_ID, cantus.DEFAULT_ID, bytes([1]*16), t0) as ta, \
+                             cantus.CadenceEngine.create_in_memory(cantus.DEFAULT_ID, cantus.DEFAULT_ID, bytes([2]*16), t0) as tb:
+                            self.assertEqual(bcli.server_version(), cantus.four_part_version())
+                            ta.set_text_field(ak, tcp_rec, "notes", "title", "Python TCP Sync", t0 + 210)
+                            pushed, _ = ta.sync_with_broker(bcli, "py-a", ak, t0 + 220)
+                            self.assertEqual(pushed, 1)
+                            _, applied = tb.sync_with_broker(bcli, "py-b", ak, t0 + 230)
+                            self.assertEqual(applied, 1)
+                            self.assertEqual(tb.get_text_field(ak, tcp_rec, "title"), "Python TCP Sync")
+
+                    # Mode 2 cross-process LocalIpcServer / LocalIpcClient isolation + Lock
+                    with cantus.LocalIpcServer.start_unlocked(
+                        login_mk, opus, oct_home, alice, t0, 60_000
+                    ) as ipc_srv, cantus.LocalIpcClient.connect(ipc_srv.descriptor_bytes) as ipc_cli:
+                        ipc_todo, tok1 = ipc_cli.request_app_key("todo", t0 + 50)
+                        ipc_contacts, tok2 = ipc_cli.request_app_key("contacts", t0 + 50)
+                        with ipc_todo, ipc_contacts:
+                            self.assertGreater(len(tok1), 0)
+                            self.assertGreater(len(tok2), 0)
+                            env2 = ipc_todo.seal(opus, oct_home, rec, 1, b"py ipc secret")
+                            self.assertEqual(ipc_todo.open(opus, oct_home, rec, 1, env2), b"py ipc secret")
+                            with self.assertRaises(cantus.CantusError) as ictx:
+                                ipc_contacts.open(opus, oct_home, rec, 1, env2)
+                            self.assertEqual(ictx.exception.status, cantus.CantusStatus.NOT_FOUND)
+                        ipc_cli.lock()
+                        with self.assertRaises(cantus.CantusError) as lctx:
+                            ipc_cli.request_app_key("todo", t0 + 90)
+                        self.assertEqual(lctx.exception.status, cantus.CantusStatus.DECRYPTION_FAILED)
+
 
 if __name__ == "__main__":
     unittest.main()

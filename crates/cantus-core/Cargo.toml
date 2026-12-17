@@ -7,6 +7,11 @@ rust-version.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# Locks SecretBytes RAM pages against OS swap/hibernation using VirtualLock (Windows) or mlock (Unix).
+os-mlock = []
+
 [dependencies]
 
 [lints]

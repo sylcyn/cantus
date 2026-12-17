@@ -33,7 +33,7 @@ const FAST_TEST_ARGON2: Argon2Params = Argon2Params {
 };
 
 #[allow(clippy::needless_pass_by_value)]
-fn map_clef_err(err: ClefError) -> (CantusStatus, String) {
+pub(crate) fn map_clef_err(err: ClefError) -> (CantusStatus, String) {
     let status = match err {
         ClefError::NotFound => CantusStatus::NotFound,
         ClefError::InvalidUsername | ClefError::PasswordPolicyViolation(_) => {
@@ -52,7 +52,7 @@ fn map_clef_err(err: ClefError) -> (CantusStatus, String) {
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn map_cadence_err(err: CadenceError) -> (CantusStatus, String) {
+pub(crate) fn map_cadence_err(err: CadenceError) -> (CantusStatus, String) {
     let status = match err {
         CadenceError::NotFound => CantusStatus::NotFound,
         CadenceError::Fermata(e) => return map_fermata_err(e),

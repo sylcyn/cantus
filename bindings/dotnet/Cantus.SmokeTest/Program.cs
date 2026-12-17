@@ -1,5 +1,6 @@
 using System.Text;
 using Cantus;
+using Cantus.Broker;
 using Cantus.Cadence;
 using Cantus.Clef;
 using Cantus.Core;
@@ -136,4 +137,37 @@ Assert(c1.GetRecordStatus(syncAppKey, recordId) == RecordLifecycleStatus.Active,
 c1.Shred(syncAppKey, recordId, "notes", t0 + 290);
 Assert(c1.GetRecordStatus(syncAppKey, recordId) == RecordLifecycleStatus.Shredded, "Expected Shredded");
 
-Console.WriteLine($"[.NET OK] Cantus {CantusRuntime.VersionInfoString()} verified (Vault, Stream 0x02, Clef, Keysig, Cadence).");
+// 7. Live encrypted TCP BrokerServer + pinned BrokerClient + Cadence sync over TCP
+using BrokerServer brokerServer = BrokerServer.StartInMemory("127.0.0.1:0");
+using BrokerClient brokerClient = BrokerClient.Connect(brokerServer.LocalAddr, brokerServer.NodeVerifyingKey);
+Assert(brokerClient.ServerVersion() == fourPart, "Broker server version mismatch over TCP");
+
+byte[] tcpRec = Enumerable.Repeat((byte)0xbc, 16).ToArray();
+using CadenceClient tcpA = CadenceClient.CreateInMemory(ClefClient.DefaultId, ClefClient.DefaultId, dev1, t0);
+using CadenceClient tcpB = CadenceClient.CreateInMemory(ClefClient.DefaultId, ClefClient.DefaultId, dev2, t0);
+tcpA.SetTextField(syncAppKey, tcpRec, "notes", "title", "TCP Encrypted Sync", t0 + 300);
+SyncStats pushTcp = tcpA.SyncWith(brokerClient, "tcp-a", syncAppKey, t0 + 310);
+Assert(pushTcp.PushedOps == 1, "Expected 1 op pushed over TCP");
+SyncStats pullTcp = tcpB.SyncWith(brokerClient, "tcp-b", syncAppKey, t0 + 320);
+Assert(pullTcp.AppliedRemoteOps == 1, "Expected 1 op applied over TCP");
+Assert(tcpB.GetTextField(syncAppKey, tcpRec, "title") == "TCP Encrypted Sync", "TCP synced field mismatch");
+
+// 8. Mode 2 cross-process LocalIpcServer / LocalIpcClient isolated AppKeys + Lock
+using LocalIpcServer ipcServer = LocalIpcServer.StartUnlocked(umk, opus, octaveHome, aliceId, t0, 60_000);
+using LocalIpcClient ipcClient = LocalIpcClient.Connect(ipcServer.DescriptorBytes);
+using AppSessionGrant ipcTodo = ipcClient.RequestAppKey("todo", t0 + 100);
+using AppSessionGrant ipcContacts = ipcClient.RequestAppKey("contacts", t0 + 100);
+Assert(ipcTodo.TokenBytes.Length > 0, "Expected signed token bytes from IPC");
+byte[] ipcOpened = Vault.OpenForApp(ipcTodo.AppKey, opus, octaveHome, recordId, 1, sealedEnv);
+Assert(ipcOpened.SequenceEqual(plaintext), "Mode 2 IPC derived AppKey must match direct AppKey");
+bool ipcCrossBlocked = false;
+try { Vault.OpenForApp(ipcContacts.AppKey, opus, octaveHome, recordId, 1, sealedEnv); }
+catch (CantusException ex) when (ex.Status == CantusStatus.NotFound) { ipcCrossBlocked = true; }
+Assert(ipcCrossBlocked, "Mode 2 IPC cross-app key must be isolated");
+ipcClient.Lock();
+bool lockedRejected = false;
+try { using var _ = ipcClient.RequestAppKey("todo", t0 + 200); }
+catch (CantusException ex) when (ex.Status == CantusStatus.DecryptionFailed) { lockedRejected = true; }
+Assert(lockedRejected, "Locked Mode 2 IPC daemon must reject AppKey requests");
+
+Console.WriteLine($"[.NET OK] Cantus {CantusRuntime.VersionInfoString()} verified (Vault, Stream 0x02, Clef, Keysig, Cadence, TCP Broker, Mode 2 IPC).");

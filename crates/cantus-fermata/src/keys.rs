@@ -45,11 +45,16 @@ impl KeyId {
 
 impl fmt::Debug for KeyId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "KeyId(")?;
+        write!(f, "KeyId({self})")
+    }
+}
+
+impl fmt::Display for KeyId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for b in self.0 {
             write!(f, "{b:02x}")?;
         }
-        f.write_str(")")
+        Ok(())
     }
 }
 
@@ -364,6 +369,11 @@ impl SigningKeyPair {
     /// Returns the corresponding public verifying key.
     pub const fn verifying_key(&self) -> VerifyingKey {
         self.public
+    }
+
+    /// Returns the raw 32-byte `Ed25519` private seed solely for sealed key-bundle persistence.
+    pub fn seed_bytes(&self) -> &[u8] {
+        self.seed.as_slice()
     }
 
     /// Signs `message` deterministically.

@@ -248,4 +248,85 @@ func TestCantusFfiEndToEnd(t *testing.T) {
 	if st, err := c1.RecordStatus(ak, rec); err != nil || st != 3 {
 		t.Fatalf("expected Shredded (3), got %d %v", st, err)
 	}
+
+	// Live encrypted TCP BrokerServer + pinned BrokerClient + Cadence TCP sync
+	srv, err := StartBrokerInMemory("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	vk := srv.NodeVerifyingKey
+	bcli, err := ConnectBroker(srv.LocalAddr, &vk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bcli.Close()
+
+	if ver, err := bcli.ServerVersion(); err != nil || ver != fourPart {
+		t.Fatalf("broker version mismatch: %q vs %q err=%v", ver, fourPart, err)
+	}
+
+	tcpRec := fill16(0xbc)
+	ta, err := NewCadenceMemory(DefaultID, DefaultID, fill16(0x01), t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ta.Close()
+	tb, err := NewCadenceMemory(DefaultID, DefaultID, fill16(0x02), t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tb.Close()
+
+	if err := ta.SetTextField(ak, tcpRec, "notes", "title", "Go TCP Sync", t0+210); err != nil {
+		t.Fatal(err)
+	}
+	if pushed, _, err := ta.SyncWithBroker(bcli, "go-a", ak, t0+220); err != nil || pushed != 1 {
+		t.Fatalf("tcp push failed: pushed=%d err=%v", pushed, err)
+	}
+	if _, applied, err := tb.SyncWithBroker(bcli, "go-b", ak, t0+230); err != nil || applied != 1 {
+		t.Fatalf("tcp pull failed: applied=%d err=%v", applied, err)
+	}
+	if got, err := tb.GetTextField(ak, tcpRec, "title"); err != nil || got != "Go TCP Sync" {
+		t.Fatalf("tcp synced title mismatch: %q err=%v", got, err)
+	}
+
+	// Mode 2 cross-process LocalIpcServer / LocalIpcClient isolation + Lock
+	ipcSrv, err := StartLocalIpcUnlocked(umk, opus, octHome, alice, t0, 60_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ipcSrv.Close()
+
+	ipcCli, err := ConnectLocalIpc(ipcSrv.Descriptor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ipcCli.Close()
+
+	ipcTodo, tok1, err := ipcCli.RequestAppKey("todo", t0+50)
+	if err != nil || len(tok1) == 0 {
+		t.Fatalf("ipc todo key failed: %v", err)
+	}
+	defer ipcTodo.Close()
+
+	ipcContacts, tok2, err := ipcCli.RequestAppKey("contacts", t0+50)
+	if err != nil || len(tok2) == 0 {
+		t.Fatalf("ipc contacts key failed: %v", err)
+	}
+	defer ipcContacts.Close()
+
+	if ptIpc, err := ipcTodo.Open(opus, octHome, rec, 1, env); err != nil || !bytes.Equal(ptIpc, plaintext) {
+		t.Fatalf("ipc todo open mismatch: %q err=%v", ptIpc, err)
+	}
+	if _, err := ipcContacts.Open(opus, octHome, rec, 1, env); !errors.As(err, &ce) || ce.Status != StatusNotFound {
+		t.Fatalf("expected StatusNotFound for ipc contacts key, got %v", err)
+	}
+	if err := ipcCli.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ipcCli.RequestAppKey("todo", t0+90); !errors.As(err, &ce) || ce.Status != StatusDecryptionFailed {
+		t.Fatalf("expected StatusDecryptionFailed after ipc lock, got %v", err)
+	}
 }

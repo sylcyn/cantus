@@ -327,6 +327,71 @@ public final class CantusNative {
         )
     );
 
+    // Live Encrypted TCP Broker & Mode 2 Local OS IPC
+    private static final MethodHandle FN_BROKER_START = downcall(
+        "cantus_broker_start_in_memory",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+            ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS
+        )
+    );
+    private static final MethodHandle FN_BROKER_CONNECT = downcall(
+        "cantus_broker_connect",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+            ValueLayout.ADDRESS, ValueLayout.ADDRESS
+        )
+    );
+    private static final MethodHandle FN_BROKER_SERVER_VER = downcall(
+        "cantus_broker_client_server_version",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_LONG, ValueLayout.ADDRESS
+        )
+    );
+    private static final MethodHandle FN_CADENCE_SYNC_BROKER = downcall(
+        "cantus_cadence_sync_with_broker",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG,
+            ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+            ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG,
+            ValueLayout.ADDRESS, ValueLayout.ADDRESS
+        )
+    );
+    private static final MethodHandle FN_IPC_SERVER_START = downcall(
+        "cantus_ipc_server_start_unlocked",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_LONG,
+            ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+            ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG,
+            ValueLayout.ADDRESS, ValueLayout.ADDRESS
+        )
+    );
+    private static final MethodHandle FN_IPC_CLIENT_CONNECT = downcall(
+        "cantus_ipc_client_connect",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS
+        )
+    );
+    private static final MethodHandle FN_IPC_REQUEST_APP_KEY = downcall(
+        "cantus_ipc_client_request_app_key",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_LONG,
+            ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+            ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS
+        )
+    );
+    private static final MethodHandle FN_IPC_CLIENT_LOCK = downcall(
+        "cantus_ipc_client_lock",
+        FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG)
+    );
+
     static {
         int actual = abiVersion();
         if (actual != EXPECTED_ABI_VERSION) {
@@ -897,6 +962,138 @@ public final class CantusNative {
                 checkStatus((int) FN_CADENCE_SYNC.invokeExact(
                     raw(), relay.raw(), copyBytes(arena, cb), (long) cb.length, ak.raw(), nowMs, pushed, applied
                 ));
+            } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+        }
+
+        public long[] syncWithBroker(BrokerClient client, String cursor, AppKey ak, long nowMs) {
+            try (Arena arena = Arena.ofConfined()) {
+                byte[] cb = cursor.getBytes(StandardCharsets.UTF_8);
+                MemorySegment pushed = arena.allocate(ValueLayout.JAVA_LONG);
+                MemorySegment applied = arena.allocate(ValueLayout.JAVA_LONG);
+                checkStatus((int) FN_CADENCE_SYNC_BROKER.invokeExact(
+                    raw(), client.raw(), copyBytes(arena, cb), (long) cb.length, ak.raw(), nowMs, pushed, applied
+                ));
+                return new long[] { pushed.get(ValueLayout.JAVA_LONG, 0), applied.get(ValueLayout.JAVA_LONG, 0) };
+            } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+        }
+    }
+
+    public static final class BrokerServer extends ManagedHandle {
+        private final String localAddr;
+        private final byte[] nodeVerifyingKey;
+
+        private BrokerServer(long handle, String localAddr, byte[] nodeVerifyingKey) {
+            super(handle);
+            this.localAddr = localAddr;
+            this.nodeVerifyingKey = nodeVerifyingKey;
+        }
+
+        public static BrokerServer startInMemory(String bindAddr) {
+            try (Arena arena = Arena.ofConfined()) {
+                byte[] bb = bindAddr.getBytes(StandardCharsets.UTF_8);
+                MemorySegment outH = arena.allocate(ValueLayout.JAVA_LONG);
+                MemorySegment addrBuf = arena.allocate(BUFFER_LAYOUT);
+                MemorySegment vkOut = arena.allocate(32);
+                checkStatus((int) FN_BROKER_START.invokeExact(
+                    copyBytes(arena, bb), (long) bb.length, outH, addrBuf, vkOut
+                ));
+                String addr = new String(takeAndFree(addrBuf), StandardCharsets.UTF_8);
+                return new BrokerServer(outH.get(ValueLayout.JAVA_LONG, 0), addr, vkOut.toArray(ValueLayout.JAVA_BYTE));
+            } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+        }
+
+        public String localAddr() { return localAddr; }
+        public byte[] nodeVerifyingKey() { return nodeVerifyingKey.clone(); }
+    }
+
+    public static final class BrokerClient extends ManagedHandle {
+        private BrokerClient(long handle) { super(handle); }
+
+        public static BrokerClient connect(String addr, byte[] expectedNodeVkNullable) {
+            try (Arena arena = Arena.ofConfined()) {
+                byte[] ab = addr.getBytes(StandardCharsets.UTF_8);
+                MemorySegment vkSeg = MemorySegment.NULL;
+                if (expectedNodeVkNullable != null) {
+                    if (expectedNodeVkNullable.length != 32) {
+                        throw new IllegalArgumentException("Expected verifying key must be 32 bytes");
+                    }
+                    vkSeg = copyBytes(arena, expectedNodeVkNullable);
+                }
+                MemorySegment outH = arena.allocate(ValueLayout.JAVA_LONG);
+                checkStatus((int) FN_BROKER_CONNECT.invokeExact(
+                    copyBytes(arena, ab), (long) ab.length, vkSeg, outH
+                ));
+                return new BrokerClient(outH.get(ValueLayout.JAVA_LONG, 0));
+            } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+        }
+
+        public String serverVersion() {
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment outBuf = arena.allocate(BUFFER_LAYOUT);
+                checkStatus((int) FN_BROKER_SERVER_VER.invokeExact(raw(), outBuf));
+                return new String(takeAndFree(outBuf), StandardCharsets.UTF_8);
+            } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+        }
+    }
+
+    public record AppSessionGrant(AppKey appKey, byte[] tokenBytes) implements AutoCloseable {
+        @Override public void close() { appKey.close(); }
+    }
+
+    public static final class LocalIpcServer extends ManagedHandle {
+        private final byte[] descriptorBytes;
+
+        private LocalIpcServer(long handle, byte[] descriptorBytes) {
+            super(handle);
+            this.descriptorBytes = descriptorBytes;
+        }
+
+        public static LocalIpcServer startUnlocked(
+            MasterKey masterKey, byte[] opusId, byte[] octaveId, byte[] userId, long nowMs, long ttlMs
+        ) {
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment outH = arena.allocate(ValueLayout.JAVA_LONG);
+                MemorySegment descBuf = arena.allocate(BUFFER_LAYOUT);
+                checkStatus((int) FN_IPC_SERVER_START.invokeExact(
+                    masterKey.raw(),
+                    copyId16(arena, opusId), copyId16(arena, octaveId), copyId16(arena, userId),
+                    nowMs, ttlMs, outH, descBuf
+                ));
+                return new LocalIpcServer(outH.get(ValueLayout.JAVA_LONG, 0), takeAndFree(descBuf));
+            } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+        }
+
+        public byte[] descriptorBytes() { return descriptorBytes.clone(); }
+    }
+
+    public static final class LocalIpcClient extends ManagedHandle {
+        private LocalIpcClient(long handle) { super(handle); }
+
+        public static LocalIpcClient connect(byte[] descriptorBytes) {
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment outH = arena.allocate(ValueLayout.JAVA_LONG);
+                checkStatus((int) FN_IPC_CLIENT_CONNECT.invokeExact(
+                    copyBytes(arena, descriptorBytes), (long) descriptorBytes.length, outH
+                ));
+                return new LocalIpcClient(outH.get(ValueLayout.JAVA_LONG, 0));
+            } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+        }
+
+        public AppSessionGrant requestAppKey(String appId, long nowMs) {
+            try (Arena arena = Arena.ofConfined()) {
+                byte[] ab = appId.getBytes(StandardCharsets.UTF_8);
+                MemorySegment akOut = arena.allocate(ValueLayout.JAVA_LONG);
+                MemorySegment tokBuf = arena.allocate(BUFFER_LAYOUT);
+                checkStatus((int) FN_IPC_REQUEST_APP_KEY.invokeExact(
+                    raw(), copyBytes(arena, ab), (long) ab.length, nowMs, akOut, tokBuf
+                ));
+                return new AppSessionGrant(new AppKey(akOut.get(ValueLayout.JAVA_LONG, 0)), takeAndFree(tokBuf));
+            } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+        }
+
+        public void lock() {
+            try {
+                checkStatus((int) FN_IPC_CLIENT_LOCK.invokeExact(raw()));
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
         }
     }

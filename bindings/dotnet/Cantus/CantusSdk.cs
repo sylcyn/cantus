@@ -481,6 +481,149 @@ namespace Cantus.Cadence
             return new SyncStats(pushed, applied);
         }
 
+        public SyncStats SyncWith(Cantus.Broker.BrokerClient brokerClient, string cursorKey, AppKeyHandle appKey, ulong nowMs)
+        {
+            byte[] cur = Encoding.UTF8.GetBytes(cursorKey);
+            NativeMethods.CheckStatus(NativeMethods.cantus_cadence_sync_with_broker(
+                _handle.RawId, brokerClient.Handle.RawId, cur, (nuint)cur.Length,
+                appKey.RawId, nowMs, out ulong pushed, out ulong applied));
+            return new SyncStats(pushed, applied);
+        }
+
+        public void Dispose() => _handle.Dispose();
+    }
+}
+
+namespace Cantus.Broker
+{
+    /// <summary>Live encrypted TCP Cantus broker server (Fermata Noise transport).</summary>
+    public sealed class BrokerServer : IDisposable
+    {
+        private readonly BrokerServerHandle _handle;
+
+        public string LocalAddr { get; }
+        public byte[] NodeVerifyingKey { get; }
+
+        private BrokerServer(ulong raw, string localAddr, byte[] nodeVerifyingKey)
+        {
+            _handle = new BrokerServerHandle(raw);
+            LocalAddr = localAddr;
+            NodeVerifyingKey = nodeVerifyingKey;
+        }
+
+        public static BrokerServer StartInMemory(string bindAddr = "127.0.0.1:0")
+        {
+            NativeMethods.EnsureAbiCompatible();
+            byte[] bindBytes = Encoding.UTF8.GetBytes(bindAddr);
+            CantusBuffer addrBuf = default;
+            byte[] vk = new byte[32];
+            NativeMethods.CheckStatus(NativeMethods.cantus_broker_start_in_memory(
+                bindBytes, (nuint)bindBytes.Length, out ulong h, ref addrBuf, vk));
+            string actualAddr = Encoding.UTF8.GetString(NativeMethods.TakeAndFree(ref addrBuf));
+            return new BrokerServer(h, actualAddr, vk);
+        }
+
+        public void Dispose() => _handle.Dispose();
+    }
+
+    /// <summary>Live encrypted TCP client connected to a Cantus BrokerServer.</summary>
+    public sealed class BrokerClient : IDisposable
+    {
+        internal readonly BrokerClientHandle Handle;
+
+        private BrokerClient(ulong raw) => Handle = new BrokerClientHandle(raw);
+
+        public static BrokerClient Connect(string addr, byte[]? expectedNodeVerifyingKey = null)
+        {
+            NativeMethods.EnsureAbiCompatible();
+            if (expectedNodeVerifyingKey is not null && expectedNodeVerifyingKey.Length != 32)
+            {
+                throw new ArgumentException("Verifying key must be exactly 32 bytes.", nameof(expectedNodeVerifyingKey));
+            }
+            byte[] addrBytes = Encoding.UTF8.GetBytes(addr);
+            NativeMethods.CheckStatus(NativeMethods.cantus_broker_connect(
+                addrBytes, (nuint)addrBytes.Length, expectedNodeVerifyingKey, out ulong h));
+            return new BrokerClient(h);
+        }
+
+        public string ServerVersion()
+        {
+            CantusBuffer outBuf = default;
+            NativeMethods.CheckStatus(NativeMethods.cantus_broker_client_server_version(Handle.RawId, ref outBuf));
+            return Encoding.UTF8.GetString(NativeMethods.TakeAndFree(ref outBuf));
+        }
+
+        public void Dispose() => Handle.Dispose();
+    }
+}
+
+namespace Cantus.Clef
+{
+    public sealed record AppSessionGrant(AppKeyHandle AppKey, byte[] TokenBytes) : IDisposable
+    {
+        public void Dispose() => AppKey.Dispose();
+    }
+
+    /// <summary>Mode 2 cross-process local OS IPC vault daemon holding an unlocked UserMasterKey.</summary>
+    public sealed class LocalIpcServer : IDisposable
+    {
+        private readonly LocalIpcServerHandle _handle;
+
+        public byte[] DescriptorBytes { get; }
+
+        private LocalIpcServer(ulong raw, byte[] descriptorBytes)
+        {
+            _handle = new LocalIpcServerHandle(raw);
+            DescriptorBytes = descriptorBytes;
+        }
+
+        public static LocalIpcServer StartUnlocked(
+            MasterKeyHandle masterKey,
+            byte[] opusId16,
+            byte[] octaveId16,
+            byte[] userId16,
+            ulong nowMs,
+            ulong ttlMs = 3_600_000)
+        {
+            NativeMethods.EnsureAbiCompatible();
+            CantusBuffer descBuf = default;
+            NativeMethods.CheckStatus(NativeMethods.cantus_ipc_server_start_unlocked(
+                masterKey.RawId, opusId16, octaveId16, userId16, nowMs, ttlMs, out ulong h, ref descBuf));
+            return new LocalIpcServer(h, NativeMethods.TakeAndFree(ref descBuf));
+        }
+
+        public void Dispose() => _handle.Dispose();
+    }
+
+    /// <summary>Mode 2 cross-process local OS IPC client requesting isolated per-app keys.</summary>
+    public sealed class LocalIpcClient : IDisposable
+    {
+        private readonly LocalIpcClientHandle _handle;
+
+        private LocalIpcClient(ulong raw) => _handle = new LocalIpcClientHandle(raw);
+
+        public static LocalIpcClient Connect(byte[] descriptorBytes)
+        {
+            NativeMethods.EnsureAbiCompatible();
+            NativeMethods.CheckStatus(NativeMethods.cantus_ipc_client_connect(
+                descriptorBytes, (nuint)descriptorBytes.Length, out ulong h));
+            return new LocalIpcClient(h);
+        }
+
+        public AppSessionGrant RequestAppKey(string appId, ulong nowMs)
+        {
+            byte[] appBytes = Encoding.UTF8.GetBytes(appId);
+            CantusBuffer tokBuf = default;
+            NativeMethods.CheckStatus(NativeMethods.cantus_ipc_client_request_app_key(
+                _handle.RawId, appBytes, (nuint)appBytes.Length, nowMs, out ulong akHandle, ref tokBuf));
+            return new AppSessionGrant(new AppKeyHandle(akHandle), NativeMethods.TakeAndFree(ref tokBuf));
+        }
+
+        public void Lock()
+        {
+            NativeMethods.CheckStatus(NativeMethods.cantus_ipc_client_lock(_handle.RawId));
+        }
+
         public void Dispose() => _handle.Dispose();
     }
 }

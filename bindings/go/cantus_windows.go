@@ -85,6 +85,14 @@ var (
 	procCadenceShred      *syscall.LazyProc
 	procCadenceStatus     *syscall.LazyProc
 	procCadenceSync       *syscall.LazyProc
+	procBrokerStart       *syscall.LazyProc
+	procBrokerConnect     *syscall.LazyProc
+	procBrokerServerVer   *syscall.LazyProc
+	procCadenceSyncBroker *syscall.LazyProc
+	procIpcServerStart    *syscall.LazyProc
+	procIpcClientConnect  *syscall.LazyProc
+	procIpcRequestAppKey  *syscall.LazyProc
+	procIpcClientLock     *syscall.LazyProc
 )
 
 func ensureLoaded() error {
@@ -132,6 +140,14 @@ func ensureLoaded() error {
 		procCadenceShred = dll.NewProc("cantus_cadence_shred")
 		procCadenceStatus = dll.NewProc("cantus_cadence_record_status")
 		procCadenceSync = dll.NewProc("cantus_cadence_sync_with_relay")
+		procBrokerStart = dll.NewProc("cantus_broker_start_in_memory")
+		procBrokerConnect = dll.NewProc("cantus_broker_connect")
+		procBrokerServerVer = dll.NewProc("cantus_broker_client_server_version")
+		procCadenceSyncBroker = dll.NewProc("cantus_cadence_sync_with_broker")
+		procIpcServerStart = dll.NewProc("cantus_ipc_server_start_unlocked")
+		procIpcClientConnect = dll.NewProc("cantus_ipc_client_connect")
+		procIpcRequestAppKey = dll.NewProc("cantus_ipc_client_request_app_key")
+		procIpcClientLock = dll.NewProc("cantus_ipc_client_lock")
 
 		abi, _, _ := procAbiVersion.Call()
 		if uint32(abi) != ExpectedABIVersion {
@@ -687,4 +703,187 @@ func (e *CadenceEngine) SyncWith(relay *BlindRelay, cursor string, ak *AppKey, n
 		uintptr(unsafe.Pointer(&pushed)), uintptr(unsafe.Pointer(&applied)),
 	)
 	return pushed, applied, checkStatus(r)
+}
+
+func (e *CadenceEngine) SyncWithBroker(client *BrokerClient, cursor string, ak *AppKey, nowMs uint64) (uint64, uint64, error) {
+	cb := []byte(cursor)
+	var pushed, applied uint64
+	r, _, _ := procCadenceSyncBroker.Call(
+		uintptr(e.handle), uintptr(client.handle),
+		slicePtr(cb), uintptr(len(cb)),
+		uintptr(ak.handle), uintptr(nowMs),
+		uintptr(unsafe.Pointer(&pushed)), uintptr(unsafe.Pointer(&applied)),
+	)
+	return pushed, applied, checkStatus(r)
+}
+
+type BrokerServer struct {
+	handle           uint64
+	LocalAddr        string
+	NodeVerifyingKey [32]byte
+}
+
+func StartBrokerInMemory(bindAddr string) (*BrokerServer, error) {
+	if err := ensureLoaded(); err != nil {
+		return nil, err
+	}
+	bb := []byte(bindAddr)
+	var h uint64
+	var addrBuf cantusBuffer
+	var vk [32]byte
+	r, _, _ := procBrokerStart.Call(
+		slicePtr(bb), uintptr(len(bb)),
+		uintptr(unsafe.Pointer(&h)),
+		uintptr(unsafe.Pointer(&addrBuf)),
+		uintptr(unsafe.Pointer(&vk[0])),
+	)
+	if err := checkStatus(r); err != nil {
+		return nil, err
+	}
+	return &BrokerServer{
+		handle:           h,
+		LocalAddr:        string(takeAndFree(&addrBuf)),
+		NodeVerifyingKey: vk,
+	}, nil
+}
+
+func (s *BrokerServer) Close() error {
+	if s == nil || s.handle == 0 {
+		return nil
+	}
+	h := s.handle
+	s.handle = 0
+	r, _, _ := procHandleFree.Call(uintptr(h))
+	return checkStatus(r)
+}
+
+type BrokerClient struct{ handle uint64 }
+
+func ConnectBroker(addr string, expectedNodeVK *[32]byte) (*BrokerClient, error) {
+	if err := ensureLoaded(); err != nil {
+		return nil, err
+	}
+	ab := []byte(addr)
+	var vkPtr uintptr
+	if expectedNodeVK != nil {
+		vkPtr = uintptr(unsafe.Pointer(&expectedNodeVK[0]))
+	}
+	var h uint64
+	r, _, _ := procBrokerConnect.Call(
+		slicePtr(ab), uintptr(len(ab)),
+		vkPtr,
+		uintptr(unsafe.Pointer(&h)),
+	)
+	if err := checkStatus(r); err != nil {
+		return nil, err
+	}
+	return &BrokerClient{handle: h}, nil
+}
+
+func (c *BrokerClient) ServerVersion() (string, error) {
+	var out cantusBuffer
+	r, _, _ := procBrokerServerVer.Call(uintptr(c.handle), uintptr(unsafe.Pointer(&out)))
+	if err := checkStatus(r); err != nil {
+		return "", err
+	}
+	return string(takeAndFree(&out)), nil
+}
+
+func (c *BrokerClient) Close() error {
+	if c == nil || c.handle == 0 {
+		return nil
+	}
+	h := c.handle
+	c.handle = 0
+	r, _, _ := procHandleFree.Call(uintptr(h))
+	return checkStatus(r)
+}
+
+type LocalIpcServer struct {
+	handle     uint64
+	Descriptor []byte
+}
+
+func StartLocalIpcUnlocked(mk *MasterKey, opusID, octaveID, userID [16]byte, nowMs, ttlMs uint64) (*LocalIpcServer, error) {
+	if err := ensureLoaded(); err != nil {
+		return nil, err
+	}
+	var h uint64
+	var descBuf cantusBuffer
+	r, _, _ := procIpcServerStart.Call(
+		uintptr(mk.handle),
+		uintptr(unsafe.Pointer(&opusID[0])),
+		uintptr(unsafe.Pointer(&octaveID[0])),
+		uintptr(unsafe.Pointer(&userID[0])),
+		uintptr(nowMs),
+		uintptr(ttlMs),
+		uintptr(unsafe.Pointer(&h)),
+		uintptr(unsafe.Pointer(&descBuf)),
+	)
+	if err := checkStatus(r); err != nil {
+		return nil, err
+	}
+	return &LocalIpcServer{
+		handle:     h,
+		Descriptor: takeAndFree(&descBuf),
+	}, nil
+}
+
+func (s *LocalIpcServer) Close() error {
+	if s == nil || s.handle == 0 {
+		return nil
+	}
+	h := s.handle
+	s.handle = 0
+	r, _, _ := procHandleFree.Call(uintptr(h))
+	return checkStatus(r)
+}
+
+type LocalIpcClient struct{ handle uint64 }
+
+func ConnectLocalIpc(descriptor []byte) (*LocalIpcClient, error) {
+	if err := ensureLoaded(); err != nil {
+		return nil, err
+	}
+	var h uint64
+	r, _, _ := procIpcClientConnect.Call(
+		slicePtr(descriptor), uintptr(len(descriptor)),
+		uintptr(unsafe.Pointer(&h)),
+	)
+	if err := checkStatus(r); err != nil {
+		return nil, err
+	}
+	return &LocalIpcClient{handle: h}, nil
+}
+
+func (c *LocalIpcClient) RequestAppKey(appID string, nowMs uint64) (*AppKey, []byte, error) {
+	ab := []byte(appID)
+	var akH uint64
+	var tokBuf cantusBuffer
+	r, _, _ := procIpcRequestAppKey.Call(
+		uintptr(c.handle),
+		slicePtr(ab), uintptr(len(ab)),
+		uintptr(nowMs),
+		uintptr(unsafe.Pointer(&akH)),
+		uintptr(unsafe.Pointer(&tokBuf)),
+	)
+	if err := checkStatus(r); err != nil {
+		return nil, nil, err
+	}
+	return &AppKey{handle: akH}, takeAndFree(&tokBuf), nil
+}
+
+func (c *LocalIpcClient) Lock() error {
+	r, _, _ := procIpcClientLock.Call(uintptr(c.handle))
+	return checkStatus(r)
+}
+
+func (c *LocalIpcClient) Close() error {
+	if c == nil || c.handle == 0 {
+		return nil
+	}
+	h := c.handle
+	c.handle = 0
+	r, _, _ := procHandleFree.Call(uintptr(h))
+	return checkStatus(r)
 }

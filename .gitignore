@@ -33,6 +33,7 @@
 !/bindings/dotnet/**/*.csproj
 !/bindings/dotnet/**/*.cs
 !/bindings/python/**/*.py
+!/bindings/python/pyproject.toml
 !/bindings/go/**/go.mod
 !/bindings/go/**/*.go
 !/bindings/java/**/*.java

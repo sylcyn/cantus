@@ -379,3 +379,113 @@ func (e *CadenceEngine) SyncWith(relay *BlindRelay, cursor string, ak *AppKey, n
 	))
 	return uint64(pushed), uint64(applied), err
 }
+
+func (e *CadenceEngine) SyncWithBroker(client *BrokerClient, cursor string, ak *AppKey, nowMs uint64) (uint64, uint64, error) {
+	cb := []byte(cursor)
+	var pushed, applied C.uint64_t
+	err := checkStatus(C.cantus_cadence_sync_with_broker(
+		C.uint64_t(e.handle), C.uint64_t(client.handle), cBytes(cb), C.size_t(len(cb)),
+		C.uint64_t(ak.handle), C.uint64_t(nowMs), &pushed, &applied,
+	))
+	return uint64(pushed), uint64(applied), err
+}
+
+type BrokerServer struct {
+	handle           uint64
+	LocalAddr        string
+	NodeVerifyingKey [32]byte
+}
+
+func StartBrokerInMemory(bindAddr string) (*BrokerServer, error) {
+	bb := []byte(bindAddr)
+	var h C.uint64_t
+	var addrBuf C.CantusBuffer
+	var vk [32]byte
+	if err := checkStatus(C.cantus_broker_start_in_memory(
+		cBytes(bb), C.size_t(len(bb)), &h, &addrBuf, cBytes(vk[:]),
+	)); err != nil {
+		return nil, err
+	}
+	return &BrokerServer{
+		handle:           uint64(h),
+		LocalAddr:        string(takeAndFree(&addrBuf)),
+		NodeVerifyingKey: vk,
+	}, nil
+}
+
+func (s *BrokerServer) Close() error { return freeHandle(&s.handle) }
+
+type BrokerClient struct{ handle uint64 }
+
+func ConnectBroker(addr string, expectedNodeVK *[32]byte) (*BrokerClient, error) {
+	ab := []byte(addr)
+	var vkPtr *C.uint8_t
+	if expectedNodeVK != nil {
+		vkPtr = cBytes(expectedNodeVK[:])
+	}
+	var h C.uint64_t
+	if err := checkStatus(C.cantus_broker_connect(cBytes(ab), C.size_t(len(ab)), vkPtr, &h)); err != nil {
+		return nil, err
+	}
+	return &BrokerClient{handle: uint64(h)}, nil
+}
+
+func (c *BrokerClient) ServerVersion() (string, error) {
+	var out C.CantusBuffer
+	if err := checkStatus(C.cantus_broker_client_server_version(C.uint64_t(c.handle), &out)); err != nil {
+		return "", err
+	}
+	return string(takeAndFree(&out)), nil
+}
+
+func (c *BrokerClient) Close() error { return freeHandle(&c.handle) }
+
+type LocalIpcServer struct {
+	handle     uint64
+	Descriptor []byte
+}
+
+func StartLocalIpcUnlocked(mk *MasterKey, opusID, octaveID, userID [16]byte, nowMs, ttlMs uint64) (*LocalIpcServer, error) {
+	var h C.uint64_t
+	var descBuf C.CantusBuffer
+	if err := checkStatus(C.cantus_ipc_server_start_unlocked(
+		C.uint64_t(mk.handle), cBytes(opusID[:]), cBytes(octaveID[:]), cBytes(userID[:]),
+		C.uint64_t(nowMs), C.uint64_t(ttlMs), &h, &descBuf,
+	)); err != nil {
+		return nil, err
+	}
+	return &LocalIpcServer{
+		handle:     uint64(h),
+		Descriptor: takeAndFree(&descBuf),
+	}, nil
+}
+
+func (s *LocalIpcServer) Close() error { return freeHandle(&s.handle) }
+
+type LocalIpcClient struct{ handle uint64 }
+
+func ConnectLocalIpc(descriptor []byte) (*LocalIpcClient, error) {
+	var h C.uint64_t
+	if err := checkStatus(C.cantus_ipc_client_connect(cBytes(descriptor), C.size_t(len(descriptor)), &h)); err != nil {
+		return nil, err
+	}
+	return &LocalIpcClient{handle: uint64(h)}, nil
+}
+
+func (c *LocalIpcClient) RequestAppKey(appID string, nowMs uint64) (*AppKey, []byte, error) {
+	ab := []byte(appID)
+	var akH C.uint64_t
+	var tokBuf C.CantusBuffer
+	if err := checkStatus(C.cantus_ipc_client_request_app_key(
+		C.uint64_t(c.handle), cBytes(ab), C.size_t(len(ab)), C.uint64_t(nowMs), &akH, &tokBuf,
+	)); err != nil {
+		return nil, nil, err
+	}
+	return &AppKey{handle: uint64(akH)}, takeAndFree(&tokBuf), nil
+}
+
+func (c *LocalIpcClient) Lock() error {
+	return checkStatus(C.cantus_ipc_client_lock(C.uint64_t(c.handle)))
+}
+
+func (c *LocalIpcClient) Close() error { return freeHandle(&c.handle) }

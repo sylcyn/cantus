@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.100.1"
 repository = "https://github.com/sylcyn/syl-cantus-rs"
@@ -23,6 +23,7 @@ cantus-fermata = { path = "crates/cantus-fermata" }
 cantus-clef = { path = "crates/cantus-clef" }
 cantus-keysig = { path = "crates/cantus-keysig" }
 cantus-cadence = { path = "crates/cantus-cadence" }
+cantus-broker = { path = "crates/cantus-broker" }
 
 # Layer 0 cryptographic primitives (strictly isolated inside cantus-fermata::prim)
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }

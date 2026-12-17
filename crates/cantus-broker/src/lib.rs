@@ -5,13 +5,17 @@
 //! async runtimes or TLS certificate setup required.
 
 pub mod client;
+pub mod config;
 pub mod error;
 pub mod protocol;
 pub mod server;
 pub mod storage;
 
 pub use client::{BrokerClient, BrokerClientBuilder};
+pub use config::{BrokerConfig, BrokerKeyBundle, PasswordPolicyPreset};
 pub use error::BrokerError;
 pub use protocol::{BrokerRequest, BrokerResponse, BrokerServerInfo, TransportSecurity};
-pub use server::{BROKER_CHANNEL_PROLOGUE, BrokerServer, BrokerServerBuilder};
+pub use server::{
+    BROKER_CHANNEL_PROLOGUE, BrokerServer, BrokerServerBuilder, BrokerShutdownHandle,
+};
 pub use storage::{BROKER_MIGRATION_COMPONENT, BROKER_MIGRATIONS, BrokerRelayStore};
