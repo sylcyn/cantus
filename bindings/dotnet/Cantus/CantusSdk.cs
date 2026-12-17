@@ -326,6 +326,16 @@ namespace Cantus.Clef
             return new RegisteredAccount(userId, new MasterKeyHandle(mkHandle), kit);
         }
 
+        /// <summary>Offloads Argon2id user registration to the .NET thread pool to keep UI/request threads responsive.</summary>
+        public Task<RegisteredAccount> RegisterUserAsync(
+            byte[] opusId16,
+            byte[] octaveId16,
+            string username,
+            string password,
+            ulong nowMs,
+            CancellationToken cancellationToken = default) =>
+            Task.Run(() => RegisterUser(opusId16, octaveId16, username, password, nowMs), cancellationToken);
+
         public LoginResult LoginPassword(
             byte[] opusId16,
             string username,
@@ -343,6 +353,16 @@ namespace Cantus.Clef
             byte[] tok = NativeMethods.TakeAndFree(ref tokBuf);
             return new LoginResult(tok, new MasterKeyHandle(mkHandle));
         }
+
+        /// <summary>Offloads Argon2id password login to the .NET thread pool to keep UI/request threads responsive.</summary>
+        public Task<LoginResult> LoginPasswordAsync(
+            byte[] opusId16,
+            string username,
+            string password,
+            ulong nowMs,
+            uint? totpCode = null,
+            CancellationToken cancellationToken = default) =>
+            Task.Run(() => LoginPassword(opusId16, username, password, nowMs, totpCode), cancellationToken);
 
         public byte[] VerifyToken(byte[] tokenBytes, ulong nowMs)
         {
@@ -481,6 +501,15 @@ namespace Cantus.Cadence
             return new SyncStats(pushed, applied);
         }
 
+        /// <summary>Runs encrypted CRDT relay sync asynchronously off the calling thread.</summary>
+        public Task<SyncStats> SyncWithAsync(
+            BlindRelay relay,
+            string cursorKey,
+            AppKeyHandle appKey,
+            ulong nowMs,
+            CancellationToken cancellationToken = default) =>
+            Task.Run(() => SyncWith(relay, cursorKey, appKey, nowMs), cancellationToken);
+
         public SyncStats SyncWith(Cantus.Broker.BrokerClient brokerClient, string cursorKey, AppKeyHandle appKey, ulong nowMs)
         {
             byte[] cur = Encoding.UTF8.GetBytes(cursorKey);
@@ -489,6 +518,15 @@ namespace Cantus.Cadence
                 appKey.RawId, nowMs, out ulong pushed, out ulong applied));
             return new SyncStats(pushed, applied);
         }
+
+        /// <summary>Runs encrypted TCP broker CRDT sync asynchronously off the calling thread.</summary>
+        public Task<SyncStats> SyncWithAsync(
+            Cantus.Broker.BrokerClient brokerClient,
+            string cursorKey,
+            AppKeyHandle appKey,
+            ulong nowMs,
+            CancellationToken cancellationToken = default) =>
+            Task.Run(() => SyncWith(brokerClient, cursorKey, appKey, nowMs), cancellationToken);
 
         public void Dispose() => _handle.Dispose();
     }
@@ -546,12 +584,23 @@ namespace Cantus.Broker
             return new BrokerClient(h);
         }
 
+        /// <summary>Connects and completes the mutually authenticated Fermata TCP handshake off the calling thread.</summary>
+        public static Task<BrokerClient> ConnectAsync(
+            string addr,
+            byte[]? expectedNodeVerifyingKey = null,
+            CancellationToken cancellationToken = default) =>
+            Task.Run(() => Connect(addr, expectedNodeVerifyingKey), cancellationToken);
+
         public string ServerVersion()
         {
             CantusBuffer outBuf = default;
             NativeMethods.CheckStatus(NativeMethods.cantus_broker_client_server_version(Handle.RawId, ref outBuf));
             return Encoding.UTF8.GetString(NativeMethods.TakeAndFree(ref outBuf));
         }
+
+        /// <summary>Fetches the remote broker's 4-part version asynchronously off the calling thread.</summary>
+        public Task<string> ServerVersionAsync(CancellationToken cancellationToken = default) =>
+            Task.Run(ServerVersion, cancellationToken);
 
         public void Dispose() => Handle.Dispose();
     }
@@ -610,6 +659,12 @@ namespace Cantus.Clef
             return new LocalIpcClient(h);
         }
 
+        /// <summary>Connects to the local Mode 2 OS IPC vault daemon asynchronously.</summary>
+        public static Task<LocalIpcClient> ConnectAsync(
+            byte[] descriptorBytes,
+            CancellationToken cancellationToken = default) =>
+            Task.Run(() => Connect(descriptorBytes), cancellationToken);
+
         public AppSessionGrant RequestAppKey(string appId, ulong nowMs)
         {
             byte[] appBytes = Encoding.UTF8.GetBytes(appId);
@@ -618,6 +673,13 @@ namespace Cantus.Clef
                 _handle.RawId, appBytes, (nuint)appBytes.Length, nowMs, out ulong akHandle, ref tokBuf));
             return new AppSessionGrant(new AppKeyHandle(akHandle), NativeMethods.TakeAndFree(ref tokBuf));
         }
+
+        /// <summary>Requests an isolated per-app key from the local Mode 2 IPC daemon asynchronously.</summary>
+        public Task<AppSessionGrant> RequestAppKeyAsync(
+            string appId,
+            ulong nowMs,
+            CancellationToken cancellationToken = default) =>
+            Task.Run(() => RequestAppKey(appId, nowMs), cancellationToken);
 
         public void Lock()
         {

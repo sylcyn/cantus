@@ -11,7 +11,7 @@ pub mod protocol;
 pub mod server;
 pub mod storage;
 
-pub use client::{BrokerClient, BrokerClientBuilder};
+pub use client::{BrokerClient, BrokerClientBuilder, BrokerWatcher};
 pub use config::{BrokerConfig, BrokerKeyBundle, PasswordPolicyPreset};
 pub use error::BrokerError;
 pub use protocol::{

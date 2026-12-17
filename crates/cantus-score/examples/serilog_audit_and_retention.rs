@@ -1,6 +1,6 @@
 //! Minimal one-shot example: Serilog-style `cantus-score` tamper-evident audit logging with
-//! multiple pluggable sinks, encrypted-by-default payloads, offline chain & rollback verification,
-//! and `Hot -> Weekly Cold Bundles -> Hard Expiry` compaction.
+//! non-blocking `AsyncAuditSink`, process-wide `ScoreRegistry`, encrypted-by-default payloads,
+//! offline chain verification, and `Hot -> Weekly Cold Bundles -> Hard Expiry` compaction.
 //!
 //! Run with:
 //! `cargo run -p cantus-score --example serilog_audit_and_retention`
@@ -10,8 +10,9 @@ use std::sync::Arc;
 use cantus_core::{OctaveId, OpusId, UserId};
 use cantus_fermata::{EpochKey, SigningKeyPair};
 use cantus_score::{
-    AuditEvent, AuditSeverity, ColdBundleStore, ConsoleAuditSink, HotAuditStore, MemoryAuditSink,
-    MemoryColdBundleStore, RetentionPolicy, ScoreError, ScoreLogger, verify_audit_chain,
+    AsyncAuditSink, AuditEvent, AuditSeverity, AuditSink, BackpressurePolicy, ColdBundleStore,
+    ConsoleAuditSink, HotAuditStore, MemoryAuditSink, MemoryColdBundleStore, RetentionPolicy,
+    ScoreError, ScoreLogger, ScoreRegistry, verify_audit_chain,
 };
 
 fn main() -> Result<(), ScoreError> {
@@ -23,29 +24,38 @@ fn main() -> Result<(), ScoreError> {
     let audit_key = EpochKey::generate(1)?;
 
     let hot = Arc::new(MemoryAuditSink::new());
+    let async_hot = Arc::new(AsyncAuditSink::new(
+        Arc::clone(&hot) as Arc<dyn AuditSink>,
+        64,
+        BackpressurePolicy::Block,
+    ));
     let cold = MemoryColdBundleStore::new();
 
-    // 1. Configure Serilog-style multi-sink encrypted audit pipeline + tiered retention.
-    let logger = ScoreLogger::builder(opus, octave, authority_kp)
-        .minimum_severity(AuditSeverity::Info)
-        .encrypted_with(EpochKey::from_bytes(
-            audit_key.key_id(),
-            audit_key.epoch(),
-            cantus_core::SecretBytes::from_vec(audit_key.as_bytes().to_vec()),
-        )?)
-        .write_to(Arc::clone(&hot) as Arc<dyn cantus_score::AuditSink>)
-        .write_to(Arc::new(ConsoleAuditSink::stdout()))
-        .with_retention(
-            RetentionPolicy::builder()
-                .min_hot_age_days(30)
-                .bundle_window_days(7)
-                .max_retention_days(365)
-                .build(),
-        )
-        .build()?;
+    // 1. Configure Serilog-style async multi-sink encrypted audit pipeline + tiered retention.
+    let logger = Arc::new(
+        ScoreLogger::builder(opus, octave, authority_kp)
+            .minimum_severity(AuditSeverity::Info)
+            .encrypted_with(EpochKey::from_bytes(
+                audit_key.key_id(),
+                audit_key.epoch(),
+                cantus_core::SecretBytes::from_vec(audit_key.as_bytes().to_vec()),
+            )?)
+            .write_to(Arc::clone(&async_hot) as Arc<dyn AuditSink>)
+            .write_to(Arc::new(ConsoleAuditSink::stdout()))
+            .with_retention(
+                RetentionPolicy::builder()
+                    .min_hot_age_days(30)
+                    .bundle_window_days(7)
+                    .max_retention_days(365)
+                    .build(),
+            )
+            .build()?,
+    );
+    ScoreRegistry::register("ops", Arc::clone(&logger))?;
 
-    // 2. Log both authority-signed and admin-signed events across 45 days.
-    let _ = logger.log(
+    // 2. Log via ambient ScoreRegistry and admin-signed calls without blocking the main thread.
+    let _ = ScoreRegistry::log_named(
+        "ops",
         &AuditEvent::new(AuditSeverity::Warning, "clef.auth.login_failed")
             .with_attr("attempts", "3"),
         10 * DAY_MS,
@@ -57,11 +67,13 @@ fn main() -> Result<(), ScoreError> {
         &admin_kp,
         12 * DAY_MS,
     )?;
-    let _ = logger.log(
+    let _ = ScoreRegistry::log_named(
+        "ops",
         &AuditEvent::new(AuditSeverity::Notice, "billing.invoice.exported")
             .with_target("invoice", "inv-2026-04"),
         55 * DAY_MS,
     )?;
+    async_hot.flush()?;
 
     // 3. Compact at day 56: entries older than 30 days move to immutable weekly cold bundles.
     let report = logger.compact_and_prune(hot.as_ref(), &cold, 56 * DAY_MS)?;
@@ -91,5 +103,7 @@ fn main() -> Result<(), ScoreError> {
         "Verified hot chain through seq {} and decrypted latest event: {:?}",
         tip.tip_seq, opened.action
     );
+    let _ = ScoreRegistry::unregister("ops")?;
+    async_hot.close_and_flush()?;
     Ok(())
 }

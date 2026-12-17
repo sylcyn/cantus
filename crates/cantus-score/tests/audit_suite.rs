@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex};
 use cantus_core::{OctaveId, OpusId, UserId};
 use cantus_fermata::{EpochKey, SigningKeyPair};
 use cantus_score::{
-    AuditBundle, AuditEvent, AuditPayloadMode, AuditSeverity, ColdBundleStore, ConsoleAuditSink,
-    HotAuditStore, MemoryAuditSink, MemoryColdBundleStore, RetentionPolicy, ScoreError,
-    ScoreLogger, verify_audit_chain, verify_no_rollback,
+    AsyncAuditSink, AuditBundle, AuditEvent, AuditPayloadMode, AuditSeverity, AuditSink,
+    BackpressurePolicy, ColdBundleStore, ConsoleAuditSink, HotAuditStore, MemoryAuditSink,
+    MemoryColdBundleStore, RetentionPolicy, ScoreError, ScoreLogger, ScoreRegistry,
+    SignedAuditEntry, verify_audit_chain, verify_no_rollback,
 };
 
 const DAY_MS: u64 = 86_400_000;
@@ -294,5 +295,191 @@ fn sqlite_audit_sink_persists_resumes_and_compacts_cleanly() -> Result<(), Score
         (kid == auth_vk.key_id()).then_some(auth_vk)
     })?;
     assert_eq!(tip.tip_seq, 2);
+    Ok(())
+}
+
+#[test]
+fn score_registry_supports_ambient_default_and_named_identities() -> Result<(), ScoreError> {
+    let opus = OpusId::DEFAULT;
+    let octave = OctaveId::DEFAULT;
+    let t0 = 100 * DAY_MS;
+
+    let def_sink = Arc::new(MemoryAuditSink::new());
+    let sec_sink = Arc::new(MemoryAuditSink::new());
+    let bill_sink = Arc::new(MemoryAuditSink::new());
+
+    let def_logger = Arc::new(
+        ScoreLogger::builder(opus, octave, SigningKeyPair::generate()?)
+            .allow_plaintext_opt_in()
+            .write_to(Arc::clone(&def_sink) as Arc<dyn AuditSink>)
+            .build()?,
+    );
+    let sec_logger = Arc::new(
+        ScoreLogger::builder(opus, octave, SigningKeyPair::generate()?)
+            .encrypted_with(EpochKey::generate(1)?)
+            .write_to(Arc::clone(&sec_sink) as Arc<dyn AuditSink>)
+            .build()?,
+    );
+    let bill_logger = Arc::new(
+        ScoreLogger::builder(opus, octave, SigningKeyPair::generate()?)
+            .allow_plaintext_opt_in()
+            .write_to(Arc::clone(&bill_sink) as Arc<dyn AuditSink>)
+            .build()?,
+    );
+
+    ScoreRegistry::set_default(Arc::clone(&def_logger))?;
+    ScoreRegistry::register("security", Arc::clone(&sec_logger))?;
+    ScoreRegistry::register("billing", Arc::clone(&bill_logger))?;
+
+    let names = ScoreRegistry::names();
+    assert!(names.contains(&"billing".to_owned()));
+    assert!(names.contains(&"security".to_owned()));
+
+    let _ = ScoreRegistry::log_default(&AuditEvent::new(AuditSeverity::Info, "app.started"), t0)?;
+    let _ = ScoreRegistry::log_named(
+        "security",
+        &AuditEvent::new(AuditSeverity::Warning, "clef.mfa.denied"),
+        t0 + 1,
+    )?;
+    let _ = ScoreRegistry::log_named(
+        "billing",
+        &AuditEvent::new(AuditSeverity::Notice, "invoice.paid"),
+        t0 + 2,
+    )?;
+
+    assert_eq!(def_sink.list_entries(opus, octave)?.len(), 1);
+    assert_eq!(sec_sink.list_entries(opus, octave)?.len(), 1);
+    assert_eq!(bill_sink.list_entries(opus, octave)?.len(), 1);
+
+    let sec_vk = sec_logger.verifying_key();
+    let sec_entries = sec_sink.list_entries(opus, octave)?;
+    let sec_tip = verify_audit_chain(&sec_entries, None, &[], |kid| {
+        (kid == sec_vk.key_id()).then_some(sec_vk)
+    })?;
+    assert_eq!(sec_tip.tip_seq, 1);
+
+    assert!(ScoreRegistry::unregister("security")?);
+    assert!(matches!(
+        ScoreRegistry::log_named("security", &AuditEvent::new(AuditSeverity::Info, "x"), t0),
+        Err(ScoreError::Config(_))
+    ));
+    let _ = ScoreRegistry::unregister("billing")?;
+    ScoreRegistry::clear_default()?;
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn async_audit_sink_block_mode_flushes_all_entries_and_surfaces_sink_errors()
+-> Result<(), ScoreError> {
+    struct FailingSink;
+    impl AuditSink for FailingSink {
+        fn write_entry(&self, _entry: &SignedAuditEntry) -> Result<(), ScoreError> {
+            Err(ScoreError::Storage("simulated disk full".to_owned()))
+        }
+    }
+
+    let opus = OpusId::DEFAULT;
+    let octave = OctaveId::DEFAULT;
+    let hot = Arc::new(MemoryAuditSink::new());
+    let async_sink = Arc::new(AsyncAuditSink::new(
+        Arc::clone(&hot) as Arc<dyn AuditSink>,
+        4,
+        BackpressurePolicy::Block,
+    ));
+
+    let logger = ScoreLogger::builder(opus, octave, SigningKeyPair::generate()?)
+        .encrypted_with(EpochKey::generate(1)?)
+        .write_to(Arc::clone(&async_sink) as Arc<dyn AuditSink>)
+        .build()?;
+
+    for idx in 0..20u64 {
+        let _ = logger.log(
+            &AuditEvent::new(AuditSeverity::Info, format!("burst.event.{idx}")),
+            DAY_MS + idx,
+        )?;
+    }
+
+    async_sink.flush()?;
+    assert_eq!(async_sink.written_count(), 20);
+    assert_eq!(async_sink.dropped_count(), 0);
+
+    let entries = hot.list_entries(opus, octave)?;
+    assert_eq!(entries.len(), 20);
+    let vk = logger.verifying_key();
+    let tip = verify_audit_chain(&entries, None, &[], |kid| {
+        (kid == vk.key_id()).then_some(vk)
+    })?;
+    assert_eq!(tip.tip_seq, 20);
+    async_sink.close_and_flush()?;
+
+    // Background sink errors surface deterministically on `flush()`.
+    let fail_async = Arc::new(AsyncAuditSink::new(
+        Arc::new(FailingSink),
+        4,
+        BackpressurePolicy::Block,
+    ));
+    let fail_logger = ScoreLogger::builder(opus, octave, SigningKeyPair::generate()?)
+        .allow_plaintext_opt_in()
+        .write_to(Arc::clone(&fail_async) as Arc<dyn AuditSink>)
+        .build()?;
+    let _ = fail_logger.log(
+        &AuditEvent::new(AuditSeverity::Critical, "will.fail"),
+        DAY_MS,
+    )?;
+    assert!(matches!(fail_async.flush(), Err(ScoreError::Storage(_))));
+    let _ = fail_async.close_and_flush();
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn async_audit_sink_drop_newest_sheds_load_without_blocking() -> Result<(), ScoreError> {
+    struct GatedSink {
+        gate: Arc<Mutex<()>>,
+    }
+    impl AuditSink for GatedSink {
+        fn write_entry(&self, _entry: &SignedAuditEntry) -> Result<(), ScoreError> {
+            let _guard = self
+                .gate
+                .lock()
+                .map_err(|_| ScoreError::Storage("gate poisoned".to_owned()))?;
+            Ok(())
+        }
+    }
+
+    let gate = Arc::new(Mutex::new(()));
+    let async_sink = Arc::new(AsyncAuditSink::new(
+        Arc::new(GatedSink {
+            gate: Arc::clone(&gate),
+        }),
+        1,
+        BackpressurePolicy::DropNewest,
+    ));
+    let logger = ScoreLogger::builder(
+        OpusId::DEFAULT,
+        OctaveId::DEFAULT,
+        SigningKeyPair::generate()?,
+    )
+    .allow_plaintext_opt_in()
+    .write_to(Arc::clone(&async_sink) as Arc<dyn AuditSink>)
+    .build()?;
+
+    // Hold the sink gate so the worker cannot drain while 20 entries arrive.
+    {
+        let _locked = gate
+            .lock()
+            .map_err(|_| ScoreError::Storage("gate poisoned".to_owned()))?;
+        for idx in 0..20u64 {
+            let _ = logger.log(
+                &AuditEvent::new(AuditSeverity::Info, format!("flood.{idx}")),
+                DAY_MS + idx,
+            )?;
+        }
+    }
+
+    async_sink.close_and_flush()?;
+    assert!(async_sink.dropped_count() >= 1);
+    assert_eq!(async_sink.written_count() + async_sink.dropped_count(), 20);
     Ok(())
 }

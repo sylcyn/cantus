@@ -636,3 +636,84 @@ fn live_watch_octave_wakes_immediately_on_op_push_presence_and_times_out_cleanly
     broker.shutdown();
     Ok(())
 }
+
+#[test]
+fn live_broker_watcher_delivers_non_blocking_push_events_and_stops_cleanly()
+-> Result<(), BrokerError> {
+    use std::sync::mpsc;
+
+    let mut broker = BrokerServer::builder()
+        .bind("127.0.0.1:0")
+        .with_argon2_params(FAST_ARGON2)
+        .start()?;
+    let addr = broker.local_addr();
+    let node_vk = broker.node_verifying_key();
+    let opus = OpusId::DEFAULT;
+    let octave = OctaveId::DEFAULT;
+    let t0: u64 = 1_766_900_000_000;
+    let key = EpochKey::generate(1)?;
+
+    // Spawn a non-blocking background push watcher on its own encrypted TCP connection.
+    let watcher_client = BrokerClient::builder()
+        .connect_to(addr)
+        .expect_server_key(node_vk)
+        .connect()?;
+    let (ev_tx, ev_rx) = mpsc::channel();
+    let mut watcher =
+        watcher_client.spawn_watcher(opus, octave, 0, Duration::from_millis(40), move |ev| {
+            let _ = ev_tx.send(ev);
+        });
+
+    // Push two encrypted ops from a peer and confirm non-blocking callback delivery.
+    let pusher = BrokerClient::builder()
+        .connect_to(addr)
+        .expect_server_key(node_vk)
+        .connect()?;
+    let mut eng = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        opus,
+        octave,
+        DeviceId::from_bytes([9; 16]),
+        t0,
+    );
+
+    let rec_id = RecordId::from_bytes([0xee; 16]);
+    eng.set_field(
+        rec_id,
+        "notes",
+        "title",
+        FieldValue::Text("First pushed note".to_owned()),
+        ConflictPolicy::LastWriteWins,
+        &key,
+        t0 + 10,
+    )?;
+    let _ = eng.sync_with(&pusher, "broker", &key, t0 + 20)?;
+
+    let ev1 = ev_rx
+        .recv_timeout(Duration::from_secs(3))
+        .map_err(|_| BrokerError::Io("watcher did not receive first push event".to_owned()))?;
+    assert!(ev1.has_new_ops);
+    assert!(ev1.latest_op_seq >= 1);
+
+    eng.set_field(
+        rec_id,
+        "notes",
+        "title",
+        FieldValue::Text("Second pushed note".to_owned()),
+        ConflictPolicy::LastWriteWins,
+        &key,
+        t0 + 30,
+    )?;
+    let _ = eng.sync_with(&pusher, "broker", &key, t0 + 40)?;
+
+    let ev2 = ev_rx
+        .recv_timeout(Duration::from_secs(3))
+        .map_err(|_| BrokerError::Io("watcher did not receive second push event".to_owned()))?;
+    assert!(ev2.has_new_ops);
+    assert!(ev2.latest_op_seq > ev1.latest_op_seq);
+
+    watcher.stop();
+    drop(pusher);
+    broker.shutdown();
+    Ok(())
+}

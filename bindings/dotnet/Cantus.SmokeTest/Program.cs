@@ -103,15 +103,32 @@ using (streamBob)
     Assert(replayBlocked, "Stream replay must fail closed");
 }
 
-// 6. Clef zero-knowledge register -> login -> offline token verify + Cadence multi-device CRDT sync
+// 6. Clef zero-knowledge register -> login (async Task-based) -> offline token verify + Cadence multi-device CRDT sync
 ulong t0 = 1_766_000_000_000;
 using ClefClient clef = ClefClient.CreateInMemory(fastTestKdf: true);
-using RegisteredAccount reg = clef.RegisterUser(
+using RegisteredAccount reg = await clef.RegisterUserAsync(
     ClefClient.DefaultId, ClefClient.DefaultId, "dotnet_alice", "Strong!Pass99#DotNet", t0);
-using LoginResult login = clef.LoginPassword(
+using LoginResult login = await clef.LoginPasswordAsync(
     ClefClient.DefaultId, "dotnet_alice", "Strong!Pass99#DotNet", t0 + 100);
 Assert(clef.VerifyToken(login.IdentityTokenBytes, t0 + 150).SequenceEqual(reg.UserId),
     "Clef offline token verification failed");
+
+// Verify CancellationToken short-circuits before entering native KDF
+using (CancellationTokenSource cts = new())
+{
+    cts.Cancel();
+    bool canceled = false;
+    try
+    {
+        using var _ = await clef.LoginPasswordAsync(
+            ClefClient.DefaultId, "dotnet_alice", "Strong!Pass99#DotNet", t0 + 100, cancellationToken: cts.Token);
+    }
+    catch (OperationCanceledException)
+    {
+        canceled = true;
+    }
+    Assert(canceled, "Canceled LoginPasswordAsync must throw OperationCanceledException");
+}
 
 using AppKeyHandle syncAppKey = Vault.DeriveAppKey(login.MasterKey, ClefClient.DefaultId, ClefClient.DefaultId, "notes");
 using BlindRelay relay = new();
@@ -137,26 +154,26 @@ Assert(c1.GetRecordStatus(syncAppKey, recordId) == RecordLifecycleStatus.Active,
 c1.Shred(syncAppKey, recordId, "notes", t0 + 290);
 Assert(c1.GetRecordStatus(syncAppKey, recordId) == RecordLifecycleStatus.Shredded, "Expected Shredded");
 
-// 7. Live encrypted TCP BrokerServer + pinned BrokerClient + Cadence sync over TCP
+// 7. Live encrypted TCP BrokerServer + pinned BrokerClient (async) + Cadence sync over TCP
 using BrokerServer brokerServer = BrokerServer.StartInMemory("127.0.0.1:0");
-using BrokerClient brokerClient = BrokerClient.Connect(brokerServer.LocalAddr, brokerServer.NodeVerifyingKey);
-Assert(brokerClient.ServerVersion() == fourPart, "Broker server version mismatch over TCP");
+using BrokerClient brokerClient = await BrokerClient.ConnectAsync(brokerServer.LocalAddr, brokerServer.NodeVerifyingKey);
+Assert(await brokerClient.ServerVersionAsync() == fourPart, "Broker server version mismatch over TCP");
 
 byte[] tcpRec = Enumerable.Repeat((byte)0xbc, 16).ToArray();
 using CadenceClient tcpA = CadenceClient.CreateInMemory(ClefClient.DefaultId, ClefClient.DefaultId, dev1, t0);
 using CadenceClient tcpB = CadenceClient.CreateInMemory(ClefClient.DefaultId, ClefClient.DefaultId, dev2, t0);
 tcpA.SetTextField(syncAppKey, tcpRec, "notes", "title", "TCP Encrypted Sync", t0 + 300);
-SyncStats pushTcp = tcpA.SyncWith(brokerClient, "tcp-a", syncAppKey, t0 + 310);
+SyncStats pushTcp = await tcpA.SyncWithAsync(brokerClient, "tcp-a", syncAppKey, t0 + 310);
 Assert(pushTcp.PushedOps == 1, "Expected 1 op pushed over TCP");
-SyncStats pullTcp = tcpB.SyncWith(brokerClient, "tcp-b", syncAppKey, t0 + 320);
+SyncStats pullTcp = await tcpB.SyncWithAsync(brokerClient, "tcp-b", syncAppKey, t0 + 320);
 Assert(pullTcp.AppliedRemoteOps == 1, "Expected 1 op applied over TCP");
 Assert(tcpB.GetTextField(syncAppKey, tcpRec, "title") == "TCP Encrypted Sync", "TCP synced field mismatch");
 
-// 8. Mode 2 cross-process LocalIpcServer / LocalIpcClient isolated AppKeys + Lock
+// 8. Mode 2 cross-process LocalIpcServer / LocalIpcClient isolated AppKeys (async) + Lock
 using LocalIpcServer ipcServer = LocalIpcServer.StartUnlocked(umk, opus, octaveHome, aliceId, t0, 60_000);
-using LocalIpcClient ipcClient = LocalIpcClient.Connect(ipcServer.DescriptorBytes);
-using AppSessionGrant ipcTodo = ipcClient.RequestAppKey("todo", t0 + 100);
-using AppSessionGrant ipcContacts = ipcClient.RequestAppKey("contacts", t0 + 100);
+using LocalIpcClient ipcClient = await LocalIpcClient.ConnectAsync(ipcServer.DescriptorBytes);
+using AppSessionGrant ipcTodo = await ipcClient.RequestAppKeyAsync("todo", t0 + 100);
+using AppSessionGrant ipcContacts = await ipcClient.RequestAppKeyAsync("contacts", t0 + 100);
 Assert(ipcTodo.TokenBytes.Length > 0, "Expected signed token bytes from IPC");
 byte[] ipcOpened = Vault.OpenForApp(ipcTodo.AppKey, opus, octaveHome, recordId, 1, sealedEnv);
 Assert(ipcOpened.SequenceEqual(plaintext), "Mode 2 IPC derived AppKey must match direct AppKey");

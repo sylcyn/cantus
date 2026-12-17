@@ -5,7 +5,9 @@
 //! mutually-authenticated `cantus-fermata::channel` connection.
 
 use std::net::{SocketAddr, TcpStream};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use cantus_cadence::{
@@ -214,6 +216,46 @@ impl BrokerClient {
             _ => Err(BrokerError::Protocol(
                 "unexpected WatchOctave response".to_owned(),
             )),
+        }
+    }
+
+    /// Spawns a non-blocking background [`BrokerWatcher`] thread using this dedicated connection
+    /// to deliver live [`OctaveWatchEvent`] wake-ups to `on_event` without blocking the caller.
+    pub fn spawn_watcher<F>(
+        self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        initial_op_seq: u64,
+        poll_interval: Duration,
+        mut on_event: F,
+    ) -> BrokerWatcher
+    where
+        F: FnMut(OctaveWatchEvent) + Send + 'static,
+    {
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let wait_window = poll_interval.max(Duration::from_millis(25));
+
+        let handle = thread::spawn(move || {
+            let mut op_seq = initial_op_seq;
+            let mut pres_ver = 0u64;
+            while !thread_stop.load(Ordering::Acquire) {
+                match self.watch_octave(opus_id, octave_id, op_seq, pres_ver, wait_window) {
+                    Ok(ev) => {
+                        if ev.has_new_ops || ev.has_new_presence {
+                            op_seq = ev.latest_op_seq;
+                            pres_ver = ev.presence_version;
+                            on_event(ev);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        BrokerWatcher {
+            stop,
+            handle: Some(handle),
         }
     }
 
@@ -508,5 +550,34 @@ impl SyncTransport for BrokerClient {
                 "unexpected FetchBlobChunk response".to_owned(),
             )),
         }
+    }
+}
+
+/// Non-blocking background push watcher spawned by [`BrokerClient::spawn_watcher`].
+///
+/// Dropping `BrokerWatcher` signals cancellation and joins the watcher thread cleanly.
+pub struct BrokerWatcher {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl BrokerWatcher {
+    /// Signals the background watcher loop to stop without waiting for it to exit.
+    pub fn signal_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
+    /// Signals cancellation and joins the background watcher thread cleanly.
+    pub fn stop(&mut self) {
+        self.signal_stop();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for BrokerWatcher {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
