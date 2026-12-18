@@ -227,7 +227,12 @@ class ScratchScope {
   }
 
   writeStr(text: string): [number, number] {
-    return this.writeBytes(encoder.encode(text));
+    const encoded = encoder.encode(text);
+    try {
+      return this.writeBytes(encoded);
+    } finally {
+      encoded.fill(0);
+    }
   }
 
   readU64(ptr: number): bigint {
@@ -260,6 +265,7 @@ class ScratchScope {
     for (let i = this.#allocs.length - 1; i >= 0; i--) {
       const pair = this.#allocs[i];
       if (pair) {
+        new Uint8Array(this.#ex.memory.buffer, pair[0], pair[1]).fill(0);
         this.#ex.cantus_wasm_dealloc(pair[0], pair[1]);
       }
     }

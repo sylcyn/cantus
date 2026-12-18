@@ -157,8 +157,11 @@ pub trait CadenceStore {
         Ok(())
     }
 
-    /// Persists an unopenable or clock-skewed remote op envelope for bounded retry.
-    fn save_quarantined_op(&self, item: &QuarantinedOpEnvelope) -> Result<(), CadenceError>;
+    /// Persists an unopenable or clock-skewed remote op envelope for bounded per-Octave retry.
+    ///
+    /// Returns `Ok(true)` if inserted/updated, or `Ok(false)` if this `(opus_id, octave_id)`
+    /// quarantine is already at capacity (leaving existing potentially-decryptable ops intact).
+    fn save_quarantined_op(&self, item: &QuarantinedOpEnvelope) -> Result<bool, CadenceError>;
 
     /// Lists all persisted quarantined op envelopes for `(opus_id, octave_id)` ordered by `Hlc`.
     fn list_quarantined_ops(
@@ -174,6 +177,15 @@ pub trait CadenceStore {
         octave_id: OctaveId,
         op_id: OpId,
     ) -> Result<bool, CadenceError>;
+
+    /// Deletes every quarantined op envelope targeting `record_id` inside `(opus_id, octave_id)`
+    /// (invoked upon permanent crypto-shredding so shredded ciphertexts never linger in quarantine).
+    fn purge_quarantined_for_record(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        record_id: RecordId,
+    ) -> Result<usize, CadenceError>;
 
     /// Queues a blind-relay `PurgeRecordOps` request for automatic retry on subsequent syncs.
     fn queue_pending_purge(&self, purge: &PendingRecordPurge) -> Result<(), CadenceError>;

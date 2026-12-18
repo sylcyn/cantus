@@ -6,9 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use cantus_core::{GroupId, MigrationReport, MigrationSpec, OctaveId, OpusId, UserId};
-use cantus_fermata::{
-    Argon2Params, HybridPublicKey, OpaqueRegistrationRecord, OpaqueServerLoginState, VerifyingKey,
-};
+use cantus_fermata::{Argon2Params, HybridPublicKey, OpaqueRegistrationRecord, VerifyingKey};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::adapters::migrations::{MIGRATION_COMPONENT, MIGRATIONS};
@@ -854,8 +852,49 @@ impl ClefStore for SqliteClefStore {
     }
 
     fn save_challenge(&self, challenge: &LoginChallenge) -> Result<(), ClefError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
+        const MAX_PER_USER: i64 = 16;
+        const MAX_TOTAL: i64 = 16_384;
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(map_sql_err)?;
+        let user_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM clef_login_challenges WHERE user_id = ?1",
+                params![challenge.user_id.as_bytes().as_slice()],
+                |row| row.get(0),
+            )
+            .map_err(map_sql_err)?;
+        if user_count >= MAX_PER_USER {
+            let excess = user_count - MAX_PER_USER + 1;
+            tx.execute(
+                "DELETE FROM clef_login_challenges
+                 WHERE rowid IN (
+                     SELECT rowid FROM clef_login_challenges
+                     WHERE user_id = ?1
+                     ORDER BY expires_at_ms ASC LIMIT ?2
+                 )",
+                params![challenge.user_id.as_bytes().as_slice(), excess],
+            )
+            .map_err(map_sql_err)?;
+        }
+        let total_count: i64 = tx
+            .query_row("SELECT COUNT(*) FROM clef_login_challenges", [], |row| {
+                row.get(0)
+            })
+            .map_err(map_sql_err)?;
+        if total_count >= MAX_TOTAL {
+            let excess = total_count - MAX_TOTAL + 1;
+            tx.execute(
+                "DELETE FROM clef_login_challenges
+                 WHERE rowid IN (
+                     SELECT rowid FROM clef_login_challenges
+                     ORDER BY expires_at_ms ASC LIMIT ?1
+                 )",
+                params![excess],
+            )
+            .map_err(map_sql_err)?;
+        }
+        tx.execute(
             "INSERT INTO clef_login_challenges (
                 challenge_id, user_id, opus_id, octave_id, pw_salt,
                 argon2_memory_kib, argon2_iterations, argon2_lanes, server_nonce, expires_at_ms
@@ -874,6 +913,7 @@ impl ClefStore for SqliteClefStore {
             ],
         )
         .map_err(map_sql_err)?;
+        tx.commit().map_err(map_sql_err)?;
         Ok(())
     }
 
@@ -930,10 +970,65 @@ impl ClefStore for SqliteClefStore {
         }))
     }
 
-    fn save_opaque_challenge(&self, challenge: &StoredOpaqueChallenge) -> Result<(), ClefError> {
-        let conn = self.lock_conn()?;
-        let state_bytes = challenge.state.to_bytes();
-        conn.execute(
+    fn save_opaque_challenge(
+        &self,
+        challenge: &StoredOpaqueChallenge,
+        now_ms: u64,
+    ) -> Result<(), ClefError> {
+        const MAX_PER_USER: i64 = 16;
+        const MAX_TOTAL: i64 = 16_384;
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(map_sql_err)?;
+        // 1. Purge expired challenges first.
+        tx.execute(
+            "DELETE FROM clef_opaque_challenges WHERE expires_at_ms <= ?1",
+            params![u64_to_i64(now_ms)],
+        )
+        .map_err(map_sql_err)?;
+
+        // 2. Enforce per-user cap (keep at most MAX_PER_USER - 1 before inserting).
+        let user_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM clef_opaque_challenges WHERE user_id = ?1",
+                params![challenge.user_id.as_bytes().as_slice()],
+                |row| row.get(0),
+            )
+            .map_err(map_sql_err)?;
+        if user_count >= MAX_PER_USER {
+            let excess = user_count - MAX_PER_USER + 1;
+            tx.execute(
+                "DELETE FROM clef_opaque_challenges
+                 WHERE rowid IN (
+                     SELECT rowid FROM clef_opaque_challenges
+                     WHERE user_id = ?1
+                     ORDER BY expires_at_ms ASC LIMIT ?2
+                 )",
+                params![challenge.user_id.as_bytes().as_slice(), excess],
+            )
+            .map_err(map_sql_err)?;
+        }
+
+        // 3. Enforce global cap across all users.
+        let total_count: i64 = tx
+            .query_row("SELECT COUNT(*) FROM clef_opaque_challenges", [], |row| {
+                row.get(0)
+            })
+            .map_err(map_sql_err)?;
+        if total_count >= MAX_TOTAL {
+            let excess = total_count - MAX_TOTAL + 1;
+            tx.execute(
+                "DELETE FROM clef_opaque_challenges
+                 WHERE rowid IN (
+                     SELECT rowid FROM clef_opaque_challenges
+                     ORDER BY expires_at_ms ASC LIMIT ?1
+                 )",
+                params![excess],
+            )
+            .map_err(map_sql_err)?;
+        }
+
+        tx.execute(
             "INSERT INTO clef_opaque_challenges (
                 challenge_id, user_id, opus_id, octave_id, opaque_state, expires_at_ms
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -942,11 +1037,12 @@ impl ClefStore for SqliteClefStore {
                 challenge.user_id.as_bytes().as_slice(),
                 challenge.opus_id.as_bytes().as_slice(),
                 challenge.octave_id.as_bytes().as_slice(),
-                state_bytes.as_slice(),
+                challenge.sealed_state.as_slice(),
                 u64_to_i64(challenge.expires_at_ms),
             ],
         )
         .map_err(map_sql_err)?;
+        tx.commit().map_err(map_sql_err)?;
         Ok(())
     }
 
@@ -990,7 +1086,7 @@ impl ClefStore for SqliteClefStore {
             user_id: UserId::from_bytes(to_arr::<16>(&uid)?),
             opus_id: OpusId::from_bytes(to_arr::<16>(&oid)?),
             octave_id: OctaveId::from_bytes(to_arr::<16>(&oct)?),
-            state: OpaqueServerLoginState::from_bytes(&state_b)?,
+            sealed_state: state_b,
             expires_at_ms: i64_to_u64(exp),
         }))
     }

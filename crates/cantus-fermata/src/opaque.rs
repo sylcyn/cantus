@@ -13,12 +13,16 @@
 //!   `Argon2Params` into `server_mac`, `client_mac`, and a shared `session_key` returned to both
 //!   client and server.
 
+use core::fmt;
+
 use cantus_core::SecretBytes;
 use cantus_core::codec::{WireDecoder, WireEncoder};
 use cantus_core::secret::{ct_eq, zeroize_slice};
 
 use crate::error::FermataError;
-use crate::prim::{self, Argon2Params, HASH_LEN, SYMMETRIC_KEY_LEN, X25519_KEY_LEN};
+use crate::prim::{
+    self, AEAD_NONCE_LEN, Argon2Params, HASH_LEN, SYMMETRIC_KEY_LEN, X25519_KEY_LEN,
+};
 
 const OPAQUE_WIRE_MAGIC: &[u8; 4] = b"CTOP";
 const OPAQUE_WIRE_VERSION: u8 = 1;
@@ -41,6 +45,8 @@ const CTX_AKE_KM3: &str = "cantus.opaque.v1.3dh.km3";
 const CTX_AKE_SESSION_KEY: &str = "cantus.opaque.v1.3dh.session-key";
 const CTX_FAKE_MASKING_KEY: &str = "cantus.opaque.v1.fake-masking-key";
 const CTX_FAKE_CLIENT_SK: &str = "cantus.opaque.v1.fake-client-sk";
+const CTX_LOGIN_STATE_SEAL: &str = "cantus.opaque.v1.login-state-seal";
+const LOGIN_STATE_AAD_DOMAIN: &[u8] = b"cantus.opaque.v1.login-state-aad\0";
 
 /// Length in bytes of an OPAQUE masked credential response (`server_pk || nonce || auth_tag`).
 pub const OPAQUE_MASKED_RESPONSE_LEN: usize = 96;
@@ -288,6 +294,60 @@ impl OpaqueServerSetup {
             },
         ))
     }
+
+    /// Authentically encrypts an [`OpaqueServerLoginState`] under a server-only key derived from
+    /// `self.oprf_seed`, binding `challenge_id` via AEAD AAD.
+    ///
+    /// Hides `session_key`, `expected_client_mac`, and `is_fake` inside fixed-length ciphertext so
+    /// database snapshots or observers can neither steal session keys, forge `KE3`, nor tell real
+    /// vs. fake anti-enumeration challenges apart.
+    pub fn seal_login_state(
+        &self,
+        challenge_id: &[u8; 16],
+        state: &OpaqueServerLoginState,
+    ) -> Result<Vec<u8>, FermataError> {
+        let mut seal_key = prim::kdf_derive_key(CTX_LOGIN_STATE_SEAL, self.oprf_seed.as_slice());
+        let nonce = prim::random_array::<AEAD_NONCE_LEN>()?;
+        let aad = build_login_state_aad(challenge_id);
+        let mut plain = state.to_plain_bytes();
+        let ct = prim::aead_seal(&seal_key, &nonce, &aad, &plain);
+        zeroize_slice(&mut seal_key);
+        zeroize_slice(&mut plain);
+        let ct = ct?;
+        let mut out = Vec::with_capacity(AEAD_NONCE_LEN + ct.len());
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&ct);
+        Ok(out)
+    }
+
+    /// Decrypts and authenticates a sealed [`OpaqueServerLoginState`] bound to `challenge_id`.
+    pub fn open_login_state(
+        &self,
+        challenge_id: &[u8; 16],
+        sealed: &[u8],
+    ) -> Result<OpaqueServerLoginState, FermataError> {
+        if sealed.len() <= AEAD_NONCE_LEN {
+            return Err(FermataError::HandshakeFailed);
+        }
+        let mut nonce = [0u8; AEAD_NONCE_LEN];
+        nonce.copy_from_slice(&sealed[..AEAD_NONCE_LEN]);
+        let ct = &sealed[AEAD_NONCE_LEN..];
+        let mut seal_key = prim::kdf_derive_key(CTX_LOGIN_STATE_SEAL, self.oprf_seed.as_slice());
+        let aad = build_login_state_aad(challenge_id);
+        let mut plain = prim::aead_open(&seal_key, &nonce, &aad, ct)
+            .map_err(|_| FermataError::HandshakeFailed)?;
+        zeroize_slice(&mut seal_key);
+        let state = OpaqueServerLoginState::from_plain_bytes(&plain);
+        zeroize_slice(&mut plain);
+        state
+    }
+}
+
+fn build_login_state_aad(challenge_id: &[u8; 16]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(LOGIN_STATE_AAD_DOMAIN.len() + 16);
+    aad.extend_from_slice(LOGIN_STATE_AAD_DOMAIN);
+    aad.extend_from_slice(challenge_id);
+    aad
 }
 
 /// Client-to-server OPAQUE registration request carrying only the blinded password point.
@@ -372,15 +432,34 @@ impl OpaqueClientRegistration {
         ))
     }
 
-    /// Client Step 2 of OPAQUE registration: unblinds, stretches with `Argon2id`, derives the
-    /// client-only `export_key` (for vault wrapping), and constructs the server's
-    /// [`OpaqueRegistrationRecord`].
+    /// Client Step 2 of OPAQUE registration: enforces [`Argon2Params::MIN_PRODUCTION`], unblinds,
+    /// stretches with `Argon2id`, derives the client-only `export_key` (for vault wrapping), and
+    /// constructs the server's [`OpaqueRegistrationRecord`].
+    ///
+    /// For unit tests or explicitly constrained devices, use [`Self::finish_with_floor`].
     pub fn finish(
         self,
         response: &OpaqueRegistrationResponse,
         credential_id: &[u8],
         argon2_params: Argon2Params,
     ) -> Result<(OpaqueRegistrationRecord, SecretBytes), FermataError> {
+        self.finish_with_floor(
+            response,
+            credential_id,
+            argon2_params,
+            Argon2Params::MIN_PRODUCTION,
+        )
+    }
+
+    /// Client Step 2 of OPAQUE registration enforcing an explicit minimum [`Argon2Params`] floor.
+    pub fn finish_with_floor(
+        self,
+        response: &OpaqueRegistrationResponse,
+        credential_id: &[u8],
+        argon2_params: Argon2Params,
+        min_argon2_floor: Argon2Params,
+    ) -> Result<(OpaqueRegistrationRecord, SecretBytes), FermataError> {
+        argon2_params.meets_floor(min_argon2_floor)?;
         let randomized_pwd = finalize_oprf_and_stretch(
             self.password.as_slice(),
             self.blind.as_slice(),
@@ -450,12 +529,26 @@ pub struct OpaqueLoginFinish {
     pub client_mac: [u8; HASH_LEN],
 }
 
-/// Short-lived server state persisted between `KE2` and `KE3` (65 bytes canonical).
-#[derive(Debug, PartialEq, Eq)]
+/// Short-lived server state held between `KE2` and `KE3`.
+///
+/// Must NEVER be persisted in plaintext; use [`OpaqueServerSetup::seal_login_state`] and
+/// [`OpaqueServerSetup::open_login_state`] when persisting across processes or in SQLite.
 pub struct OpaqueServerLoginState {
     expected_client_mac: [u8; HASH_LEN],
     session_key: SecretBytes,
     is_fake: bool,
+}
+
+impl fmt::Debug for OpaqueServerLoginState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OpaqueServerLoginState([REDACTED])")
+    }
+}
+
+impl Drop for OpaqueServerLoginState {
+    fn drop(&mut self) {
+        zeroize_slice(&mut self.expected_client_mac);
+    }
 }
 
 impl Clone for OpaqueServerLoginState {
@@ -476,11 +569,10 @@ impl OpaqueServerLoginState {
         if self.is_fake || !mac_ok {
             return Err(FermataError::HandshakeFailed);
         }
-        Ok(self.session_key)
+        Ok(SecretBytes::from_vec(self.session_key.as_slice().to_vec()))
     }
 
-    /// Encodes this server login state into 65 canonical bytes for short-lived challenge storage.
-    pub fn to_bytes(&self) -> [u8; 65] {
+    fn to_plain_bytes(&self) -> [u8; 65] {
         let mut out = [0u8; 65];
         out[0] = u8::from(self.is_fake);
         out[1..33].copy_from_slice(&self.expected_client_mac);
@@ -488,8 +580,7 @@ impl OpaqueServerLoginState {
         out
     }
 
-    /// Decodes a 65-byte [`OpaqueServerLoginState`].
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, FermataError> {
+    fn from_plain_bytes(bytes: &[u8]) -> Result<Self, FermataError> {
         if bytes.len() != 65 || bytes[0] > 1 {
             return Err(FermataError::HandshakeFailed);
         }
@@ -535,20 +626,28 @@ impl OpaqueClientLogin {
         ))
     }
 
-    /// Client Step 2 of OPAQUE login (`KE2 -> KE3`): validates `argon2_params` against safe bounds
-    /// (and optional `min_argon2_floor`), unblinds, verifies the internal envelope and `server_mac`,
-    /// and returns `(KE3, export_key, session_key)`.
+    /// Client Step 2 of OPAQUE login (`KE2 -> KE3`): enforces [`Argon2Params::MIN_PRODUCTION`],
+    /// unblinds, verifies the internal envelope and `server_mac`, and returns
+    /// `(KE3, export_key, session_key)`.
+    ///
+    /// For unit tests or explicitly constrained devices, use [`Self::finish_with_floor`].
     pub fn finish(
         self,
         ke2: &OpaqueLoginResponse,
         credential_id: &[u8],
-        min_argon2_floor: Option<Argon2Params>,
     ) -> Result<(OpaqueLoginFinish, SecretBytes, SecretBytes), FermataError> {
-        if let Some(floor) = min_argon2_floor {
-            ke2.argon2_params.meets_floor(floor)?;
-        } else {
-            ke2.argon2_params.validate_bounds()?;
-        }
+        self.finish_with_floor(ke2, credential_id, Argon2Params::MIN_PRODUCTION)
+    }
+
+    /// Client Step 2 of OPAQUE login (`KE2 -> KE3`) enforcing an explicit minimum [`Argon2Params`]
+    /// floor before stretching the password.
+    pub fn finish_with_floor(
+        self,
+        ke2: &OpaqueLoginResponse,
+        credential_id: &[u8],
+        min_argon2_floor: Argon2Params,
+    ) -> Result<(OpaqueLoginFinish, SecretBytes, SecretBytes), FermataError> {
+        ke2.argon2_params.meets_floor(min_argon2_floor)?;
 
         let randomized_pwd = finalize_oprf_and_stretch(
             self.password.as_slice(),
@@ -798,19 +897,43 @@ mod tests {
         let password = b"Correct!Horse99#Battery";
         let params = Argon2Params::TEST_FAST;
 
-        // 1. Registration
+        // 1. Registration (default finish enforces MIN_PRODUCTION; TEST_FAST requires explicit floor)
+        let (reg_reject, reg_req_reject) = OpaqueClientRegistration::start(password)?;
+        let reg_resp_reject = server.evaluate_registration(&reg_req_reject, cred_id)?;
+        assert_eq!(
+            reg_reject.finish(&reg_resp_reject, cred_id, params).err(),
+            Some(FermataError::PasswordKdfFailed)
+        );
+
         let (reg_client, reg_req) = OpaqueClientRegistration::start(password)?;
         let reg_resp = server.evaluate_registration(&reg_req, cred_id)?;
-        let (record, reg_export_key) = reg_client.finish(&reg_resp, cred_id, params)?;
+        let (record, reg_export_key) =
+            reg_client.finish_with_floor(&reg_resp, cred_id, params, params)?;
 
         let encoded = record.to_bytes();
         assert_eq!(OpaqueRegistrationRecord::from_bytes(&encoded)?, record);
 
-        // 2. Valid 3DH Login -> recovers identical export_key AND mutual 3DH session_key!
+        // 2. Valid 3DH Login -> recovers identical export_key AND mutual 3DH session_key, and
+        //    sealed server state hides session_key/expected_mac/is_fake + redacts Debug!
         let (login_client, ke1) = OpaqueClientLogin::start(password)?;
         let (ke2, srv_state) = server.start_login(&ke1, &record, cred_id, params)?;
-        let state_roundtrip = OpaqueServerLoginState::from_bytes(&srv_state.to_bytes())?;
-        let (ke3, login_export_key, client_sess_key) = login_client.finish(&ke2, cred_id, None)?;
+        assert_eq!(
+            format!("{srv_state:?}"),
+            "OpaqueServerLoginState([REDACTED])"
+        );
+
+        let chal_id = [0x12u8; 16];
+        let sealed_state = server.seal_login_state(&chal_id, &srv_state)?;
+        // Swapped challenge_id AAD fails closed!
+        assert!(
+            server
+                .open_login_state(&[0x99u8; 16], &sealed_state)
+                .is_err()
+        );
+        let state_roundtrip = server.open_login_state(&chal_id, &sealed_state)?;
+
+        let (ke3, login_export_key, client_sess_key) =
+            login_client.finish_with_floor(&ke2, cred_id, params)?;
         assert!(ct_eq(
             reg_export_key.as_slice(),
             login_export_key.as_slice()
@@ -820,12 +943,20 @@ mod tests {
             client_sess_key.as_slice(),
             server_sess_key.as_slice()
         ));
+        // Sealed bytes must NEVER contain plaintext session_key!
+        assert!(
+            !sealed_state
+                .windows(32)
+                .any(|w| w == client_sess_key.as_slice())
+        );
 
         // 3. Wrong password fails immediately on client envelope check!
         let (bad_client, bad_ke1) = OpaqueClientLogin::start(b"Wrong!Password99#Nope")?;
         let (bad_ke2, bad_srv_state) = server.start_login(&bad_ke1, &record, cred_id, params)?;
         assert_eq!(
-            bad_client.finish(&bad_ke2, cred_id, None).err(),
+            bad_client
+                .finish_with_floor(&bad_ke2, cred_id, params)
+                .err(),
             Some(FermataError::HandshakeFailed)
         );
         // Even a forged KE3 fails on server finish!
@@ -841,17 +972,15 @@ mod tests {
         let (mut t_ke2, _) = server.start_login(&t_ke1, &record, cred_id, params)?;
         t_ke2.server_mac[0] ^= 0x01;
         assert_eq!(
-            t_client.finish(&t_ke2, cred_id, None).err(),
+            t_client.finish_with_floor(&t_ke2, cred_id, params).err(),
             Some(FermataError::HandshakeFailed)
         );
 
-        // 5. Enforcing MIN_PRODUCTION floor rejects TEST_FAST server challenge!
+        // 5. Default `finish()` enforces MIN_PRODUCTION floor and rejects TEST_FAST challenge!
         let (floor_client, floor_req) = OpaqueClientLogin::start(password)?;
         let (floor_resp, _) = server.start_login(&floor_req, &record, cred_id, params)?;
         assert_eq!(
-            floor_client
-                .finish(&floor_resp, cred_id, Some(Argon2Params::MIN_PRODUCTION))
-                .err(),
+            floor_client.finish(&floor_resp, cred_id).err(),
             Some(FermataError::PasswordKdfFailed)
         );
 
@@ -859,8 +988,12 @@ mod tests {
         let (fake_client, fake_req) = OpaqueClientLogin::start(password)?;
         let (fake_resp, fake_srv_state) =
             server.start_fake_login(&fake_req, b"fake-cred-id", params)?;
+        let sealed_fake = server.seal_login_state(&chal_id, &fake_srv_state)?;
+        assert_eq!(sealed_fake.len(), sealed_state.len());
         assert_eq!(
-            fake_client.finish(&fake_resp, b"fake-cred-id", None).err(),
+            fake_client
+                .finish_with_floor(&fake_resp, b"fake-cred-id", params)
+                .err(),
             Some(FermataError::HandshakeFailed)
         );
         assert_eq!(
@@ -875,7 +1008,7 @@ mod tests {
         let attacker_server = OpaqueServerSetup::generate()?;
         let (att_client, att_req) = OpaqueClientRegistration::start(password)?;
         let att_resp = attacker_server.evaluate_registration(&att_req, cred_id)?;
-        let (att_record, _) = att_client.finish(&att_resp, cred_id, params)?;
+        let (att_record, _) = att_client.finish_with_floor(&att_resp, cred_id, params, params)?;
         assert_ne!(att_record.masking_key, record.masking_key);
         assert_ne!(att_record.client_public_key, record.client_public_key);
 

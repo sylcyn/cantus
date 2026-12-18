@@ -407,6 +407,13 @@ public final class CantusNative {
             ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS
         )
     );
+    private static final MethodHandle FN_IPC_REVOKE_APP_TOKEN = downcall(
+        "cantus_ipc_server_revoke_app_token",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS
+        )
+    );
     private static final MethodHandle FN_IPC_CLIENT_CONNECT = downcall(
         "cantus_ipc_client_connect",
         FunctionDescriptor.of(
@@ -630,22 +637,31 @@ public final class CantusNative {
         }
 
         public static MasterKey recover(String printableKit, byte[] wrapped) {
+            byte[] kitBytes = printableKit.getBytes(StandardCharsets.UTF_8);
             try (Arena arena = Arena.ofConfined()) {
-                byte[] kitBytes = printableKit.getBytes(StandardCharsets.UTF_8);
+                MemorySegment kitSeg = copyBytes(arena, kitBytes);
                 MemorySegment out = arena.allocate(ValueLayout.JAVA_LONG);
-                int status = (int) FN_RECOVERY_UNWRAP.invokeExact(
-                    copyBytes(arena, kitBytes),
-                    (long) kitBytes.length,
-                    copyBytes(arena, wrapped),
-                    (long) wrapped.length,
-                    out
-                );
-                checkStatus(status);
-                return new MasterKey(out.get(ValueLayout.JAVA_LONG, 0));
+                try {
+                    int status = (int) FN_RECOVERY_UNWRAP.invokeExact(
+                        kitSeg,
+                        (long) kitBytes.length,
+                        copyBytes(arena, wrapped),
+                        (long) wrapped.length,
+                        out
+                    );
+                    checkStatus(status);
+                    return new MasterKey(out.get(ValueLayout.JAVA_LONG, 0));
+                } finally {
+                    if (!kitSeg.equals(MemorySegment.NULL)) {
+                        kitSeg.fill((byte) 0);
+                    }
+                }
             } catch (CantusException ex) {
                 throw ex;
             } catch (Throwable t) {
                 throw new RuntimeException(t);
+            } finally {
+                java.util.Arrays.fill(kitBytes, (byte) 0);
             }
         }
 
@@ -845,38 +861,54 @@ public final class CantusNative {
         }
 
         public RegisteredUser registerUser(byte[] opusId, byte[] octaveId, String username, String password, long nowMs) {
+            byte[] ub = username.getBytes(StandardCharsets.UTF_8);
+            byte[] pb = password.getBytes(StandardCharsets.UTF_8);
             try (Arena arena = Arena.ofConfined()) {
-                byte[] ub = username.getBytes(StandardCharsets.UTF_8);
-                byte[] pb = password.getBytes(StandardCharsets.UTF_8);
+                MemorySegment pbSeg = copyBytes(arena, pb);
                 MemorySegment uidOut = arena.allocate(16);
                 MemorySegment mkOut = arena.allocate(ValueLayout.JAVA_LONG);
                 MemorySegment kitBuf = arena.allocate(BUFFER_LAYOUT);
-                checkStatus((int) FN_CLEF_REGISTER.invokeExact(
-                    raw(), copyId16(arena, opusId), copyId16(arena, octaveId),
-                    copyBytes(arena, ub), (long) ub.length,
-                    copyBytes(arena, pb), (long) pb.length,
-                    nowMs, uidOut, mkOut, kitBuf
-                ));
-                byte[] uid = uidOut.toArray(ValueLayout.JAVA_BYTE);
-                String kit = new String(takeAndFree(kitBuf), StandardCharsets.UTF_8);
-                return new RegisteredUser(uid, new MasterKey(mkOut.get(ValueLayout.JAVA_LONG, 0)), kit);
+                try {
+                    checkStatus((int) FN_CLEF_REGISTER.invokeExact(
+                        raw(), copyId16(arena, opusId), copyId16(arena, octaveId),
+                        copyBytes(arena, ub), (long) ub.length,
+                        pbSeg, (long) pb.length,
+                        nowMs, uidOut, mkOut, kitBuf
+                    ));
+                    byte[] uid = uidOut.toArray(ValueLayout.JAVA_BYTE);
+                    String kit = new String(takeAndFree(kitBuf), StandardCharsets.UTF_8);
+                    return new RegisteredUser(uid, new MasterKey(mkOut.get(ValueLayout.JAVA_LONG, 0)), kit);
+                } finally {
+                    if (!pbSeg.equals(MemorySegment.NULL)) {
+                        pbSeg.fill((byte) 0);
+                    }
+                }
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+            finally { java.util.Arrays.fill(pb, (byte) 0); }
         }
 
         public LoginSession loginPassword(byte[] opusId, String username, String password, long nowMs) {
+            byte[] ub = username.getBytes(StandardCharsets.UTF_8);
+            byte[] pb = password.getBytes(StandardCharsets.UTF_8);
             try (Arena arena = Arena.ofConfined()) {
-                byte[] ub = username.getBytes(StandardCharsets.UTF_8);
-                byte[] pb = password.getBytes(StandardCharsets.UTF_8);
+                MemorySegment pbSeg = copyBytes(arena, pb);
                 MemorySegment tokBuf = arena.allocate(BUFFER_LAYOUT);
                 MemorySegment mkOut = arena.allocate(ValueLayout.JAVA_LONG);
-                checkStatus((int) FN_CLEF_LOGIN.invokeExact(
-                    raw(), copyId16(arena, opusId),
-                    copyBytes(arena, ub), (long) ub.length,
-                    copyBytes(arena, pb), (long) pb.length,
-                    -1L, nowMs, tokBuf, mkOut
-                ));
-                return new LoginSession(takeAndFree(tokBuf), new MasterKey(mkOut.get(ValueLayout.JAVA_LONG, 0)));
+                try {
+                    checkStatus((int) FN_CLEF_LOGIN.invokeExact(
+                        raw(), copyId16(arena, opusId),
+                        copyBytes(arena, ub), (long) ub.length,
+                        pbSeg, (long) pb.length,
+                        -1L, nowMs, tokBuf, mkOut
+                    ));
+                    return new LoginSession(takeAndFree(tokBuf), new MasterKey(mkOut.get(ValueLayout.JAVA_LONG, 0)));
+                } finally {
+                    if (!pbSeg.equals(MemorySegment.NULL)) {
+                        pbSeg.fill((byte) 0);
+                    }
+                }
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+            finally { java.util.Arrays.fill(pb, (byte) 0); }
         }
 
         public byte[] verifyToken(byte[] tokenBytes, long nowMs) {
@@ -1045,16 +1077,14 @@ public final class CantusNative {
     public static final class BrokerClient extends ManagedHandle {
         private BrokerClient(long handle) { super(handle); }
 
-        public static BrokerClient connect(String addr, byte[] expectedNodeVkNullable) {
+        public static BrokerClient connect(String addr, byte[] expectedNodeVk) {
+            java.util.Objects.requireNonNull(expectedNodeVk, "expectedNodeVk is required for MITM key pinning");
+            if (expectedNodeVk.length != 32) {
+                throw new IllegalArgumentException("Expected verifying key must be 32 bytes");
+            }
             try (Arena arena = Arena.ofConfined()) {
                 byte[] ab = addr.getBytes(StandardCharsets.UTF_8);
-                MemorySegment vkSeg = MemorySegment.NULL;
-                if (expectedNodeVkNullable != null) {
-                    if (expectedNodeVkNullable.length != 32) {
-                        throw new IllegalArgumentException("Expected verifying key must be 32 bytes");
-                    }
-                    vkSeg = copyBytes(arena, expectedNodeVkNullable);
-                }
+                MemorySegment vkSeg = copyBytes(arena, expectedNodeVk);
                 MemorySegment outH = arena.allocate(ValueLayout.JAVA_LONG);
                 checkStatus((int) FN_BROKER_CONNECT.invokeExact(
                     copyBytes(arena, ab), (long) ab.length, vkSeg, outH
@@ -1072,40 +1102,56 @@ public final class CantusNative {
         }
 
         public RegisteredUser registerUser(byte[] opusId, byte[] octaveId, String username, String password, long nowMs) {
+            byte[] ub = username.getBytes(StandardCharsets.UTF_8);
+            byte[] pb = password.getBytes(StandardCharsets.UTF_8);
             try (Arena arena = Arena.ofConfined()) {
-                byte[] ub = username.getBytes(StandardCharsets.UTF_8);
-                byte[] pb = password.getBytes(StandardCharsets.UTF_8);
+                MemorySegment pbSeg = copyBytes(arena, pb);
                 MemorySegment uidOut = arena.allocate(16);
                 MemorySegment mkOut = arena.allocate(ValueLayout.JAVA_LONG);
                 MemorySegment kitBuf = arena.allocate(BUFFER_LAYOUT);
-                checkStatus((int) FN_BROKER_REGISTER.invokeExact(
-                    raw(), copyId16(arena, opusId), copyId16(arena, octaveId),
-                    copyBytes(arena, ub), (long) ub.length,
-                    copyBytes(arena, pb), (long) pb.length,
-                    nowMs, uidOut, mkOut, kitBuf
-                ));
-                return new RegisteredUser(
-                    uidOut.toArray(ValueLayout.JAVA_BYTE),
-                    new MasterKey(mkOut.get(ValueLayout.JAVA_LONG, 0)),
-                    new String(takeAndFree(kitBuf), StandardCharsets.UTF_8)
-                );
+                try {
+                    checkStatus((int) FN_BROKER_REGISTER.invokeExact(
+                        raw(), copyId16(arena, opusId), copyId16(arena, octaveId),
+                        copyBytes(arena, ub), (long) ub.length,
+                        pbSeg, (long) pb.length,
+                        nowMs, uidOut, mkOut, kitBuf
+                    ));
+                    return new RegisteredUser(
+                        uidOut.toArray(ValueLayout.JAVA_BYTE),
+                        new MasterKey(mkOut.get(ValueLayout.JAVA_LONG, 0)),
+                        new String(takeAndFree(kitBuf), StandardCharsets.UTF_8)
+                    );
+                } finally {
+                    if (!pbSeg.equals(MemorySegment.NULL)) {
+                        pbSeg.fill((byte) 0);
+                    }
+                }
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+            finally { java.util.Arrays.fill(pb, (byte) 0); }
         }
 
         public LoginSession loginPassword(byte[] opusId, String username, String password) {
+            byte[] ub = username.getBytes(StandardCharsets.UTF_8);
+            byte[] pb = password.getBytes(StandardCharsets.UTF_8);
             try (Arena arena = Arena.ofConfined()) {
-                byte[] ub = username.getBytes(StandardCharsets.UTF_8);
-                byte[] pb = password.getBytes(StandardCharsets.UTF_8);
+                MemorySegment pbSeg = copyBytes(arena, pb);
                 MemorySegment tokBuf = arena.allocate(BUFFER_LAYOUT);
                 MemorySegment mkOut = arena.allocate(ValueLayout.JAVA_LONG);
-                checkStatus((int) FN_BROKER_LOGIN.invokeExact(
-                    raw(), copyId16(arena, opusId),
-                    copyBytes(arena, ub), (long) ub.length,
-                    copyBytes(arena, pb), (long) pb.length,
-                    -1L, tokBuf, mkOut
-                ));
-                return new LoginSession(takeAndFree(tokBuf), new MasterKey(mkOut.get(ValueLayout.JAVA_LONG, 0)));
+                try {
+                    checkStatus((int) FN_BROKER_LOGIN.invokeExact(
+                        raw(), copyId16(arena, opusId),
+                        copyBytes(arena, ub), (long) ub.length,
+                        pbSeg, (long) pb.length,
+                        -1L, tokBuf, mkOut
+                    ));
+                    return new LoginSession(takeAndFree(tokBuf), new MasterKey(mkOut.get(ValueLayout.JAVA_LONG, 0)));
+                } finally {
+                    if (!pbSeg.equals(MemorySegment.NULL)) {
+                        pbSeg.fill((byte) 0);
+                    }
+                }
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+            finally { java.util.Arrays.fill(pb, (byte) 0); }
         }
 
         public void authenticate(byte[] tokenBytes) {
@@ -1122,11 +1168,11 @@ public final class CantusNative {
     }
 
     public static final class LocalIpcServer extends ManagedHandle {
-        private final byte[] descriptorBytes;
+        private byte[] controllerDescriptor;
 
         private LocalIpcServer(long handle, byte[] descriptorBytes) {
             super(handle);
-            this.descriptorBytes = descriptorBytes;
+            this.controllerDescriptor = descriptorBytes;
         }
 
         public static LocalIpcServer startUnlocked(
@@ -1144,7 +1190,15 @@ public final class CantusNative {
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
         }
 
-        public byte[] descriptorBytes() { return descriptorBytes.clone(); }
+        public byte[] takeControllerDescriptor() {
+            if (controllerDescriptor == null) {
+                throw new IllegalStateException("Controller descriptor has already been taken or server is closed");
+            }
+            byte[] copy = controllerDescriptor.clone();
+            java.util.Arrays.fill(controllerDescriptor, (byte) 0);
+            controllerDescriptor = null;
+            return copy;
+        }
 
         public byte[] issueAppDescriptor(String appId) {
             try (Arena arena = Arena.ofConfined()) {
@@ -1155,6 +1209,26 @@ public final class CantusNative {
                 ));
                 return takeAndFree(descBuf);
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+        }
+
+        public boolean revokeAppToken(String appId) {
+            try (Arena arena = Arena.ofConfined()) {
+                byte[] ab = appId.getBytes(StandardCharsets.UTF_8);
+                MemorySegment outRevoked = arena.allocate(ValueLayout.JAVA_BYTE);
+                checkStatus((int) FN_IPC_REVOKE_APP_TOKEN.invokeExact(
+                    raw(), copyBytes(arena, ab), (long) ab.length, outRevoked
+                ));
+                return outRevoked.get(ValueLayout.JAVA_BYTE, 0) != 0;
+            } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+        }
+
+        @Override
+        public void close() {
+            if (controllerDescriptor != null) {
+                java.util.Arrays.fill(controllerDescriptor, (byte) 0);
+                controllerDescriptor = null;
+            }
+            super.close();
         }
     }
 

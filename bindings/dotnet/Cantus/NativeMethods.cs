@@ -456,6 +456,13 @@ internal static class NativeMethods
         ref CantusBuffer outDescriptorBytes);
 
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_ipc_server_revoke_app_token(
+        ulong serverHandle,
+        byte[] appIdUtf8,
+        nuint appIdLen,
+        out byte outRevoked);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int cantus_ipc_client_connect(
         byte[] descriptorBytes,
         nuint descriptorLen,

@@ -12,8 +12,8 @@ use cantus_core::{OctaveId, OpusId, RecordId, SecretBytes, UserId};
 use cantus_fermata::{
     Argon2Params, EnvelopeContext, EpochKey, KeyId, OpaqueClientLogin, OpaqueLoginFinish,
     OpaqueLoginRequest, OpaqueLoginResponse, OpaqueRegistrationRecord, OpaqueRegistrationRequest,
-    OpaqueRegistrationResponse, OpaqueServerLoginState, PaddingProfile, UserMasterKey,
-    VaultEnvelope, VaultRecipient, VerifyingKey, kdf_derive_key,
+    OpaqueRegistrationResponse, PaddingProfile, UserMasterKey, VaultEnvelope, VaultRecipient,
+    VerifyingKey, kdf_derive_key,
 };
 
 use crate::error::ClefError;
@@ -132,6 +132,10 @@ pub struct OpaqueLoginChallenge {
 }
 
 /// Short-lived server state stored between `KE2` and `KE3` in `ClefStore`.
+///
+/// `sealed_state` is an `XChaCha20-Poly1305` ciphertext sealed under a key derived from the
+/// server's separate `oprf_seed` with `challenge_id` as AAD—it never stores plaintext
+/// `session_key`, `expected_client_mac`, or `is_fake` bytes in storage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredOpaqueChallenge {
     /// Unique 16-byte challenge identifier.
@@ -142,8 +146,8 @@ pub struct StoredOpaqueChallenge {
     pub opus_id: OpusId,
     /// Owning `Octave` identifier.
     pub octave_id: OctaveId,
-    /// Persisted `OpaqueServerLoginState` (`expected_client_mac` + fake flag).
-    pub state: OpaqueServerLoginState,
+    /// `XChaCha20-Poly1305`-sealed `OpaqueServerLoginState` bytes bound to `challenge_id`.
+    pub sealed_state: Vec<u8>,
     /// Challenge expiration timestamp in Unix milliseconds.
     pub expires_at_ms: u64,
 }
@@ -170,7 +174,7 @@ impl PendingPasswordLogin {
         challenge: &OpaqueLoginChallenge,
         totp_code: Option<u32>,
     ) -> Result<(LoginProof, EpochKey), ClefError> {
-        self.finish_internal(challenge, totp_code, Some(Argon2Params::MIN_PRODUCTION))
+        self.finish_with_floor(challenge, totp_code, Argon2Params::MIN_PRODUCTION)
     }
 
     /// Step 2 (client-side) enforcing an explicit minimum acceptable [`Argon2Params`] floor before
@@ -181,20 +185,11 @@ impl PendingPasswordLogin {
         totp_code: Option<u32>,
         min_params: Argon2Params,
     ) -> Result<(LoginProof, EpochKey), ClefError> {
-        self.finish_internal(challenge, totp_code, Some(min_params))
-    }
-
-    fn finish_internal(
-        self,
-        challenge: &OpaqueLoginChallenge,
-        totp_code: Option<u32>,
-        min_params: Option<Argon2Params>,
-    ) -> Result<(LoginProof, EpochKey), ClefError> {
         let cred_id =
             opaque_credential_id(challenge.opus_id, challenge.octave_id, challenge.user_id);
         let (ke3, export_key, _session_key) = self
             .inner
-            .finish(&challenge.ke2, &cred_id, min_params)
+            .finish_with_floor(&challenge.ke2, &cred_id, min_params)
             .map_err(|err| match err {
                 cantus_fermata::FermataError::PasswordKdfFailed => ClefError::Fermata(err),
                 _ => ClefError::AuthenticationFailed,

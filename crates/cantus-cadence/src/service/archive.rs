@@ -23,7 +23,7 @@ use crate::domain::ops::SyncOp;
 use crate::domain::record::{FieldValue, RecordState};
 use crate::error::CadenceError;
 use crate::ports::store::CadenceStore;
-use crate::service::engine::{CadenceEngine, decode_snapshot_row, encode_snapshot_row};
+use crate::service::engine::{CadenceEngine, encode_snapshot_row};
 
 const ARCHIVE_MAGIC: &[u8; 4] = b"CTAR";
 const ARCHIVE_FORMAT_VERSION: u8 = 1;
@@ -213,10 +213,10 @@ pub(crate) fn export_octave_archive<S: CadenceStore>(
     let mut records = Vec::with_capacity(raw_rows.len());
     let mut ops = Vec::new();
     for row in &raw_rows {
-        let state = decode_snapshot_row(row, source_epoch_key)?;
+        let state = engine.open_snapshot_row(row, source_epoch_key)?;
         if options.scope == ArchiveScope::FullReplicable && !state.is_shredded() {
             for env in engine.store().list_record_ops(row.record_id)? {
-                ops.push(env.open(source_epoch_key)?);
+                ops.push(engine.open_op_envelope(&env, source_epoch_key)?);
             }
         }
         records.push(state);

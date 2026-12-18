@@ -537,6 +537,11 @@ impl CadenceStore for SqliteCadenceStore {
                 params![rec_id.as_bytes().as_slice()],
             )
             .map_err(map_sql_err)?;
+            tx.execute(
+                "DELETE FROM cadence_quarantined_ops WHERE record_id = ?1",
+                params![rec_id.as_bytes().as_slice()],
+            )
+            .map_err(map_sql_err)?;
         }
         for op in ops {
             let _ = exec_save_op(&tx, op)?;
@@ -547,9 +552,39 @@ impl CadenceStore for SqliteCadenceStore {
         tx.commit().map_err(map_sql_err)
     }
 
-    fn save_quarantined_op(&self, item: &QuarantinedOpEnvelope) -> Result<(), CadenceError> {
+    fn save_quarantined_op(&self, item: &QuarantinedOpEnvelope) -> Result<bool, CadenceError> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction().map_err(map_sql_err)?;
+        let exists: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM cadence_quarantined_ops
+                 WHERE opus_id = ?1 AND octave_id = ?2 AND op_id = ?3",
+                params![
+                    item.envelope.opus_id.as_bytes().as_slice(),
+                    item.envelope.octave_id.as_bytes().as_slice(),
+                    item.envelope.op_id.as_bytes().as_slice(),
+                ],
+                |r| r.get(0),
+            )
+            .map_err(map_sql_err)?;
+        if exists == 0 {
+            // Enforce per-Octave capacity WITHOUT evicting existing potentially-decryptable ops
+            // in this or any other Octave.
+            let octave_total: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM cadence_quarantined_ops
+                     WHERE opus_id = ?1 AND octave_id = ?2",
+                    params![
+                        item.envelope.opus_id.as_bytes().as_slice(),
+                        item.envelope.octave_id.as_bytes().as_slice(),
+                    ],
+                    |r| r.get(0),
+                )
+                .map_err(map_sql_err)?;
+            if octave_total >= MAX_PERSISTED_QUARANTINE {
+                return Ok(false);
+            }
+        }
         tx.execute(
             "INSERT INTO cadence_quarantined_ops
              (opus_id, octave_id, op_id, record_id, device_id, hlc, server_seq, fermata_envelope, reason, quarantined_at_ms)
@@ -571,25 +606,8 @@ impl CadenceStore for SqliteCadenceStore {
             ],
         )
         .map_err(map_sql_err)?;
-        // Enforce bounded quarantine capacity by evicting the oldest entries past 4,096.
-        let total: i64 = tx
-            .query_row("SELECT COUNT(*) FROM cadence_quarantined_ops", [], |r| {
-                r.get(0)
-            })
-            .map_err(map_sql_err)?;
-        if total > MAX_PERSISTED_QUARANTINE {
-            let excess = total - MAX_PERSISTED_QUARANTINE;
-            tx.execute(
-                "DELETE FROM cadence_quarantined_ops
-                 WHERE rowid IN (
-                     SELECT rowid FROM cadence_quarantined_ops
-                     ORDER BY quarantined_at_ms ASC LIMIT ?1
-                 )",
-                params![excess],
-            )
-            .map_err(map_sql_err)?;
-        }
-        tx.commit().map_err(map_sql_err)
+        tx.commit().map_err(map_sql_err)?;
+        Ok(true)
     }
 
     fn list_quarantined_ops(
@@ -668,6 +686,27 @@ impl CadenceStore for SqliteCadenceStore {
             )
             .map_err(map_sql_err)?;
         Ok(n > 0)
+    }
+
+    fn purge_quarantined_for_record(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        record_id: RecordId,
+    ) -> Result<usize, CadenceError> {
+        let conn = self.lock_conn()?;
+        let n = conn
+            .execute(
+                "DELETE FROM cadence_quarantined_ops
+                 WHERE opus_id = ?1 AND octave_id = ?2 AND record_id = ?3",
+                params![
+                    opus_id.as_bytes().as_slice(),
+                    octave_id.as_bytes().as_slice(),
+                    record_id.as_bytes().as_slice(),
+                ],
+            )
+            .map_err(map_sql_err)?;
+        Ok(n)
     }
 
     fn queue_pending_purge(&self, purge: &PendingRecordPurge) -> Result<(), CadenceError> {

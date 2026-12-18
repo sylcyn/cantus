@@ -637,6 +637,7 @@ fn partial_sink_failure_advances_tip_without_forking_and_memory_rejects_duplicat
         entry: committed_e1,
         succeeded_sinks,
         failed_sinks,
+        failed_sink_indices,
         cause,
     } = err
     else {
@@ -647,6 +648,7 @@ fn partial_sink_failure_advances_tip_without_forking_and_memory_rejects_duplicat
     assert_eq!(committed_e1.seq, 1);
     assert_eq!(succeeded_sinks, 1);
     assert_eq!(failed_sinks, 1);
+    assert_eq!(failed_sink_indices, vec![1]);
     assert!(matches!(*cause, ScoreError::Storage(_)));
     assert_eq!(healthy.list_entries(opus, octave)?.len(), 1);
     assert_eq!(healthy.latest_tip(opus, octave)?.0, 1);

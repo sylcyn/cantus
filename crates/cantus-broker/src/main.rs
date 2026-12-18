@@ -124,6 +124,11 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             )
             .map_err(|e| e.to_string())?
         } else {
+            eprintln!(
+                "warning: loading unsealed broker key bundle from {} (protected only by OS file permissions); \
+                 pass --key-passphrase-env <VAR> to encrypt keys at rest with Argon2id + Fermata",
+                key_path.display()
+            );
             BrokerKeyBundle::load_or_create_unsealed(key_path).map_err(|e| e.to_string())?
         };
         builder = builder.with_key_bundle(bundle);

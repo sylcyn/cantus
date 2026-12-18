@@ -47,26 +47,19 @@ struct AuthRateBucket {
     locked_until_ms: u64,
 }
 
-struct AuthRateLimiter {
+struct RateBucketMap {
     max_failures: u32,
     window_ms: u64,
     buckets: Mutex<BTreeMap<[u8; 32], AuthRateBucket>>,
 }
 
-impl AuthRateLimiter {
+impl RateBucketMap {
     const fn new(max_failures: u32, window_ms: u64) -> Self {
         Self {
             max_failures,
             window_ms,
             buckets: Mutex::new(BTreeMap::new()),
         }
-    }
-
-    fn user_key(user_id: UserId) -> [u8; 32] {
-        let mut key = [0u8; 32];
-        key[0] = 0x01;
-        key[1..17].copy_from_slice(user_id.as_bytes());
-        key
     }
 
     fn check_allowed(&self, key: [u8; 32], now_ms: u64) -> Result<(), ClefError> {
@@ -97,13 +90,18 @@ impl AuthRateLimiter {
             guard.retain(|_, b| {
                 now_ms < b.locked_until_ms || now_ms.saturating_sub(b.window_start_ms) < window
             });
-            if guard.len() >= MAX_RATE_LIMIT_BUCKETS
-                && let Some(oldest_key) = guard
+            if guard.len() >= MAX_RATE_LIMIT_BUCKETS {
+                // Never evict an active lockout bucket: only evict the oldest non-locked bucket.
+                if let Some(oldest_unlocked) = guard
                     .iter()
+                    .filter(|(_, b)| now_ms >= b.locked_until_ms)
                     .min_by_key(|(_, b)| b.window_start_ms)
                     .map(|(k, _)| *k)
-            {
-                guard.remove(&oldest_key);
+                {
+                    guard.remove(&oldest_unlocked);
+                } else {
+                    return;
+                }
             }
         }
         let entry = guard.entry(key).or_insert(AuthRateBucket {
@@ -132,6 +130,84 @@ impl AuthRateLimiter {
         if let Ok(mut guard) = self.buckets.lock() {
             guard.remove(&key);
         }
+    }
+}
+
+struct AuthRateLimiter {
+    user_buckets: RateBucketMap,
+    client_buckets: RateBucketMap,
+}
+
+impl AuthRateLimiter {
+    const fn new(max_failures: u32, window_ms: u64) -> Self {
+        Self {
+            user_buckets: RateBucketMap::new(max_failures, window_ms),
+            client_buckets: RateBucketMap::new(max_failures.saturating_mul(4), window_ms),
+        }
+    }
+
+    fn user_key(user_id: UserId) -> [u8; 32] {
+        let mut key = [0u8; 32];
+        key[0] = 0x01;
+        key[1..17].copy_from_slice(user_id.as_bytes());
+        key
+    }
+
+    fn client_user_key(user_id: UserId, client_tag: &[u8]) -> [u8; 32] {
+        let mut input = Vec::with_capacity(16 + client_tag.len());
+        input.extend_from_slice(user_id.as_bytes());
+        input.extend_from_slice(client_tag);
+        kdf_derive_key("cantus.clef.v1.rate-limit.user-client", &input)
+    }
+
+    fn client_key(client_tag: &[u8]) -> [u8; 32] {
+        kdf_derive_key("cantus.clef.v1.rate-limit.client", client_tag)
+    }
+
+    fn scoped_user_key(user_id: UserId, client_tag: Option<&[u8]>) -> [u8; 32] {
+        client_tag.map_or_else(
+            || Self::user_key(user_id),
+            |tag| Self::client_user_key(user_id, tag),
+        )
+    }
+
+    fn check_client_allowed(&self, client_tag: &[u8], now_ms: u64) -> Result<(), ClefError> {
+        self.client_buckets
+            .check_allowed(Self::client_key(client_tag), now_ms)
+    }
+
+    fn check_user_or_pair_allowed(
+        &self,
+        user_id: UserId,
+        client_tag: Option<&[u8]>,
+        now_ms: u64,
+    ) -> Result<(), ClefError> {
+        self.user_buckets
+            .check_allowed(Self::scoped_user_key(user_id, client_tag), now_ms)
+    }
+
+    fn record_client_failure(&self, client_tag: &[u8], now_ms: u64) {
+        self.client_buckets
+            .record_failure(Self::client_key(client_tag), now_ms);
+    }
+
+    fn record_user_and_client_failure(
+        &self,
+        user_id: UserId,
+        client_tag: Option<&[u8]>,
+        now_ms: u64,
+    ) {
+        self.user_buckets
+            .record_failure(Self::scoped_user_key(user_id, client_tag), now_ms);
+        if let Some(tag) = client_tag {
+            self.client_buckets
+                .record_failure(Self::client_key(tag), now_ms);
+        }
+    }
+
+    fn reset_user_or_pair(&self, user_id: UserId, client_tag: Option<&[u8]>) {
+        self.user_buckets
+            .reset(Self::scoped_user_key(user_id, client_tag));
     }
 }
 
@@ -287,9 +363,12 @@ impl OpaqueRegistrationClient {
 
         let user_id = resp.user_id;
         let cred_id = opaque_credential_id(self.opus_id, self.octave_id, user_id);
-        let (opaque_record, export_key) =
-            self.inner
-                .finish(&resp.opaque_response, &cred_id, resp.argon2_params)?;
+        let (opaque_record, export_key) = self.inner.finish_with_floor(
+            &resp.opaque_response,
+            &cred_id,
+            resp.argon2_params,
+            min_argon2_floor,
+        )?;
         let vault_kek = derive_vault_kek_from_export_key(&export_key)?;
 
         let master_key = UserMasterKey::generate()?;
@@ -429,6 +508,7 @@ pub struct ClefService<S: ClefStore> {
     argon2_params: Argon2Params,
     totp_config: TotpConfig,
     token_ttl_ms: u64,
+    token_audience: Option<String>,
     rate_limiter: AuthRateLimiter,
 }
 
@@ -444,6 +524,7 @@ impl<S: ClefStore> ClefService<S> {
             argon2_params: Argon2Params::INTERACTIVE,
             totp_config: TotpConfig::default(),
             token_ttl_ms: DEFAULT_TOKEN_TTL_MS,
+            token_audience: None,
             rate_limiter: AuthRateLimiter::new(
                 DEFAULT_MAX_AUTH_FAILURES,
                 DEFAULT_AUTH_RATE_WINDOW_MS,
@@ -456,6 +537,14 @@ impl<S: ClefStore> ClefService<S> {
     #[must_use]
     pub fn with_opaque_setup(mut self, setup: OpaqueServerSetup) -> Self {
         self.opaque_setup = Some(setup);
+        self
+    }
+
+    /// Stamps an explicit `audience` claim (e.g. `"cantus-broker"`) into all issued
+    /// [`IdentityToken`]s and enforces that exact audience in [`Self::verify_session_token`].
+    #[must_use]
+    pub fn with_token_audience(mut self, audience: impl Into<String>) -> Self {
+        self.token_audience = Some(audience.into());
         self
     }
 
@@ -704,6 +793,24 @@ impl<S: ClefStore> ClefService<S> {
         ke1: &OpaqueLoginRequest,
         now_ms: u64,
     ) -> Result<OpaqueLoginChallenge, ClefError> {
+        self.begin_login_by_lookup_hash_for_client(opus_id, lookup_hash, ke1, None, now_ms)
+    }
+
+    /// Peer-aware variant of [`Self::begin_login_by_lookup_hash`]: when `client_tag` (e.g., remote
+    /// peer IP bytes) is supplied, rate limits apply per `(user_id, client_tag)` AND per
+    /// `client_tag` so an attacker at one IP cannot lock out a legitimate user at another IP.
+    pub fn begin_login_by_lookup_hash_for_client(
+        &self,
+        opus_id: OpusId,
+        lookup_hash: &[u8; 32],
+        ke1: &OpaqueLoginRequest,
+        client_tag: Option<&[u8]>,
+        now_ms: u64,
+    ) -> Result<OpaqueLoginChallenge, ClefError> {
+        if let Some(tag) = client_tag {
+            self.rate_limiter.check_client_allowed(tag, now_ms)?;
+        }
+
         let expires_at_ms = now_ms.saturating_add(DEFAULT_CHALLENGE_TTL_MS);
         let challenge_id = random_array::<16>()?;
 
@@ -712,19 +819,25 @@ impl<S: ClefStore> ClefService<S> {
             && let Some(cred) = self.store.get_password_credential(user.user_id)?
         {
             self.rate_limiter
-                .check_allowed(AuthRateLimiter::user_key(user.user_id), now_ms)?;
+                .check_user_or_pair_allowed(user.user_id, client_tag, now_ms)?;
             let cred_id = opaque_credential_id(user.opus_id, user.octave_id, user.user_id);
-            let (ke2, state) = self.with_resolved_opaque_setup(|setup| {
-                Ok(setup.start_login(ke1, &cred.opaque_record, &cred_id, cred.argon2_params)?)
+            let (ke2, sealed_state) = self.with_resolved_opaque_setup(|setup| {
+                let (ke2, state) =
+                    setup.start_login(ke1, &cred.opaque_record, &cred_id, cred.argon2_params)?;
+                let sealed_state = setup.seal_login_state(&challenge_id, &state)?;
+                Ok((ke2, sealed_state))
             })?;
-            self.store.save_opaque_challenge(&StoredOpaqueChallenge {
-                challenge_id,
-                user_id: user.user_id,
-                opus_id: user.opus_id,
-                octave_id: user.octave_id,
-                state,
-                expires_at_ms,
-            })?;
+            self.store.save_opaque_challenge(
+                &StoredOpaqueChallenge {
+                    challenge_id,
+                    user_id: user.user_id,
+                    opus_id: user.opus_id,
+                    octave_id: user.octave_id,
+                    sealed_state,
+                    expires_at_ms,
+                },
+                now_ms,
+            )?;
             return Ok(OpaqueLoginChallenge {
                 challenge_id,
                 user_id: user.user_id,
@@ -776,14 +889,31 @@ impl<S: ClefStore> ClefService<S> {
         proof: &LoginProof,
         now_ms: u64,
     ) -> Result<AuthenticatedSession, ClefError> {
-        let stored = self
-            .store
-            .take_opaque_challenge(&proof.challenge_id)?
-            .ok_or(ClefError::AuthenticationFailed)?;
-        let rate_key = AuthRateLimiter::user_key(stored.user_id);
-        self.rate_limiter.check_allowed(rate_key, now_ms)?;
+        self.finish_password_login_for_client(proof, None, now_ms)
+    }
+
+    /// Peer-aware variant of [`Self::finish_password_login`]: scopes rate-limit accounting to
+    /// `(user_id, client_tag)` and `client_tag` when `client_tag` is provided.
+    pub fn finish_password_login_for_client(
+        &self,
+        proof: &LoginProof,
+        client_tag: Option<&[u8]>,
+        now_ms: u64,
+    ) -> Result<AuthenticatedSession, ClefError> {
+        if let Some(tag) = client_tag {
+            self.rate_limiter.check_client_allowed(tag, now_ms)?;
+        }
+        let Some(stored) = self.store.take_opaque_challenge(&proof.challenge_id)? else {
+            if let Some(tag) = client_tag {
+                self.rate_limiter.record_client_failure(tag, now_ms);
+            }
+            return Err(ClefError::AuthenticationFailed);
+        };
+        self.rate_limiter
+            .check_user_or_pair_allowed(stored.user_id, client_tag, now_ms)?;
         if now_ms >= stored.expires_at_ms {
-            self.rate_limiter.record_failure(rate_key, now_ms);
+            self.rate_limiter
+                .record_user_and_client_failure(stored.user_id, client_tag, now_ms);
             return Err(ClefError::AuthenticationFailed);
         }
 
@@ -799,8 +929,16 @@ impl<S: ClefStore> ClefService<S> {
             .get_password_credential(user.user_id)?
             .ok_or(ClefError::AuthenticationFailed)?;
 
-        if stored.state.finish(&proof.ke3).is_err() {
-            self.rate_limiter.record_failure(rate_key, now_ms);
+        let Ok(state) = self.with_resolved_opaque_setup(|setup| {
+            Ok(setup.open_login_state(&stored.challenge_id, &stored.sealed_state)?)
+        }) else {
+            self.rate_limiter
+                .record_user_and_client_failure(stored.user_id, client_tag, now_ms);
+            return Err(ClefError::AuthenticationFailed);
+        };
+        if state.finish(&proof.ke3).is_err() {
+            self.rate_limiter
+                .record_user_and_client_failure(stored.user_id, client_tag, now_ms);
             return Err(ClefError::AuthenticationFailed);
         }
 
@@ -818,7 +956,11 @@ impl<S: ClefStore> ClefService<S> {
                 ) {
                     Ok(step) => step,
                     Err(e) => {
-                        self.rate_limiter.record_failure(rate_key, now_ms);
+                        self.rate_limiter.record_user_and_client_failure(
+                            stored.user_id,
+                            client_tag,
+                            now_ms,
+                        );
                         return Err(e);
                     }
                 };
@@ -826,7 +968,11 @@ impl<S: ClefStore> ClefService<S> {
                     .update_totp_last_step(user.user_id, matched_step)?;
             } else if let Some(ref raw_recovery_code) = proof.totp_recovery_code {
                 let Ok(parsed) = RecoveryCode::from_printable(raw_recovery_code) else {
-                    self.rate_limiter.record_failure(rate_key, now_ms);
+                    self.rate_limiter.record_user_and_client_failure(
+                        stored.user_id,
+                        client_tag,
+                        now_ms,
+                    );
                     return Err(ClefError::InvalidTotpCode);
                 };
                 let code_hash = self.totp_recovery_code_hash(user.user_id, &parsed)?;
@@ -834,7 +980,11 @@ impl<S: ClefStore> ClefService<S> {
                     .store
                     .consume_totp_recovery_code(user.user_id, &code_hash)?
                 {
-                    self.rate_limiter.record_failure(rate_key, now_ms);
+                    self.rate_limiter.record_user_and_client_failure(
+                        stored.user_id,
+                        client_tag,
+                        now_ms,
+                    );
                     return Err(ClefError::InvalidTotpCode);
                 }
             } else {
@@ -842,7 +992,8 @@ impl<S: ClefStore> ClefService<S> {
             }
         }
 
-        self.rate_limiter.reset(rate_key);
+        self.rate_limiter
+            .reset_user_or_pair(stored.user_id, client_tag);
         let token = self.issue_identity_token(&user, now_ms)?;
         Ok(AuthenticatedSession {
             token,
@@ -999,7 +1150,7 @@ impl<S: ClefStore> ClefService<S> {
             )?)
         })?;
         let (ke3, old_export_key, _) = login_client
-            .finish(&ke2, &cred_id, None)
+            .finish_with_floor(&ke2, &cred_id, self.argon2_params)
             .map_err(|_| ClefError::AuthenticationFailed)?;
         srv_state
             .finish(&ke3)
@@ -1090,7 +1241,11 @@ impl<S: ClefStore> ClefService<S> {
         token: &IdentityToken,
         now_ms: u64,
     ) -> Result<(), ClefError> {
-        token.verify(&self.authority_verifying_key(), now_ms)?;
+        if let Some(ref aud) = self.token_audience {
+            token.verify_audience(&self.authority_verifying_key(), aud, now_ms)?;
+        } else {
+            token.verify(&self.authority_verifying_key(), now_ms)?;
+        }
         let user = self
             .store
             .get_user(token.claims.user_id)?
@@ -1168,7 +1323,7 @@ impl<S: ClefStore> ClefService<S> {
             return Err(ClefError::PasskeyInvalid);
         }
         self.rate_limiter
-            .check_allowed(AuthRateLimiter::user_key(user.user_id), now_ms)?;
+            .check_user_or_pair_allowed(user.user_id, None, now_ms)?;
         let challenge = LoginChallenge {
             challenge_id: random_array::<16>()?,
             user_id: user.user_id,
@@ -1194,19 +1349,22 @@ impl<S: ClefStore> ClefService<S> {
             .store
             .take_challenge(&assertion.challenge_id)?
             .ok_or(ClefError::PasskeyInvalid)?;
-        let rate_key = AuthRateLimiter::user_key(challenge.user_id);
-        self.rate_limiter.check_allowed(rate_key, now_ms)?;
+        self.rate_limiter
+            .check_user_or_pair_allowed(challenge.user_id, None, now_ms)?;
         if now_ms >= challenge.expires_at_ms {
-            self.rate_limiter.record_failure(rate_key, now_ms);
+            self.rate_limiter
+                .record_user_and_client_failure(challenge.user_id, None, now_ms);
             return Err(ClefError::PasskeyInvalid);
         }
 
         let Some(passkey) = self.store.get_passkey(&assertion.credential_id)? else {
-            self.rate_limiter.record_failure(rate_key, now_ms);
+            self.rate_limiter
+                .record_user_and_client_failure(challenge.user_id, None, now_ms);
             return Err(ClefError::PasskeyInvalid);
         };
         if passkey.user_id != challenge.user_id || assertion.sign_count <= passkey.sign_count {
-            self.rate_limiter.record_failure(rate_key, now_ms);
+            self.rate_limiter
+                .record_user_and_client_failure(challenge.user_id, None, now_ms);
             return Err(ClefError::PasskeyInvalid);
         }
 
@@ -1221,7 +1379,8 @@ impl<S: ClefStore> ClefService<S> {
             .verify(&transcript, &assertion.signature)
             .is_err()
         {
-            self.rate_limiter.record_failure(rate_key, now_ms);
+            self.rate_limiter
+                .record_user_and_client_failure(challenge.user_id, None, now_ms);
             return Err(ClefError::PasskeyInvalid);
         }
 
@@ -1233,7 +1392,8 @@ impl<S: ClefStore> ClefService<S> {
             return Err(ClefError::PasskeyInvalid);
         }
 
-        self.rate_limiter.reset(rate_key);
+        self.rate_limiter
+            .reset_user_or_pair(challenge.user_id, None);
         self.store
             .update_passkey_sign_count(&passkey.credential_id, assertion.sign_count)?;
         let token = self.issue_identity_token(&user, now_ms)?;
@@ -1554,8 +1714,12 @@ impl<S: ClefStore> ClefService<S> {
         let reg_resp = self.with_resolved_opaque_setup(|setup| {
             Ok(setup.evaluate_registration(&reg_req, &cred_id)?)
         })?;
-        let (opaque_record, export_key) =
-            reg_client.finish(&reg_resp, &cred_id, self.argon2_params)?;
+        let (opaque_record, export_key) = reg_client.finish_with_floor(
+            &reg_resp,
+            &cred_id,
+            self.argon2_params,
+            self.argon2_params,
+        )?;
         let vault_kek = derive_vault_kek_from_export_key(&export_key)?;
         let ctx = umk_envelope_context(user.opus_id, user.octave_id, user.user_id, new_version);
         let encrypted_umk = VaultEnvelope::seal(
@@ -1602,6 +1766,7 @@ impl<S: ClefStore> ClefService<S> {
             groups,
             issued_at_ms: now_ms,
             expires_at_ms: now_ms.saturating_add(self.token_ttl_ms),
+            audience: self.token_audience.clone(),
         };
         IdentityToken::sign(claims, &self.authority_keypair)
     }
@@ -1673,5 +1838,77 @@ impl<S: ClefStore> ClefService<S> {
         };
         let raw = VaultEnvelope::open_with_epoch(&ctx, &rec.encrypted_secret, &self.totp_seal_key)?;
         TotpSecret::from_bytes(SecretBytes::from_vec(raw))
+    }
+}
+
+#[cfg(test)]
+mod rate_limiter_tests {
+    use super::*;
+
+    #[test]
+    fn active_lockout_survives_16k_bucket_flood() {
+        let limiter = AuthRateLimiter::new(3, 60_000);
+        let victim = UserId::from_bytes([0xAB; 16]);
+        let now_ms = 1_766_000_000_000;
+
+        // Lock out victim.
+        for _ in 0..3 {
+            limiter.record_user_and_client_failure(victim, None, now_ms);
+        }
+        assert!(matches!(
+            limiter.check_user_or_pair_allowed(victim, None, now_ms + 1_000),
+            Err(ClefError::RateLimited)
+        ));
+
+        // Flood MAX_RATE_LIMIT_BUCKETS + 64 distinct unlocked keys.
+        for i in 0..(MAX_RATE_LIMIT_BUCKETS + 64) {
+            let mut uid_bytes = [0u8; 16];
+            uid_bytes[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            uid_bytes[15] = 0x01;
+            let flood_user = UserId::from_bytes(uid_bytes);
+            limiter.record_user_and_client_failure(flood_user, None, now_ms + 1_000);
+        }
+
+        // Victim's active lockout MUST still be enforced!
+        assert!(matches!(
+            limiter.check_user_or_pair_allowed(victim, None, now_ms + 2_000),
+            Err(ClefError::RateLimited)
+        ));
+    }
+
+    #[test]
+    fn per_client_rate_limit_isolates_abusive_peer_from_legitimate_peer() {
+        let limiter = AuthRateLimiter::new(3, 60_000);
+        let alice = UserId::from_bytes([0x22; 16]);
+        let attacker_ip = b"203.0.113.99";
+        let legit_ip = b"198.51.100.10";
+        let now_ms = 1_766_000_000_000;
+
+        for _ in 0..3 {
+            limiter.record_user_and_client_failure(alice, Some(attacker_ip), now_ms);
+        }
+
+        // Attacker IP is locked out for Alice...
+        assert!(matches!(
+            limiter.check_user_or_pair_allowed(alice, Some(attacker_ip), now_ms + 500),
+            Err(ClefError::RateLimited)
+        ));
+        // ...while legitimate Alice from her own IP is NOT locked out!
+        assert!(
+            limiter
+                .check_user_or_pair_allowed(alice, Some(legit_ip), now_ms + 500)
+                .is_ok()
+        );
+
+        // If attacker IP keeps spraying across arbitrary users (3 * 4 = 12 failures total),
+        // the client-wide IP bucket locks out the attacker IP globally.
+        for _ in 0..9 {
+            limiter.record_client_failure(attacker_ip, now_ms + 600);
+        }
+        assert!(matches!(
+            limiter.check_client_allowed(attacker_ip, now_ms + 700),
+            Err(ClefError::RateLimited)
+        ));
+        assert!(limiter.check_client_allowed(legit_ip, now_ms + 700).is_ok());
     }
 }

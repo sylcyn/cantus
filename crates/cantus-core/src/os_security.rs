@@ -6,14 +6,32 @@
 //!   files (`write_owner_only_file`) and Named Pipes (`OwnerOnlySecurityDescriptor`).
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Writes `bytes` to `path` with strict owner-only OS permissions:
-/// * **Unix**: Atomic `O_CREAT` mode `0600` plus explicit `set_permissions(0o600)` (removes the
-///   file and returns an error if permission enforcement fails).
-/// * **Windows**: Atomic `CreateFileW` with a Protected Owner-Only NTFS DACL
-///   (`D:P(A;;GA;;;<USER_SID>)`) plus `SetSecurityInfo` so overwriting an existing file also
-///   enforces the owner-only DACL and strips inherited ACEs.
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn sibling_temp_path(target: &Path, attempt: u32) -> PathBuf {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let stem = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("cantus");
+    let pid = std::process::id();
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    parent.join(format!(".{stem}.cantus-tmp-{pid}-{seq}-{nanos}-{attempt}"))
+}
+
+/// Atomically writes `bytes` to `path` with strict owner-only OS permissions:
+/// * **Unix**: Creates a fresh sibling temp file via `O_CREAT | O_EXCL` (`create_new(true)`) with
+///   mode `0600` (never follows symlinks), writes + `sync_all`, and atomically renames into `path`.
+/// * **Windows**: Creates a fresh sibling temp file via `CREATE_NEW` with a Protected Owner-Only
+///   NTFS DACL (`D:P(A;;GA;;;<USER_SID>)`, owned strictly by the current user), writes +
+///   `FlushFileBuffers`, and atomically replaces `path` via `MoveFileExW`.
 pub fn write_owner_only_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -29,19 +47,44 @@ mod platform {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::path::Path;
 
+    use super::sibling_temp_path;
+
     pub fn write_owner_only_file_impl(path: &Path, bytes: &[u8]) -> io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        if let Err(err) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
-            let _ = std::fs::remove_file(path);
-            return Err(err);
+        let mut last_err = None;
+        for attempt in 0..32u32 {
+            let tmp_path = sibling_temp_path(path, attempt);
+            let mut file = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)
+            {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+
+            let write_res = (|| -> io::Result<()> {
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                file.write_all(bytes)?;
+                file.sync_all()?;
+                Ok(())
+            })();
+            drop(file);
+            if let Err(err) = write_res {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+            if let Err(err) = std::fs::rename(&tmp_path, path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+            return Ok(());
         }
-        file.write_all(bytes)?;
-        file.sync_all()
+        Err(last_err.unwrap_or_else(|| io::Error::other("failed to allocate unique temp file")))
     }
 }
 
@@ -63,11 +106,16 @@ pub mod windows {
 
     const GENERIC_WRITE: u32 = 0x4000_0000;
     const WRITE_DAC: u32 = 0x0004_0000;
-    const CREATE_ALWAYS: u32 = 2;
+    const CREATE_NEW: u32 = 1;
     const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const ERROR_FILE_EXISTS: i32 = 80;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
     const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
 
     const SE_FILE_OBJECT: u32 = 1;
+    const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
     const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
 
@@ -115,6 +163,11 @@ pub mod windows {
             lp_overlapped: *mut c_void,
         ) -> i32;
         fn FlushFileBuffers(h_file: *mut c_void) -> i32;
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
     }
 
     #[link(name = "advapi32")]
@@ -344,7 +397,7 @@ pub mod windows {
         utf16_nul_ptr_to_string(sid_wstr)
     }
 
-    /// Reads the current NTFS DACL of `path` as a Windows SDDL string (for auditing and tests).
+    /// Reads the current NTFS owner + DACL of `path` as a Windows SDDL string (for auditing/tests).
     pub fn read_file_dacl_sddl(path: &Path) -> io::Result<String> {
         let wide_path: Vec<u16> = path
             .as_os_str()
@@ -352,12 +405,13 @@ pub mod windows {
             .chain(core::iter::once(0))
             .collect();
         let mut sd_raw: *mut c_void = null_mut();
+        let info_flags = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
         // SAFETY: `wide_path` is NUL-terminated UTF-16; `sd_raw` is freed via `LocalAllocPtr`.
         let win_err = unsafe {
             GetNamedSecurityInfoW(
                 wide_path.as_ptr(),
                 SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
+                info_flags,
                 null_mut(),
                 null_mut(),
                 null_mut(),
@@ -376,7 +430,7 @@ pub mod windows {
             ConvertSecurityDescriptorToStringSecurityDescriptorW(
                 sd_raw,
                 SDDL_REVISION_1,
-                DACL_SECURITY_INFORMATION,
+                info_flags,
                 &raw mut sddl_ptr,
                 null_mut(),
             )
@@ -404,38 +458,16 @@ pub mod windows {
         }
     }
 
-    pub(super) fn write_owner_only_file_impl(path: &Path, bytes: &[u8]) -> io::Result<()> {
-        let sd = OwnerOnlySecurityDescriptor::for_current_user()?;
-        let sa = sd.as_security_attributes();
-        let dacl = sd.dacl_ptr()?;
-        let wide_path: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(core::iter::once(0))
-            .collect();
-
-        // SAFETY: `wide_path` is NUL-terminated UTF-16 and `sa` borrows `sd` cleanly for the call.
-        let handle_raw = unsafe {
-            CreateFileW(
-                wide_path.as_ptr(),
-                GENERIC_WRITE | WRITE_DAC,
-                0,
-                &raw const sa,
-                CREATE_ALWAYS,
-                FILE_ATTRIBUTE_NORMAL,
-                null_mut(),
-            )
-        };
-        if handle_raw == INVALID_HANDLE_VALUE || handle_raw.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let handle = OwnedHandle(handle_raw);
-
-        // Enforce Protected Owner-Only DACL even when `CREATE_ALWAYS` truncated an existing file.
-        // SAFETY: `handle.0` is an open file handle with `WRITE_DAC` and `dacl` lives inside `sd`.
+    fn write_and_flush_win_handle(
+        handle: *mut c_void,
+        dacl: *mut c_void,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        // Belt-and-suspenders: reinforce Protected Owner-Only DACL on the live handle.
+        // SAFETY: `handle` holds `WRITE_DAC` and `dacl` lives inside the caller's `SECURITY_DESCRIPTOR`.
         let acl_err = unsafe {
             SetSecurityInfo(
-                handle.0,
+                handle,
                 SE_FILE_OBJECT,
                 DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
                 null_mut(),
@@ -445,8 +477,6 @@ pub mod windows {
             )
         };
         if acl_err != 0 {
-            drop(handle);
-            let _ = std::fs::remove_file(path);
             return Err(io::Error::from_raw_os_error(acl_err.cast_signed()));
         }
 
@@ -456,10 +486,10 @@ pub mod windows {
             #[allow(clippy::cast_possible_truncation)]
             let to_write = chunk_len as u32;
             let mut written: u32 = 0;
-            // SAFETY: `bytes[offset..offset + chunk_len]` is valid readable memory and `handle.0` is open.
+            // SAFETY: `bytes[offset..offset + chunk_len]` is readable and `handle` is open.
             let ok = unsafe {
                 WriteFile(
-                    handle.0,
+                    handle,
                     bytes.as_ptr().add(offset),
                     to_write,
                     &raw mut written,
@@ -478,11 +508,80 @@ pub mod windows {
             offset += written as usize;
         }
 
-        // SAFETY: `handle.0` is a valid open file handle.
-        if unsafe { FlushFileBuffers(handle.0) } == 0 {
+        // SAFETY: `handle` is a valid open file handle.
+        if unsafe { FlushFileBuffers(handle) } == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    pub(super) fn write_owner_only_file_impl(path: &Path, bytes: &[u8]) -> io::Result<()> {
+        let sd = OwnerOnlySecurityDescriptor::for_current_user()?;
+        let sa = sd.as_security_attributes();
+        let dacl = sd.dacl_ptr()?;
+        let wide_dest: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(core::iter::once(0))
+            .collect();
+
+        let mut last_err = None;
+        for attempt in 0..32u32 {
+            let tmp_path = super::sibling_temp_path(path, attempt);
+            let wide_tmp: Vec<u16> = tmp_path
+                .as_os_str()
+                .encode_wide()
+                .chain(core::iter::once(0))
+                .collect();
+
+            // `CREATE_NEW` guarantees a brand-new file owned by the current user SID with our
+            // Protected Owner-Only DACL from byte 0 (never opens existing files or symlinks).
+            // SAFETY: `wide_tmp` is NUL-terminated UTF-16 and `sa` borrows `sd` cleanly.
+            let handle_raw = unsafe {
+                CreateFileW(
+                    wide_tmp.as_ptr(),
+                    GENERIC_WRITE | WRITE_DAC,
+                    0,
+                    &raw const sa,
+                    CREATE_NEW,
+                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                    null_mut(),
+                )
+            };
+            if handle_raw == INVALID_HANDLE_VALUE || handle_raw.is_null() {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(ERROR_FILE_EXISTS) {
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+            let handle = OwnedHandle(handle_raw);
+            let write_res = write_and_flush_win_handle(handle.0, dacl, bytes);
+            drop(handle);
+
+            if let Err(err) = write_res {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+
+            // Atomically replace `path` with the newly created owner-only file.
+            // SAFETY: Both paths are valid NUL-terminated UTF-16 strings.
+            let moved = unsafe {
+                MoveFileExW(
+                    wide_tmp.as_ptr(),
+                    wide_dest.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            if moved == 0 {
+                let err = io::Error::last_os_error();
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+            return Ok(());
+        }
+        Err(last_err.unwrap_or_else(|| io::Error::other("failed to allocate unique temp file")))
     }
 }
 
@@ -522,12 +621,12 @@ mod tests {
             assert!(sid.starts_with("S-1-"));
             let sddl = windows::read_file_dacl_sddl(&path)?;
             assert!(
-                sddl.starts_with("D:P"),
-                "expected Protected DACL (D:P), got {sddl}"
+                sddl.contains(&format!("O:{sid}")),
+                "expected owner SID O:{sid} in {sddl}"
             );
             assert!(
-                sddl.contains(&sid),
-                "expected owner SID {sid} in DACL {sddl}"
+                sddl.contains("D:P"),
+                "expected Protected DACL (D:P), got {sddl}"
             );
             assert!(
                 !sddl.contains(";WD)") && !sddl.contains(";AU)") && !sddl.contains(";BU)"),

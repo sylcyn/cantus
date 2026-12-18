@@ -955,3 +955,153 @@ fn clef_security_hardening_memory_and_sqlite() -> Result<(), ClefError> {
     }
     Ok(())
 }
+
+#[cfg(feature = "sqlite")]
+#[allow(clippy::too_many_lines)]
+#[test]
+fn clef_round3_sealed_challenges_caps_audience_and_peer_throttling() -> Result<(), ClefError> {
+    let store = cantus_clef::SqliteClefStore::open_in_memory()?;
+    let shared_conn = store.shared_connection();
+    let auth_kp = SigningKeyPair::generate()?;
+    let totp_seal = EpochKey::generate(1)?;
+    let svc = ClefService::new(store, auth_kp, totp_seal)
+        .with_argon2_params(FAST_ARGON2)
+        .with_token_audience("cantus-broker");
+    let t0: u64 = 1_767_200_000_000;
+    svc.bootstrap_default_workspace(t0)?;
+
+    let uname = Username::parse("sealed_alice")?;
+    let _alice = svc.register_user(
+        &RegisterUserRequest::new(uname.clone(), "Sealed!Alice99#Ok"),
+        t0,
+    )?;
+
+    // 1. Persisted SQLite challenge rows MUST be 105-byte sealed ciphertext, NOT plaintext!
+    let (_p0, ke1_0) = PendingPasswordLogin::start(b"Sealed!Alice99#Ok")?;
+    let ch0 = svc.begin_login(OpusId::DEFAULT, &uname, &ke1_0, t0 + 100)?;
+    {
+        let conn = shared_conn
+            .lock()
+            .map_err(|_| ClefError::Storage("lock poisoned".to_owned()))?;
+        let blob: Vec<u8> = conn
+            .query_row(
+                "SELECT opaque_state FROM clef_opaque_challenges WHERE challenge_id = ?1",
+                [ch0.challenge_id.as_slice()],
+                |r| r.get(0),
+            )
+            .map_err(|e| ClefError::Storage(e.to_string()))?;
+        assert_eq!(blob.len(), 105, "sealed OPAQUE state must be 105 bytes");
+        // Tampering with the sealed ciphertext must reject login.
+        let mut tampered = blob;
+        tampered[40] ^= 0xff;
+        conn.execute(
+            "UPDATE clef_opaque_challenges SET opaque_state = ?1 WHERE challenge_id = ?2",
+            rusqlite::params![tampered.as_slice(), ch0.challenge_id.as_slice()],
+        )
+        .map_err(|e| ClefError::Storage(e.to_string()))?;
+    }
+    let bad_proof = LoginProof {
+        challenge_id: ch0.challenge_id,
+        ke3: OpaqueLoginFinish {
+            client_mac: [0x00; 32],
+        },
+        totp_code: None,
+        totp_recovery_code: None,
+    };
+    assert_eq!(
+        svc.finish_password_login(&bad_proof, t0 + 110),
+        Err(ClefError::AuthenticationFailed)
+    );
+
+    // 2. Per-user challenge cap (16) AND expired challenge purge on insert!
+    for i in 0..24u64 {
+        let (_p, ke1) = PendingPasswordLogin::start(b"Sealed!Alice99#Ok")?;
+        let _ = svc.begin_login(OpusId::DEFAULT, &uname, &ke1, t0 + 1_000 + i * 10)?;
+    }
+    {
+        let conn = shared_conn
+            .lock()
+            .map_err(|_| ClefError::Storage("lock poisoned".to_owned()))?;
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM clef_opaque_challenges", [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| ClefError::Storage(e.to_string()))?;
+        assert_eq!(count, 16, "per-user OPAQUE challenges must be capped at 16");
+    }
+    // Advancing time beyond TTL (2 minutes) and inserting 1 new challenge purges all 16 expired rows.
+    let (_p_fresh, ke1_fresh) = PendingPasswordLogin::start(b"Sealed!Alice99#Ok")?;
+    let _ch_fresh = svc.begin_login(OpusId::DEFAULT, &uname, &ke1_fresh, t0 + 300_000)?;
+    {
+        let conn = shared_conn
+            .lock()
+            .map_err(|_| ClefError::Storage("lock poisoned".to_owned()))?;
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM clef_opaque_challenges", [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| ClefError::Storage(e.to_string()))?;
+        assert_eq!(count, 1, "expired challenges must be purged on insert");
+    }
+
+    // 3. Peer-scoped rate limiting: attacker IP gets locked out while legitimate IP succeeds!
+    let lookup_hash = uname.lookup_hash(OpusId::DEFAULT);
+    let attacker_ip = b"198.51.100.66";
+    let legit_ip = b"198.51.100.77";
+    for i in 0..5u64 {
+        let (_p, ke1) = PendingPasswordLogin::start(b"Wrong!Pass99#Bad")?;
+        let ch = svc.begin_login_by_lookup_hash_for_client(
+            OpusId::DEFAULT,
+            &lookup_hash,
+            &ke1,
+            Some(attacker_ip),
+            t0 + 400_000 + i * 100,
+        )?;
+        let forged = LoginProof {
+            challenge_id: ch.challenge_id,
+            ke3: OpaqueLoginFinish {
+                client_mac: [0x55; 32],
+            },
+            totp_code: None,
+            totp_recovery_code: None,
+        };
+        assert_eq!(
+            svc.finish_password_login_for_client(
+                &forged,
+                Some(attacker_ip),
+                t0 + 400_050 + i * 100
+            ),
+            Err(ClefError::AuthenticationFailed)
+        );
+    }
+    let (_p_att, ke1_att) = PendingPasswordLogin::start(b"Sealed!Alice99#Ok")?;
+    assert_eq!(
+        svc.begin_login_by_lookup_hash_for_client(
+            OpusId::DEFAULT,
+            &lookup_hash,
+            &ke1_att,
+            Some(attacker_ip),
+            t0 + 401_000,
+        ),
+        Err(ClefError::RateLimited)
+    );
+    // Legitimate peer logs in cleanly and receives an audience-bound V2 token!
+    let (p_legit, ke1_legit) = PendingPasswordLogin::start(b"Sealed!Alice99#Ok")?;
+    let ch_legit = svc.begin_login_by_lookup_hash_for_client(
+        OpusId::DEFAULT,
+        &lookup_hash,
+        &ke1_legit,
+        Some(legit_ip),
+        t0 + 401_000,
+    )?;
+    let (proof_legit, _) = p_legit.finish_with_floor(&ch_legit, None, FAST_ARGON2)?;
+    let sess = svc.finish_password_login_for_client(&proof_legit, Some(legit_ip), t0 + 401_050)?;
+    assert_eq!(sess.token.claims.audience.as_deref(), Some("cantus-broker"));
+    svc.verify_session_token(&sess.token, t0 + 401_100)?;
+    assert_eq!(
+        sess.token
+            .verify_audience(&svc.authority_verifying_key(), "other-app", t0 + 401_100),
+        Err(ClefError::Unauthorized)
+    );
+    Ok(())
+}

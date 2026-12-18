@@ -126,6 +126,7 @@ func GenerateMasterKey() (*MasterKey, error) {
 
 func RecoverMasterKey(printableKit string, wrapped []byte) (*MasterKey, error) {
 	kb := []byte(printableKit)
+	defer clear(kb)
 	var h C.uint64_t
 	if err := checkStatus(C.cantus_recovery_kit_unwrap(cBytes(kb), C.size_t(len(kb)), cBytes(wrapped), C.size_t(len(wrapped)), &h)); err != nil {
 		return nil, err
@@ -268,6 +269,7 @@ func (c *ClefService) Close() error { return freeHandle(&c.handle) }
 
 func (c *ClefService) RegisterUser(opusID, octaveID [16]byte, username, password string, nowMs uint64) ([16]byte, *MasterKey, string, error) {
 	ub, pb := []byte(username), []byte(password)
+	defer clear(pb)
 	var uid [16]byte
 	var mk C.uint64_t
 	var kitBuf C.CantusBuffer
@@ -283,6 +285,7 @@ func (c *ClefService) RegisterUser(opusID, octaveID [16]byte, username, password
 
 func (c *ClefService) LoginPassword(opusID [16]byte, username, password string, nowMs uint64) ([]byte, *MasterKey, error) {
 	ub, pb := []byte(username), []byte(password)
+	defer clear(pb)
 	var tokBuf C.CantusBuffer
 	var mk C.uint64_t
 	if err := checkStatus(C.cantus_clef_login_password(
@@ -417,14 +420,10 @@ func (s *BrokerServer) Close() error { return freeHandle(&s.handle) }
 
 type BrokerClient struct{ handle uint64 }
 
-func ConnectBroker(addr string, expectedNodeVK *[32]byte) (*BrokerClient, error) {
+func ConnectBroker(addr string, expectedNodeVK [32]byte) (*BrokerClient, error) {
 	ab := []byte(addr)
-	var vkPtr *C.uint8_t
-	if expectedNodeVK != nil {
-		vkPtr = cBytes(expectedNodeVK[:])
-	}
 	var h C.uint64_t
-	if err := checkStatus(C.cantus_broker_connect(cBytes(ab), C.size_t(len(ab)), vkPtr, &h)); err != nil {
+	if err := checkStatus(C.cantus_broker_connect(cBytes(ab), C.size_t(len(ab)), cBytes(expectedNodeVK[:]), &h)); err != nil {
 		return nil, err
 	}
 	return &BrokerClient{handle: uint64(h)}, nil
@@ -440,6 +439,7 @@ func (c *BrokerClient) ServerVersion() (string, error) {
 
 func (c *BrokerClient) RegisterUser(opusID, octaveID [16]byte, username, password string, nowMs uint64) ([16]byte, *MasterKey, string, error) {
 	ub, pb := []byte(username), []byte(password)
+	defer clear(pb)
 	var uid [16]byte
 	var mk C.uint64_t
 	var kitBuf C.CantusBuffer
@@ -455,6 +455,7 @@ func (c *BrokerClient) RegisterUser(opusID, octaveID [16]byte, username, passwor
 
 func (c *BrokerClient) LoginPassword(opusID [16]byte, username, password string) ([]byte, *MasterKey, error) {
 	ub, pb := []byte(username), []byte(password)
+	defer clear(pb)
 	var tokBuf C.CantusBuffer
 	var mk C.uint64_t
 	if err := checkStatus(C.cantus_broker_client_login_password(
@@ -476,8 +477,8 @@ func (c *BrokerClient) Authenticate(token []byte) error {
 func (c *BrokerClient) Close() error { return freeHandle(&c.handle) }
 
 type LocalIpcServer struct {
-	handle     uint64
-	Descriptor []byte
+	handle         uint64
+	controllerDesc []byte
 }
 
 func StartLocalIpcUnlocked(mk *MasterKey, opusID, octaveID, userID [16]byte, nowMs, ttlMs uint64) (*LocalIpcServer, error) {
@@ -490,9 +491,23 @@ func StartLocalIpcUnlocked(mk *MasterKey, opusID, octaveID, userID [16]byte, now
 		return nil, err
 	}
 	return &LocalIpcServer{
-		handle:     uint64(h),
-		Descriptor: takeAndFree(&descBuf),
+		handle:         uint64(h),
+		controllerDesc: takeAndFree(&descBuf),
 	}, nil
+}
+
+func (s *LocalIpcServer) TakeControllerDescriptor() ([]byte, error) {
+	if s == nil || len(s.controllerDesc) == 0 {
+		return nil, &Error{
+			Status:  StatusInvalidArgument,
+			Message: "controller descriptor has already been taken or server is closed",
+		}
+	}
+	out := make([]byte, len(s.controllerDesc))
+	copy(out, s.controllerDesc)
+	clear(s.controllerDesc)
+	s.controllerDesc = nil
+	return out, nil
 }
 
 func (s *LocalIpcServer) IssueAppDescriptor(appID string) ([]byte, error) {
@@ -506,7 +521,27 @@ func (s *LocalIpcServer) IssueAppDescriptor(appID string) ([]byte, error) {
 	return takeAndFree(&descBuf), nil
 }
 
-func (s *LocalIpcServer) Close() error { return freeHandle(&s.handle) }
+func (s *LocalIpcServer) RevokeAppToken(appID string) (bool, error) {
+	ab := []byte(appID)
+	var revoked C.uint8_t
+	if err := checkStatus(C.cantus_ipc_server_revoke_app_token(
+		C.uint64_t(s.handle), cBytes(ab), C.size_t(len(ab)), &revoked,
+	)); err != nil {
+		return false, err
+	}
+	return revoked != 0, nil
+}
+
+func (s *LocalIpcServer) Close() error {
+	if s == nil {
+		return nil
+	}
+	if len(s.controllerDesc) > 0 {
+		clear(s.controllerDesc)
+		s.controllerDesc = nil
+	}
+	return freeHandle(&s.handle)
+}
 
 type LocalIpcClient struct{ handle uint64 }
 

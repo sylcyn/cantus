@@ -156,7 +156,10 @@ func TestCantusFfiEndToEnd(t *testing.T) {
 
 	// Clef ZK identity + Cadence CRDT sync + Trash/Shred lifecycle
 	const t0 uint64 = 1_766_000_000_000
-	clef, err := NewClefMemory(true)
+	if _, err := NewClefMemory(true); !errors.As(err, &ce) || ce.Status != StatusInvalidArgument {
+		t.Fatalf("expected production FFI to reject fastTestKdf=true, got %v", err)
+	}
+	clef, err := NewClefMemory(false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,12 +260,12 @@ func TestCantusFfiEndToEnd(t *testing.T) {
 	defer srv.Close()
 
 	vk := srv.NodeVerifyingKey
-	bcli, err := ConnectBroker(srv.LocalAddr, &vk)
+	bcli, err := ConnectBroker(srv.LocalAddr, vk)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer bcli.Close()
-	bcliB, err := ConnectBroker(srv.LocalAddr, &vk)
+	bcliB, err := ConnectBroker(srv.LocalAddr, vk)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -322,16 +325,26 @@ func TestCantusFfiEndToEnd(t *testing.T) {
 	}
 	defer ipcSrv.Close()
 
+	ctrlDesc, err := ipcSrv.TakeControllerDescriptor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(ctrlDesc)
+	if _, err := ipcSrv.TakeControllerDescriptor(); err == nil {
+		t.Fatal("expected second TakeControllerDescriptor to fail after one-shot consumption")
+	}
 	todoDesc, err := ipcSrv.IssueAppDescriptor("todo")
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer clear(todoDesc)
 	contactsDesc, err := ipcSrv.IssueAppDescriptor("contacts")
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer clear(contactsDesc)
 
-	ipcCtrl, err := ConnectLocalIpc(ipcSrv.Descriptor)
+	ipcCtrl, err := ConnectLocalIpc(ctrlDesc)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -374,6 +387,12 @@ func TestCantusFfiEndToEnd(t *testing.T) {
 	}
 	if _, err := ipcContacts.Open(opus, octHome, rec, 1, env); !errors.As(err, &ce) || ce.Status != StatusNotFound {
 		t.Fatalf("expected StatusNotFound for ipc contacts key, got %v", err)
+	}
+	if revoked, err := ipcSrv.RevokeAppToken("contacts"); err != nil || !revoked {
+		t.Fatalf("expected RevokeAppToken(contacts) to return true, got %v err=%v", revoked, err)
+	}
+	if _, _, err := ipcContactsCli.RequestAppKey("contacts", t0+70); !errors.As(err, &ce) || ce.Status != StatusDecryptionFailed {
+		t.Fatalf("expected StatusDecryptionFailed after RevokeAppToken, got %v", err)
 	}
 	if err := ipcCtrl.Lock(); err != nil {
 		t.Fatal(err)

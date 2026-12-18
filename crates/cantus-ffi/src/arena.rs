@@ -1,9 +1,14 @@
 //! Thread-safe opaque handle arena keeping all secret keys and stateful engines strictly
 //! inside Rust memory.
+//!
+//! Every arena slot stores an `Arc<...>` so lookups clone the reference under a brief read lock
+//! and drop the global arena lock **before** executing Argon2id, network I/O, IPC, or CRDT work.
+//! Lock acquisition also recovers gracefully from poisoning so a caught panic in one FFI call
+//! never permanently wedges or loses unrelated handles.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 #[cfg(not(target_arch = "wasm32"))]
 use cantus_broker::{BrokerClient, BrokerServer};
@@ -32,8 +37,8 @@ pub enum ClefBackend {
 pub struct ClefHandleState {
     /// Underlying `ClefService` storage backend.
     pub backend: ClefBackend,
-    /// When `true`, client password login accepts the fast test Argon2id floor instead of
-    /// `Argon2Params::MIN_PRODUCTION`.
+    /// When `true` (only reachable with Cargo feature `fast-test-kdf`), client password login
+    /// accepts the fast test Argon2id floor instead of `Argon2Params::MIN_PRODUCTION`.
     pub fast_test_kdf: bool,
 }
 
@@ -49,31 +54,31 @@ pub enum CadenceHandleState {
 /// Managed object trapped inside Rust memory behind an opaque handle.
 pub enum ManagedObject {
     /// Root `UserMasterKey` (never leaves Rust locked memory).
-    MasterKey(UserMasterKey),
+    MasterKey(Arc<UserMasterKey>),
     /// Per-app HKDF-isolated `AppKey`.
-    AppKey(AppKey),
+    AppKey(Arc<AppKey>),
     /// Continuous forward-secret Hybrid PQ `Stream` (`0x02`) session.
-    StreamSession(StreamSession),
+    StreamSession(Arc<Mutex<StreamSession>>),
     /// Offline dynamic RBAC/ABAC/`ReBAC` policy engine.
-    PolicyEngine(PolicyEngine),
+    PolicyEngine(Arc<RwLock<PolicyEngine>>),
     /// `Clef` identity service (`Memory` or `SQLite`).
-    ClefService(Box<ClefHandleState>),
+    ClefService(Arc<ClefHandleState>),
     /// `Cadence` offline-first CRDT sync engine (`Memory` or `SQLite`).
-    CadenceEngine(Box<CadenceHandleState>),
+    CadenceEngine(Arc<Mutex<CadenceHandleState>>),
     /// Blind in-memory `Cadence` relay hub.
-    BlindRelay(BlindRelayHub),
+    BlindRelay(Arc<BlindRelayHub>),
     /// Live TCP `cantus-broker` server (native targets only).
     #[cfg(not(target_arch = "wasm32"))]
-    BrokerServer(BrokerServer),
+    BrokerServer(Arc<BrokerServer>),
     /// Live encrypted TCP `BrokerClient` session (native targets only).
     #[cfg(not(target_arch = "wasm32"))]
-    BrokerClient(BrokerClient),
+    BrokerClient(Arc<BrokerClient>),
     /// Mode 2 cross-process local OS IPC vault server (native targets only).
     #[cfg(not(target_arch = "wasm32"))]
-    LocalIpcServer(LocalIpcServer),
+    LocalIpcServer(Arc<LocalIpcServer>),
     /// Mode 2 cross-process local OS IPC client (native targets only).
     #[cfg(not(target_arch = "wasm32"))]
-    LocalIpcClient(LocalIpcClient),
+    LocalIpcClient(Arc<LocalIpcClient>),
 }
 
 struct ArenaState {
@@ -96,135 +101,143 @@ fn arena() -> &'static ArenaState {
     ARENA.get_or_init(ArenaState::new)
 }
 
+fn read_map() -> RwLockReadGuard<'static, BTreeMap<CantusHandle, ManagedObject>> {
+    arena()
+        .objects
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write_map() -> RwLockWriteGuard<'static, BTreeMap<CantusHandle, ManagedObject>> {
+    arena()
+        .objects
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Inserts an object into the global arena and returns its non-zero opaque handle.
-pub fn insert(obj: ManagedObject) -> Result<CantusHandle, &'static str> {
+pub fn insert(obj: ManagedObject) -> CantusHandle {
     let id = arena().next_id.fetch_add(1, Ordering::Relaxed);
-    let mut map = arena()
-        .objects
-        .write()
-        .map_err(|_| "handle arena lock poisoned")?;
+    let mut map = write_map();
     map.insert(id, obj);
-    Ok(id)
+    id
 }
 
-/// Removes and drops (zeroizing any key material) the object associated with `handle`.
-pub fn remove(handle: CantusHandle) -> Result<bool, &'static str> {
+/// Removes and drops (zeroizing any key material once in-flight calls finish) the object
+/// associated with `handle`.
+pub fn remove(handle: CantusHandle) -> bool {
     if handle == 0 {
-        return Ok(false);
+        return false;
     }
-    let mut map = arena()
-        .objects
-        .write()
-        .map_err(|_| "handle arena lock poisoned")?;
-    Ok(map.remove(&handle).is_some())
+    let removed = {
+        let mut map = write_map();
+        map.remove(&handle)
+    };
+    // Drop outside the global arena lock (e.g., BrokerServer/LocalIpcServer shutdown joins threads).
+    removed.is_some()
 }
 
-/// Borrows an immutable reference to a [`UserMasterKey`] behind `handle`.
+/// Borrows an immutable reference to a [`UserMasterKey`] behind `handle` without holding the
+/// global arena lock during `f`.
 pub fn with_master_key<R>(
     handle: CantusHandle,
     f: impl FnOnce(&UserMasterKey) -> R,
 ) -> Result<R, &'static str> {
-    let map = arena()
-        .objects
-        .read()
-        .map_err(|_| "handle arena lock poisoned")?;
-    match map.get(&handle) {
-        Some(ManagedObject::MasterKey(mk)) => Ok(f(mk)),
-        _ => Err("invalid or wrong-type MasterKey handle"),
-    }
+    let mk = {
+        let map = read_map();
+        match map.get(&handle) {
+            Some(ManagedObject::MasterKey(mk)) => Arc::clone(mk),
+            _ => return Err("invalid or wrong-type MasterKey handle"),
+        }
+    };
+    Ok(f(&mk))
 }
 
-/// Borrows an immutable reference to an [`AppKey`] behind `handle`.
+/// Borrows an immutable reference to an [`AppKey`] behind `handle` without holding the global
+/// arena lock during `f`.
 pub fn with_app_key<R>(
     handle: CantusHandle,
     f: impl FnOnce(&AppKey) -> R,
 ) -> Result<R, &'static str> {
-    let map = arena()
-        .objects
-        .read()
-        .map_err(|_| "handle arena lock poisoned")?;
-    match map.get(&handle) {
-        Some(ManagedObject::AppKey(ak)) => Ok(f(ak)),
-        _ => Err("invalid or wrong-type AppKey handle"),
-    }
+    let ak = {
+        let map = read_map();
+        match map.get(&handle) {
+            Some(ManagedObject::AppKey(ak)) => Arc::clone(ak),
+            _ => return Err("invalid or wrong-type AppKey handle"),
+        }
+    };
+    Ok(f(&ak))
 }
 
-/// Borrows a mutable reference to a [`StreamSession`] behind `handle`.
+/// Borrows a mutable reference to a [`StreamSession`] behind `handle` without holding the global
+/// arena lock during `f`.
 pub fn with_stream_mut<R>(
     handle: CantusHandle,
     f: impl FnOnce(&mut StreamSession) -> R,
 ) -> Result<R, &'static str> {
-    let mut map = arena()
-        .objects
-        .write()
-        .map_err(|_| "handle arena lock poisoned")?;
-    match map.get_mut(&handle) {
-        Some(ManagedObject::StreamSession(sess)) => Ok(f(sess)),
-        _ => Err("invalid or wrong-type StreamSession handle"),
-    }
+    let sess = {
+        let map = read_map();
+        match map.get(&handle) {
+            Some(ManagedObject::StreamSession(sess)) => Arc::clone(sess),
+            _ => return Err("invalid or wrong-type StreamSession handle"),
+        }
+    };
+    let mut guard = sess.lock().unwrap_or_else(PoisonError::into_inner);
+    Ok(f(&mut guard))
 }
 
-/// Borrows an immutable reference to a [`PolicyEngine`] behind `handle`.
+/// Borrows an immutable reference to a [`PolicyEngine`] behind `handle` without holding the global
+/// arena lock during `f`.
 pub fn with_policy_engine<R>(
     handle: CantusHandle,
     f: impl FnOnce(&PolicyEngine) -> R,
 ) -> Result<R, &'static str> {
-    let map = arena()
-        .objects
-        .read()
-        .map_err(|_| "handle arena lock poisoned")?;
-    match map.get(&handle) {
-        Some(ManagedObject::PolicyEngine(eng)) => Ok(f(eng)),
-        _ => Err("invalid or wrong-type PolicyEngine handle"),
-    }
+    let eng = {
+        let map = read_map();
+        match map.get(&handle) {
+            Some(ManagedObject::PolicyEngine(eng)) => Arc::clone(eng),
+            _ => return Err("invalid or wrong-type PolicyEngine handle"),
+        }
+    };
+    let guard = eng.read().unwrap_or_else(PoisonError::into_inner);
+    Ok(f(&guard))
 }
 
-/// Borrows a mutable reference to a [`PolicyEngine`] behind `handle`.
+/// Borrows a mutable reference to a [`PolicyEngine`] behind `handle` without holding the global
+/// arena lock during `f`.
 pub fn with_policy_engine_mut<R>(
     handle: CantusHandle,
     f: impl FnOnce(&mut PolicyEngine) -> R,
 ) -> Result<R, &'static str> {
-    let mut map = arena()
-        .objects
-        .write()
-        .map_err(|_| "handle arena lock poisoned")?;
-    match map.get_mut(&handle) {
-        Some(ManagedObject::PolicyEngine(eng)) => Ok(f(eng)),
-        _ => Err("invalid or wrong-type PolicyEngine handle"),
-    }
+    let eng = {
+        let map = read_map();
+        match map.get(&handle) {
+            Some(ManagedObject::PolicyEngine(eng)) => Arc::clone(eng),
+            _ => return Err("invalid or wrong-type PolicyEngine handle"),
+        }
+    };
+    let mut guard = eng.write().unwrap_or_else(PoisonError::into_inner);
+    Ok(f(&mut guard))
 }
 
-/// Borrows an immutable reference to a [`ClefHandleState`] behind `handle`.
+/// Borrows an immutable reference to a [`ClefHandleState`] behind `handle` without holding the
+/// global arena lock during Argon2id or SQLite work.
 pub fn with_clef<R>(
     handle: CantusHandle,
     f: impl FnOnce(&ClefHandleState) -> R,
 ) -> Result<R, &'static str> {
-    let map = arena()
-        .objects
-        .read()
-        .map_err(|_| "handle arena lock poisoned")?;
-    match map.get(&handle) {
-        Some(ManagedObject::ClefService(svc)) => Ok(f(svc)),
-        _ => Err("invalid or wrong-type ClefService handle"),
-    }
+    let svc = {
+        let map = read_map();
+        match map.get(&handle) {
+            Some(ManagedObject::ClefService(svc)) => Arc::clone(svc),
+            _ => return Err("invalid or wrong-type ClefService handle"),
+        }
+    };
+    Ok(f(&svc))
 }
 
-/// Borrows a mutable reference to a [`CadenceHandleState`] behind `handle`.
-pub fn with_cadence_mut<R>(
-    handle: CantusHandle,
-    f: impl FnOnce(&mut CadenceHandleState) -> R,
-) -> Result<R, &'static str> {
-    let mut map = arena()
-        .objects
-        .write()
-        .map_err(|_| "handle arena lock poisoned")?;
-    match map.get_mut(&handle) {
-        Some(ManagedObject::CadenceEngine(eng)) => Ok(f(eng)),
-        _ => Err("invalid or wrong-type CadenceEngine handle"),
-    }
-}
-
-/// Borrows a mutable `CadenceHandleState` AND an immutable `AppKey` simultaneously from the arena.
+/// Borrows a mutable `CadenceHandleState` AND an immutable `AppKey` simultaneously without holding
+/// the global arena lock during CRDT or SQLite work.
 pub fn with_cadence_and_app_key<R>(
     cadence_handle: CantusHandle,
     app_key_handle: CantusHandle,
@@ -233,28 +246,22 @@ pub fn with_cadence_and_app_key<R>(
     if cadence_handle == app_key_handle {
         return Err("cadence_handle and app_key_handle must be distinct");
     }
-    let mut map = arena()
-        .objects
-        .write()
-        .map_err(|_| "handle arena lock poisoned")?;
-    // Clone EpochKey via AppKey? Even cleaner: take cadence temporarily or split borrow via remove/reinsert.
-    let Some(ManagedObject::AppKey(ak)) = map.get(&app_key_handle) else {
-        return Err("invalid or wrong-type AppKey handle");
+    let (cadence, app_key) = {
+        let map = read_map();
+        let Some(ManagedObject::CadenceEngine(eng)) = map.get(&cadence_handle) else {
+            return Err("invalid or wrong-type CadenceEngine handle");
+        };
+        let Some(ManagedObject::AppKey(ak)) = map.get(&app_key_handle) else {
+            return Err("invalid or wrong-type AppKey handle");
+        };
+        (Arc::clone(eng), Arc::clone(ak))
     };
-    let app_key_copy = cantus_fermata::AppKey::from_bytes(
-        ak.key_id(),
-        ak.opus_id(),
-        ak.octave_id(),
-        cantus_core::SecretBytes::from_vec(ak.as_bytes().to_vec()),
-    )
-    .map_err(|_| "invalid AppKey bytes")?;
-    match map.get_mut(&cadence_handle) {
-        Some(ManagedObject::CadenceEngine(eng)) => Ok(f(eng, &app_key_copy)),
-        _ => Err("invalid or wrong-type CadenceEngine handle"),
-    }
+    let mut guard = cadence.lock().unwrap_or_else(PoisonError::into_inner);
+    Ok(f(&mut guard, &app_key))
 }
 
-/// Runs a `CadenceEngine::sync_with` call borrowing `cadence`, `relay`, and `app_key` safely.
+/// Runs a `CadenceEngine::sync_with` call borrowing `cadence`, `relay`, and `app_key` completely
+/// outside the global arena lock (never removing handles from the map).
 pub fn with_cadence_relay_and_app_key<R>(
     cadence_handle: CantusHandle,
     relay_handle: CantusHandle,
@@ -264,54 +271,42 @@ pub fn with_cadence_relay_and_app_key<R>(
     if cadence_handle == relay_handle || cadence_handle == app_key_handle {
         return Err("handles must be distinct");
     }
-    let mut map = arena()
-        .objects
-        .write()
-        .map_err(|_| "handle arena lock poisoned")?;
-    let Some(ManagedObject::AppKey(ak)) = map.get(&app_key_handle) else {
-        return Err("invalid or wrong-type AppKey handle");
+    let (cadence, relay, app_key) = {
+        let map = read_map();
+        let Some(ManagedObject::CadenceEngine(eng)) = map.get(&cadence_handle) else {
+            return Err("invalid or wrong-type CadenceEngine handle");
+        };
+        let Some(ManagedObject::BlindRelay(rel)) = map.get(&relay_handle) else {
+            return Err("invalid or wrong-type BlindRelay handle");
+        };
+        let Some(ManagedObject::AppKey(ak)) = map.get(&app_key_handle) else {
+            return Err("invalid or wrong-type AppKey handle");
+        };
+        (Arc::clone(eng), Arc::clone(rel), Arc::clone(ak))
     };
-    let app_key_copy = cantus_fermata::AppKey::from_bytes(
-        ak.key_id(),
-        ak.opus_id(),
-        ak.octave_id(),
-        cantus_core::SecretBytes::from_vec(ak.as_bytes().to_vec()),
-    )
-    .map_err(|_| "invalid AppKey bytes")?;
-
-    // Temporarily take the CadenceEngine out of the map so we can borrow `BlindRelayHub` immutably
-    // without any unsafe code, then unconditionally reinsert it before returning.
-    let Some(mut cadence_obj) = map.remove(&cadence_handle) else {
-        return Err("invalid CadenceEngine handle");
-    };
-    let result = match (&mut cadence_obj, map.get(&relay_handle)) {
-        (ManagedObject::CadenceEngine(eng), Some(ManagedObject::BlindRelay(relay))) => {
-            Ok(f(eng, relay, &app_key_copy))
-        }
-        (ManagedObject::CadenceEngine(_), _) => Err("invalid or wrong-type BlindRelay handle"),
-        _ => Err("invalid or wrong-type CadenceEngine handle"),
-    };
-    map.insert(cadence_handle, cadence_obj);
-    result
+    let mut guard = cadence.lock().unwrap_or_else(PoisonError::into_inner);
+    Ok(f(&mut guard, &relay, &app_key))
 }
 
-/// Borrows an immutable reference to a [`BrokerClient`] behind `handle`.
+/// Borrows an immutable reference to a [`BrokerClient`] behind `handle` without holding the global
+/// arena lock during network I/O or Argon2id work.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn with_broker_client<R>(
     handle: CantusHandle,
     f: impl FnOnce(&BrokerClient) -> R,
 ) -> Result<R, &'static str> {
-    let map = arena()
-        .objects
-        .read()
-        .map_err(|_| "handle arena lock poisoned")?;
-    match map.get(&handle) {
-        Some(ManagedObject::BrokerClient(client)) => Ok(f(client)),
-        _ => Err("invalid or wrong-type BrokerClient handle"),
-    }
+    let client = {
+        let map = read_map();
+        match map.get(&handle) {
+            Some(ManagedObject::BrokerClient(client)) => Arc::clone(client),
+            _ => return Err("invalid or wrong-type BrokerClient handle"),
+        }
+    };
+    Ok(f(&client))
 }
 
-/// Runs a `CadenceEngine::sync_with` call borrowing `cadence`, `broker_client`, and `app_key` safely.
+/// Runs a `CadenceEngine::sync_with` call borrowing `cadence`, `broker_client`, and `app_key`
+/// completely outside the global arena lock (never removing handles from the map).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn with_cadence_broker_and_app_key<R>(
     cadence_handle: CantusHandle,
@@ -322,63 +317,53 @@ pub fn with_cadence_broker_and_app_key<R>(
     if cadence_handle == broker_client_handle || cadence_handle == app_key_handle {
         return Err("handles must be distinct");
     }
-    let mut map = arena()
-        .objects
-        .write()
-        .map_err(|_| "handle arena lock poisoned")?;
-    let Some(ManagedObject::AppKey(ak)) = map.get(&app_key_handle) else {
-        return Err("invalid or wrong-type AppKey handle");
+    let (cadence, client, app_key) = {
+        let map = read_map();
+        let Some(ManagedObject::CadenceEngine(eng)) = map.get(&cadence_handle) else {
+            return Err("invalid or wrong-type CadenceEngine handle");
+        };
+        let Some(ManagedObject::BrokerClient(cli)) = map.get(&broker_client_handle) else {
+            return Err("invalid or wrong-type BrokerClient handle");
+        };
+        let Some(ManagedObject::AppKey(ak)) = map.get(&app_key_handle) else {
+            return Err("invalid or wrong-type AppKey handle");
+        };
+        (Arc::clone(eng), Arc::clone(cli), Arc::clone(ak))
     };
-    let app_key_copy = cantus_fermata::AppKey::from_bytes(
-        ak.key_id(),
-        ak.opus_id(),
-        ak.octave_id(),
-        cantus_core::SecretBytes::from_vec(ak.as_bytes().to_vec()),
-    )
-    .map_err(|_| "invalid AppKey bytes")?;
-
-    let Some(mut cadence_obj) = map.remove(&cadence_handle) else {
-        return Err("invalid CadenceEngine handle");
-    };
-    let result = match (&mut cadence_obj, map.get(&broker_client_handle)) {
-        (ManagedObject::CadenceEngine(eng), Some(ManagedObject::BrokerClient(client))) => {
-            Ok(f(eng, client, &app_key_copy))
-        }
-        (ManagedObject::CadenceEngine(_), _) => Err("invalid or wrong-type BrokerClient handle"),
-        _ => Err("invalid or wrong-type CadenceEngine handle"),
-    };
-    map.insert(cadence_handle, cadence_obj);
-    result
+    let mut guard = cadence.lock().unwrap_or_else(PoisonError::into_inner);
+    Ok(f(&mut guard, &client, &app_key))
 }
 
-/// Borrows an immutable reference to a [`LocalIpcServer`] behind `handle`.
+/// Borrows an immutable reference to a [`LocalIpcServer`] behind `handle` without holding the
+/// global arena lock during `f`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn with_ipc_server<R>(
     handle: CantusHandle,
     f: impl FnOnce(&LocalIpcServer) -> R,
 ) -> Result<R, &'static str> {
-    let map = arena()
-        .objects
-        .read()
-        .map_err(|_| "handle arena lock poisoned")?;
-    match map.get(&handle) {
-        Some(ManagedObject::LocalIpcServer(server)) => Ok(f(server)),
-        _ => Err("invalid or wrong-type LocalIpcServer handle"),
-    }
+    let server = {
+        let map = read_map();
+        match map.get(&handle) {
+            Some(ManagedObject::LocalIpcServer(server)) => Arc::clone(server),
+            _ => return Err("invalid or wrong-type LocalIpcServer handle"),
+        }
+    };
+    Ok(f(&server))
 }
 
-/// Borrows an immutable reference to a [`LocalIpcClient`] behind `handle`.
+/// Borrows an immutable reference to a [`LocalIpcClient`] behind `handle` without holding the
+/// global arena lock during IPC round-trips.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn with_ipc_client<R>(
     handle: CantusHandle,
     f: impl FnOnce(&LocalIpcClient) -> R,
 ) -> Result<R, &'static str> {
-    let map = arena()
-        .objects
-        .read()
-        .map_err(|_| "handle arena lock poisoned")?;
-    match map.get(&handle) {
-        Some(ManagedObject::LocalIpcClient(client)) => Ok(f(client)),
-        _ => Err("invalid or wrong-type LocalIpcClient handle"),
-    }
+    let client = {
+        let map = read_map();
+        match map.get(&handle) {
+            Some(ManagedObject::LocalIpcClient(client)) => Arc::clone(client),
+            _ => return Err("invalid or wrong-type LocalIpcClient handle"),
+        }
+    };
+    Ok(f(&client))
 }

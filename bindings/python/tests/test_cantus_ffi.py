@@ -61,7 +61,10 @@ class TestCantusFfi(unittest.TestCase):
 
         # Clef ZK register/login/token + Cadence multi-device sync + Trash/Shred
         t0 = 1_766_000_000_000
-        with cantus.ClefService.create_in_memory(fast_test_kdf=True) as clef:
+        with self.assertRaises(cantus.CantusError) as fkctx:
+            cantus.ClefService.create_in_memory(fast_test_kdf=True)
+        self.assertEqual(fkctx.exception.status, cantus.CantusStatus.INVALID_ARGUMENT)
+        with cantus.ClefService.create_in_memory(fast_test_kdf=False) as clef:
             uid, reg_mk, _kit = clef.register_user(
                 cantus.DEFAULT_ID, cantus.DEFAULT_ID, "py_alice", "Strong!Pass99#Py", t0
             )
@@ -117,37 +120,44 @@ class TestCantusFfi(unittest.TestCase):
                                     self.assertEqual(applied, 1)
                                     self.assertEqual(tb.get_text_field(ak, tcp_rec, "title"), "Python TCP Sync")
 
-                    # Mode 2 cross-process LocalIpcServer / LocalIpcClient per-app isolation + Lock
+                    # Mode 2 cross-process LocalIpcServer / LocalIpcClient per-app isolation + Revoke + Lock
                     with cantus.LocalIpcServer.start_unlocked(
                         login_mk, opus, oct_home, alice, t0, 60_000
-                    ) as ipc_srv, \
-                         cantus.LocalIpcClient.connect(ipc_srv.descriptor_bytes) as ipc_ctrl, \
-                         cantus.LocalIpcClient.connect(ipc_srv.issue_app_descriptor("todo")) as ipc_todo_cli, \
-                         cantus.LocalIpcClient.connect(ipc_srv.issue_app_descriptor("contacts")) as ipc_contacts_cli:
-                        with self.assertRaises(cantus.CantusError) as cctx:
-                            ipc_ctrl.request_app_key("todo", t0 + 50)
-                        self.assertEqual(cctx.exception.status, cantus.CantusStatus.DECRYPTION_FAILED)
-                        with self.assertRaises(cantus.CantusError) as xctx:
-                            ipc_todo_cli.request_app_key("contacts", t0 + 50)
-                        self.assertEqual(xctx.exception.status, cantus.CantusStatus.DECRYPTION_FAILED)
-                        with self.assertRaises(cantus.CantusError) as ldeny:
-                            ipc_todo_cli.lock()
-                        self.assertEqual(ldeny.exception.status, cantus.CantusStatus.DECRYPTION_FAILED)
+                    ) as ipc_srv:
+                        ctrl_desc = ipc_srv.take_controller_descriptor()
+                        with self.assertRaises(RuntimeError):
+                            ipc_srv.take_controller_descriptor()
+                        with cantus.LocalIpcClient.connect(ctrl_desc) as ipc_ctrl, \
+                             cantus.LocalIpcClient.connect(ipc_srv.issue_app_descriptor("todo")) as ipc_todo_cli, \
+                             cantus.LocalIpcClient.connect(ipc_srv.issue_app_descriptor("contacts")) as ipc_contacts_cli:
+                            with self.assertRaises(cantus.CantusError) as cctx:
+                                ipc_ctrl.request_app_key("todo", t0 + 50)
+                            self.assertEqual(cctx.exception.status, cantus.CantusStatus.DECRYPTION_FAILED)
+                            with self.assertRaises(cantus.CantusError) as xctx:
+                                ipc_todo_cli.request_app_key("contacts", t0 + 50)
+                            self.assertEqual(xctx.exception.status, cantus.CantusStatus.DECRYPTION_FAILED)
+                            with self.assertRaises(cantus.CantusError) as ldeny:
+                                ipc_todo_cli.lock()
+                            self.assertEqual(ldeny.exception.status, cantus.CantusStatus.DECRYPTION_FAILED)
 
-                        ipc_todo, tok1 = ipc_todo_cli.request_app_key("todo", t0 + 50)
-                        ipc_contacts, tok2 = ipc_contacts_cli.request_app_key("contacts", t0 + 50)
-                        with ipc_todo, ipc_contacts:
-                            self.assertGreater(len(tok1), 0)
-                            self.assertGreater(len(tok2), 0)
-                            env2 = ipc_todo.seal(opus, oct_home, rec, 1, b"py ipc secret")
-                            self.assertEqual(ipc_todo.open(opus, oct_home, rec, 1, env2), b"py ipc secret")
-                            with self.assertRaises(cantus.CantusError) as ictx:
-                                ipc_contacts.open(opus, oct_home, rec, 1, env2)
-                            self.assertEqual(ictx.exception.status, cantus.CantusStatus.NOT_FOUND)
-                        ipc_ctrl.lock()
-                        with self.assertRaises(cantus.CantusError) as lctx:
-                            ipc_todo_cli.request_app_key("todo", t0 + 90)
-                        self.assertEqual(lctx.exception.status, cantus.CantusStatus.DECRYPTION_FAILED)
+                            ipc_todo, tok1 = ipc_todo_cli.request_app_key("todo", t0 + 50)
+                            ipc_contacts, tok2 = ipc_contacts_cli.request_app_key("contacts", t0 + 50)
+                            with ipc_todo, ipc_contacts:
+                                self.assertGreater(len(tok1), 0)
+                                self.assertGreater(len(tok2), 0)
+                                env2 = ipc_todo.seal(opus, oct_home, rec, 1, b"py ipc secret")
+                                self.assertEqual(ipc_todo.open(opus, oct_home, rec, 1, env2), b"py ipc secret")
+                                with self.assertRaises(cantus.CantusError) as ictx:
+                                    ipc_contacts.open(opus, oct_home, rec, 1, env2)
+                                self.assertEqual(ictx.exception.status, cantus.CantusStatus.NOT_FOUND)
+                            self.assertTrue(ipc_srv.revoke_app_token("contacts"))
+                            with self.assertRaises(cantus.CantusError) as rvk_ctx:
+                                ipc_contacts_cli.request_app_key("contacts", t0 + 70)
+                            self.assertEqual(rvk_ctx.exception.status, cantus.CantusStatus.DECRYPTION_FAILED)
+                            ipc_ctrl.lock()
+                            with self.assertRaises(cantus.CantusError) as lctx:
+                                ipc_todo_cli.request_app_key("todo", t0 + 90)
+                            self.assertEqual(lctx.exception.status, cantus.CantusStatus.DECRYPTION_FAILED)
 
 
 if __name__ == "__main__":

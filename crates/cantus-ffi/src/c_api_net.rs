@@ -6,6 +6,7 @@
 #![allow(unsafe_code)]
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cantus_broker::{BrokerClient, BrokerError, BrokerServer};
@@ -19,8 +20,8 @@ use cantus_fermata::{SigningKeyPair, UserMasterKey, VerifyingKey, random_array};
 
 use crate::arena::{self, CadenceHandleState, CantusHandle, ManagedObject};
 use crate::c_api::{
-    CantusBuffer, CantusStatus, map_fermata_err, read_bytes, read_id16, read_str, run_ffi,
-    write_out,
+    CantusBuffer, CantusStatus, ensure_out_ptr, map_fermata_err, read_bytes, read_id16, read_str,
+    run_ffi, write_out,
 };
 use crate::c_api_ext::{map_cadence_err, map_clef_err};
 
@@ -83,6 +84,8 @@ pub extern "C" fn cantus_broker_start_in_memory(
     out_node_vk_32: *mut u8,
 ) -> i32 {
     run_ffi(|| {
+        ensure_out_ptr(out_broker_handle)?;
+        ensure_out_ptr(out_node_vk_32)?;
         write_out(out_addr_utf8, CantusBuffer::empty())?;
         let bind_addr = read_str(bind_ptr, bind_len)?;
         let server = BrokerServer::builder()
@@ -96,8 +99,7 @@ pub extern "C" fn cantus_broker_start_in_memory(
 
         let addr_str = server.local_addr().to_string();
         let node_vk = *server.node_verifying_key().as_bytes();
-        let handle = arena::insert(ManagedObject::BrokerServer(server))
-            .map_err(|e| (CantusStatus::CryptoError, e.to_owned()))?;
+        let handle = arena::insert(ManagedObject::BrokerServer(Arc::new(server)));
 
         write_out(out_broker_handle, handle)?;
         write_out(out_addr_utf8, CantusBuffer::from_vec(addr_str.into_bytes()))?;
@@ -115,6 +117,7 @@ pub extern "C" fn cantus_broker_connect(
     out_client_handle: *mut CantusHandle,
 ) -> i32 {
     run_ffi(|| {
+        ensure_out_ptr(out_client_handle)?;
         let target_text = read_str(addr_ptr, addr_len)?;
         let addr: SocketAddr = target_text.parse().map_err(|_| {
             (
@@ -136,8 +139,7 @@ pub extern "C" fn cantus_broker_connect(
         }
 
         let client = builder.connect().map_err(map_broker_err)?;
-        let handle = arena::insert(ManagedObject::BrokerClient(client))
-            .map_err(|e| (CantusStatus::CryptoError, e.to_owned()))?;
+        let handle = arena::insert(ManagedObject::BrokerClient(Arc::new(client)));
         write_out(out_client_handle, handle)
     })
 }
@@ -179,6 +181,8 @@ pub extern "C" fn cantus_broker_client_register_user(
     out_recovery_kit_utf8: *mut CantusBuffer,
 ) -> i32 {
     run_ffi(|| {
+        ensure_out_ptr(out_user_id_16)?;
+        ensure_out_ptr(out_master_handle)?;
         write_out(out_recovery_kit_utf8, CantusBuffer::empty())?;
         let opus_id = OpusId::from_bytes(read_id16(opus_id_16)?);
         let octave_id = OctaveId::from_bytes(read_id16(octave_id_16)?);
@@ -202,8 +206,7 @@ pub extern "C" fn cantus_broker_client_register_user(
         .map_err(map_broker_err)?;
 
         let kit_str = registered.recovery_kit.to_printable();
-        let mk_handle = arena::insert(ManagedObject::MasterKey(registered.master_key))
-            .map_err(|e| (CantusStatus::CryptoError, e.to_owned()))?;
+        let mk_handle = arena::insert(ManagedObject::MasterKey(Arc::new(registered.master_key)));
         write_id16(out_user_id_16, registered.user_id.as_bytes())?;
         write_out(out_master_handle, mk_handle)?;
         write_out(
@@ -229,6 +232,7 @@ pub extern "C" fn cantus_broker_client_login_password(
     out_master_handle: *mut CantusHandle,
 ) -> i32 {
     run_ffi(|| {
+        ensure_out_ptr(out_master_handle)?;
         write_out(out_token_bytes, CantusBuffer::empty())?;
         let opus_id = OpusId::from_bytes(read_id16(opus_id_16)?);
         let user_text = read_str(username_ptr, username_len)?;
@@ -265,8 +269,7 @@ pub extern "C" fn cantus_broker_client_login_password(
         })
         .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))??;
 
-        let mk_handle = arena::insert(ManagedObject::MasterKey(umk))
-            .map_err(|e| (CantusStatus::CryptoError, e.to_owned()))?;
+        let mk_handle = arena::insert(ManagedObject::MasterKey(Arc::new(umk)));
         write_out(out_token_bytes, CantusBuffer::from_vec(token_bytes))?;
         write_out(out_master_handle, mk_handle)
     })
@@ -344,6 +347,7 @@ pub extern "C" fn cantus_ipc_server_start_unlocked(
     out_descriptor_bytes: *mut CantusBuffer,
 ) -> i32 {
     run_ffi(|| {
+        ensure_out_ptr(out_server_handle)?;
         write_out(out_descriptor_bytes, CantusBuffer::empty())?;
         let opus_id = OpusId::from_bytes(read_id16(opus_id_16)?);
         let octave_id = OctaveId::from_bytes(read_id16(octave_id_16)?);
@@ -366,6 +370,7 @@ pub extern "C" fn cantus_ipc_server_start_unlocked(
             groups: Vec::new(),
             issued_at_ms: now_ms,
             expires_at_ms: now_ms.saturating_add(ttl_ms),
+            audience: None,
         };
         let token = IdentityToken::sign(claims, &authority).map_err(map_clef_err)?;
 
@@ -384,8 +389,7 @@ pub extern "C" fn cantus_ipc_server_start_unlocked(
             .map_err(map_clef_err)?;
         let desc_bytes = server.descriptor().to_bytes().map_err(map_clef_err)?;
 
-        let handle = arena::insert(ManagedObject::LocalIpcServer(server))
-            .map_err(|e| (CantusStatus::CryptoError, e.to_owned()))?;
+        let handle = arena::insert(ManagedObject::LocalIpcServer(Arc::new(server)));
         write_out(out_server_handle, handle)?;
         write_out(out_descriptor_bytes, CantusBuffer::from_vec(desc_bytes))
     })
@@ -413,6 +417,26 @@ pub extern "C" fn cantus_ipc_server_issue_app_descriptor(
     })
 }
 
+/// Revokes the active per-app bearer token bound to `app_id` on `server_handle`, immediately
+/// denying subsequent IPC requests from that application (`out_revoked`: `1` if revoked, `0` if
+/// no active token existed for `app_id`).
+#[unsafe(no_mangle)]
+pub extern "C" fn cantus_ipc_server_revoke_app_token(
+    server_handle: CantusHandle,
+    app_id_ptr: *const u8,
+    app_id_len: usize,
+    out_revoked: *mut u8,
+) -> i32 {
+    run_ffi(|| {
+        ensure_out_ptr(out_revoked)?;
+        let app_id = read_str(app_id_ptr, app_id_len)?;
+        let revoked = arena::with_ipc_server(server_handle, |srv| srv.revoke_app_token(app_id))
+            .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))?
+            .map_err(map_clef_err)?;
+        write_out(out_revoked, u8::from(revoked))
+    })
+}
+
 /// Connects a [`LocalIpcClient`] to a running Mode 2 [`LocalIpcServer`] using serialized
 /// [`LocalIpcDescriptor`] bytes, completing the pinned `cantus-fermata::channel` handshake.
 #[unsafe(no_mangle)]
@@ -422,12 +446,12 @@ pub extern "C" fn cantus_ipc_client_connect(
     out_client_handle: *mut CantusHandle,
 ) -> i32 {
     run_ffi(|| {
+        ensure_out_ptr(out_client_handle)?;
         let desc_bytes = read_bytes(descriptor_ptr, descriptor_len)?;
         let desc = LocalIpcDescriptor::from_bytes(desc_bytes).map_err(map_clef_err)?;
         let client =
             LocalIpcClient::connect(&desc, Duration::from_secs(5)).map_err(map_clef_err)?;
-        let handle = arena::insert(ManagedObject::LocalIpcClient(client))
-            .map_err(|e| (CantusStatus::CryptoError, e.to_owned()))?;
+        let handle = arena::insert(ManagedObject::LocalIpcClient(Arc::new(client)));
         write_out(out_client_handle, handle)
     })
 }
@@ -444,18 +468,17 @@ pub extern "C" fn cantus_ipc_client_request_app_key(
     out_token_bytes: *mut CantusBuffer,
 ) -> i32 {
     run_ffi(|| {
+        ensure_out_ptr(out_app_key_handle)?;
         write_out(out_token_bytes, CantusBuffer::empty())?;
         let app_id = read_str(app_id_ptr, app_id_len)?;
 
-        // Never insert into the arena while holding the read lock!
         // Token expiry is enforced strictly against the IPC daemon's server-side clock.
         let grant = arena::with_ipc_client(client_handle, |c| c.request_app_session(app_id))
             .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))?
             .map_err(map_clef_err)?;
 
         let token_bytes = grant.token.to_bytes().map_err(map_clef_err)?;
-        let ak_handle = arena::insert(ManagedObject::AppKey(grant.app_key))
-            .map_err(|e| (CantusStatus::CryptoError, e.to_owned()))?;
+        let ak_handle = arena::insert(ManagedObject::AppKey(Arc::new(grant.app_key)));
         write_out(out_app_key_handle, ak_handle)?;
         write_out(out_token_bytes, CantusBuffer::from_vec(token_bytes))
     })
@@ -936,6 +959,39 @@ mod tests {
             CantusStatus::NotFound as i32
         );
         cantus_buffer_free(&raw mut pt_bad);
+
+        // Revoking "contacts" token immediately rejects subsequent IPC requests from contacts_cli!
+        let mut revoked: u8 = 0;
+        assert_eq!(
+            cantus_ipc_server_revoke_app_token(ipc_srv, b"contacts".as_ptr(), 8, &raw mut revoked),
+            0
+        );
+        assert_eq!(revoked, 1);
+        let mut revoked_again: u8 = 1;
+        assert_eq!(
+            cantus_ipc_server_revoke_app_token(
+                ipc_srv,
+                b"contacts".as_ptr(),
+                8,
+                &raw mut revoked_again
+            ),
+            0
+        );
+        assert_eq!(revoked_again, 0);
+        let mut revoked_ak: CantusHandle = 0;
+        let mut revoked_tok = CantusBuffer::empty();
+        assert_eq!(
+            cantus_ipc_client_request_app_key(
+                contacts_cli,
+                b"contacts".as_ptr(),
+                8,
+                t0 + 150,
+                &raw mut revoked_ak,
+                &raw mut revoked_tok,
+            ),
+            CantusStatus::DecryptionFailed as i32
+        );
+        cantus_buffer_free(&raw mut revoked_tok);
 
         // Only controller can lock the daemon; afterward app grants fail closed.
         assert_eq!(cantus_ipc_client_lock(ctrl_cli), 0);

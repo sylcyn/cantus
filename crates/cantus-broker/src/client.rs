@@ -516,11 +516,45 @@ impl BrokerClient {
         }
     }
 
-    /// Fetches the raw Admin-signed hash-chained group roster events over encrypted TCP.
-    ///
-    /// Prefer [`Self::list_group_roster_verified`] to enforce pinned Admin key, anti-rollback
-    /// `min_seq`, and chain-head hash verification automatically.
+    /// Fetches AND cryptographically verifies the group roster chain client-side against
+    /// `pinned_admin_vk`, rejecting tail truncation below `min_seq` and any history fork against
+    /// `expected_min_seq_hash`.
     pub fn list_group_roster(
+        &self,
+        group_id: GroupId,
+        pinned_admin_vk: &VerifyingKey,
+        min_seq: u64,
+        expected_min_seq_hash: Option<[u8; 32]>,
+    ) -> Result<(Vec<SignedRosterEvent>, VerifiedRosterState), BrokerError> {
+        let events = self.list_group_roster_unverified_raw(group_id)?;
+        let state = replay_and_verify_roster_pinned(
+            &events,
+            pinned_admin_vk,
+            min_seq,
+            expected_min_seq_hash,
+        )?;
+        Ok((events, state))
+    }
+
+    /// Alias for [`Self::list_group_roster`] verifying the roster chain against `pinned_admin_vk`,
+    /// `min_seq`, and optional `expected_min_seq_hash`.
+    pub fn list_group_roster_verified(
+        &self,
+        group_id: GroupId,
+        pinned_admin_vk: &VerifyingKey,
+        min_seq: u64,
+        expected_min_seq_hash: Option<[u8; 32]>,
+    ) -> Result<(Vec<SignedRosterEvent>, VerifiedRosterState), BrokerError> {
+        self.list_group_roster(group_id, pinned_admin_vk, min_seq, expected_min_seq_hash)
+    }
+
+    /// Fetches the raw, **unverified** group roster events over encrypted TCP.
+    ///
+    /// # Security
+    /// Callers MUST verify the returned events client-side via `replay_and_verify_roster_pinned`
+    /// against an out-of-band pinned Admin key before trusting membership or epoch grants. Prefer
+    /// [`Self::list_group_roster`] for all normal usage.
+    pub fn list_group_roster_unverified_raw(
         &self,
         group_id: GroupId,
     ) -> Result<Vec<SignedRosterEvent>, BrokerError> {
@@ -530,26 +564,6 @@ impl BrokerClient {
                 "unexpected ListGroupRoster response".to_owned(),
             )),
         }
-    }
-
-    /// Fetches AND cryptographically verifies the group roster chain client-side against
-    /// `pinned_admin_vk`, rejecting tail truncation below `min_seq` and any history fork against
-    /// `expected_min_seq_hash`.
-    pub fn list_group_roster_verified(
-        &self,
-        group_id: GroupId,
-        pinned_admin_vk: &VerifyingKey,
-        min_seq: u64,
-        expected_min_seq_hash: Option<[u8; 32]>,
-    ) -> Result<(Vec<SignedRosterEvent>, VerifiedRosterState), BrokerError> {
-        let events = self.list_group_roster(group_id)?;
-        let state = replay_and_verify_roster_pinned(
-            &events,
-            pinned_admin_vk,
-            min_seq,
-            expected_min_seq_hash,
-        )?;
-        Ok((events, state))
     }
 
     fn sync_rpc(&self, sync_req: SyncWireRequest) -> Result<SyncWireResponse, CadenceError> {

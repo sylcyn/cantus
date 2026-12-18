@@ -11,6 +11,12 @@ publish.workspace = true
 [lib]
 crate-type = ["cdylib", "staticlib", "rlib"]
 
+[features]
+default = []
+# Explicitly opts into low-cost Argon2id parameters (`fast_test_kdf != 0`) for synthetic test
+# harnesses. Disabled by default so production builds reject weak password KDF parameters.
+fast-test-kdf = []
+
 [dependencies]
 cantus-core = { workspace = true }
 cantus-fermata = { workspace = true }

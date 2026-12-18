@@ -278,8 +278,35 @@ impl ClefStore for MemoryClefStore {
     }
 
     fn save_challenge(&self, challenge: &LoginChallenge) -> Result<(), ClefError> {
-        self.write_state()?
+        const MAX_PER_USER: usize = 16;
+        const MAX_TOTAL: usize = 16_384;
+
+        let mut s = self.write_state()?;
+        let user_count = s
             .challenges
+            .values()
+            .filter(|c| c.user_id == challenge.user_id)
+            .count();
+        if user_count >= MAX_PER_USER
+            && let Some(oldest_id) = s
+                .challenges
+                .iter()
+                .filter(|(_, c)| c.user_id == challenge.user_id)
+                .min_by_key(|(_, c)| c.expires_at_ms)
+                .map(|(k, _)| *k)
+        {
+            s.challenges.remove(&oldest_id);
+        }
+        if s.challenges.len() >= MAX_TOTAL
+            && let Some(oldest_id) = s
+                .challenges
+                .iter()
+                .min_by_key(|(_, c)| c.expires_at_ms)
+                .map(|(k, _)| *k)
+        {
+            s.challenges.remove(&oldest_id);
+        }
+        s.challenges
             .insert(challenge.challenge_id, challenge.clone());
         Ok(())
     }
@@ -288,9 +315,48 @@ impl ClefStore for MemoryClefStore {
         Ok(self.write_state()?.challenges.remove(challenge_id))
     }
 
-    fn save_opaque_challenge(&self, challenge: &StoredOpaqueChallenge) -> Result<(), ClefError> {
-        self.write_state()?
+    fn save_opaque_challenge(
+        &self,
+        challenge: &StoredOpaqueChallenge,
+        now_ms: u64,
+    ) -> Result<(), ClefError> {
+        const MAX_PER_USER: usize = 16;
+        const MAX_TOTAL: usize = 16_384;
+
+        let mut s = self.write_state()?;
+        s.opaque_challenges.retain(|_, c| c.expires_at_ms > now_ms);
+        while s
             .opaque_challenges
+            .values()
+            .filter(|c| c.user_id == challenge.user_id)
+            .count()
+            >= MAX_PER_USER
+        {
+            if let Some(oldest_id) = s
+                .opaque_challenges
+                .iter()
+                .filter(|(_, c)| c.user_id == challenge.user_id)
+                .min_by_key(|(_, c)| c.expires_at_ms)
+                .map(|(k, _)| *k)
+            {
+                s.opaque_challenges.remove(&oldest_id);
+            } else {
+                break;
+            }
+        }
+        while s.opaque_challenges.len() >= MAX_TOTAL {
+            if let Some(oldest_id) = s
+                .opaque_challenges
+                .iter()
+                .min_by_key(|(_, c)| c.expires_at_ms)
+                .map(|(k, _)| *k)
+            {
+                s.opaque_challenges.remove(&oldest_id);
+            } else {
+                break;
+            }
+        }
+        s.opaque_challenges
             .insert(challenge.challenge_id, challenge.clone());
         Ok(())
     }

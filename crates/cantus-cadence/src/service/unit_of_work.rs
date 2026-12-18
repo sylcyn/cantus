@@ -200,6 +200,14 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
         self.engine
             .store()
             .commit_batch(&purges, &envelopes, &snapshots)?;
+        for rec_id in &purges {
+            let _ = self.engine.store().purge_quarantined_for_record(
+                self.engine.opus_id(),
+                self.engine.octave_id(),
+                *rec_id,
+            )?;
+        }
+        self.engine.prune_in_memory_quarantine_for_records(&purges);
 
         let summary = SaveSummary {
             emitted_ops: envelopes.len(),
@@ -413,34 +421,9 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
             },
             None => TextCrdt::new(),
         };
-        // Minimal common-prefix / common-suffix diff so untouched characters keep their original
-        // RGA CharIds and concurrent multi-device edits merge cleanly without duplicating text.
-        let old_chars: Vec<char> = crdt.render_string().chars().collect();
-        let new_chars: Vec<char> = text.chars().collect();
-        let mut prefix = 0usize;
-        while prefix < old_chars.len()
-            && prefix < new_chars.len()
-            && old_chars[prefix] == new_chars[prefix]
-        {
-            prefix += 1;
-        }
-        let mut suffix = 0usize;
-        while suffix < (old_chars.len() - prefix)
-            && suffix < (new_chars.len() - prefix)
-            && old_chars[old_chars.len() - 1 - suffix] == new_chars[new_chars.len() - 1 - suffix]
-        {
-            suffix += 1;
-        }
-        let delete_count = old_chars.len() - prefix - suffix;
-        let inserted: String = new_chars[prefix..new_chars.len() - suffix].iter().collect();
-
-        let mut text_ops = Vec::new();
-        if delete_count > 0 {
-            text_ops.extend(crdt.delete_range(prefix, delete_count));
-        }
-        if !inserted.is_empty() {
-            text_ops.extend(crdt.insert_str(prefix, &inserted, hlc));
-        }
+        // Bounded Myers LCS diff preserves untouched middle RGA CharIds so two distant edits in a
+        // single whole-entity save still merge cleanly with concurrent remote edits in the middle.
+        let text_ops = crdt.diff_to_ops(text, hlc);
 
         let op = SyncOp {
             opus_id: self.engine.opus_id(),

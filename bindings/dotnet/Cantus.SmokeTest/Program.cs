@@ -105,7 +105,12 @@ using (streamBob)
 
 // 6. Clef zero-knowledge register -> login (async Task-based) -> offline token verify + Cadence multi-device CRDT sync
 ulong t0 = 1_766_000_000_000;
-using ClefClient clef = ClefClient.CreateInMemory(fastTestKdf: true);
+bool fastKdfRejected = false;
+try { using var _ = ClefClient.CreateInMemory(fastTestKdf: true); }
+catch (CantusException ex) when (ex.Status == CantusStatus.InvalidArgument) { fastKdfRejected = true; }
+Assert(fastKdfRejected, "Production FFI build must reject fastTestKdf=true");
+
+using ClefClient clef = ClefClient.CreateInMemory(fastTestKdf: false);
 using RegisteredAccount reg = await clef.RegisterUserAsync(
     ClefClient.DefaultId, ClefClient.DefaultId, "dotnet_alice", "Strong!Pass99#DotNet", t0);
 using LoginResult login = await clef.LoginPasswordAsync(
@@ -183,9 +188,16 @@ SyncStats pullTcp = await tcpB.SyncWithAsync(brokerClientB, "tcp-b", syncAppKey,
 Assert(pullTcp.AppliedRemoteOps == 1, "Expected 1 op applied over TCP");
 Assert(tcpB.GetTextField(syncAppKey, tcpRec, "title") == "TCP Encrypted Sync", "TCP synced field mismatch");
 
-// 8. Mode 2 cross-process LocalIpcServer / LocalIpcClient per-app isolated descriptors (async) + Lock
+// 8. Mode 2 cross-process LocalIpcServer / LocalIpcClient per-app isolated descriptors (async) + Revoke + Lock
 using LocalIpcServer ipcServer = LocalIpcServer.StartUnlocked(umk, opus, octaveHome, aliceId, t0, 60_000);
-using LocalIpcClient ipcCtrl = await LocalIpcClient.ConnectAsync(ipcServer.DescriptorBytes);
+byte[] ctrlDesc = ipcServer.TakeControllerDescriptor();
+bool secondTakeRejected = false;
+try { _ = ipcServer.TakeControllerDescriptor(); }
+catch (InvalidOperationException) { secondTakeRejected = true; }
+Assert(secondTakeRejected, "Controller descriptor must be exposed once");
+
+using LocalIpcClient ipcCtrl = await LocalIpcClient.ConnectAsync(ctrlDesc);
+Array.Clear(ctrlDesc);
 using LocalIpcClient ipcTodoClient = await LocalIpcClient.ConnectAsync(ipcServer.IssueAppDescriptor("todo"));
 using LocalIpcClient ipcContactsClient = await LocalIpcClient.ConnectAsync(ipcServer.IssueAppDescriptor("contacts"));
 
@@ -214,6 +226,11 @@ bool ipcCrossBlocked = false;
 try { Vault.OpenForApp(ipcContacts.AppKey, opus, octaveHome, recordId, 1, sealedEnv); }
 catch (CantusException ex) when (ex.Status == CantusStatus.NotFound) { ipcCrossBlocked = true; }
 Assert(ipcCrossBlocked, "Mode 2 IPC cross-app key must be isolated");
+Assert(ipcServer.RevokeAppToken("contacts"), "RevokeAppToken(contacts) must return true");
+bool revokedRejected = false;
+try { using var _ = ipcContactsClient.RequestAppKey("contacts", t0 + 150); }
+catch (CantusException ex) when (ex.Status == CantusStatus.DecryptionFailed) { revokedRejected = true; }
+Assert(revokedRejected, "Revoked app token must reject subsequent AppKey requests");
 ipcCtrl.Lock();
 bool lockedRejected = false;
 try { using var _ = ipcTodoClient.RequestAppKey("todo", t0 + 200); }

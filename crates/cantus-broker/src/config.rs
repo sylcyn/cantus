@@ -517,8 +517,14 @@ mod tests {
                 .map_err(|e| BrokerError::Io(e.to_string()))?;
             let sddl = cantus_core::os_security::windows::read_file_dacl_sddl(&key_path)
                 .map_err(|e| BrokerError::Io(e.to_string()))?;
-            assert!(sddl.starts_with("D:P"), "expected Protected DACL: {sddl}");
-            assert!(sddl.contains(&sid), "missing owner SID {sid} in {sddl}");
+            assert!(
+                sddl.contains("D:P"),
+                "expected Protected DACL in key file SDDL: {sddl}"
+            );
+            assert!(
+                sddl.contains(&format!("O:{sid}")),
+                "expected owner SID O:{sid} in key file SDDL: {sddl}"
+            );
             assert!(
                 !sddl.contains(";WD)") && !sddl.contains(";AU)") && !sddl.contains(";BU)"),
                 "unexpected non-owner ACE in key file DACL: {sddl}"

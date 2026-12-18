@@ -90,7 +90,11 @@ s1.dispose();
 
 // 4. Live Clef ZK Identity + Cadence Multi-Device CRDT Sync + Trash/Shred in WASM!
 const t0 = 1_766_000_000_000n;
-const clefSvc = clef.ClefService.createInMemory(bridge, true);
+assert.throws(
+  () => clef.ClefService.createInMemory(bridge, true),
+  (err) => err instanceof CantusError && err.status === CantusStatus.InvalidArgument,
+);
+const clefSvc = clef.ClefService.createInMemory(bridge, false);
 const reg = clefSvc.registerUser(DEFAULT_ID, DEFAULT_ID, "ts_alice", "Strong!Pass99#Wasm", t0);
 const login = clefSvc.loginPassword(DEFAULT_ID, "ts_alice", "Strong!Pass99#Wasm", t0 + 50n);
 assert.deepEqual(clefSvc.verifyToken(login.tokenBytes, t0 + 80n), reg.userId);

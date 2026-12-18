@@ -242,6 +242,10 @@ class _Native:
             ctypes.c_uint64, u8_p, ctypes.c_size_t, buf_p,
         ]
         self.lib.cantus_ipc_server_issue_app_descriptor.restype = ctypes.c_int32
+        self.lib.cantus_ipc_server_revoke_app_token.argtypes = [
+            ctypes.c_uint64, u8_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint8),
+        ]
+        self.lib.cantus_ipc_server_revoke_app_token.restype = ctypes.c_int32
         self.lib.cantus_ipc_client_connect.argtypes = [
             u8_p, ctypes.c_size_t, u64_p,
         ]
@@ -304,6 +308,23 @@ def _check_id16(val: bytes, name: str) -> bytes:
     if len(val) != 16:
         raise ValueError(f"{name} must be exactly 16 bytes")
     return val
+
+
+def _zero_bytearray(buf: bytearray) -> None:
+    for idx in range(len(buf)):
+        buf[idx] = 0
+
+
+def _secret_c_buf(text: str) -> tuple[ctypes.Array, int]:
+    raw = text.encode("utf-8")
+    n = len(raw)
+    cbuf = (ctypes.c_char * n).from_buffer_copy(raw) if n > 0 else (ctypes.c_char * 1)()
+    return cbuf, n
+
+
+def _wipe_c_buf(cbuf: ctypes.Array, n: int) -> None:
+    if n > 0:
+        ctypes.memset(cbuf, 0, n)
 
 
 class _ManagedHandle:
@@ -403,14 +424,17 @@ class MasterKey(_ManagedHandle):
     @classmethod
     def recover(cls, printable_kit: str, wrapped: bytes) -> "MasterKey":
         n = _native()
-        kit_b = printable_kit.encode("utf-8")
+        kit_buf, kit_len = _secret_c_buf(printable_kit)
         out = ctypes.c_uint64(0)
-        n.check(
-            n.lib.cantus_recovery_kit_unwrap(
-                kit_b, len(kit_b), wrapped, len(wrapped), ctypes.byref(out)
+        try:
+            n.check(
+                n.lib.cantus_recovery_kit_unwrap(
+                    kit_buf, kit_len, wrapped, len(wrapped), ctypes.byref(out)
+                )
             )
-        )
-        return cls(out.value)
+            return cls(out.value)
+        finally:
+            _wipe_c_buf(kit_buf, kit_len)
 
     def derive_app_key(self, opus_id: bytes, octave_id: bytes, app_id: str) -> AppKey:
         n = _native()
@@ -570,38 +594,46 @@ class ClefService(_ManagedHandle):
         self, opus_id: bytes, octave_id: bytes, username: str, password: str, now_ms: int
     ) -> tuple[bytes, MasterKey, str]:
         n = _native()
-        ub, pb = username.encode("utf-8"), password.encode("utf-8")
+        ub = username.encode("utf-8")
+        pb_buf, pb_len = _secret_c_buf(password)
         uid_buf = ctypes.create_string_buffer(16)
         mk_out = ctypes.c_uint64(0)
         kit_buf = _CantusBuffer()
-        n.check(
-            n.lib.cantus_clef_register_user(
-                self.raw,
-                _check_id16(opus_id, "opus_id"),
-                _check_id16(octave_id, "octave_id"),
-                ub, len(ub), pb, len(pb), now_ms,
-                uid_buf, ctypes.byref(mk_out), ctypes.byref(kit_buf),
+        try:
+            n.check(
+                n.lib.cantus_clef_register_user(
+                    self.raw,
+                    _check_id16(opus_id, "opus_id"),
+                    _check_id16(octave_id, "octave_id"),
+                    ub, len(ub), pb_buf, pb_len, now_ms,
+                    uid_buf, ctypes.byref(mk_out), ctypes.byref(kit_buf),
+                )
             )
-        )
-        return uid_buf.raw, MasterKey(mk_out.value), n.take_and_free(kit_buf).decode("utf-8")
+            return uid_buf.raw, MasterKey(mk_out.value), n.take_and_free(kit_buf).decode("utf-8")
+        finally:
+            _wipe_c_buf(pb_buf, pb_len)
 
     def login_password(
         self, opus_id: bytes, username: str, password: str, now_ms: int, totp_code: Optional[int] = None
     ) -> tuple[bytes, MasterKey]:
         n = _native()
-        ub, pb = username.encode("utf-8"), password.encode("utf-8")
+        ub = username.encode("utf-8")
+        pb_buf, pb_len = _secret_c_buf(password)
         tok_buf = _CantusBuffer()
         mk_out = ctypes.c_uint64(0)
-        n.check(
-            n.lib.cantus_clef_login_password(
-                self.raw,
-                _check_id16(opus_id, "opus_id"),
-                ub, len(ub), pb, len(pb),
-                -1 if totp_code is None else totp_code,
-                now_ms, ctypes.byref(tok_buf), ctypes.byref(mk_out),
+        try:
+            n.check(
+                n.lib.cantus_clef_login_password(
+                    self.raw,
+                    _check_id16(opus_id, "opus_id"),
+                    ub, len(ub), pb_buf, pb_len,
+                    -1 if totp_code is None else totp_code,
+                    now_ms, ctypes.byref(tok_buf), ctypes.byref(mk_out),
+                )
             )
-        )
-        return n.take_and_free(tok_buf), MasterKey(mk_out.value)
+            return n.take_and_free(tok_buf), MasterKey(mk_out.value)
+        finally:
+            _wipe_c_buf(pb_buf, pb_len)
 
     def verify_token(self, token_bytes: bytes, now_ms: int) -> bytes:
         n = _native()
@@ -751,16 +783,16 @@ class BrokerClient(_ManagedHandle):
 
     @classmethod
     def connect(
-        cls, addr: str, expected_node_verifying_key: Optional[bytes] = None
+        cls, addr: str, expected_node_verifying_key: bytes
     ) -> "BrokerClient":
         n = _native()
-        if expected_node_verifying_key is not None and len(expected_node_verifying_key) != 32:
+        if not isinstance(expected_node_verifying_key, (bytes, bytearray)) or len(expected_node_verifying_key) != 32:
             raise ValueError("expected_node_verifying_key must be exactly 32 bytes")
         ab = addr.encode("utf-8")
         out_h = ctypes.c_uint64(0)
         n.check(
             n.lib.cantus_broker_connect(
-                ab, len(ab), expected_node_verifying_key, ctypes.byref(out_h)
+                ab, len(ab), bytes(expected_node_verifying_key), ctypes.byref(out_h)
             )
         )
         return cls(out_h.value)
@@ -775,38 +807,46 @@ class BrokerClient(_ManagedHandle):
         self, opus_id: bytes, octave_id: bytes, username: str, password: str, now_ms: int
     ) -> tuple[bytes, MasterKey, str]:
         n = _native()
-        ub, pb = username.encode("utf-8"), password.encode("utf-8")
+        ub = username.encode("utf-8")
+        pb_buf, pb_len = _secret_c_buf(password)
         uid_buf = ctypes.create_string_buffer(16)
         mk_out = ctypes.c_uint64(0)
         kit_buf = _CantusBuffer()
-        n.check(
-            n.lib.cantus_broker_client_register_user(
-                self.raw,
-                _check_id16(opus_id, "opus_id"),
-                _check_id16(octave_id, "octave_id"),
-                ub, len(ub), pb, len(pb), now_ms,
-                uid_buf, ctypes.byref(mk_out), ctypes.byref(kit_buf),
+        try:
+            n.check(
+                n.lib.cantus_broker_client_register_user(
+                    self.raw,
+                    _check_id16(opus_id, "opus_id"),
+                    _check_id16(octave_id, "octave_id"),
+                    ub, len(ub), pb_buf, pb_len, now_ms,
+                    uid_buf, ctypes.byref(mk_out), ctypes.byref(kit_buf),
+                )
             )
-        )
-        return uid_buf.raw, MasterKey(mk_out.value), n.take_and_free(kit_buf).decode("utf-8")
+            return uid_buf.raw, MasterKey(mk_out.value), n.take_and_free(kit_buf).decode("utf-8")
+        finally:
+            _wipe_c_buf(pb_buf, pb_len)
 
     def login_password(
         self, opus_id: bytes, username: str, password: str, totp_code: Optional[int] = None
     ) -> tuple[bytes, MasterKey]:
         n = _native()
-        ub, pb = username.encode("utf-8"), password.encode("utf-8")
+        ub = username.encode("utf-8")
+        pb_buf, pb_len = _secret_c_buf(password)
         tok_buf = _CantusBuffer()
         mk_out = ctypes.c_uint64(0)
-        n.check(
-            n.lib.cantus_broker_client_login_password(
-                self.raw,
-                _check_id16(opus_id, "opus_id"),
-                ub, len(ub), pb, len(pb),
-                -1 if totp_code is None else totp_code,
-                ctypes.byref(tok_buf), ctypes.byref(mk_out),
+        try:
+            n.check(
+                n.lib.cantus_broker_client_login_password(
+                    self.raw,
+                    _check_id16(opus_id, "opus_id"),
+                    ub, len(ub), pb_buf, pb_len,
+                    -1 if totp_code is None else totp_code,
+                    ctypes.byref(tok_buf), ctypes.byref(mk_out),
+                )
             )
-        )
-        return n.take_and_free(tok_buf), MasterKey(mk_out.value)
+            return n.take_and_free(tok_buf), MasterKey(mk_out.value)
+        finally:
+            _wipe_c_buf(pb_buf, pb_len)
 
     def authenticate(self, token_bytes: bytes) -> None:
         n = _native()
@@ -818,7 +858,7 @@ class LocalIpcServer(_ManagedHandle):
 
     def __init__(self, handle: int, descriptor_bytes: bytes) -> None:
         super().__init__(handle)
-        self.descriptor_bytes = descriptor_bytes
+        self._controller_descriptor: Optional[bytearray] = bytearray(descriptor_bytes)
 
     @classmethod
     def start_unlocked(
@@ -847,6 +887,15 @@ class LocalIpcServer(_ManagedHandle):
         )
         return cls(out_h.value, n.take_and_free(desc_buf))
 
+    def take_controller_descriptor(self) -> bytes:
+        """Returns the privileged controller descriptor once and wipes the server's cached copy."""
+        if self._controller_descriptor is None:
+            raise RuntimeError("controller descriptor has already been taken or server is closed")
+        out = bytes(self._controller_descriptor)
+        _zero_bytearray(self._controller_descriptor)
+        self._controller_descriptor = None
+        return out
+
     def issue_app_descriptor(self, app_id: str) -> bytes:
         n = _native()
         ab = app_id.encode("utf-8")
@@ -857,6 +906,23 @@ class LocalIpcServer(_ManagedHandle):
             )
         )
         return n.take_and_free(desc_buf)
+
+    def revoke_app_token(self, app_id: str) -> bool:
+        n = _native()
+        ab = app_id.encode("utf-8")
+        out_revoked = ctypes.c_uint8(0)
+        n.check(
+            n.lib.cantus_ipc_server_revoke_app_token(
+                self.raw, ab, len(ab), ctypes.byref(out_revoked)
+            )
+        )
+        return out_revoked.value != 0
+
+    def close(self) -> None:
+        if getattr(self, "_controller_descriptor", None) is not None:
+            _zero_bytearray(self._controller_descriptor)
+            self._controller_descriptor = None
+        super().close()
 
 
 class LocalIpcClient(_ManagedHandle):

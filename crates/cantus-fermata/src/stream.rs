@@ -11,7 +11,7 @@
 //! * **Out-of-Order & Replay Protection:** Bounded skipped-key cache (`DEFAULT_MAX_SKIP = 256`)
 //!   tolerates reordered network packets while rejecting replays and generation-jump `DoS` attacks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cantus_core::codec::{WireDecoder, WireEncoder};
 use cantus_core::secret::zeroize_slice;
@@ -25,6 +25,8 @@ use crate::{CipherSuite, ENVELOPE_VERSION, EnvelopeMode};
 
 /// Default maximum out-of-order generation gap buffered per sender chain.
 pub const DEFAULT_MAX_SKIP: u32 = 256;
+/// Default maximum total skipped message keys buffered across all senders in an epoch.
+pub const DEFAULT_MAX_TOTAL_SKIPPED: usize = 4_096;
 
 const STREAM_MAGIC: &[u8; 4] = b"FMST";
 const CTX_EPOCH_SECRET: &str = "cantus.fermata.stream.v1.epoch-secret";
@@ -214,7 +216,7 @@ impl StreamEnvelopeHeader {
 struct SenderChainState {
     chain_key: SecretBytes,
     next_generation: u32,
-    skipped: BTreeMap<u32, (SecretBytes, [u8; AEAD_NONCE_LEN])>,
+    skipped: BTreeMap<u32, (u64, SecretBytes, [u8; AEAD_NONCE_LEN])>,
 }
 
 struct CandidateChainStep {
@@ -293,7 +295,7 @@ impl SenderChainState {
         target_gen: u32,
         max_skip: u32,
     ) -> Result<CandidateChainStep, FermataError> {
-        if let Some((cached_key, cached_nonce)) = self.skipped.get(&target_gen) {
+        if let Some((_, cached_key, cached_nonce)) = self.skipped.get(&target_gen) {
             return Ok(CandidateChainStep {
                 msg_key: SecretBytes::from_vec(cached_key.as_slice().to_vec()),
                 msg_nonce: *cached_nonce,
@@ -336,13 +338,14 @@ impl SenderChainState {
 
     /// Commits a previously prepared step strictly after sender signature & AEAD authentication
     /// succeed, evicting oldest skipped generations whenever the bounded buffer exceeds `max_skip`.
-    fn commit_step(&mut self, step: CandidateChainStep, max_skip: u32) {
+    fn commit_step(&mut self, step: CandidateChainStep, max_skip: u32, skip_seq: &mut u64) {
         if let Some(generation) = step.remove_skipped {
             let _ = self.skipped.remove(&generation);
         }
         if let Some(adv) = step.advance {
             for (g, k, n) in adv.newly_skipped {
-                self.skipped.insert(g, (k, n));
+                *skip_seq = skip_seq.saturating_add(1);
+                self.skipped.insert(g, (*skip_seq, k, n));
             }
             while self.skipped.len() > max_skip as usize {
                 let _ = self.skipped.pop_first();
@@ -351,6 +354,33 @@ impl SenderChainState {
             self.next_generation = adv.new_next_generation;
         }
     }
+}
+
+fn validate_roster_members(roster: &[StreamMember]) -> Result<BTreeSet<u32>, FermataError> {
+    if roster.is_empty() {
+        return Err(FermataError::NoRecipients);
+    }
+    let mut leaves = BTreeSet::new();
+    for m in roster {
+        if !leaves.insert(m.leaf_index) {
+            return Err(FermataError::InvalidEnvelope);
+        }
+    }
+    Ok(leaves)
+}
+
+fn validate_commit_roster_and_grants(commit: &StreamCommit) -> Result<(), FermataError> {
+    let roster_leaves = validate_roster_members(&commit.roster)?;
+    let mut grant_leaves = BTreeSet::new();
+    for grant in &commit.grants {
+        if !grant_leaves.insert(grant.leaf_index) {
+            return Err(FermataError::InvalidEnvelope);
+        }
+    }
+    if grant_leaves != roster_leaves {
+        return Err(FermataError::InvalidEnvelope);
+    }
+    Ok(())
 }
 
 /// Stateful client-side `Stream` (`0x02`) ratcheting group session.
@@ -375,6 +405,8 @@ pub struct StreamSession {
     roster: BTreeMap<u32, StreamMember>,
     chains: BTreeMap<u32, SenderChainState>,
     max_skip: u32,
+    max_total_skipped: usize,
+    skip_seq: u64,
 }
 
 impl StreamSession {
@@ -388,9 +420,7 @@ impl StreamSession {
         creator_signing_key: &SigningKeyPair,
         initial_members: Vec<StreamMember>,
     ) -> Result<(Self, StreamCommit), FermataError> {
-        if initial_members.is_empty() {
-            return Err(FermataError::NoRecipients);
-        }
+        let _ = validate_roster_members(&initial_members)?;
         let creator_present = initial_members.iter().any(|m| {
             m.leaf_index == creator_leaf && m.signing_key == creator_signing_key.verifying_key()
         });
@@ -430,6 +460,7 @@ impl StreamSession {
             epoch_secret,
             &commit.roster,
             DEFAULT_MAX_SKIP,
+            DEFAULT_MAX_TOTAL_SKIPPED,
         );
         Ok((session, commit))
     }
@@ -444,6 +475,7 @@ impl StreamSession {
         own_signing_key: &SigningKeyPair,
         pinned_admin_key: &VerifyingKey,
     ) -> Result<Self, FermataError> {
+        validate_commit_roster_and_grants(commit)?;
         // Verify commit signature directly against the out-of-band pinned admin key (never trust
         // the commit's own self-asserted roster as a trust root!).
         let unsigned = commit.canonical_unsigned_bytes()?;
@@ -480,6 +512,7 @@ impl StreamSession {
             epoch_secret,
             &commit.roster,
             DEFAULT_MAX_SKIP,
+            DEFAULT_MAX_TOTAL_SKIPPED,
         ))
     }
 
@@ -488,6 +521,18 @@ impl StreamSession {
     pub const fn with_max_skip(mut self, max_skip: u32) -> Self {
         self.max_skip = max_skip;
         self
+    }
+
+    /// Configures the maximum total skipped message keys retained across all senders in an epoch.
+    #[must_use]
+    pub const fn with_max_total_skipped(mut self, max_total_skipped: usize) -> Self {
+        self.max_total_skipped = max_total_skipped;
+        self
+    }
+
+    /// Returns the total number of skipped message keys currently buffered across all senders.
+    pub fn total_skipped_keys(&self) -> usize {
+        self.chains.values().map(|c| c.skipped.len()).sum()
     }
 
     /// Returns the active group epoch number.
@@ -606,6 +651,7 @@ impl StreamSession {
             new_epoch_secret,
             &commit.roster,
             self.max_skip,
+            self.max_total_skipped,
         );
         Ok(commit)
     }
@@ -613,8 +659,8 @@ impl StreamSession {
     /// Verifies and applies a peer's signed [`StreamCommit`], advancing to `epoch + 1`.
     ///
     /// Fails closed if the commit breaks hash chaining, has an invalid `Ed25519` signature,
-    /// attempts unauthorized membership or key rewrites by a non-admin leaf, or excludes
-    /// `own_leaf` (revocation).
+    /// contains duplicate leaves or missing/extra grants, attempts unauthorized membership or key
+    /// rewrites by a non-admin leaf, or excludes `own_leaf` (revocation).
     pub fn apply_commit(
         &mut self,
         commit: &StreamCommit,
@@ -628,6 +674,7 @@ impl StreamSession {
         {
             return Err(FermataError::InvalidEnvelope);
         }
+        validate_commit_roster_and_grants(commit)?;
 
         // Committer must be an existing member from the previous epoch.
         let prev_roster: Vec<StreamMember> = self.roster.values().cloned().collect();
@@ -682,6 +729,7 @@ impl StreamSession {
             new_epoch_secret,
             &commit.roster,
             self.max_skip,
+            self.max_total_skipped,
         );
         Ok(())
     }
@@ -778,8 +826,36 @@ impl StreamSession {
         let plaintext = unpad(padded?)?;
 
         // Commit ratchet advancement strictly AFTER sender signature & AEAD authentication succeed.
-        chain.commit_step(candidate, self.max_skip);
+        chain.commit_step(candidate, self.max_skip, &mut self.skip_seq);
+        self.enforce_global_skipped_cap();
         Ok((header, plaintext))
+    }
+
+    fn enforce_global_skipped_cap(&mut self) {
+        let mut total_skipped: usize = self.chains.values().map(|c| c.skipped.len()).sum();
+        while total_skipped > self.max_total_skipped {
+            let oldest = self
+                .chains
+                .iter()
+                .filter_map(|(&leaf, ch)| {
+                    ch.skipped
+                        .iter()
+                        .min_by_key(|(_, (seq, _, _))| *seq)
+                        .map(|(&generation, (seq, _, _))| (*seq, leaf, generation))
+                })
+                .min_by_key(|(seq, _, _)| *seq)
+                .map(|(_, leaf, generation)| (leaf, generation));
+            let Some((oldest_leaf, oldest_gen)) = oldest else {
+                break;
+            };
+            if let Some(ch) = self.chains.get_mut(&oldest_leaf)
+                && ch.skipped.remove(&oldest_gen).is_some()
+            {
+                total_skipped -= 1;
+            } else {
+                break;
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -795,6 +871,7 @@ impl StreamSession {
         epoch_secret: SecretBytes,
         members: &[StreamMember],
         max_skip: u32,
+        max_total_skipped: usize,
     ) -> Self {
         let mut roster = BTreeMap::new();
         let mut chains = BTreeMap::new();
@@ -825,6 +902,8 @@ impl StreamSession {
             roster,
             chains,
             max_skip,
+            max_total_skipped,
+            skip_seq: 0,
         }
     }
 }
@@ -1223,6 +1302,147 @@ mod tests {
         }
         let g13 = alice.seal_message(b"too-far", PaddingProfile::Exact)?;
         assert_eq!(bob.open_message(&g13), Err(FermataError::DecryptionFailed));
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn stream_rejects_duplicate_leaves_missing_grants_and_enforces_global_skipped_cap()
+    -> Result<(), FermataError> {
+        let opus = OpusId::DEFAULT;
+        let octave = OctaveId::DEFAULT;
+        let group_id = [0x77u8; 16];
+
+        let alice_enc = HybridKeyPair::generate()?;
+        let alice_sig = SigningKeyPair::generate()?;
+        let bob_enc = HybridKeyPair::generate()?;
+        let bob_sig = SigningKeyPair::generate()?;
+        let carol_enc = HybridKeyPair::generate()?;
+        let carol_sig = SigningKeyPair::generate()?;
+
+        let m_alice = StreamMember {
+            leaf_index: 0,
+            encryption_key: alice_enc.public_key().clone(),
+            signing_key: alice_sig.verifying_key(),
+        };
+        let m_bob = StreamMember {
+            leaf_index: 1,
+            encryption_key: bob_enc.public_key().clone(),
+            signing_key: bob_sig.verifying_key(),
+        };
+        let m_carol = StreamMember {
+            leaf_index: 2,
+            encryption_key: carol_enc.public_key().clone(),
+            signing_key: carol_sig.verifying_key(),
+        };
+
+        // 1. Duplicate leaf in `create` fails closed!
+        assert_eq!(
+            StreamSession::create(
+                opus,
+                octave,
+                group_id,
+                0,
+                &alice_sig,
+                vec![m_alice.clone(), m_bob.clone(), m_bob.clone()],
+            )
+            .err(),
+            Some(FermataError::InvalidEnvelope)
+        );
+
+        let (mut alice, genesis) = StreamSession::create(
+            opus,
+            octave,
+            group_id,
+            0,
+            &alice_sig,
+            vec![m_alice.clone(), m_bob.clone(), m_carol.clone()],
+        )?;
+        let mut bob = StreamSession::join_from_commit(
+            &genesis,
+            1,
+            &bob_enc,
+            &bob_sig,
+            &alice_sig.verifying_key(),
+        )?;
+        let mut carol = StreamSession::join_from_commit(
+            &genesis,
+            2,
+            &carol_enc,
+            &carol_sig,
+            &alice_sig.verifying_key(),
+        )?
+        .with_max_skip(4)
+        .with_max_total_skipped(3);
+
+        // 2. High #1 Regression: Non-admin Bob crafts a commit with duplicated leaf `[0, 1, 1]`
+        //    to match `roster.len() == 3` and silently drop Carol (leaf 2)! MUST fail closed!
+        let fake_secret = SecretBytes::from_vec(vec![0x42u8; 32]);
+        let dup_commit = build_signed_commit(
+            opus,
+            octave,
+            group_id,
+            2,
+            1,
+            &bob_sig,
+            *alice.transcript_hash(),
+            vec![m_alice.clone(), m_bob.clone(), m_bob.clone()],
+            &fake_secret,
+        )?;
+        assert_eq!(
+            alice.apply_commit(&dup_commit, &alice_enc),
+            Err(FermataError::InvalidEnvelope)
+        );
+
+        // 3. Commit missing a grant for Carol (even if signed by admin!) MUST fail closed!
+        let mut missing_grant_commit = build_signed_commit(
+            opus,
+            octave,
+            group_id,
+            2,
+            0,
+            &alice_sig,
+            *alice.transcript_hash(),
+            vec![m_alice.clone(), m_bob.clone(), m_carol.clone()],
+            &fake_secret,
+        )?;
+        let _ = missing_grant_commit.grants.pop();
+        let unsigned = missing_grant_commit.canonical_unsigned_bytes()?;
+        missing_grant_commit.signature = alice_sig.sign(&unsigned)?;
+        assert_eq!(
+            bob.apply_commit(&missing_grant_commit, &bob_enc),
+            Err(FermataError::InvalidEnvelope)
+        );
+        assert_eq!(
+            StreamSession::join_from_commit(
+                &missing_grant_commit,
+                1,
+                &bob_enc,
+                &bob_sig,
+                &alice_sig.verifying_key(),
+            )
+            .err(),
+            Some(FermataError::InvalidEnvelope)
+        );
+
+        // 4. Global skipped-key cap across multiple senders (`max_total_skipped = 3`):
+        //    Alice skips 2 (gen 0,1) -> total 2. Bob skips 2 (gen 0,1) -> evicts Alice's oldest gen 0!
+        let a0 = alice.seal_message(b"a0", PaddingProfile::Exact)?;
+        let a1 = alice.seal_message(b"a1", PaddingProfile::Exact)?;
+        let a2 = alice.seal_message(b"a2", PaddingProfile::Exact)?;
+        let _b0 = bob.seal_message(b"b0", PaddingProfile::Exact)?;
+        let b1 = bob.seal_message(b"b1", PaddingProfile::Exact)?;
+        let b2 = bob.seal_message(b"b2", PaddingProfile::Exact)?;
+
+        assert_eq!(carol.open_message(&a2)?.1, b"a2");
+        assert_eq!(carol.total_skipped_keys(), 2);
+        assert_eq!(carol.open_message(&b2)?.1, b"b2");
+        assert_eq!(carol.total_skipped_keys(), 3);
+        // Alice's oldest skipped key (a0) was evicted globally, while newer a1 & b1 still open!
+        assert_eq!(carol.open_message(&a0), Err(FermataError::DecryptionFailed));
+        assert_eq!(carol.open_message(&a1)?.1, b"a1");
+        assert_eq!(carol.open_message(&b1)?.1, b"b1");
+        assert_eq!(carol.total_skipped_keys(), 1);
         Ok(())
     }
 }

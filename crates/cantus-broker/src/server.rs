@@ -34,6 +34,8 @@ use crate::storage::BrokerRelayStore;
 
 /// Handshake prologue separating `cantus-broker` connections from LAN P2P or other channels.
 pub const BROKER_CHANNEL_PROLOGUE: &[u8] = b"cantus.broker.v1";
+/// Audience claim stamped into `IdentityToken`s issued by `cantus-broker` and required on RPCs.
+pub const BROKER_TOKEN_AUDIENCE: &str = "cantus-broker";
 const MAX_WATCH_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_MAX_BROKER_CONNECTIONS: usize = 256;
 
@@ -361,7 +363,8 @@ impl BrokerServerBuilder {
 
         let mut clef_builder = ClefService::new(clef_store, authority_keypair, totp_seal_key)
             .with_password_policy(self.password_policy)
-            .with_argon2_params(self.argon2_params);
+            .with_argon2_params(self.argon2_params)
+            .with_token_audience(BROKER_TOKEN_AUDIENCE);
         if let Some(setup) = self.opaque_setup {
             clef_builder = clef_builder.with_opaque_setup(setup);
         }
@@ -449,6 +452,10 @@ struct BrokerSharedState {
 fn handle_connection(mut stream: TcpStream, state: &BrokerSharedState) -> Result<(), BrokerError> {
     let _ = stream.set_read_timeout(Some(state.io_timeout));
     let _ = stream.set_write_timeout(Some(state.io_timeout));
+    let peer_tag = stream
+        .peer_addr()
+        .ok()
+        .map(|addr| addr.ip().to_string().into_bytes());
     let mut session_claims: Option<IdentityClaims> = None;
 
     match state.security {
@@ -470,7 +477,12 @@ fn handle_connection(mut stream: TcpStream, state: &BrokerSharedState) -> Result
 
             while let Some(enc_req) = read_length_prefixed(&mut stream)? {
                 let plain_req = session.open_frame(&enc_req)?;
-                let resp = dispatch_broker_bytes(state, &mut session_claims, &plain_req);
+                let resp = dispatch_broker_bytes(
+                    state,
+                    &mut session_claims,
+                    peer_tag.as_deref(),
+                    &plain_req,
+                );
                 let plain_resp = resp.encode()?;
                 let enc_resp = session.seal_frame(&plain_resp)?;
                 write_length_prefixed(&mut stream, &enc_resp)?;
@@ -478,7 +490,12 @@ fn handle_connection(mut stream: TcpStream, state: &BrokerSharedState) -> Result
         }
         TransportSecurity::PlaintextDev => {
             while let Some(plain_req) = read_length_prefixed(&mut stream)? {
-                let resp = dispatch_broker_bytes(state, &mut session_claims, &plain_req);
+                let resp = dispatch_broker_bytes(
+                    state,
+                    &mut session_claims,
+                    peer_tag.as_deref(),
+                    &plain_req,
+                );
                 let plain_resp = resp.encode()?;
                 write_length_prefixed(&mut stream, &plain_resp)?;
             }
@@ -514,6 +531,9 @@ fn authorize_octave(
         .ok_or_else(|| "unauthorized: session user does not exist".to_owned())?;
     if user.disabled || claims.issued_at_ms < user.min_token_issued_at_ms {
         return Err("unauthorized: session has been revoked or disabled".to_owned());
+    }
+    if claims.audience.as_deref() != Some(BROKER_TOKEN_AUDIENCE) {
+        return Err("unauthorized: session token audience does not match broker".to_owned());
     }
     if claims.opus_id != opus_id || claims.octave_id != octave_id {
         return Err("unauthorized: session scope does not match target opus/octave".to_owned());
@@ -611,6 +631,7 @@ fn handle_watch_octave(
 fn dispatch_broker_bytes(
     state: &BrokerSharedState,
     session_claims: &mut Option<IdentityClaims>,
+    peer_tag: Option<&[u8]>,
     req_bytes: &[u8],
 ) -> BrokerResponse {
     let req = match BrokerRequest::decode(req_bytes) {
@@ -677,17 +698,21 @@ fn dispatch_broker_bytes(
             opus_id,
             username_lookup_hash,
             ke1,
-        } => match state.clef.begin_login_by_lookup_hash(
+        } => match state.clef.begin_login_by_lookup_hash_for_client(
             opus_id,
             &username_lookup_hash,
             &ke1,
+            peer_tag,
             server_now_ms,
         ) {
             Ok(ch) => BrokerResponse::OpaqueLoginChallenge(Box::new(ch)),
             Err(e) => BrokerResponse::Error(e.to_string()),
         },
         BrokerRequest::FinishPasswordLogin { proof } => {
-            match state.clef.finish_password_login(&proof, server_now_ms) {
+            match state
+                .clef
+                .finish_password_login_for_client(&proof, peer_tag, server_now_ms)
+            {
                 Ok(session) => {
                     *session_claims = Some(session.token.claims.clone());
                     BrokerResponse::AuthenticatedSession(session)

@@ -37,6 +37,9 @@ pub enum ScoreError {
         succeeded_sinks: usize,
         /// Number of sinks that returned an error.
         failed_sinks: usize,
+        /// 0-based indices (matching registration order on `ScoreLoggerBuilder`) of sinks that
+        /// failed so callers can target backfill strictly to the failed sink(s).
+        failed_sink_indices: Vec<usize>,
         /// First sink error encountered.
         cause: Box<ScoreError>,
     },
@@ -65,10 +68,11 @@ impl fmt::Display for ScoreError {
                 entry,
                 succeeded_sinks,
                 failed_sinks,
+                failed_sink_indices,
                 cause,
             } => write!(
                 f,
-                "partial audit fan-out at seq {} ({succeeded_sinks} succeeded, {failed_sinks} failed): {cause}",
+                "partial audit fan-out at seq {} ({succeeded_sinks} succeeded, {failed_sinks} failed at sink indices {failed_sink_indices:?}): {cause}",
                 entry.seq
             ),
             Self::InvalidEncoding => f.write_str("invalid audit binary encoding"),

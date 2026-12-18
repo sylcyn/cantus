@@ -563,8 +563,8 @@ fn live_mode3_remote_blind_registration_passkey_and_signed_roster_rpcs() -> Resu
     )?;
     assert!(client.commit_roster_update(group_id, &forged).is_err());
 
-    // Client pulls full roster over TCP via `list_group_roster_verified` pinning admin key & hash!
-    let (fetched, verified) = client.list_group_roster_verified(
+    // Client pulls full roster over TCP via verified-by-default `list_group_roster` pinning admin key & hash!
+    let (fetched, verified) = client.list_group_roster(
         group_id,
         &registered.signing_keypair.verifying_key(),
         1,
@@ -576,7 +576,7 @@ fn live_mode3_remote_blind_registration_passkey_and_signed_roster_rpcs() -> Resu
     // Wrong pinned head hash MUST fail closed!
     assert!(
         client
-            .list_group_roster_verified(
+            .list_group_roster(
                 group_id,
                 &registered.signing_keypair.verifying_key(),
                 1,
@@ -906,9 +906,14 @@ fn broker_enforces_rpc_session_authz_cross_octave_isolation_and_revocation()
     let t0: u64 = 1_767_300_000_000;
     let clock = Arc::new(AtomicU64::new(t0 + 20));
     let clock_reader = Arc::clone(&clock);
+    let auth_kp = SigningKeyPair::generate()?;
+    let auth_kp_clone = SigningKeyPair::from_seed(cantus_core::SecretBytes::from_vec(
+        auth_kp.seed_bytes().to_vec(),
+    ))?;
     let mut broker = BrokerServer::builder()
         .bind("127.0.0.1:0")
         .with_sqlite_in_memory()
+        .with_authority_keys(auth_kp, EpochKey::generate(1)?)
         .with_argon2_params(FAST_ARGON2)
         .with_clock(move || clock_reader.load(Ordering::Acquire))
         .start()?;
@@ -983,11 +988,35 @@ fn broker_enforces_rpc_session_authz_cross_octave_isolation_and_revocation()
     let (pa, ke1) = PendingPasswordLogin::start(b"Authz!Alice99#Ok")?;
     let ch = unauth.begin_password_login(opus_a, &alice_name, &ke1)?;
     let (proof, _) = pa.finish_with_floor(&ch, None, FAST_ARGON2)?;
-    let _sess = unauth.finish_password_login(&proof)?;
+    let sess = unauth.finish_password_login(&proof)?;
 
     assert!(unauth.pull_ops(opus_a, octave_a, 0, 10).is_ok());
     unauth.commit_group_create(&grp, &ev1)?;
-    assert_eq!(unauth.list_group_roster(grp_id)?.len(), 1);
+    let (roster_events, roster_state) = unauth.list_group_roster(
+        grp_id,
+        &alice.signing_keypair.verifying_key(),
+        1,
+        Some(ev1.event_hash()?),
+    )?;
+    assert_eq!(roster_events.len(), 1);
+    assert_eq!(roster_state.head_seq, 1);
+
+    // Tokens issued by `cantus-broker` carry the explicit `"cantus-broker"` audience claim!
+    assert_eq!(sess.token.claims.audience.as_deref(), Some("cantus-broker"));
+    // Validly signed tokens with a different or missing audience MUST be rejected by AuthenticateSession!
+    let mut other_aud_claims = sess.token.claims.clone();
+    other_aud_claims.audience = Some("other-service".to_owned());
+    let other_aud_token = cantus_clef::IdentityToken::sign(other_aud_claims, &auth_kp_clone)?;
+    let mut no_aud_claims = sess.token.claims.clone();
+    no_aud_claims.audience = None;
+    let no_aud_token = cantus_clef::IdentityToken::sign(no_aud_claims, &auth_kp_clone)?;
+    let aud_probe = BrokerClient::builder()
+        .connect_to(broker.local_addr())
+        .expect_server_key(broker.node_verifying_key())
+        .connect()?;
+    assert!(aud_probe.authenticate_session(&other_aud_token).is_err());
+    assert!(aud_probe.authenticate_session(&no_aud_token).is_err());
+    drop(aud_probe);
 
     // Cross-tenant (opus_b, octave_b) MUST be rejected!
     assert!(unauth.pull_ops(opus_b, octave_b, 0, 10).is_err());
@@ -1013,7 +1042,11 @@ fn broker_enforces_rpc_session_authz_cross_octave_isolation_and_revocation()
         .clef()
         .revoke_user_sessions(alice.user_id, t0 + 100)?;
     assert!(unauth.pull_ops(opus_a, octave_a, 0, 10).is_err());
-    assert!(unauth.list_group_roster(grp_id).is_err());
+    assert!(
+        unauth
+            .list_group_roster(grp_id, &alice.signing_keypair.verifying_key(), 1, None)
+            .is_err()
+    );
 
     drop(unauth);
     broker.shutdown();

@@ -5,6 +5,7 @@
 use core::slice;
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, RwLock};
 
 use cantus_core::{OctaveId, OpusId, RecordId, UserId};
 use cantus_fermata::{
@@ -122,7 +123,13 @@ pub(crate) fn read_bytes<'a>(
             "null input buffer pointer with non-zero length".to_owned(),
         ));
     }
-    // SAFETY: Caller guarantees `ptr` is valid for `len` bytes during this FFI call.
+    if isize::try_from(len).is_err() {
+        return Err((
+            CantusStatus::InvalidArgument,
+            "input buffer length exceeds isize::MAX".to_owned(),
+        ));
+    }
+    // SAFETY: Caller guarantees `ptr` is valid for `len` bytes during this FFI call, and `len <= isize::MAX`.
     Ok(unsafe { slice::from_raw_parts(ptr, len) })
 }
 
@@ -143,13 +150,18 @@ pub(crate) fn read_id16(ptr: *const u8) -> Result<[u8; 16], (CantusStatus, Strin
     Ok(out)
 }
 
-pub(crate) fn write_out<T>(out: *mut T, value: T) -> Result<(), (CantusStatus, String)> {
+pub(crate) fn ensure_out_ptr<T>(out: *mut T) -> Result<(), (CantusStatus, String)> {
     if out.is_null() {
         return Err((
             CantusStatus::InvalidArgument,
             "null output pointer".to_owned(),
         ));
     }
+    Ok(())
+}
+
+pub(crate) fn write_out<T>(out: *mut T, value: T) -> Result<(), (CantusStatus, String)> {
+    ensure_out_ptr(out)?;
     // SAFETY: Caller guarantees `out` points to valid writable storage for `T`.
     unsafe {
         *out = value;
@@ -217,7 +229,8 @@ fn take_buffer(buf: *mut CantusBuffer) -> Option<CantusBuffer> {
     Some(unsafe { core::ptr::replace(buf, CantusBuffer::empty()) })
 }
 
-/// Zeroizes and frees a [`CantusBuffer`] previously allocated by `cantus-ffi`, resetting its fields to zero.
+/// Zeroizes the entire allocated capacity (`0..cap`) and frees a [`CantusBuffer`] previously
+/// allocated by `cantus-ffi`, resetting its fields to zero.
 #[unsafe(no_mangle)]
 pub extern "C" fn cantus_buffer_free(buf: *mut CantusBuffer) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -225,9 +238,16 @@ pub extern "C" fn cantus_buffer_free(buf: *mut CantusBuffer) {
             && !taken.ptr.is_null()
             && taken.cap > 0
         {
-            // SAFETY: `taken` originated from `CantusBuffer::from_vec` in this library.
-            let mut vec = unsafe { Vec::from_raw_parts(taken.ptr, taken.len, taken.cap) };
-            cantus_core::secret::zeroize_slice(&mut vec);
+            // SAFETY: `taken` originated from `CantusBuffer::from_vec` in this library, so
+            // `taken.ptr` owns `taken.cap` writable bytes; volatile-zeroing the full capacity
+            // wipes both live bytes and any spare buffer bytes before deallocation.
+            unsafe {
+                for idx in 0..taken.cap {
+                    core::ptr::write_volatile(taken.ptr.add(idx), 0u8);
+                }
+                core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+                drop(Vec::from_raw_parts(taken.ptr, 0, taken.cap));
+            }
         }
     }));
 }
@@ -236,9 +256,7 @@ pub extern "C" fn cantus_buffer_free(buf: *mut CantusBuffer) {
 #[unsafe(no_mangle)]
 pub extern "C" fn cantus_handle_free(handle: CantusHandle) -> i32 {
     run_ffi(|| {
-        let removed =
-            arena::remove(handle).map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))?;
-        if !removed {
+        if !arena::remove(handle) {
             return Err((
                 CantusStatus::InvalidHandle,
                 "handle was null or already freed".to_owned(),
@@ -252,9 +270,9 @@ pub extern "C" fn cantus_handle_free(handle: CantusHandle) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn cantus_master_key_generate(out_handle: *mut CantusHandle) -> i32 {
     run_ffi(|| {
+        ensure_out_ptr(out_handle)?;
         let umk = UserMasterKey::generate().map_err(map_fermata_err)?;
-        let handle = arena::insert(ManagedObject::MasterKey(umk))
-            .map_err(|e| (CantusStatus::CryptoError, e.to_owned()))?;
+        let handle = arena::insert(ManagedObject::MasterKey(Arc::new(umk)));
         write_out(out_handle, handle)
     })
 }
@@ -270,6 +288,7 @@ pub extern "C" fn cantus_master_key_derive_app_key(
     out_app_handle: *mut CantusHandle,
 ) -> i32 {
     run_ffi(|| {
+        ensure_out_ptr(out_app_handle)?;
         let opus = OpusId::from_bytes(read_id16(opus_id_16)?);
         let octave = OctaveId::from_bytes(read_id16(octave_id_16)?);
         let app_id = read_str(app_id_ptr, app_id_len)?;
@@ -280,8 +299,7 @@ pub extern "C" fn cantus_master_key_derive_app_key(
         .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))?
         .map_err(map_fermata_err)?;
 
-        let handle = arena::insert(ManagedObject::AppKey(app_key))
-            .map_err(|e| (CantusStatus::CryptoError, e.to_owned()))?;
+        let handle = arena::insert(ManagedObject::AppKey(Arc::new(app_key)));
         write_out(out_app_handle, handle)
     })
 }
@@ -389,13 +407,13 @@ pub extern "C" fn cantus_recovery_kit_unwrap(
     out_master_handle: *mut CantusHandle,
 ) -> i32 {
     run_ffi(|| {
+        ensure_out_ptr(out_master_handle)?;
         let printable = read_str(printable_ptr, printable_len)?;
         let wrapped = read_bytes(wrapped_ptr, wrapped_len)?;
         let kit = RecoveryKit::from_printable(printable).map_err(map_fermata_err)?;
         let umk = kit.unwrap_master_key(wrapped).map_err(map_fermata_err)?;
 
-        let handle = arena::insert(ManagedObject::MasterKey(umk))
-            .map_err(|e| (CantusStatus::CryptoError, e.to_owned()))?;
+        let handle = arena::insert(ManagedObject::MasterKey(Arc::new(umk)));
         write_out(out_master_handle, handle)
     })
 }
@@ -404,8 +422,10 @@ pub extern "C" fn cantus_recovery_kit_unwrap(
 #[unsafe(no_mangle)]
 pub extern "C" fn cantus_keysig_new(out_engine_handle: *mut CantusHandle) -> i32 {
     run_ffi(|| {
-        let handle = arena::insert(ManagedObject::PolicyEngine(PolicyEngine::new()))
-            .map_err(|e| (CantusStatus::CryptoError, e.to_owned()))?;
+        ensure_out_ptr(out_engine_handle)?;
+        let handle = arena::insert(ManagedObject::PolicyEngine(Arc::new(RwLock::new(
+            PolicyEngine::new(),
+        ))));
         write_out(out_engine_handle, handle)
     })
 }

@@ -108,8 +108,13 @@ pub trait ClefStore {
     /// Atomically removes and returns a one-time Passkey login challenge (preventing replay).
     fn take_challenge(&self, challenge_id: &[u8; 16]) -> Result<Option<LoginChallenge>, ClefError>;
 
-    /// Stores a short-lived one-time `OPAQUE` server login state between `KE2` and `KE3`.
-    fn save_opaque_challenge(&self, challenge: &StoredOpaqueChallenge) -> Result<(), ClefError>;
+    /// Stores a short-lived one-time sealed `OPAQUE` server login state between `KE2` and `KE3`,
+    /// pruning expired challenges (`<= now_ms`) and enforcing per-user and global bounds.
+    fn save_opaque_challenge(
+        &self,
+        challenge: &StoredOpaqueChallenge,
+        now_ms: u64,
+    ) -> Result<(), ClefError>;
     /// Atomically removes and returns a one-time `OPAQUE` server login state (preventing replay).
     fn take_opaque_challenge(
         &self,

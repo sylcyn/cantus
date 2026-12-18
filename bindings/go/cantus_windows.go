@@ -1,10 +1,12 @@
-//go:build windows
+//go:build windows && (amd64 || arm64)
 
 package cantus
 
 import (
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -42,7 +44,7 @@ func (e *Error) Error() string {
 }
 
 type cantusBuffer struct {
-	ptr uintptr
+	ptr *byte
 	len uintptr
 	cap uintptr
 }
@@ -94,16 +96,35 @@ var (
 	procCadenceSyncBroker *syscall.LazyProc
 	procIpcServerStart    *syscall.LazyProc
 	procIpcIssueAppDesc   *syscall.LazyProc
+	procIpcRevokeAppToken *syscall.LazyProc
 	procIpcClientConnect  *syscall.LazyProc
 	procIpcRequestAppKey  *syscall.LazyProc
 	procIpcClientLock     *syscall.LazyProc
 )
 
+func resolveNativeDLLPath() (string, error) {
+	if envPath := os.Getenv("CANTUS_NATIVE_LIB"); envPath != "" {
+		abs, err := filepath.Abs(envPath)
+		if err != nil {
+			return "", fmt.Errorf("invalid CANTUS_NATIVE_LIB path: %w", err)
+		}
+		return abs, nil
+	}
+	// Load strictly from the executable's own directory via an absolute path so Windows
+	// never falls back to current-working-directory DLL search order (prevents DLL planting).
+	exePath, err := os.Executable()
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve executable path for cantus_ffi.dll: %w", err)
+	}
+	return filepath.Join(filepath.Dir(exePath), "cantus_ffi.dll"), nil
+}
+
 func ensureLoaded() error {
 	initOnce.Do(func() {
-		libPath := os.Getenv("CANTUS_NATIVE_LIB")
-		if libPath == "" {
-			libPath = "cantus_ffi.dll"
+		libPath, err := resolveNativeDLLPath()
+		if err != nil {
+			initErr = err
+			return
 		}
 		dll := syscall.NewLazyDLL(libPath)
 		if err := dll.Load(); err != nil {
@@ -153,6 +174,7 @@ func ensureLoaded() error {
 		procCadenceSyncBroker = dll.NewProc("cantus_cadence_sync_with_broker")
 		procIpcServerStart = dll.NewProc("cantus_ipc_server_start_unlocked")
 		procIpcIssueAppDesc = dll.NewProc("cantus_ipc_server_issue_app_descriptor")
+		procIpcRevokeAppToken = dll.NewProc("cantus_ipc_server_revoke_app_token")
 		procIpcClientConnect = dll.NewProc("cantus_ipc_client_connect")
 		procIpcRequestAppKey = dll.NewProc("cantus_ipc_client_request_app_key")
 		procIpcClientLock = dll.NewProc("cantus_ipc_client_lock")
@@ -168,21 +190,26 @@ func ensureLoaded() error {
 	return initErr
 }
 
-func slicePtr(b []byte) uintptr {
+// sliceDataPtr returns the backing pointer for non-empty slices as unsafe.Pointer so callers
+// always convert to uintptr directly inside LazyProc.Call(...) paired with runtime.KeepAlive.
+func sliceDataPtr(b []byte) unsafe.Pointer {
 	if len(b) == 0 {
-		return 0
+		return nil
 	}
-	return uintptr(unsafe.Pointer(&b[0]))
+	return unsafe.Pointer(unsafe.SliceData(b))
 }
 
 func takeAndFree(buf *cantusBuffer) []byte {
-	defer procBufferFree.Call(uintptr(unsafe.Pointer(buf)))
-	if buf.ptr == 0 || buf.len == 0 {
+	defer func() {
+		procBufferFree.Call(uintptr(unsafe.Pointer(buf)))
+		runtime.KeepAlive(buf)
+	}()
+	if buf.ptr == nil || buf.len == 0 {
 		return nil
 	}
-	src := unsafe.Slice((*byte)(unsafe.Pointer(buf.ptr)), int(buf.len))
-	out := make([]byte, len(src))
-	copy(out, src)
+	// buf.ptr is a Rust-heap-allocated buffer outside Go GC; copy it immediately before freeing.
+	out := make([]byte, int(buf.len))
+	copy(out, unsafe.Slice(buf.ptr, int(buf.len)))
 	return out
 }
 
@@ -196,6 +223,7 @@ func checkStatus(r1 uintptr) error {
 	if er, _, _ := procLastError.Call(uintptr(unsafe.Pointer(&errBuf))); Status(int32(er)) == StatusOK {
 		detail = string(takeAndFree(&errBuf))
 	}
+	runtime.KeepAlive(&errBuf)
 	return &Error{Status: st, Message: detail}
 }
 
@@ -213,6 +241,7 @@ func FourPartVersion() (string, error) {
 	}
 	var buf cantusBuffer
 	r, _, _ := procVersionFourPart.Call(uintptr(unsafe.Pointer(&buf)))
+	runtime.KeepAlive(&buf)
 	if err := checkStatus(r); err != nil {
 		return "", err
 	}
@@ -225,6 +254,7 @@ func VersionInfoString() (string, error) {
 	}
 	var buf cantusBuffer
 	r, _, _ := procVersionInfoString.Call(uintptr(unsafe.Pointer(&buf)))
+	runtime.KeepAlive(&buf)
 	if err := checkStatus(r); err != nil {
 		return "", err
 	}
@@ -241,6 +271,7 @@ func GenerateMasterKey() (*MasterKey, error) {
 	}
 	var h uint64
 	r, _, _ := procMasterKeyGen.Call(uintptr(unsafe.Pointer(&h)))
+	runtime.KeepAlive(&h)
 	if err := checkStatus(r); err != nil {
 		return nil, err
 	}
@@ -252,12 +283,16 @@ func RecoverMasterKey(printableKit string, wrapped []byte) (*MasterKey, error) {
 		return nil, err
 	}
 	kitBytes := []byte(printableKit)
+	defer clear(kitBytes)
 	var h uint64
 	r, _, _ := procRecoveryUnwrap.Call(
-		slicePtr(kitBytes), uintptr(len(kitBytes)),
-		slicePtr(wrapped), uintptr(len(wrapped)),
+		uintptr(sliceDataPtr(kitBytes)), uintptr(len(kitBytes)),
+		uintptr(sliceDataPtr(wrapped)), uintptr(len(wrapped)),
 		uintptr(unsafe.Pointer(&h)),
 	)
+	runtime.KeepAlive(kitBytes)
+	runtime.KeepAlive(wrapped)
+	runtime.KeepAlive(&h)
 	if err := checkStatus(r); err != nil {
 		return nil, err
 	}
@@ -281,9 +316,13 @@ func (m *MasterKey) DeriveAppKey(opusID, octaveID [16]byte, appID string) (*AppK
 		uintptr(m.handle),
 		uintptr(unsafe.Pointer(&opusID[0])),
 		uintptr(unsafe.Pointer(&octaveID[0])),
-		slicePtr(appBytes), uintptr(len(appBytes)),
+		uintptr(sliceDataPtr(appBytes)), uintptr(len(appBytes)),
 		uintptr(unsafe.Pointer(&h)),
 	)
+	runtime.KeepAlive(&opusID)
+	runtime.KeepAlive(&octaveID)
+	runtime.KeepAlive(appBytes)
+	runtime.KeepAlive(&h)
 	if err := checkStatus(r); err != nil {
 		return nil, err
 	}
@@ -297,6 +336,8 @@ func (m *MasterKey) CreateRecoveryKit() (string, []byte, error) {
 		uintptr(unsafe.Pointer(&kitBuf)),
 		uintptr(unsafe.Pointer(&wrapBuf)),
 	)
+	runtime.KeepAlive(&kitBuf)
+	runtime.KeepAlive(&wrapBuf)
 	if err := checkStatus(r); err != nil {
 		return "", nil, err
 	}
@@ -321,10 +362,15 @@ func (a *AppKey) Seal(opusID, octaveID, recordID [16]byte, version uint64, plain
 		uintptr(unsafe.Pointer(&octaveID[0])),
 		uintptr(unsafe.Pointer(&recordID[0])),
 		uintptr(version),
-		slicePtr(plaintext), uintptr(len(plaintext)),
+		uintptr(sliceDataPtr(plaintext)), uintptr(len(plaintext)),
 		uintptr(padding),
 		uintptr(unsafe.Pointer(&out)),
 	)
+	runtime.KeepAlive(&opusID)
+	runtime.KeepAlive(&octaveID)
+	runtime.KeepAlive(&recordID)
+	runtime.KeepAlive(plaintext)
+	runtime.KeepAlive(&out)
 	if err := checkStatus(r); err != nil {
 		return nil, err
 	}
@@ -339,9 +385,14 @@ func (a *AppKey) Open(opusID, octaveID, recordID [16]byte, version uint64, envel
 		uintptr(unsafe.Pointer(&octaveID[0])),
 		uintptr(unsafe.Pointer(&recordID[0])),
 		uintptr(version),
-		slicePtr(envelope), uintptr(len(envelope)),
+		uintptr(sliceDataPtr(envelope)), uintptr(len(envelope)),
 		uintptr(unsafe.Pointer(&out)),
 	)
+	runtime.KeepAlive(&opusID)
+	runtime.KeepAlive(&octaveID)
+	runtime.KeepAlive(&recordID)
+	runtime.KeepAlive(envelope)
+	runtime.KeepAlive(&out)
 	if err := checkStatus(r); err != nil {
 		return nil, err
 	}
@@ -354,6 +405,7 @@ func NewPolicyEngine() (*PolicyEngine, error) {
 	}
 	var h uint64
 	r, _, _ := procKeysigNew.Call(uintptr(unsafe.Pointer(&h)))
+	runtime.KeepAlive(&h)
 	if err := checkStatus(r); err != nil {
 		return nil, err
 	}
@@ -375,8 +427,10 @@ func (p *PolicyEngine) AssignUserRole(userID [16]byte, role string) error {
 	r, _, _ := procKeysigAssignRole.Call(
 		uintptr(p.handle),
 		uintptr(unsafe.Pointer(&userID[0])),
-		slicePtr(rb), uintptr(len(rb)),
+		uintptr(sliceDataPtr(rb)), uintptr(len(rb)),
 	)
+	runtime.KeepAlive(&userID)
+	runtime.KeepAlive(rb)
 	return checkStatus(r)
 }
 
@@ -385,8 +439,10 @@ func (p *PolicyEngine) RevokeUserRole(userID [16]byte, role string) error {
 	r, _, _ := procKeysigRevokeRole.Call(
 		uintptr(p.handle),
 		uintptr(unsafe.Pointer(&userID[0])),
-		slicePtr(rb), uintptr(len(rb)),
+		uintptr(sliceDataPtr(rb)), uintptr(len(rb)),
 	)
+	runtime.KeepAlive(&userID)
+	runtime.KeepAlive(rb)
 	return checkStatus(r)
 }
 
@@ -401,13 +457,17 @@ func (p *PolicyEngine) AddRolePolicy(policyID string, allow bool, role, action, 
 	}
 	r, _, _ := procKeysigAddPolicy.Call(
 		uintptr(p.handle),
-		slicePtr(pid), uintptr(len(pid)),
+		uintptr(sliceDataPtr(pid)), uintptr(len(pid)),
 		allowU,
-		slicePtr(rb), uintptr(len(rb)),
-		slicePtr(ab), uintptr(len(ab)),
-		slicePtr(rtb), uintptr(len(rtb)),
+		uintptr(sliceDataPtr(rb)), uintptr(len(rb)),
+		uintptr(sliceDataPtr(ab)), uintptr(len(ab)),
+		uintptr(sliceDataPtr(rtb)), uintptr(len(rtb)),
 		sameOctU,
 	)
+	runtime.KeepAlive(pid)
+	runtime.KeepAlive(rb)
+	runtime.KeepAlive(ab)
+	runtime.KeepAlive(rtb)
 	return checkStatus(r)
 }
 
@@ -419,12 +479,20 @@ func (p *PolicyEngine) Evaluate(userID, opusID, principalOctave [16]byte, action
 		uintptr(unsafe.Pointer(&userID[0])),
 		uintptr(unsafe.Pointer(&opusID[0])),
 		uintptr(unsafe.Pointer(&principalOctave[0])),
-		slicePtr(ab), uintptr(len(ab)),
-		slicePtr(rtb), uintptr(len(rtb)),
-		slicePtr(ridb), uintptr(len(ridb)),
+		uintptr(sliceDataPtr(ab)), uintptr(len(ab)),
+		uintptr(sliceDataPtr(rtb)), uintptr(len(rtb)),
+		uintptr(sliceDataPtr(ridb)), uintptr(len(ridb)),
 		uintptr(unsafe.Pointer(&resourceOctave[0])),
 		uintptr(unsafe.Pointer(&out)),
 	)
+	runtime.KeepAlive(&userID)
+	runtime.KeepAlive(&opusID)
+	runtime.KeepAlive(&principalOctave)
+	runtime.KeepAlive(ab)
+	runtime.KeepAlive(rtb)
+	runtime.KeepAlive(ridb)
+	runtime.KeepAlive(&resourceOctave)
+	runtime.KeepAlive(&out)
 	if err := checkStatus(r); err != nil {
 		return false, err
 	}
@@ -448,6 +516,11 @@ func CreateStreamPair(opusID, octaveID, groupID [16]byte) (*StreamSession, *Stre
 		uintptr(unsafe.Pointer(&h0)),
 		uintptr(unsafe.Pointer(&h1)),
 	)
+	runtime.KeepAlive(&opusID)
+	runtime.KeepAlive(&octaveID)
+	runtime.KeepAlive(&groupID)
+	runtime.KeepAlive(&h0)
+	runtime.KeepAlive(&h1)
 	if err := checkStatus(r); err != nil {
 		return nil, nil, err
 	}
@@ -468,10 +541,12 @@ func (s *StreamSession) Seal(plaintext []byte, padding PaddingProfile) ([]byte, 
 	var out cantusBuffer
 	r, _, _ := procStreamSeal.Call(
 		uintptr(s.handle),
-		slicePtr(plaintext), uintptr(len(plaintext)),
+		uintptr(sliceDataPtr(plaintext)), uintptr(len(plaintext)),
 		uintptr(padding),
 		uintptr(unsafe.Pointer(&out)),
 	)
+	runtime.KeepAlive(plaintext)
+	runtime.KeepAlive(&out)
 	if err := checkStatus(r); err != nil {
 		return nil, err
 	}
@@ -482,9 +557,11 @@ func (s *StreamSession) Open(envelope []byte) ([]byte, error) {
 	var out cantusBuffer
 	r, _, _ := procStreamOpen.Call(
 		uintptr(s.handle),
-		slicePtr(envelope), uintptr(len(envelope)),
+		uintptr(sliceDataPtr(envelope)), uintptr(len(envelope)),
 		uintptr(unsafe.Pointer(&out)),
 	)
+	runtime.KeepAlive(envelope)
+	runtime.KeepAlive(&out)
 	if err := checkStatus(r); err != nil {
 		return nil, err
 	}
@@ -503,6 +580,7 @@ func NewClefMemory(fastTestKdf bool) (*ClefService, error) {
 	}
 	var h uint64
 	r, _, _ := procClefNewMemory.Call(fast, uintptr(unsafe.Pointer(&h)))
+	runtime.KeepAlive(&h)
 	if err := checkStatus(r); err != nil {
 		return nil, err
 	}
@@ -521,6 +599,7 @@ func (c *ClefService) Close() error {
 
 func (c *ClefService) RegisterUser(opusID, octaveID [16]byte, username, password string, nowMs uint64) ([16]byte, *MasterKey, string, error) {
 	ub, pb := []byte(username), []byte(password)
+	defer clear(pb)
 	var uid [16]byte
 	var mk uint64
 	var kitBuf cantusBuffer
@@ -528,13 +607,20 @@ func (c *ClefService) RegisterUser(opusID, octaveID [16]byte, username, password
 		uintptr(c.handle),
 		uintptr(unsafe.Pointer(&opusID[0])),
 		uintptr(unsafe.Pointer(&octaveID[0])),
-		slicePtr(ub), uintptr(len(ub)),
-		slicePtr(pb), uintptr(len(pb)),
+		uintptr(sliceDataPtr(ub)), uintptr(len(ub)),
+		uintptr(sliceDataPtr(pb)), uintptr(len(pb)),
 		uintptr(nowMs),
 		uintptr(unsafe.Pointer(&uid[0])),
 		uintptr(unsafe.Pointer(&mk)),
 		uintptr(unsafe.Pointer(&kitBuf)),
 	)
+	runtime.KeepAlive(&opusID)
+	runtime.KeepAlive(&octaveID)
+	runtime.KeepAlive(ub)
+	runtime.KeepAlive(pb)
+	runtime.KeepAlive(&uid)
+	runtime.KeepAlive(&mk)
+	runtime.KeepAlive(&kitBuf)
 	if err := checkStatus(r); err != nil {
 		return uid, nil, "", err
 	}
@@ -543,19 +629,25 @@ func (c *ClefService) RegisterUser(opusID, octaveID [16]byte, username, password
 
 func (c *ClefService) LoginPassword(opusID [16]byte, username, password string, nowMs uint64) ([]byte, *MasterKey, error) {
 	ub, pb := []byte(username), []byte(password)
+	defer clear(pb)
 	var tokBuf cantusBuffer
 	var mk uint64
 	negOne := int64(-1)
 	r, _, _ := procClefLoginPassword.Call(
 		uintptr(c.handle),
 		uintptr(unsafe.Pointer(&opusID[0])),
-		slicePtr(ub), uintptr(len(ub)),
-		slicePtr(pb), uintptr(len(pb)),
+		uintptr(sliceDataPtr(ub)), uintptr(len(ub)),
+		uintptr(sliceDataPtr(pb)), uintptr(len(pb)),
 		uintptr(negOne),
 		uintptr(nowMs),
 		uintptr(unsafe.Pointer(&tokBuf)),
 		uintptr(unsafe.Pointer(&mk)),
 	)
+	runtime.KeepAlive(&opusID)
+	runtime.KeepAlive(ub)
+	runtime.KeepAlive(pb)
+	runtime.KeepAlive(&tokBuf)
+	runtime.KeepAlive(&mk)
 	if err := checkStatus(r); err != nil {
 		return nil, nil, err
 	}
@@ -566,10 +658,12 @@ func (c *ClefService) VerifyToken(token []byte, nowMs uint64) ([16]byte, error) 
 	var uid [16]byte
 	r, _, _ := procClefVerifyToken.Call(
 		uintptr(c.handle),
-		slicePtr(token), uintptr(len(token)),
+		uintptr(sliceDataPtr(token)), uintptr(len(token)),
 		uintptr(nowMs),
 		uintptr(unsafe.Pointer(&uid[0])),
 	)
+	runtime.KeepAlive(token)
+	runtime.KeepAlive(&uid)
 	return uid, checkStatus(r)
 }
 
@@ -581,6 +675,7 @@ func NewBlindRelay() (*BlindRelay, error) {
 	}
 	var h uint64
 	r, _, _ := procCadenceRelayNew.Call(uintptr(unsafe.Pointer(&h)))
+	runtime.KeepAlive(&h)
 	if err := checkStatus(r); err != nil {
 		return nil, err
 	}
@@ -611,6 +706,10 @@ func NewCadenceMemory(opusID, octaveID, deviceID [16]byte, nowMs uint64) (*Caden
 		uintptr(nowMs),
 		uintptr(unsafe.Pointer(&h)),
 	)
+	runtime.KeepAlive(&opusID)
+	runtime.KeepAlive(&octaveID)
+	runtime.KeepAlive(&deviceID)
+	runtime.KeepAlive(&h)
 	if err := checkStatus(r); err != nil {
 		return nil, err
 	}
@@ -631,11 +730,15 @@ func (e *CadenceEngine) SetTextField(ak *AppKey, recID [16]byte, col, field, val
 	cb, fb, vb := []byte(col), []byte(field), []byte(val)
 	r, _, _ := procCadenceSetText.Call(
 		uintptr(e.handle), uintptr(ak.handle), uintptr(unsafe.Pointer(&recID[0])),
-		slicePtr(cb), uintptr(len(cb)),
-		slicePtr(fb), uintptr(len(fb)),
-		slicePtr(vb), uintptr(len(vb)),
+		uintptr(sliceDataPtr(cb)), uintptr(len(cb)),
+		uintptr(sliceDataPtr(fb)), uintptr(len(fb)),
+		uintptr(sliceDataPtr(vb)), uintptr(len(vb)),
 		uintptr(nowMs),
 	)
+	runtime.KeepAlive(&recID)
+	runtime.KeepAlive(cb)
+	runtime.KeepAlive(fb)
+	runtime.KeepAlive(vb)
 	return checkStatus(r)
 }
 
@@ -644,8 +747,11 @@ func (e *CadenceEngine) GetTextField(ak *AppKey, recID [16]byte, field string) (
 	var out cantusBuffer
 	r, _, _ := procCadenceGetText.Call(
 		uintptr(e.handle), uintptr(ak.handle), uintptr(unsafe.Pointer(&recID[0])),
-		slicePtr(fb), uintptr(len(fb)), uintptr(unsafe.Pointer(&out)),
+		uintptr(sliceDataPtr(fb)), uintptr(len(fb)), uintptr(unsafe.Pointer(&out)),
 	)
+	runtime.KeepAlive(&recID)
+	runtime.KeepAlive(fb)
+	runtime.KeepAlive(&out)
 	if err := checkStatus(r); err != nil {
 		return "", err
 	}
@@ -656,12 +762,16 @@ func (e *CadenceEngine) InsertCollabText(ak *AppKey, recID [16]byte, col, field 
 	cb, fb, tb := []byte(col), []byte(field), []byte(text)
 	r, _, _ := procCadenceInsertText.Call(
 		uintptr(e.handle), uintptr(ak.handle), uintptr(unsafe.Pointer(&recID[0])),
-		slicePtr(cb), uintptr(len(cb)),
-		slicePtr(fb), uintptr(len(fb)),
+		uintptr(sliceDataPtr(cb)), uintptr(len(cb)),
+		uintptr(sliceDataPtr(fb)), uintptr(len(fb)),
 		uintptr(pos),
-		slicePtr(tb), uintptr(len(tb)),
+		uintptr(sliceDataPtr(tb)), uintptr(len(tb)),
 		uintptr(nowMs),
 	)
+	runtime.KeepAlive(&recID)
+	runtime.KeepAlive(cb)
+	runtime.KeepAlive(fb)
+	runtime.KeepAlive(tb)
 	return checkStatus(r)
 }
 
@@ -669,8 +779,10 @@ func (e *CadenceEngine) SoftDelete(ak *AppKey, recID [16]byte, col string, nowMs
 	cb := []byte(col)
 	r, _, _ := procCadenceSoftDelete.Call(
 		uintptr(e.handle), uintptr(ak.handle), uintptr(unsafe.Pointer(&recID[0])),
-		slicePtr(cb), uintptr(len(cb)), uintptr(nowMs),
+		uintptr(sliceDataPtr(cb)), uintptr(len(cb)), uintptr(nowMs),
 	)
+	runtime.KeepAlive(&recID)
+	runtime.KeepAlive(cb)
 	return checkStatus(r)
 }
 
@@ -678,8 +790,10 @@ func (e *CadenceEngine) Restore(ak *AppKey, recID [16]byte, col string, nowMs ui
 	cb := []byte(col)
 	r, _, _ := procCadenceRestore.Call(
 		uintptr(e.handle), uintptr(ak.handle), uintptr(unsafe.Pointer(&recID[0])),
-		slicePtr(cb), uintptr(len(cb)), uintptr(nowMs),
+		uintptr(sliceDataPtr(cb)), uintptr(len(cb)), uintptr(nowMs),
 	)
+	runtime.KeepAlive(&recID)
+	runtime.KeepAlive(cb)
 	return checkStatus(r)
 }
 
@@ -687,8 +801,10 @@ func (e *CadenceEngine) Shred(ak *AppKey, recID [16]byte, col string, nowMs uint
 	cb := []byte(col)
 	r, _, _ := procCadenceShred.Call(
 		uintptr(e.handle), uintptr(ak.handle), uintptr(unsafe.Pointer(&recID[0])),
-		slicePtr(cb), uintptr(len(cb)), uintptr(nowMs),
+		uintptr(sliceDataPtr(cb)), uintptr(len(cb)), uintptr(nowMs),
 	)
+	runtime.KeepAlive(&recID)
+	runtime.KeepAlive(cb)
 	return checkStatus(r)
 }
 
@@ -698,6 +814,8 @@ func (e *CadenceEngine) RecordStatus(ak *AppKey, recID [16]byte) (uint8, error) 
 		uintptr(e.handle), uintptr(ak.handle), uintptr(unsafe.Pointer(&recID[0])),
 		uintptr(unsafe.Pointer(&st)),
 	)
+	runtime.KeepAlive(&recID)
+	runtime.KeepAlive(&st)
 	return st, checkStatus(r)
 }
 
@@ -706,10 +824,13 @@ func (e *CadenceEngine) SyncWith(relay *BlindRelay, cursor string, ak *AppKey, n
 	var pushed, applied uint64
 	r, _, _ := procCadenceSync.Call(
 		uintptr(e.handle), uintptr(relay.handle),
-		slicePtr(cb), uintptr(len(cb)),
+		uintptr(sliceDataPtr(cb)), uintptr(len(cb)),
 		uintptr(ak.handle), uintptr(nowMs),
 		uintptr(unsafe.Pointer(&pushed)), uintptr(unsafe.Pointer(&applied)),
 	)
+	runtime.KeepAlive(cb)
+	runtime.KeepAlive(&pushed)
+	runtime.KeepAlive(&applied)
 	return pushed, applied, checkStatus(r)
 }
 
@@ -718,10 +839,13 @@ func (e *CadenceEngine) SyncWithBroker(client *BrokerClient, cursor string, ak *
 	var pushed, applied uint64
 	r, _, _ := procCadenceSyncBroker.Call(
 		uintptr(e.handle), uintptr(client.handle),
-		slicePtr(cb), uintptr(len(cb)),
+		uintptr(sliceDataPtr(cb)), uintptr(len(cb)),
 		uintptr(ak.handle), uintptr(nowMs),
 		uintptr(unsafe.Pointer(&pushed)), uintptr(unsafe.Pointer(&applied)),
 	)
+	runtime.KeepAlive(cb)
+	runtime.KeepAlive(&pushed)
+	runtime.KeepAlive(&applied)
 	return pushed, applied, checkStatus(r)
 }
 
@@ -740,11 +864,15 @@ func StartBrokerInMemory(bindAddr string) (*BrokerServer, error) {
 	var addrBuf cantusBuffer
 	var vk [32]byte
 	r, _, _ := procBrokerStart.Call(
-		slicePtr(bb), uintptr(len(bb)),
+		uintptr(sliceDataPtr(bb)), uintptr(len(bb)),
 		uintptr(unsafe.Pointer(&h)),
 		uintptr(unsafe.Pointer(&addrBuf)),
 		uintptr(unsafe.Pointer(&vk[0])),
 	)
+	runtime.KeepAlive(bb)
+	runtime.KeepAlive(&h)
+	runtime.KeepAlive(&addrBuf)
+	runtime.KeepAlive(&vk)
 	if err := checkStatus(r); err != nil {
 		return nil, err
 	}
@@ -767,21 +895,20 @@ func (s *BrokerServer) Close() error {
 
 type BrokerClient struct{ handle uint64 }
 
-func ConnectBroker(addr string, expectedNodeVK *[32]byte) (*BrokerClient, error) {
+func ConnectBroker(addr string, expectedNodeVK [32]byte) (*BrokerClient, error) {
 	if err := ensureLoaded(); err != nil {
 		return nil, err
 	}
 	ab := []byte(addr)
-	var vkPtr uintptr
-	if expectedNodeVK != nil {
-		vkPtr = uintptr(unsafe.Pointer(&expectedNodeVK[0]))
-	}
 	var h uint64
 	r, _, _ := procBrokerConnect.Call(
-		slicePtr(ab), uintptr(len(ab)),
-		vkPtr,
+		uintptr(sliceDataPtr(ab)), uintptr(len(ab)),
+		uintptr(unsafe.Pointer(&expectedNodeVK[0])),
 		uintptr(unsafe.Pointer(&h)),
 	)
+	runtime.KeepAlive(ab)
+	runtime.KeepAlive(&expectedNodeVK)
+	runtime.KeepAlive(&h)
 	if err := checkStatus(r); err != nil {
 		return nil, err
 	}
@@ -791,6 +918,7 @@ func ConnectBroker(addr string, expectedNodeVK *[32]byte) (*BrokerClient, error)
 func (c *BrokerClient) ServerVersion() (string, error) {
 	var out cantusBuffer
 	r, _, _ := procBrokerServerVer.Call(uintptr(c.handle), uintptr(unsafe.Pointer(&out)))
+	runtime.KeepAlive(&out)
 	if err := checkStatus(r); err != nil {
 		return "", err
 	}
@@ -799,6 +927,7 @@ func (c *BrokerClient) ServerVersion() (string, error) {
 
 func (c *BrokerClient) RegisterUser(opusID, octaveID [16]byte, username, password string, nowMs uint64) ([16]byte, *MasterKey, string, error) {
 	ub, pb := []byte(username), []byte(password)
+	defer clear(pb)
 	var uid [16]byte
 	var mk uint64
 	var kitBuf cantusBuffer
@@ -806,13 +935,20 @@ func (c *BrokerClient) RegisterUser(opusID, octaveID [16]byte, username, passwor
 		uintptr(c.handle),
 		uintptr(unsafe.Pointer(&opusID[0])),
 		uintptr(unsafe.Pointer(&octaveID[0])),
-		slicePtr(ub), uintptr(len(ub)),
-		slicePtr(pb), uintptr(len(pb)),
+		uintptr(sliceDataPtr(ub)), uintptr(len(ub)),
+		uintptr(sliceDataPtr(pb)), uintptr(len(pb)),
 		uintptr(nowMs),
 		uintptr(unsafe.Pointer(&uid[0])),
 		uintptr(unsafe.Pointer(&mk)),
 		uintptr(unsafe.Pointer(&kitBuf)),
 	)
+	runtime.KeepAlive(&opusID)
+	runtime.KeepAlive(&octaveID)
+	runtime.KeepAlive(ub)
+	runtime.KeepAlive(pb)
+	runtime.KeepAlive(&uid)
+	runtime.KeepAlive(&mk)
+	runtime.KeepAlive(&kitBuf)
 	if err := checkStatus(r); err != nil {
 		return uid, nil, "", err
 	}
@@ -821,18 +957,24 @@ func (c *BrokerClient) RegisterUser(opusID, octaveID [16]byte, username, passwor
 
 func (c *BrokerClient) LoginPassword(opusID [16]byte, username, password string) ([]byte, *MasterKey, error) {
 	ub, pb := []byte(username), []byte(password)
+	defer clear(pb)
 	var tokBuf cantusBuffer
 	var mk uint64
 	negOne := int64(-1)
 	r, _, _ := procBrokerLoginPw.Call(
 		uintptr(c.handle),
 		uintptr(unsafe.Pointer(&opusID[0])),
-		slicePtr(ub), uintptr(len(ub)),
-		slicePtr(pb), uintptr(len(pb)),
+		uintptr(sliceDataPtr(ub)), uintptr(len(ub)),
+		uintptr(sliceDataPtr(pb)), uintptr(len(pb)),
 		uintptr(negOne),
 		uintptr(unsafe.Pointer(&tokBuf)),
 		uintptr(unsafe.Pointer(&mk)),
 	)
+	runtime.KeepAlive(&opusID)
+	runtime.KeepAlive(ub)
+	runtime.KeepAlive(pb)
+	runtime.KeepAlive(&tokBuf)
+	runtime.KeepAlive(&mk)
 	if err := checkStatus(r); err != nil {
 		return nil, nil, err
 	}
@@ -842,8 +984,9 @@ func (c *BrokerClient) LoginPassword(opusID [16]byte, username, password string)
 func (c *BrokerClient) Authenticate(token []byte) error {
 	r, _, _ := procBrokerAuth.Call(
 		uintptr(c.handle),
-		slicePtr(token), uintptr(len(token)),
+		uintptr(sliceDataPtr(token)), uintptr(len(token)),
 	)
+	runtime.KeepAlive(token)
 	return checkStatus(r)
 }
 
@@ -858,8 +1001,8 @@ func (c *BrokerClient) Close() error {
 }
 
 type LocalIpcServer struct {
-	handle     uint64
-	Descriptor []byte
+	handle         uint64
+	controllerDesc []byte
 }
 
 func StartLocalIpcUnlocked(mk *MasterKey, opusID, octaveID, userID [16]byte, nowMs, ttlMs uint64) (*LocalIpcServer, error) {
@@ -878,13 +1021,34 @@ func StartLocalIpcUnlocked(mk *MasterKey, opusID, octaveID, userID [16]byte, now
 		uintptr(unsafe.Pointer(&h)),
 		uintptr(unsafe.Pointer(&descBuf)),
 	)
+	runtime.KeepAlive(&opusID)
+	runtime.KeepAlive(&octaveID)
+	runtime.KeepAlive(&userID)
+	runtime.KeepAlive(&h)
+	runtime.KeepAlive(&descBuf)
 	if err := checkStatus(r); err != nil {
 		return nil, err
 	}
 	return &LocalIpcServer{
-		handle:     h,
-		Descriptor: takeAndFree(&descBuf),
+		handle:         h,
+		controllerDesc: takeAndFree(&descBuf),
 	}, nil
+}
+
+// TakeControllerDescriptor returns the privileged controller descriptor bytes once and wipes the
+// server's cached copy so the controller bearer token is not retained indefinitely in Go memory.
+func (s *LocalIpcServer) TakeControllerDescriptor() ([]byte, error) {
+	if s == nil || len(s.controllerDesc) == 0 {
+		return nil, &Error{
+			Status:  StatusInvalidArgument,
+			Message: "controller descriptor has already been taken or server is closed",
+		}
+	}
+	out := make([]byte, len(s.controllerDesc))
+	copy(out, s.controllerDesc)
+	clear(s.controllerDesc)
+	s.controllerDesc = nil
+	return out, nil
 }
 
 func (s *LocalIpcServer) IssueAppDescriptor(appID string) ([]byte, error) {
@@ -892,17 +1056,42 @@ func (s *LocalIpcServer) IssueAppDescriptor(appID string) ([]byte, error) {
 	var descBuf cantusBuffer
 	r, _, _ := procIpcIssueAppDesc.Call(
 		uintptr(s.handle),
-		slicePtr(ab), uintptr(len(ab)),
+		uintptr(sliceDataPtr(ab)), uintptr(len(ab)),
 		uintptr(unsafe.Pointer(&descBuf)),
 	)
+	runtime.KeepAlive(ab)
+	runtime.KeepAlive(&descBuf)
 	if err := checkStatus(r); err != nil {
 		return nil, err
 	}
 	return takeAndFree(&descBuf), nil
 }
 
+func (s *LocalIpcServer) RevokeAppToken(appID string) (bool, error) {
+	ab := []byte(appID)
+	var revoked byte
+	r, _, _ := procIpcRevokeAppToken.Call(
+		uintptr(s.handle),
+		uintptr(sliceDataPtr(ab)), uintptr(len(ab)),
+		uintptr(unsafe.Pointer(&revoked)),
+	)
+	runtime.KeepAlive(ab)
+	runtime.KeepAlive(&revoked)
+	if err := checkStatus(r); err != nil {
+		return false, err
+	}
+	return revoked != 0, nil
+}
+
 func (s *LocalIpcServer) Close() error {
-	if s == nil || s.handle == 0 {
+	if s == nil {
+		return nil
+	}
+	if len(s.controllerDesc) > 0 {
+		clear(s.controllerDesc)
+		s.controllerDesc = nil
+	}
+	if s.handle == 0 {
 		return nil
 	}
 	h := s.handle
@@ -919,9 +1108,11 @@ func ConnectLocalIpc(descriptor []byte) (*LocalIpcClient, error) {
 	}
 	var h uint64
 	r, _, _ := procIpcClientConnect.Call(
-		slicePtr(descriptor), uintptr(len(descriptor)),
+		uintptr(sliceDataPtr(descriptor)), uintptr(len(descriptor)),
 		uintptr(unsafe.Pointer(&h)),
 	)
+	runtime.KeepAlive(descriptor)
+	runtime.KeepAlive(&h)
 	if err := checkStatus(r); err != nil {
 		return nil, err
 	}
@@ -934,11 +1125,14 @@ func (c *LocalIpcClient) RequestAppKey(appID string, nowMs uint64) (*AppKey, []b
 	var tokBuf cantusBuffer
 	r, _, _ := procIpcRequestAppKey.Call(
 		uintptr(c.handle),
-		slicePtr(ab), uintptr(len(ab)),
+		uintptr(sliceDataPtr(ab)), uintptr(len(ab)),
 		uintptr(nowMs),
 		uintptr(unsafe.Pointer(&akH)),
 		uintptr(unsafe.Pointer(&tokBuf)),
 	)
+	runtime.KeepAlive(ab)
+	runtime.KeepAlive(&akH)
+	runtime.KeepAlive(&tokBuf)
 	if err := checkStatus(r); err != nil {
 		return nil, nil, err
 	}

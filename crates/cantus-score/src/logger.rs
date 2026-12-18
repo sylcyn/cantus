@@ -269,13 +269,13 @@ impl ScoreLogger {
         )?;
 
         let mut succeeded_sinks = 0usize;
-        let mut failed_sinks = 0usize;
+        let mut failed_sink_indices = Vec::new();
         let mut first_err: Option<ScoreError> = None;
-        for sink in &self.sinks {
+        for (sink_idx, sink) in self.sinks.iter().enumerate() {
             match sink.write_entry(&entry) {
                 Ok(()) => succeeded_sinks += 1,
                 Err(err) => {
-                    failed_sinks += 1;
+                    failed_sink_indices.push(sink_idx);
                     if first_err.is_none() {
                         first_err = Some(err);
                     }
@@ -291,10 +291,12 @@ impl ScoreLogger {
         drop(tip_guard);
         if let Some(err) = first_err {
             if succeeded_sinks > 0 {
+                let failed_sinks = failed_sink_indices.len();
                 return Err(ScoreError::PartialWrite {
                     entry: Box::new(entry),
                     succeeded_sinks,
                     failed_sinks,
+                    failed_sink_indices,
                     cause: Box::new(err),
                 });
             }

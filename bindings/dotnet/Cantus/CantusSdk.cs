@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 
 namespace Cantus.Core
@@ -127,13 +128,20 @@ namespace Cantus.Fermata
         public static MasterKeyHandle RecoverMasterKey(string printableKit, byte[] wrappedMasterKey)
         {
             byte[] kitBytes = Encoding.UTF8.GetBytes(printableKit);
-            NativeMethods.CheckStatus(NativeMethods.cantus_recovery_kit_unwrap(
-                kitBytes,
-                (nuint)kitBytes.Length,
-                wrappedMasterKey,
-                (nuint)wrappedMasterKey.Length,
-                out ulong handle));
-            return new MasterKeyHandle(handle);
+            try
+            {
+                NativeMethods.CheckStatus(NativeMethods.cantus_recovery_kit_unwrap(
+                    kitBytes,
+                    (nuint)kitBytes.Length,
+                    wrappedMasterKey,
+                    (nuint)wrappedMasterKey.Length,
+                    out ulong handle));
+                return new MasterKeyHandle(handle);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(kitBytes);
+            }
         }
 
         private static void ValidateId16(byte[] id, string paramName)
@@ -317,13 +325,20 @@ namespace Cantus.Clef
         {
             byte[] uBytes = Encoding.UTF8.GetBytes(username);
             byte[] pBytes = Encoding.UTF8.GetBytes(password);
-            byte[] userId = new byte[16];
-            CantusBuffer kitBuf = default;
-            NativeMethods.CheckStatus(NativeMethods.cantus_clef_register_user(
-                _handle.RawId, opusId16, octaveId16, uBytes, (nuint)uBytes.Length,
-                pBytes, (nuint)pBytes.Length, nowMs, userId, out ulong mkHandle, ref kitBuf));
-            string kit = Encoding.UTF8.GetString(NativeMethods.TakeAndFree(ref kitBuf));
-            return new RegisteredAccount(userId, new MasterKeyHandle(mkHandle), kit);
+            try
+            {
+                byte[] userId = new byte[16];
+                CantusBuffer kitBuf = default;
+                NativeMethods.CheckStatus(NativeMethods.cantus_clef_register_user(
+                    _handle.RawId, opusId16, octaveId16, uBytes, (nuint)uBytes.Length,
+                    pBytes, (nuint)pBytes.Length, nowMs, userId, out ulong mkHandle, ref kitBuf));
+                string kit = Encoding.UTF8.GetString(NativeMethods.TakeAndFree(ref kitBuf));
+                return new RegisteredAccount(userId, new MasterKeyHandle(mkHandle), kit);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(pBytes);
+            }
         }
 
         /// <summary>Offloads Argon2id user registration to the .NET thread pool to keep UI/request threads responsive.</summary>
@@ -345,13 +360,20 @@ namespace Cantus.Clef
         {
             byte[] uBytes = Encoding.UTF8.GetBytes(username);
             byte[] pBytes = Encoding.UTF8.GetBytes(password);
-            CantusBuffer tokBuf = default;
-            long totpArg = totpCode.HasValue ? totpCode.Value : -1;
-            NativeMethods.CheckStatus(NativeMethods.cantus_clef_login_password(
-                _handle.RawId, opusId16, uBytes, (nuint)uBytes.Length,
-                pBytes, (nuint)pBytes.Length, totpArg, nowMs, ref tokBuf, out ulong mkHandle));
-            byte[] tok = NativeMethods.TakeAndFree(ref tokBuf);
-            return new LoginResult(tok, new MasterKeyHandle(mkHandle));
+            try
+            {
+                CantusBuffer tokBuf = default;
+                long totpArg = totpCode.HasValue ? totpCode.Value : -1;
+                NativeMethods.CheckStatus(NativeMethods.cantus_clef_login_password(
+                    _handle.RawId, opusId16, uBytes, (nuint)uBytes.Length,
+                    pBytes, (nuint)pBytes.Length, totpArg, nowMs, ref tokBuf, out ulong mkHandle));
+                byte[] tok = NativeMethods.TakeAndFree(ref tokBuf);
+                return new LoginResult(tok, new MasterKeyHandle(mkHandle));
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(pBytes);
+            }
         }
 
         /// <summary>Offloads Argon2id password login to the .NET thread pool to keep UI/request threads responsive.</summary>
@@ -571,10 +593,11 @@ namespace Cantus.Broker
 
         private BrokerClient(ulong raw) => Handle = new BrokerClientHandle(raw);
 
-        public static BrokerClient Connect(string addr, byte[]? expectedNodeVerifyingKey = null)
+        public static BrokerClient Connect(string addr, byte[] expectedNodeVerifyingKey)
         {
             NativeMethods.EnsureAbiCompatible();
-            if (expectedNodeVerifyingKey is not null && expectedNodeVerifyingKey.Length != 32)
+            ArgumentNullException.ThrowIfNull(expectedNodeVerifyingKey);
+            if (expectedNodeVerifyingKey.Length != 32)
             {
                 throw new ArgumentException("Verifying key must be exactly 32 bytes.", nameof(expectedNodeVerifyingKey));
             }
@@ -587,7 +610,7 @@ namespace Cantus.Broker
         /// <summary>Connects and completes the mutually authenticated Fermata TCP handshake off the calling thread.</summary>
         public static Task<BrokerClient> ConnectAsync(
             string addr,
-            byte[]? expectedNodeVerifyingKey = null,
+            byte[] expectedNodeVerifyingKey,
             CancellationToken cancellationToken = default) =>
             Task.Run(() => Connect(addr, expectedNodeVerifyingKey), cancellationToken);
 
@@ -611,13 +634,20 @@ namespace Cantus.Broker
         {
             byte[] uBytes = Encoding.UTF8.GetBytes(username);
             byte[] pBytes = Encoding.UTF8.GetBytes(password);
-            byte[] userId = new byte[16];
-            CantusBuffer kitBuf = default;
-            NativeMethods.CheckStatus(NativeMethods.cantus_broker_client_register_user(
-                Handle.RawId, opusId16, octaveId16, uBytes, (nuint)uBytes.Length,
-                pBytes, (nuint)pBytes.Length, nowMs, userId, out ulong mkHandle, ref kitBuf));
-            string kit = Encoding.UTF8.GetString(NativeMethods.TakeAndFree(ref kitBuf));
-            return new Cantus.Clef.RegisteredAccount(userId, new MasterKeyHandle(mkHandle), kit);
+            try
+            {
+                byte[] userId = new byte[16];
+                CantusBuffer kitBuf = default;
+                NativeMethods.CheckStatus(NativeMethods.cantus_broker_client_register_user(
+                    Handle.RawId, opusId16, octaveId16, uBytes, (nuint)uBytes.Length,
+                    pBytes, (nuint)pBytes.Length, nowMs, userId, out ulong mkHandle, ref kitBuf));
+                string kit = Encoding.UTF8.GetString(NativeMethods.TakeAndFree(ref kitBuf));
+                return new Cantus.Clef.RegisteredAccount(userId, new MasterKeyHandle(mkHandle), kit);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(pBytes);
+            }
         }
 
         public Task<Cantus.Clef.RegisteredAccount> RegisterUserAsync(
@@ -637,12 +667,19 @@ namespace Cantus.Broker
         {
             byte[] uBytes = Encoding.UTF8.GetBytes(username);
             byte[] pBytes = Encoding.UTF8.GetBytes(password);
-            CantusBuffer tokBuf = default;
-            long totpArg = totpCode.HasValue ? totpCode.Value : -1;
-            NativeMethods.CheckStatus(NativeMethods.cantus_broker_client_login_password(
-                Handle.RawId, opusId16, uBytes, (nuint)uBytes.Length,
-                pBytes, (nuint)pBytes.Length, totpArg, ref tokBuf, out ulong mkHandle));
-            return new Cantus.Clef.LoginResult(NativeMethods.TakeAndFree(ref tokBuf), new MasterKeyHandle(mkHandle));
+            try
+            {
+                CantusBuffer tokBuf = default;
+                long totpArg = totpCode.HasValue ? totpCode.Value : -1;
+                NativeMethods.CheckStatus(NativeMethods.cantus_broker_client_login_password(
+                    Handle.RawId, opusId16, uBytes, (nuint)uBytes.Length,
+                    pBytes, (nuint)pBytes.Length, totpArg, ref tokBuf, out ulong mkHandle));
+                return new Cantus.Clef.LoginResult(NativeMethods.TakeAndFree(ref tokBuf), new MasterKeyHandle(mkHandle));
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(pBytes);
+            }
         }
 
         public Task<Cantus.Clef.LoginResult> LoginPasswordAsync(
@@ -677,13 +714,12 @@ namespace Cantus.Clef
     public sealed class LocalIpcServer : IDisposable
     {
         private readonly LocalIpcServerHandle _handle;
-
-        public byte[] DescriptorBytes { get; }
+        private byte[]? _controllerDescriptor;
 
         private LocalIpcServer(ulong raw, byte[] descriptorBytes)
         {
             _handle = new LocalIpcServerHandle(raw);
-            DescriptorBytes = descriptorBytes;
+            _controllerDescriptor = descriptorBytes;
         }
 
         public static LocalIpcServer StartUnlocked(
@@ -701,6 +737,22 @@ namespace Cantus.Clef
             return new LocalIpcServer(h, NativeMethods.TakeAndFree(ref descBuf));
         }
 
+        /// <summary>
+        /// Returns the privileged controller descriptor bytes once and wipes the server's cached copy
+        /// so the controller bearer token is not retained indefinitely in managed memory.
+        /// </summary>
+        public byte[] TakeControllerDescriptor()
+        {
+            if (_controllerDescriptor is null)
+            {
+                throw new InvalidOperationException("Controller descriptor has already been taken or server is disposed.");
+            }
+            byte[] copy = (byte[])_controllerDescriptor.Clone();
+            CryptographicOperations.ZeroMemory(_controllerDescriptor);
+            _controllerDescriptor = null;
+            return copy;
+        }
+
         public byte[] IssueAppDescriptor(string appId)
         {
             byte[] appBytes = Encoding.UTF8.GetBytes(appId);
@@ -710,7 +762,23 @@ namespace Cantus.Clef
             return NativeMethods.TakeAndFree(ref descBuf);
         }
 
-        public void Dispose() => _handle.Dispose();
+        public bool RevokeAppToken(string appId)
+        {
+            byte[] appBytes = Encoding.UTF8.GetBytes(appId);
+            NativeMethods.CheckStatus(NativeMethods.cantus_ipc_server_revoke_app_token(
+                _handle.RawId, appBytes, (nuint)appBytes.Length, out byte revoked));
+            return revoked != 0;
+        }
+
+        public void Dispose()
+        {
+            if (_controllerDescriptor is not null)
+            {
+                CryptographicOperations.ZeroMemory(_controllerDescriptor);
+                _controllerDescriptor = null;
+            }
+            _handle.Dispose();
+        }
     }
 
     /// <summary>Mode 2 cross-process local OS IPC client requesting isolated per-app keys.</summary>

@@ -10,7 +10,8 @@ use cantus_fermata::{KeyId, SigningKeyPair, VerifyingKey};
 use crate::error::ClefError;
 
 const TOKEN_MAGIC: &[u8; 4] = b"CLFT";
-const TOKEN_VERSION: u8 = 1;
+const TOKEN_VERSION_V1: u8 = 1;
+const TOKEN_VERSION_V2: u8 = 2;
 
 /// Maximum permitted future clock skew on `IdentityClaims::issued_at_ms` (5 minutes).
 pub const MAX_TOKEN_CLOCK_SKEW_MS: u64 = 5 * 60 * 1_000;
@@ -32,6 +33,9 @@ pub struct IdentityClaims {
     pub issued_at_ms: u64,
     /// Token expiration timestamp in Unix milliseconds.
     pub expires_at_ms: u64,
+    /// Optional target service/app audience (e.g., `Some("cantus-broker")` or `Some("app:todo")`)
+    /// bound into the `Ed25519` signature to prevent cross-service token replay.
+    pub audience: Option<String>,
 }
 
 impl IdentityClaims {
@@ -42,9 +46,14 @@ impl IdentityClaims {
 
     fn encode_canonical(&self) -> Result<Vec<u8>, ClefError> {
         let group_count = u32::try_from(self.groups.len()).map_err(|_| ClefError::TokenInvalid)?;
-        let mut enc = WireEncoder::with_capacity(128 + self.groups.len() * 17);
+        let mut enc = WireEncoder::with_capacity(144 + self.groups.len() * 17);
         enc.write_bytes(TOKEN_MAGIC)?;
-        enc.write_u8(TOKEN_VERSION);
+        let version = if self.audience.is_some() {
+            TOKEN_VERSION_V2
+        } else {
+            TOKEN_VERSION_V1
+        };
+        enc.write_u8(version);
         enc.write_bytes(&self.token_id)?;
         enc.write_id16(self.user_id.as_bytes());
         enc.write_id16(self.opus_id.as_bytes());
@@ -55,6 +64,9 @@ impl IdentityClaims {
         }
         enc.write_u64(self.issued_at_ms);
         enc.write_u64(self.expires_at_ms);
+        if let Some(ref aud) = self.audience {
+            enc.write_str(aud)?;
+        }
         Ok(enc.finish())
     }
 
@@ -63,7 +75,8 @@ impl IdentityClaims {
         if dec.read_bytes()? != TOKEN_MAGIC {
             return Err(ClefError::TokenInvalid);
         }
-        if dec.read_u8()? != TOKEN_VERSION {
+        let ver = dec.read_u8()?;
+        if ver != TOKEN_VERSION_V1 && ver != TOKEN_VERSION_V2 {
             return Err(ClefError::TokenInvalid);
         }
         let token_id: [u8; 16] = dec
@@ -84,6 +97,11 @@ impl IdentityClaims {
         dec.exit_array();
         let issued_at_ms = dec.read_u64()?;
         let expires_at_ms = dec.read_u64()?;
+        let audience = if ver == TOKEN_VERSION_V2 {
+            Some(dec.read_str()?.to_owned())
+        } else {
+            None
+        };
         dec.finish()?;
 
         Ok(Self {
@@ -94,6 +112,7 @@ impl IdentityClaims {
             groups,
             issued_at_ms,
             expires_at_ms,
+            audience,
         })
     }
 }
@@ -158,6 +177,36 @@ impl IdentityToken {
         Ok(())
     }
 
+    /// Verifies the token offline AND requires an exact matching `audience` claim.
+    pub fn verify_audience(
+        &self,
+        authority_vk: &VerifyingKey,
+        expected_audience: &str,
+        now_ms: u64,
+    ) -> Result<(), ClefError> {
+        self.verify(authority_vk, now_ms)?;
+        if self.claims.audience.as_deref() != Some(expected_audience) {
+            return Err(ClefError::Unauthorized);
+        }
+        Ok(())
+    }
+
+    /// Verifies the token offline AND enforces exact `(opus_id, octave_id, audience)` binding.
+    pub fn verify_for_scope_and_audience(
+        &self,
+        authority_vk: &VerifyingKey,
+        expected_opus: OpusId,
+        expected_octave: OctaveId,
+        expected_audience: &str,
+        now_ms: u64,
+    ) -> Result<(), ClefError> {
+        self.verify_for_scope(authority_vk, expected_opus, expected_octave, now_ms)?;
+        if self.claims.audience.as_deref() != Some(expected_audience) {
+            return Err(ClefError::Unauthorized);
+        }
+        Ok(())
+    }
+
     /// Convenience helper for simple apps that only require coarse group membership checks.
     pub fn in_group(&self, group_id: GroupId) -> bool {
         self.claims.in_group(group_id)
@@ -211,6 +260,7 @@ mod tests {
             groups: vec![admins],
             issued_at_ms: 1_000,
             expires_at_ms: 5_000,
+            audience: Some("cantus-broker".to_owned()),
         };
 
         let token = IdentityToken::sign(claims, &authority)?;
@@ -218,6 +268,17 @@ mod tests {
         let decoded = IdentityToken::from_bytes(&wire)?;
 
         decoded.verify(&authority.verifying_key(), 2_500)?;
+        decoded.verify_for_scope_and_audience(
+            &authority.verifying_key(),
+            OpusId::DEFAULT,
+            OctaveId::DEFAULT,
+            "cantus-broker",
+            2_500,
+        )?;
+        assert_eq!(
+            decoded.verify_audience(&authority.verifying_key(), "other-service", 2_500),
+            Err(ClefError::Unauthorized)
+        );
         assert!(decoded.in_group(admins));
         assert!(!decoded.in_group(billing));
 
@@ -237,6 +298,7 @@ mod tests {
                 groups: vec![admins],
                 issued_at_ms: 10_000_000,
                 expires_at_ms: 20_000_000,
+                audience: None,
             },
             &authority,
         )?;

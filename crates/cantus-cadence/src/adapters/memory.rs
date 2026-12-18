@@ -216,6 +216,7 @@ impl CadenceStore for MemoryCadenceStore {
         let mut s = self.write()?;
         for rec_id in purges {
             s.ops.retain(|_, op| op.record_id != *rec_id);
+            s.quarantined.retain(|_, q| q.envelope.record_id != *rec_id);
         }
         for op in ops {
             s.ops.entry(op.op_id).or_insert_with(|| op.clone());
@@ -226,25 +227,28 @@ impl CadenceStore for MemoryCadenceStore {
         Ok(())
     }
 
-    fn save_quarantined_op(&self, item: &QuarantinedOpEnvelope) -> Result<(), CadenceError> {
+    fn save_quarantined_op(&self, item: &QuarantinedOpEnvelope) -> Result<bool, CadenceError> {
         let mut s = self.write()?;
         let key = (
             item.envelope.opus_id,
             item.envelope.octave_id,
             item.envelope.op_id,
         );
-        if !s.quarantined.contains_key(&key)
-            && s.quarantined.len() >= MAX_PERSISTED_QUARANTINE
-            && let Some(oldest_key) = s
+        if !s.quarantined.contains_key(&key) {
+            let octave_count = s
                 .quarantined
-                .iter()
-                .min_by_key(|(_, v)| v.quarantined_at_ms)
-                .map(|(k, _)| *k)
-        {
-            s.quarantined.remove(&oldest_key);
+                .keys()
+                .filter(|(oid, oct, _)| {
+                    *oid == item.envelope.opus_id && *oct == item.envelope.octave_id
+                })
+                .count();
+            if octave_count >= MAX_PERSISTED_QUARANTINE {
+                // Never evict existing potentially-decryptable ops in this or any other Octave.
+                return Ok(false);
+            }
         }
         s.quarantined.insert(key, item.clone());
-        Ok(())
+        Ok(true)
     }
 
     fn list_quarantined_ops(
@@ -274,6 +278,20 @@ impl CadenceStore for MemoryCadenceStore {
             .quarantined
             .remove(&(opus_id, octave_id, op_id))
             .is_some())
+    }
+
+    fn purge_quarantined_for_record(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        record_id: RecordId,
+    ) -> Result<usize, CadenceError> {
+        let mut s = self.write()?;
+        let before = s.quarantined.len();
+        s.quarantined.retain(|(oid, oct, _), item| {
+            !(*oid == opus_id && *oct == octave_id && item.envelope.record_id == record_id)
+        });
+        Ok(before.saturating_sub(s.quarantined.len()))
     }
 
     fn queue_pending_purge(&self, purge: &PendingRecordPurge) -> Result<(), CadenceError> {

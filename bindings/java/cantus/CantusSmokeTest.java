@@ -91,7 +91,12 @@ public final class CantusSmokeTest {
 
         // Clef ZK identity + Cadence CRDT sync + Trash/Shred lifecycle
         long t0 = 1_766_000_000_000L;
-        try (CantusNative.ClefService clef = CantusNative.ClefService.createInMemory(true);
+        boolean fastKdfBlocked = false;
+        try (CantusNative.ClefService _ = CantusNative.ClefService.createInMemory(true)) {}
+        catch (CantusNative.CantusException ex) { fastKdfBlocked = ex.status() == CantusNative.STATUS_INVALID_ARGUMENT; }
+        check(fastKdfBlocked, "production FFI build must reject fastTestKdf=true");
+
+        try (CantusNative.ClefService clef = CantusNative.ClefService.createInMemory(false);
              CantusNative.RegisteredUser reg = clef.registerUser(
                  CantusNative.DEFAULT_ID, CantusNative.DEFAULT_ID, "java_alice", "Strong!Pass99#Java", t0);
              CantusNative.LoginSession login = clef.loginPassword(
@@ -149,42 +154,56 @@ public final class CantusSmokeTest {
                 }
             }
 
-            // Mode 2 cross-process LocalIpcServer / LocalIpcClient per-app isolation + Lock
+            // Mode 2 cross-process LocalIpcServer / LocalIpcClient per-app isolation + Revoke + Lock
             try (CantusNative.LocalIpcServer ipcSrv = CantusNative.LocalIpcServer.startUnlocked(
-                     login.masterKey(), opus, octHome, alice, t0, 60_000L);
-                 CantusNative.LocalIpcClient ipcCtrl = CantusNative.LocalIpcClient.connect(ipcSrv.descriptorBytes());
-                 CantusNative.LocalIpcClient ipcTodoCli = CantusNative.LocalIpcClient.connect(ipcSrv.issueAppDescriptor("todo"));
-                 CantusNative.LocalIpcClient ipcContactsCli = CantusNative.LocalIpcClient.connect(ipcSrv.issueAppDescriptor("contacts"))) {
-                boolean ctrlDenied = false;
-                try (CantusNative.AppSessionGrant _ = ipcCtrl.requestAppKey("todo", t0 + 50)) {}
-                catch (CantusNative.CantusException ex) { ctrlDenied = ex.status() == CantusNative.STATUS_DECRYPTION_FAILED; }
-                check(ctrlDenied, "controller descriptor must not mint app keys by default");
+                     login.masterKey(), opus, octHome, alice, t0, 60_000L)) {
+                byte[] ctrlDesc = ipcSrv.takeControllerDescriptor();
+                boolean secondTakeRejected = false;
+                try { ipcSrv.takeControllerDescriptor(); }
+                catch (IllegalStateException ex) { secondTakeRejected = true; }
+                check(secondTakeRejected, "controller descriptor must be exposed once");
 
-                boolean crossDenied = false;
-                try (CantusNative.AppSessionGrant _ = ipcTodoCli.requestAppKey("contacts", t0 + 50)) {}
-                catch (CantusNative.CantusException ex) { crossDenied = ex.status() == CantusNative.STATUS_DECRYPTION_FAILED; }
-                check(crossDenied, "app-scoped IPC client must not mint sibling app keys");
+                try (CantusNative.LocalIpcClient ipcCtrl = CantusNative.LocalIpcClient.connect(ctrlDesc);
+                     CantusNative.LocalIpcClient ipcTodoCli = CantusNative.LocalIpcClient.connect(ipcSrv.issueAppDescriptor("todo"));
+                     CantusNative.LocalIpcClient ipcContactsCli = CantusNative.LocalIpcClient.connect(ipcSrv.issueAppDescriptor("contacts"))) {
+                    Arrays.fill(ctrlDesc, (byte) 0);
+                    boolean ctrlDenied = false;
+                    try (CantusNative.AppSessionGrant _ = ipcCtrl.requestAppKey("todo", t0 + 50)) {}
+                    catch (CantusNative.CantusException ex) { ctrlDenied = ex.status() == CantusNative.STATUS_DECRYPTION_FAILED; }
+                    check(ctrlDenied, "controller descriptor must not mint app keys by default");
 
-                boolean appLockDenied = false;
-                try { ipcTodoCli.lock(); }
-                catch (CantusNative.CantusException ex) { appLockDenied = ex.status() == CantusNative.STATUS_DECRYPTION_FAILED; }
-                check(appLockDenied, "app-scoped IPC client must not lock vault daemon");
+                    boolean crossDenied = false;
+                    try (CantusNative.AppSessionGrant _ = ipcTodoCli.requestAppKey("contacts", t0 + 50)) {}
+                    catch (CantusNative.CantusException ex) { crossDenied = ex.status() == CantusNative.STATUS_DECRYPTION_FAILED; }
+                    check(crossDenied, "app-scoped IPC client must not mint sibling app keys");
 
-                try (CantusNative.AppSessionGrant todoGrant = ipcTodoCli.requestAppKey("todo", t0 + 50);
-                     CantusNative.AppSessionGrant contactsGrant = ipcContactsCli.requestAppKey("contacts", t0 + 50)) {
-                    check(todoGrant.tokenBytes().length > 0 && contactsGrant.tokenBytes().length > 0, "ipc tokens");
-                    byte[] ipcEnv = todoGrant.appKey().seal(opus, octHome, rec, 1L, pt, CantusNative.PADDING_BUCKET_256);
-                    check(Arrays.equals(todoGrant.appKey().open(opus, octHome, rec, 1L, ipcEnv), pt), "ipc open");
-                    boolean isolated = false;
-                    try { contactsGrant.appKey().open(opus, octHome, rec, 1L, ipcEnv); }
-                    catch (CantusNative.CantusException ex) { isolated = ex.status() == CantusNative.STATUS_NOT_FOUND; }
-                    check(isolated, "ipc cross-app isolation");
+                    boolean appLockDenied = false;
+                    try { ipcTodoCli.lock(); }
+                    catch (CantusNative.CantusException ex) { appLockDenied = ex.status() == CantusNative.STATUS_DECRYPTION_FAILED; }
+                    check(appLockDenied, "app-scoped IPC client must not lock vault daemon");
+
+                    try (CantusNative.AppSessionGrant todoGrant = ipcTodoCli.requestAppKey("todo", t0 + 50);
+                         CantusNative.AppSessionGrant contactsGrant = ipcContactsCli.requestAppKey("contacts", t0 + 50)) {
+                        check(todoGrant.tokenBytes().length > 0 && contactsGrant.tokenBytes().length > 0, "ipc tokens");
+                        byte[] ipcEnv = todoGrant.appKey().seal(opus, octHome, rec, 1L, pt, CantusNative.PADDING_BUCKET_256);
+                        check(Arrays.equals(todoGrant.appKey().open(opus, octHome, rec, 1L, ipcEnv), pt), "ipc open");
+                        boolean isolated = false;
+                        try { contactsGrant.appKey().open(opus, octHome, rec, 1L, ipcEnv); }
+                        catch (CantusNative.CantusException ex) { isolated = ex.status() == CantusNative.STATUS_NOT_FOUND; }
+                        check(isolated, "ipc cross-app isolation");
+                    }
+                    check(ipcSrv.revokeAppToken("contacts"), "revokeAppToken(contacts) must return true");
+                    boolean revokedBlocked = false;
+                    try (CantusNative.AppSessionGrant _ = ipcContactsCli.requestAppKey("contacts", t0 + 70)) {}
+                    catch (CantusNative.CantusException ex) { revokedBlocked = ex.status() == CantusNative.STATUS_DECRYPTION_FAILED; }
+                    check(revokedBlocked, "revoked app token must reject subsequent grants");
+
+                    ipcCtrl.lock();
+                    boolean lockedOut = false;
+                    try (CantusNative.AppSessionGrant _ = ipcTodoCli.requestAppKey("todo", t0 + 90)) {}
+                    catch (CantusNative.CantusException ex) { lockedOut = ex.status() == CantusNative.STATUS_DECRYPTION_FAILED; }
+                    check(lockedOut, "ipc lock must reject subsequent grants");
                 }
-                ipcCtrl.lock();
-                boolean lockedOut = false;
-                try (CantusNative.AppSessionGrant _ = ipcTodoCli.requestAppKey("todo", t0 + 90)) {}
-                catch (CantusNative.CantusException ex) { lockedOut = ex.status() == CantusNative.STATUS_DECRYPTION_FAILED; }
-                check(lockedOut, "ipc lock must reject subsequent grants");
             }
         }
 

@@ -362,6 +362,12 @@ int32_t cantus_ipc_server_issue_app_descriptor(
     size_t app_id_len,
     CantusBuffer *out_descriptor_bytes
 );
+int32_t cantus_ipc_server_revoke_app_token(
+    uint64_t server_handle,
+    const uint8_t *app_id_ptr,
+    size_t app_id_len,
+    uint8_t *out_revoked
+);
 int32_t cantus_ipc_client_connect(
     const uint8_t *descriptor_ptr,
     size_t descriptor_len,

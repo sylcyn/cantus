@@ -14,10 +14,17 @@
 //!   SID DACL (`D:P(A;;GA;;;<USER_SID>)`), layered with a pinned `Ed25519`
 //!   `cantus-fermata::channel` Noise session, per-app 256-bit bearer tokens, and atomic
 //!   owner-only NTFS DACL descriptor files.
-//! * **Per-app least privilege**: Each application receives its own [`IpcTokenScope::App`]
-//!   descriptor from [`LocalIpcServer::issue_app_descriptor`] and can ONLY request keys for its
-//!   bound `app_id`. Only the privileged [`IpcTokenScope::Controller`] descriptor may invoke
-//!   [`LocalIpcClient::lock`].
+//! * **Per-app least privilege & OS trust boundary**: Each application receives its own
+//!   [`IpcTokenScope::App`] descriptor from [`LocalIpcServer::issue_app_descriptor`] and can ONLY
+//!   request keys for its bound `app_id`. Only the privileged [`IpcTokenScope::Controller`]
+//!   descriptor may invoke [`LocalIpcClient::lock`].
+//!   **Important OS trust boundary**: OS file permissions (`0600` on Unix, owner-only NTFS DACL
+//!   and pipe DACL on Windows) enforce isolation strictly across **different OS user accounts**.
+//!   Unsandboxed processes running under the **same** OS user account share a single OS security
+//!   boundary and can read descriptor files owned by that user (including the controller
+//!   descriptor); deploy OS sandboxes (e.g., Windows `AppContainers`, macOS App Sandbox, Linux
+//!   containers/namespaces, or dedicated service accounts) or keep descriptors in-memory across
+//!   inherited IPC channels when stronger same-user process isolation is required.
 //! * **Server-side wall clock**: Token expiration is always evaluated against the daemon's own
 //!   clock (never a client-supplied timestamp).
 
@@ -1030,6 +1037,7 @@ mod tests {
                 groups: Vec::new(),
                 issued_at_ms: now_ms,
                 expires_at_ms: now_ms + 60_000,
+                audience: None,
             },
             &auth_kp,
         )?;
@@ -1068,8 +1076,14 @@ mod tests {
             for desc_file in [&ctrl_path, &todo_path] {
                 let sddl = cantus_core::os_security::windows::read_file_dacl_sddl(desc_file)
                     .map_err(|e| ClefError::Storage(e.to_string()))?;
-                assert!(sddl.starts_with("D:P"), "expected Protected DACL: {sddl}");
-                assert!(sddl.contains(&sid), "missing owner SID {sid} in {sddl}");
+                assert!(
+                    sddl.contains("D:P"),
+                    "expected Protected DACL in descriptor SDDL: {sddl}"
+                );
+                assert!(
+                    sddl.contains(&format!("O:{sid}")),
+                    "expected owner SID O:{sid} in descriptor SDDL: {sddl}"
+                );
                 assert!(
                     !sddl.contains(";WD)") && !sddl.contains(";AU)") && !sddl.contains(";BU)"),
                     "unexpected non-owner ACE in descriptor file DACL: {sddl}"

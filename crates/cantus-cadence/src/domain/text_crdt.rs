@@ -146,12 +146,26 @@ impl TextCrdt {
     /// Inserts `text` locally at visible character position `visible_pos`, returning the
     /// generated replicated [`TextOp`]s.
     pub fn insert_str(&mut self, visible_pos: usize, text: &str, hlc: Hlc) -> Vec<TextOp> {
+        self.insert_str_from_offset(visible_pos, text, hlc, 0).0
+    }
+
+    fn insert_str_from_offset(
+        &mut self,
+        visible_pos: usize,
+        text: &str,
+        hlc: Hlc,
+        base_offset: u32,
+    ) -> (Vec<TextOp>, u32) {
         let mut left = self.anchor_for_visible_pos(visible_pos).after;
         let mut ops = Vec::with_capacity(text.chars().count());
+        let mut next_offset = base_offset;
 
-        for (idx, ch) in text.chars().enumerate() {
-            let offset = u32::try_from(idx).unwrap_or(u32::MAX);
-            let id = CharId { hlc, offset };
+        for ch in text.chars() {
+            let id = CharId {
+                hlc,
+                offset: next_offset,
+            };
+            next_offset = next_offset.saturating_add(1);
             let op = TextOp::Insert {
                 id,
                 origin_left: left,
@@ -161,7 +175,7 @@ impl TextCrdt {
             left = Some(id);
             ops.push(op);
         }
-        ops
+        (ops, next_offset)
     }
 
     /// Deletes `count` visible characters starting at `visible_pos`, returning the generated
@@ -410,6 +424,98 @@ impl TextCrdt {
         }
     }
 
+    /// Computes a minimal edit script transforming `self`'s current visible text into `target`
+    /// using a bounded Myers LCS diff (falling back to a single prefix/suffix span only for
+    /// very large rewrites), applies those edits locally, and returns the resulting RGA [`TextOp`]s.
+    ///
+    /// Untouched middle spans preserve their original RGA `CharId`s so two distant edits inside a
+    /// single `save_entity` call merge cleanly with concurrent remote edits in the untouched span.
+    pub fn diff_to_ops(&mut self, target: &str, hlc: Hlc) -> Vec<TextOp> {
+        const MAX_MYERS_CHARS: usize = 16_384;
+        const MAX_MYERS_D: usize = 256;
+
+        let old_chars: Vec<char> = self.render_string().chars().collect();
+        let new_chars: Vec<char> = target.chars().collect();
+
+        let mut prefix = 0usize;
+        while prefix < old_chars.len()
+            && prefix < new_chars.len()
+            && old_chars[prefix] == new_chars[prefix]
+        {
+            prefix += 1;
+        }
+        let mut suffix = 0usize;
+        while suffix < (old_chars.len() - prefix)
+            && suffix < (new_chars.len() - prefix)
+            && old_chars[old_chars.len() - 1 - suffix] == new_chars[new_chars.len() - 1 - suffix]
+        {
+            suffix += 1;
+        }
+
+        let old_mid = &old_chars[prefix..old_chars.len() - suffix];
+        let new_mid = &new_chars[prefix..new_chars.len() - suffix];
+        if old_mid.is_empty() && new_mid.is_empty() {
+            return Vec::new();
+        }
+        if old_mid.is_empty() {
+            let inserted: String = new_mid.iter().collect();
+            return self.insert_str(prefix, &inserted, hlc);
+        }
+        if new_mid.is_empty() {
+            return self.delete_range(prefix, old_mid.len());
+        }
+
+        if old_mid.len().saturating_add(new_mid.len()) <= MAX_MYERS_CHARS
+            && let Some(steps) = myers_edit_script(old_mid, new_mid, MAX_MYERS_D)
+        {
+            let mut ops = Vec::new();
+            let mut cursor = prefix;
+            let mut next_offset = 0u32;
+            let mut idx = 0usize;
+            while idx < steps.len() {
+                match steps[idx] {
+                    DiffStep::Keep => {
+                        cursor += 1;
+                        idx += 1;
+                    }
+                    DiffStep::Delete => {
+                        let mut del_count = 0usize;
+                        while idx < steps.len() && matches!(steps[idx], DiffStep::Delete) {
+                            del_count += 1;
+                            idx += 1;
+                        }
+                        ops.extend(self.delete_range(cursor, del_count));
+                    }
+                    DiffStep::Insert(_) => {
+                        let mut ins_buf = String::new();
+                        let mut ins_chars = 0usize;
+                        while idx < steps.len() {
+                            if let DiffStep::Insert(ch) = steps[idx] {
+                                ins_buf.push(ch);
+                                ins_chars += 1;
+                                idx += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        let (ins_ops, updated_offset) =
+                            self.insert_str_from_offset(cursor, &ins_buf, hlc, next_offset);
+                        next_offset = updated_offset;
+                        ops.extend(ins_ops);
+                        cursor += ins_chars;
+                    }
+                }
+            }
+            return ops;
+        }
+
+        // Fallback for very large rewrites exceeding Myers bounds: single prefix/suffix span.
+        let mut ops = self.delete_range(prefix, old_mid.len());
+        let inserted: String = new_mid.iter().collect();
+        ops.extend(self.insert_str(prefix, &inserted, hlc));
+        ops
+    }
+
     fn try_insert_node(&mut self, id: CharId, origin_left: Option<CharId>, ch: char) -> bool {
         let start_idx = match origin_left {
             None => 0,
@@ -463,6 +569,101 @@ impl TextCrdt {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum DiffStep {
+    Keep,
+    Delete,
+    Insert(char),
+}
+
+fn myers_edit_script(old_s: &[char], new_s: &[char], max_d: usize) -> Option<Vec<DiffStep>> {
+    let old_len = old_s.len();
+    let new_len = new_s.len();
+    let d_limit = max_d.min(old_len.saturating_add(new_len));
+    let off = isize::try_from(d_limit).ok()?;
+    let v_len = d_limit.checked_mul(2)?.checked_add(1)?;
+    let mut frontier = vec![0usize; v_len];
+    let mut trace: Vec<Vec<usize>> = Vec::with_capacity(d_limit.min(64) + 1);
+
+    let mut found_d: Option<usize> = None;
+    for depth in 0..=d_limit {
+        let d_isize = isize::try_from(depth).ok()?;
+        let mut diag = -d_isize;
+        while diag <= d_isize {
+            let mut pos_x = if depth == 0 {
+                0
+            } else if diag == -d_isize
+                || (diag != d_isize
+                    && frontier[usize::try_from(diag - 1 + off).ok()?]
+                        < frontier[usize::try_from(diag + 1 + off).ok()?])
+            {
+                frontier[usize::try_from(diag + 1 + off).ok()?]
+            } else {
+                frontier[usize::try_from(diag - 1 + off).ok()?].saturating_add(1)
+            };
+            let mut pos_y = usize::try_from(isize::try_from(pos_x).ok()? - diag).ok()?;
+            while pos_x < old_len && pos_y < new_len && old_s[pos_x] == new_s[pos_y] {
+                pos_x += 1;
+                pos_y += 1;
+            }
+            frontier[usize::try_from(diag + off).ok()?] = pos_x;
+            if pos_x >= old_len && pos_y >= new_len {
+                trace.push(frontier.clone());
+                found_d = Some(depth);
+                break;
+            }
+            diag += 2;
+        }
+        if found_d.is_some() {
+            break;
+        }
+        trace.push(frontier.clone());
+    }
+
+    let final_d = found_d?;
+    let mut steps = Vec::with_capacity(old_len.saturating_add(new_len));
+    let mut pos_x = old_len;
+    let mut pos_y = new_len;
+
+    for depth in (1..=final_d).rev() {
+        let prev_v = trace.get(depth - 1)?;
+        let d_isize = isize::try_from(depth).ok()?;
+        let diag = isize::try_from(pos_x).ok()? - isize::try_from(pos_y).ok()?;
+        let prev_k = if diag == -d_isize
+            || (diag != d_isize
+                && prev_v[usize::try_from(diag - 1 + off).ok()?]
+                    < prev_v[usize::try_from(diag + 1 + off).ok()?])
+        {
+            diag + 1
+        } else {
+            diag - 1
+        };
+        let prev_x = prev_v[usize::try_from(prev_k + off).ok()?];
+        let prev_y = usize::try_from(isize::try_from(prev_x).ok()? - prev_k).ok()?;
+
+        while pos_x > prev_x && pos_y > prev_y {
+            steps.push(DiffStep::Keep);
+            pos_x -= 1;
+            pos_y -= 1;
+        }
+        if pos_x == prev_x {
+            steps.push(DiffStep::Insert(new_s[prev_y]));
+            pos_y -= 1;
+        } else {
+            steps.push(DiffStep::Delete);
+            pos_x -= 1;
+        }
+    }
+
+    while pos_x > 0 && pos_y > 0 {
+        steps.push(DiffStep::Keep);
+        pos_x -= 1;
+        pos_y -= 1;
+    }
+    steps.reverse();
+    Some(steps)
+}
+
 #[cfg(test)]
 mod tests {
     use cantus_core::DeviceId;
@@ -510,5 +711,31 @@ mod tests {
         let shifted_pos = alice.resolve_anchor(bob_cursor);
         let expected_w_pos = alice.render_string().find("world");
         assert_eq!(Some(shifted_pos), expected_w_pos);
+    }
+
+    #[test]
+    fn myers_diff_preserves_untouched_middle_for_concurrent_edits() {
+        let dev_a = DeviceId::from_bytes([1u8; 16]);
+        let dev_b = DeviceId::from_bytes([2u8; 16]);
+
+        let mut base = TextCrdt::new();
+        let _ = base.insert_str(0, "Alpha middle Omega", Hlc::new(100, dev_a));
+
+        let mut alice = base.clone();
+        let mut bob = base;
+
+        // Alice makes TWO distant edits in one whole-string save (start AND end), leaving " middle " untouched.
+        let alice_ops = alice.diff_to_ops("ALPHA middle OMEGA", Hlc::new(200, dev_a));
+        assert_eq!(alice.render_string(), "ALPHA middle OMEGA");
+
+        // Concurrently offline, Bob edits the untouched middle word!
+        let bob_ops = bob.diff_to_ops("Alpha CENTER Omega", Hlc::new(210, dev_b));
+        assert_eq!(bob.render_string(), "Alpha CENTER Omega");
+
+        alice.apply_ops(&bob_ops);
+        bob.apply_ops(&alice_ops);
+
+        assert_eq!(alice.render_string(), "ALPHA CENTER OMEGA");
+        assert_eq!(bob.render_string(), "ALPHA CENTER OMEGA");
     }
 }
