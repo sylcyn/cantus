@@ -5,3 +5,5 @@ pub mod memory;
 pub mod migrations;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
+#[cfg(windows)]
+pub(crate) mod win_pipe;

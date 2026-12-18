@@ -11,6 +11,8 @@ pub mod error;
 pub mod hlc;
 pub mod id;
 pub mod migration;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod os_security;
 pub mod query;
 pub mod secret;
 pub mod version;

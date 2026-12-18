@@ -8,10 +8,12 @@
 //!
 //! ## Transport & Per-App Isolation
 //! * **Unix**: Listens on a Unix Domain Socket restricted strictly to mode `0600` (errors fail
-//!   closed).
-//! * **Windows**: Listens on loopback TCP (`127.0.0.1:<ephemeral>`) authenticated by a pinned
-//!   `Ed25519` `cantus-fermata::channel` Noise session plus per-app 256-bit bearer tokens
-//!   (descriptor files must be kept in a user-private directory).
+//!   closed), with atomic `0600` descriptor files.
+//! * **Windows**: Listens on a local Named Pipe (`\\.\pipe\cantus-clef-<hex>`) created with
+//!   `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, and a Protected Owner-Only
+//!   SID DACL (`D:P(A;;GA;;;<USER_SID>)`), layered with a pinned `Ed25519`
+//!   `cantus-fermata::channel` Noise session, per-app 256-bit bearer tokens, and atomic
+//!   owner-only NTFS DACL descriptor files.
 //! * **Per-app least privilege**: Each application receives its own [`IpcTokenScope::App`]
 //!   descriptor from [`LocalIpcServer::issue_app_descriptor`] and can ONLY request keys for its
 //!   bound `app_id`. Only the privileged [`IpcTokenScope::Controller`] descriptor may invoke
@@ -242,44 +244,15 @@ impl LocalIpcDescriptor {
         })
     }
 
-    /// Persists this descriptor to `path`, enforcing mode `0600` on Unix (errors fail closed).
+    /// Persists this descriptor to `path`, enforcing atomic owner-only OS permissions
+    /// (`0600` on Unix; Protected Owner-Only NTFS SID DACL on Windows).
     pub fn write_restricted(&self, path: &Path) -> Result<(), ClefError> {
         let mut bytes = self.to_bytes()?;
-        let write_res = write_restricted_ipc_file(path, &bytes);
+        let write_res = cantus_core::os_security::write_owner_only_file(path, &bytes)
+            .map_err(|e| ClefError::Storage(format!("write IPC descriptor failed: {e}")));
         zeroize_slice(&mut bytes);
         write_res
     }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn write_restricted_ipc_file(path: &Path, bytes: &[u8]) -> Result<(), ClefError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|e| ClefError::Storage(format!("open IPC descriptor failed: {e}")))?;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| {
-                let _ = std::fs::remove_file(path);
-                ClefError::Storage(format!(
-                    "failed to restrict IPC descriptor permissions to 0600: {e}"
-                ))
-            })?;
-        file.write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|e| ClefError::Storage(format!("write IPC descriptor failed: {e}")))?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, bytes)
-            .map_err(|e| ClefError::Storage(format!("write IPC descriptor failed: {e}")))?;
-    }
-    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -301,6 +274,8 @@ pub struct LocalIpcServerBuilder {
     descriptor_path: Option<PathBuf>,
     #[cfg(unix)]
     unix_socket_path: Option<PathBuf>,
+    #[cfg(windows)]
+    windows_pipe_name: Option<String>,
     io_timeout: Duration,
     max_connections: usize,
     allow_controller_app_grants: bool,
@@ -309,7 +284,7 @@ pub struct LocalIpcServerBuilder {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl LocalIpcServerBuilder {
-    /// Writes the controller [`LocalIpcDescriptor`] file at `path` (mode `0600` on Unix).
+    /// Writes the controller [`LocalIpcDescriptor`] file at `path` with owner-only OS permissions.
     #[must_use]
     pub fn with_descriptor_file(mut self, path: impl Into<PathBuf>) -> Self {
         self.descriptor_path = Some(path.into());
@@ -321,6 +296,14 @@ impl LocalIpcServerBuilder {
     #[must_use]
     pub fn with_unix_socket(mut self, path: impl Into<PathBuf>) -> Self {
         self.unix_socket_path = Some(path.into());
+        self
+    }
+
+    /// Sets an explicit local Windows Named Pipe path (`\\.\pipe\<name>`) on Windows platforms.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn with_windows_pipe_name(mut self, pipe_name: impl Into<String>) -> Self {
+        self.windows_pipe_name = Some(pipe_name.into());
         self
     }
 
@@ -380,12 +363,12 @@ impl LocalIpcServerBuilder {
             max_connections: self.max_connections,
         });
 
-        let (endpoint, accept_thread) = spawn_platform_ipc_listener(
-            &state,
-            Arc::clone(&shutdown),
-            #[cfg(unix)]
-            self.unix_socket_path,
-        )?;
+        #[cfg(windows)]
+        let (endpoint, accept_thread, win_shutdown) =
+            spawn_platform_ipc_listener(&state, Arc::clone(&shutdown), self.windows_pipe_name)?;
+        #[cfg(unix)]
+        let (endpoint, accept_thread) =
+            spawn_platform_ipc_listener(&state, Arc::clone(&shutdown), self.unix_socket_path)?;
 
         let descriptor = LocalIpcDescriptor {
             endpoint,
@@ -403,6 +386,8 @@ impl LocalIpcServerBuilder {
             app_tokens,
             broker: self.broker,
             shutdown,
+            #[cfg(windows)]
+            win_shutdown,
             accept_thread: Some(accept_thread),
         })
     }
@@ -460,29 +445,47 @@ impl Drop for IpcConnGuard {
 fn spawn_platform_ipc_listener(
     state: &Arc<IpcSharedState>,
     shutdown: Arc<AtomicBool>,
-) -> Result<(String, JoinHandle<()>), ClefError> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")
-        .map_err(|e| ClefError::Storage(format!("local IPC loopback bind failed: {e}")))?;
-    let local_addr = listener
-        .local_addr()
-        .map_err(|e| ClefError::Storage(format!("local_addr failed: {e}")))?;
+    windows_pipe_name: Option<String>,
+) -> Result<
+    (
+        String,
+        JoinHandle<()>,
+        Arc<crate::adapters::win_pipe::WinPipeShutdown>,
+    ),
+    ClefError,
+> {
+    use crate::adapters::win_pipe::WinPipeListener;
+
+    let pipe_name = if let Some(name) = windows_pipe_name {
+        name
+    } else {
+        let rand_bytes = random_array::<16>()?;
+        let suffix = cantus_core::RecordId::from_bytes(rand_bytes);
+        format!(r"\\.\pipe\cantus-clef-{suffix}")
+    };
+
+    let (mut listener, win_shutdown) = WinPipeListener::bind(pipe_name)
+        .map_err(|e| ClefError::Storage(format!("Windows Named Pipe bind failed: {e}")))?;
+    let endpoint = listener.pipe_name().to_owned();
     let loop_state = Arc::clone(state);
     let active = Arc::new(AtomicUsize::new(0));
     let handle = thread::spawn(move || {
-        for incoming in listener.incoming() {
-            if shutdown.load(Ordering::Acquire) {
-                break;
-            }
-            let Ok(stream) = incoming else {
-                continue;
+        while !shutdown.load(Ordering::Acquire) {
+            let stream = match listener.accept(loop_state.io_timeout) {
+                Ok(Some(s)) => s,
+                Ok(None) => break,
+                Err(_) => {
+                    if shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    continue;
+                }
             };
             if active.fetch_add(1, Ordering::AcqRel) >= loop_state.max_connections {
                 active.fetch_sub(1, Ordering::AcqRel);
                 drop(stream);
                 continue;
             }
-            let _ = stream.set_read_timeout(Some(loop_state.io_timeout));
-            let _ = stream.set_write_timeout(Some(loop_state.io_timeout));
             let conn_state = Arc::clone(&loop_state);
             let counter = Arc::clone(&active);
             thread::spawn(move || {
@@ -491,7 +494,7 @@ fn spawn_platform_ipc_listener(
             });
         }
     });
-    Ok((local_addr.to_string(), handle))
+    Ok((endpoint, handle, win_shutdown))
 }
 
 #[cfg(unix)]
@@ -667,6 +670,8 @@ pub struct LocalIpcServer {
     app_tokens: Arc<RwLock<BTreeMap<String, [u8; 32]>>>,
     broker: Arc<RwLock<LocalIdentityBroker>>,
     shutdown: Arc<AtomicBool>,
+    #[cfg(windows)]
+    win_shutdown: Arc<crate::adapters::win_pipe::WinPipeShutdown>,
     accept_thread: Option<JoinHandle<()>>,
 }
 
@@ -679,6 +684,8 @@ impl LocalIpcServer {
             descriptor_path: None,
             #[cfg(unix)]
             unix_socket_path: None,
+            #[cfg(windows)]
+            windows_pipe_name: None,
             io_timeout: Duration::from_secs(5),
             max_connections: DEFAULT_MAX_IPC_CONNECTIONS,
             allow_controller_app_grants: false,
@@ -755,7 +762,7 @@ impl LocalIpcServer {
         if !self.shutdown.swap(true, Ordering::AcqRel) {
             #[cfg(windows)]
             {
-                let _ = std::net::TcpStream::connect(&self.descriptor.endpoint);
+                self.win_shutdown.signal();
             }
             #[cfg(unix)]
             {
@@ -783,7 +790,7 @@ impl Drop for LocalIpcServer {
 }
 
 #[cfg(windows)]
-type PlatformIpcStream = std::net::TcpStream;
+type PlatformIpcStream = crate::adapters::win_pipe::WinPipeStream;
 #[cfg(unix)]
 type PlatformIpcStream = std::os::unix::net::UnixStream;
 
@@ -807,17 +814,11 @@ impl LocalIpcClient {
     /// or passed directly, completing the pinned `cantus-fermata::channel` Noise handshake.
     pub fn connect(descriptor: &LocalIpcDescriptor, timeout: Duration) -> Result<Self, ClefError> {
         #[cfg(windows)]
-        let mut stream = {
-            let addr: std::net::SocketAddr = descriptor
-                .endpoint
-                .parse()
-                .map_err(|_| ClefError::Storage("invalid IPC loopback address".to_owned()))?;
-            let s = std::net::TcpStream::connect_timeout(&addr, timeout)
-                .map_err(|e| ClefError::Storage(format!("IPC connect failed: {e}")))?;
-            let _ = s.set_read_timeout(Some(timeout));
-            let _ = s.set_write_timeout(Some(timeout));
-            s
-        };
+        let mut stream =
+            crate::adapters::win_pipe::WinPipeStream::connect(&descriptor.endpoint, timeout)
+                .map_err(|e| {
+                    ClefError::Storage(format!("Windows Named Pipe connect failed: {e}"))
+                })?;
         #[cfg(unix)]
         let mut stream = {
             let s = std::os::unix::net::UnixStream::connect(&descriptor.endpoint)
@@ -1013,6 +1014,7 @@ mod tests {
     use crate::domain::token::IdentityClaims;
     use cantus_core::UserId;
 
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn mode2_local_ipc_enforces_per_app_isolation_controller_lock_and_server_clock()
     -> Result<(), ClefError> {
@@ -1050,6 +1052,34 @@ mod tests {
         // Issue strictly isolated per-app descriptors for "todo" and "contacts".
         let _todo_desc = server.issue_app_descriptor_file("todo", &todo_path)?;
         let contacts_desc = server.issue_app_descriptor("contacts")?;
+
+        #[cfg(windows)]
+        {
+            assert!(
+                server
+                    .descriptor()
+                    .endpoint
+                    .starts_with(r"\\.\pipe\cantus-clef-"),
+                "expected local Windows Named Pipe endpoint, got {}",
+                server.descriptor().endpoint
+            );
+            let sid = cantus_core::os_security::windows::current_user_sid_string()
+                .map_err(|e| ClefError::Storage(e.to_string()))?;
+            for desc_file in [&ctrl_path, &todo_path] {
+                let sddl = cantus_core::os_security::windows::read_file_dacl_sddl(desc_file)
+                    .map_err(|e| ClefError::Storage(e.to_string()))?;
+                assert!(sddl.starts_with("D:P"), "expected Protected DACL: {sddl}");
+                assert!(sddl.contains(&sid), "missing owner SID {sid} in {sddl}");
+                assert!(
+                    !sddl.contains(";WD)") && !sddl.contains(";AU)") && !sddl.contains(";BU)"),
+                    "unexpected non-owner ACE in descriptor file DACL: {sddl}"
+                );
+            }
+            // Forged remote UNC pipe path must be rejected before any OS network call!
+            let mut remote_desc = contacts_desc.clone();
+            remote_desc.endpoint = r"\\attacker-host\pipe\cantus".to_owned();
+            assert!(LocalIpcClient::connect(&remote_desc, Duration::from_secs(1)).is_err());
+        }
 
         let ctrl_client =
             LocalIpcClient::connect_from_descriptor_file(&ctrl_path, Duration::from_secs(5))?;

@@ -219,38 +219,8 @@ impl BrokerKeyBundle {
 }
 
 fn write_restricted_file(path: &Path, bytes: &[u8]) -> Result<(), BrokerError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| BrokerError::Io(format!("create key directory failed: {e}")))?;
-    }
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|e| BrokerError::Io(format!("open key file failed: {e}")))?;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| {
-                let _ = std::fs::remove_file(path);
-                BrokerError::Io(format!("restrict key file permissions failed: {e}"))
-            })?;
-        file.write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|e| BrokerError::Io(format!("write key file failed: {e}")))?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, bytes)
-            .map_err(|e| BrokerError::Io(format!("write key file failed: {e}")))?;
-    }
-    Ok(())
+    cantus_core::os_security::write_owner_only_file(path, bytes)
+        .map_err(|e| BrokerError::Io(format!("write key file failed: {e}")))
 }
 
 /// Password policy preset selectable in `cantus-broker.toml`.
@@ -528,6 +498,33 @@ mod tests {
         );
         // Wrong passphrase fails closed.
         assert!(BrokerKeyBundle::unseal_with_passphrase(&sealed, b"wrong-pass").is_err());
+
+        // Persistent key file enforces atomic owner-only OS permissions on disk!
+        let key_path = std::env::temp_dir().join(format!(
+            "cantus_broker_acl_test_{}.keys",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&key_path);
+        let created = BrokerKeyBundle::load_or_create_unsealed(&key_path)?;
+        let reloaded = BrokerKeyBundle::load_or_create_unsealed(&key_path)?;
+        assert_eq!(
+            created.authority_keypair.verifying_key(),
+            reloaded.authority_keypair.verifying_key()
+        );
+        #[cfg(windows)]
+        {
+            let sid = cantus_core::os_security::windows::current_user_sid_string()
+                .map_err(|e| BrokerError::Io(e.to_string()))?;
+            let sddl = cantus_core::os_security::windows::read_file_dacl_sddl(&key_path)
+                .map_err(|e| BrokerError::Io(e.to_string()))?;
+            assert!(sddl.starts_with("D:P"), "expected Protected DACL: {sddl}");
+            assert!(sddl.contains(&sid), "missing owner SID {sid} in {sddl}");
+            assert!(
+                !sddl.contains(";WD)") && !sddl.contains(";AU)") && !sddl.contains(";BU)"),
+                "unexpected non-owner ACE in key file DACL: {sddl}"
+            );
+        }
+        let _ = std::fs::remove_file(&key_path);
         Ok(())
     }
 }
