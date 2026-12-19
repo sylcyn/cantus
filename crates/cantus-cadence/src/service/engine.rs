@@ -83,8 +83,8 @@ pub struct SyncSummary {
     /// quarantined for a later retry without stalling sync.
     pub quarantined_ops: usize,
     /// Number of remote ops (newly pulled or previously quarantined) permanently rejected because
-    /// they are addressed to an epoch key this engine holds yet fail authenticated decryption
-    /// (tampered or corrupted ciphertext that can never succeed; inspect via
+    /// they either fail authenticated decryption under a held epoch key or carry a structurally
+    /// malformed envelope/padding that can never succeed (inspect via
     /// [`CadenceEngine::last_rejected_ops`]).
     pub rejected_ops: usize,
     /// Number of persisted quarantined entries that failed with a non-quarantinable error during
@@ -1416,12 +1416,23 @@ const fn is_quarantinable_remote_error(err: &CadenceError) -> bool {
     )
 }
 
-/// Returns `true` for a remote op that is certainly junk: `open_op_envelope` only yields
-/// `DecryptionFailed` once the envelope's wrapped-key slot matched an epoch key we hold (a key
-/// that is simply not held yields `RecipientNotFound`), and local snapshot decryption failures
+/// Returns `true` for a remote op that is permanently unrecoverable junk:
+/// - `DecryptionFailed`: `open_op_envelope` matched a wrapped-key slot for an epoch key we hold
+///   and AEAD authentication failed (tampered/corrupted ciphertext).
+/// - `InvalidEnvelope` / `Codec(_)`: structurally malformed or truncated envelope framing/padding
+///   that can never become valid under any future epoch key (keeps a hostile relay from filling
+///   quarantine with garbage bytes to force `QuarantineFull`).
+///
+/// Unknown-key (`RecipientNotFound`) and newer-protocol (`UnsupportedVersion` /
+/// `UnsupportedCipherSuite`) errors remain quarantinable, and local snapshot decryption failures
 /// are never surfaced as `Fermata` errors on the remote-ingest path.
 const fn is_rejected_remote_error(err: &CadenceError) -> bool {
-    matches!(err, CadenceError::Fermata(FermataError::DecryptionFailed))
+    matches!(
+        err,
+        CadenceError::Fermata(
+            FermataError::DecryptionFailed | FermataError::InvalidEnvelope | FermataError::Codec(_)
+        )
+    )
 }
 
 pub(crate) fn encode_snapshot_row(

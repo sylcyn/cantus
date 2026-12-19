@@ -191,6 +191,7 @@ pub extern "C" fn cantus_abi_version() -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn cantus_version_four_part(out_buf: *mut CantusBuffer) -> i32 {
     run_ffi(|| {
+        ensure_out_ptr(out_buf)?;
         let info = cantus_core::version_info();
         write_out(
             out_buf,
@@ -203,6 +204,7 @@ pub extern "C" fn cantus_version_four_part(out_buf: *mut CantusBuffer) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn cantus_version_info_string(out_buf: *mut CantusBuffer) -> i32 {
     run_ffi(|| {
+        ensure_out_ptr(out_buf)?;
         let text = cantus_core::version_info().to_string();
         write_out(out_buf, CantusBuffer::from_vec(text.into_bytes()))
     })
@@ -212,6 +214,7 @@ pub extern "C" fn cantus_version_info_string(out_buf: *mut CantusBuffer) -> i32 
 #[unsafe(no_mangle)]
 pub extern "C" fn cantus_last_error(out_buf: *mut CantusBuffer) -> i32 {
     match catch_unwind(AssertUnwindSafe(|| {
+        ensure_out_ptr(out_buf)?;
         let msg = LAST_ERROR.with(|slot| slot.borrow().clone());
         write_out(out_buf, CantusBuffer::from_vec(msg.into_bytes()))
     })) {
@@ -548,4 +551,25 @@ pub extern "C" fn cantus_keysig_evaluate(
 
         write_out(out_allowed, u8::from(allowed))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_and_last_error_reject_null_out_buf_without_allocating() {
+        assert_eq!(
+            cantus_version_four_part(core::ptr::null_mut()),
+            CantusStatus::InvalidArgument as i32
+        );
+        assert_eq!(
+            cantus_version_info_string(core::ptr::null_mut()),
+            CantusStatus::InvalidArgument as i32
+        );
+        assert_eq!(
+            cantus_last_error(core::ptr::null_mut()),
+            CantusStatus::InvalidArgument as i32
+        );
+    }
 }

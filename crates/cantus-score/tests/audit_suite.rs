@@ -558,11 +558,39 @@ fn file_cold_bundle_store_audit_query_write_to_async_and_level_shorthands() -> R
         .count()?;
     assert_eq!(alice_hits, 1);
 
-    // Compact into disk-backed FileColdBundleStore -> persists .scbd files & deletes cleanly!
+    // Compact into disk-backed FileColdBundleStore -> persists .scbd files with owner-only ACLs!
     let rep = logger.compact_and_prune(hot.as_ref(), &cold, 50 * DAY_MS)?;
     assert_eq!(rep.bundled_entries, 1);
     let disk_bundles = cold.list_bundles(opus, octave)?;
     assert_eq!(disk_bundles.len(), 1);
+    let bundle_files: Vec<_> = std::fs::read_dir(&cold_dir)
+        .map_err(|e| ScoreError::Storage(e.to_string()))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("scbd"))
+        .collect();
+    assert_eq!(bundle_files.len(), 1);
+    #[cfg(windows)]
+    {
+        let sid = cantus_core::os_security::windows::current_user_sid_string()
+            .map_err(|e| ScoreError::Storage(e.to_string()))?;
+        let sddl = cantus_core::os_security::windows::read_file_dacl_sddl(&bundle_files[0])
+            .map_err(|e| ScoreError::Storage(e.to_string()))?;
+        assert!(
+            sddl.starts_with(&format!("O:{sid}")) && sddl.contains("D:P") && sddl.contains(&sid),
+            "expected Protected Owner-Only DACL on cold bundle file, got {sddl}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&bundle_files[0])
+            .map_err(|e| ScoreError::Storage(e.to_string()))?
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
     assert!(cold.delete_bundle(disk_bundles[0].bundle_hash)?);
     assert_eq!(cold.list_bundles(opus, octave)?.len(), 0);
 
@@ -671,6 +699,66 @@ fn partial_sink_failure_advances_tip_without_forking_and_memory_rejects_duplicat
     assert!(matches!(
         healthy.write_entry(&entries[0]),
         Err(ScoreError::ChainIntegrityViolation(_))
+    ));
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn sqlite_audit_sink_shares_cantus_migrations_schema_and_enables_secure_delete()
+-> Result<(), ScoreError> {
+    use std::sync::Mutex;
+
+    use cantus_core::SqlDialect;
+    use cantus_core::migration::migration_history_table_sql;
+    use cantus_score::SqliteAuditSink;
+
+    // 1. Pre-create `_cantus_migrations` using `cantus-core`'s canonical schema (as Clef/Cadence do),
+    //    then attach `SqliteAuditSink::from_shared`: MUST succeed and record a 32-byte BLAKE3 checksum.
+    let raw_conn =
+        rusqlite::Connection::open_in_memory().map_err(|e| ScoreError::Storage(e.to_string()))?;
+    raw_conn
+        .execute_batch(migration_history_table_sql(SqlDialect::Sqlite))
+        .map_err(|e| ScoreError::Storage(e.to_string()))?;
+    let shared = Arc::new(Mutex::new(raw_conn));
+    let sink = SqliteAuditSink::from_shared(Arc::clone(&shared))?;
+
+    {
+        let conn = shared
+            .lock()
+            .map_err(|_| ScoreError::Storage("lock poisoned".to_owned()))?;
+        let secure_delete: i64 = conn
+            .query_row("PRAGMA secure_delete;", [], |row| row.get(0))
+            .map_err(|e| ScoreError::Storage(e.to_string()))?;
+        assert_eq!(secure_delete, 1);
+
+        let checksum: Vec<u8> = conn
+            .query_row(
+                "SELECT checksum FROM _cantus_migrations WHERE component = 'cantus-score' AND version = 1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| ScoreError::Storage(e.to_string()))?;
+        assert_eq!(checksum.len(), 32);
+    }
+
+    // 2. Re-attaching on the same shared connection is idempotent.
+    let _again = SqliteAuditSink::from_shared(sink.shared_connection())?;
+
+    // 3. Tampering with the recorded checksum fails closed on re-attach.
+    {
+        let conn = shared
+            .lock()
+            .map_err(|_| ScoreError::Storage("lock poisoned".to_owned()))?;
+        conn.execute(
+            "UPDATE _cantus_migrations SET checksum = ?1 WHERE component = 'cantus-score' AND version = 1",
+            rusqlite::params![vec![0xFFu8; 32].as_slice()],
+        )
+        .map_err(|e| ScoreError::Storage(e.to_string()))?;
+    }
+    assert!(matches!(
+        SqliteAuditSink::from_shared(Arc::clone(&shared)),
+        Err(ScoreError::Storage(msg)) if msg.contains("checksum mismatch")
     ));
     Ok(())
 }

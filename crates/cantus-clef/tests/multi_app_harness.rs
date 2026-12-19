@@ -408,6 +408,8 @@ fn clef_pure_rust_migrations_render_both_sqlite_and_postgres() -> Result<(), Cle
     assert!(pg_sql.contains("user_id BYTEA PRIMARY KEY NOT NULL"));
     assert!(pg_sql.contains("disabled BOOLEAN NOT NULL DEFAULT FALSE"));
     assert!(pg_sql.contains("created_at_ms BIGINT NOT NULL"));
+    assert!(sqlite_sql.contains("idx_clef_opaque_challenges_pair"));
+    assert!(pg_sql.contains("idx_clef_opaque_challenges_pair"));
     Ok(())
 }
 
@@ -482,7 +484,7 @@ fn shared_sqlite_db_coexists_with_app_migrations_and_supports_rollback() -> Resu
 fn clef_schema_snapshot_describes_all_tables_and_indexes() -> Result<(), ClefError> {
     let snap = cantus_clef::adapters::migrations::schema_snapshot()?;
     assert_eq!(snap.tables().len(), 12);
-    assert_eq!(snap.indexes().len(), 4);
+    assert_eq!(snap.indexes().len(), 8);
     assert!(snap.tables().contains_key("clef_opuses"));
     assert!(snap.tables().contains_key("clef_octaves"));
     assert!(snap.tables().contains_key("clef_users"));
@@ -493,6 +495,9 @@ fn clef_schema_snapshot_describes_all_tables_and_indexes() -> Result<(), ClefErr
     let summary = snap.to_string();
     assert!(summary.contains("TABLE clef_users"));
     assert!(summary.contains("INDEX idx_clef_octaves_opus ON clef_octaves (opus_id)"));
+    assert!(summary.contains(
+        "INDEX idx_clef_opaque_challenges_pair ON clef_opaque_challenges (user_id, client_tag_hash, expires_at_ms)"
+    ));
     Ok(())
 }
 
@@ -966,6 +971,15 @@ fn clef_security_hardening_memory_and_sqlite() -> Result<(), ClefError> {
 fn clef_round3_sealed_challenges_caps_audience_and_peer_throttling() -> Result<(), ClefError> {
     let store = cantus_clef::SqliteClefStore::open_in_memory()?;
     let shared_conn = store.shared_connection();
+    {
+        let conn = shared_conn
+            .lock()
+            .map_err(|_| ClefError::Storage("lock poisoned".to_owned()))?;
+        let secure_delete: i64 = conn
+            .query_row("PRAGMA secure_delete;", [], |r| r.get(0))
+            .map_err(|e| ClefError::Storage(e.to_string()))?;
+        assert_eq!(secure_delete, 1);
+    }
     let auth_kp = SigningKeyPair::generate()?;
     let totp_seal = EpochKey::generate(1)?;
     let svc = ClefService::new(store, auth_kp, totp_seal)
@@ -1358,6 +1372,15 @@ fn clef_login_abuse_limits_memory_and_sqlite() -> Result<(), ClefError> {
 fn clef_sqlite_challenge_tables_work_matched_and_bounded() -> Result<(), ClefError> {
     let store = cantus_clef::SqliteClefStore::open_in_memory()?;
     let shared_conn = store.shared_connection();
+    {
+        let conn = shared_conn
+            .lock()
+            .map_err(|_| ClefError::Storage("lock poisoned".to_owned()))?;
+        let secure_delete: i64 = conn
+            .query_row("PRAGMA secure_delete;", [], |r| r.get(0))
+            .map_err(|e| ClefError::Storage(e.to_string()))?;
+        assert_eq!(secure_delete, 1);
+    }
     let svc = build_service(store)?;
     let t0: u64 = 1_768_100_000_000;
     let count = |table: &str| -> Result<i64, ClefError> {

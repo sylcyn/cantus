@@ -11,8 +11,8 @@ pub const SPEC: MigrationSpec = MigrationSpec {
     down: Some(down),
 };
 
-/// Adds `client_tag_hash` to `clef_login_challenges` and `clef_opaque_challenges` (`NULL` for
-/// challenges issued without a client tag, e.g. embedded Mode 1).
+/// Adds `client_tag_hash` and lookup/expiry indexes to `clef_login_challenges` and
+/// `clef_opaque_challenges` (`NULL` for challenges issued without a client tag, e.g. embedded Mode 1).
 pub fn up(m: &mut MigrationBuilder) {
     m.add_column(
         "clef_login_challenges",
@@ -30,10 +30,34 @@ pub fn up(m: &mut MigrationBuilder) {
             c.nullable();
         },
     );
+    m.create_index(
+        "idx_clef_login_challenges_expires",
+        "clef_login_challenges",
+        &["expires_at_ms"],
+    );
+    m.create_index(
+        "idx_clef_login_challenges_pair",
+        "clef_login_challenges",
+        &["user_id", "client_tag_hash", "expires_at_ms"],
+    );
+    m.create_index(
+        "idx_clef_opaque_challenges_expires",
+        "clef_opaque_challenges",
+        &["expires_at_ms"],
+    );
+    m.create_index(
+        "idx_clef_opaque_challenges_pair",
+        "clef_opaque_challenges",
+        &["user_id", "client_tag_hash", "expires_at_ms"],
+    );
 }
 
-/// Removes `client_tag_hash` from both login challenge tables.
+/// Drops the challenge indexes and removes `client_tag_hash` from both login challenge tables.
 pub fn down(m: &mut MigrationBuilder) {
+    m.drop_index("idx_clef_opaque_challenges_pair");
+    m.drop_index("idx_clef_opaque_challenges_expires");
+    m.drop_index("idx_clef_login_challenges_pair");
+    m.drop_index("idx_clef_login_challenges_expires");
     m.drop_column("clef_opaque_challenges", "client_tag_hash");
     m.drop_column("clef_login_challenges", "client_tag_hash");
 }

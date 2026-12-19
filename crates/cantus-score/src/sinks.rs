@@ -268,7 +268,7 @@ impl ColdBundleStore for MemoryColdBundleStore {
 }
 
 /// Disk-backed [`ColdBundleStore`] writing immutable canonical `.scbd` archive files atomically
-/// (write temporary file + rename) into a dedicated local directory.
+/// with owner-only OS permissions into a dedicated local directory.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct FileColdBundleStore {
     dir: std::path::PathBuf,
@@ -304,11 +304,8 @@ impl ColdBundleStore for FileColdBundleStore {
     fn put_bundle(&self, bundle: &AuditBundle) -> Result<(), ScoreError> {
         let bytes = bundle.to_canonical_bytes()?;
         let final_path = self.bundle_path(&bundle.bundle_hash);
-        let tmp_path = final_path.with_extension("scbd.tmp");
-        std::fs::write(&tmp_path, &bytes)
-            .map_err(|e| ScoreError::Storage(format!("write cold bundle temp file failed: {e}")))?;
-        std::fs::rename(&tmp_path, &final_path)
-            .map_err(|e| ScoreError::Storage(format!("commit cold bundle file failed: {e}")))?;
+        cantus_core::os_security::write_owner_only_file(&final_path, &bytes)
+            .map_err(|e| ScoreError::Storage(format!("write cold bundle file failed: {e}")))?;
         Ok(())
     }
 
@@ -401,8 +398,9 @@ pub mod sqlite {
     use std::path::Path;
     use std::sync::{Arc, Mutex};
 
+    use cantus_core::migration::migration_history_table_sql;
     use cantus_core::{MigrationBuilder, MigrationSpec, SqlDialect};
-    use cantus_fermata::KeyId;
+    use cantus_fermata::{KeyId, blake3_hash};
     use rusqlite::{Connection, OptionalExtension, params};
 
     use super::{
@@ -465,36 +463,58 @@ pub mod sqlite {
         down: Some(migration_v1_down),
     }];
 
+    fn enable_secure_delete(conn: &Connection) -> Result<(), ScoreError> {
+        let mode: i64 = conn
+            .query_row("PRAGMA secure_delete = ON;", [], |row| row.get(0))
+            .map_err(|e| ScoreError::Storage(format!("enabling secure_delete failed: {e}")))?;
+        if mode == 1 {
+            Ok(())
+        } else {
+            Err(ScoreError::Storage(format!(
+                "secure_delete not enabled (sqlite reported mode {mode})"
+            )))
+        }
+    }
+
     fn run_migrations(conn: &mut Connection) -> Result<(), ScoreError> {
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS _cantus_migrations (
-                component TEXT NOT NULL,
-                version INTEGER NOT NULL,
-                name TEXT NOT NULL,
-                applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (component, version)
-            );",
+            "PRAGMA foreign_keys = ON;
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;",
         )
         .map_err(map_err)?;
+        enable_secure_delete(conn)?;
+        conn.execute_batch(migration_history_table_sql(SqlDialect::Sqlite))
+            .map_err(map_err)?;
 
         for spec in MIGRATIONS {
-            let applied: Option<u32> = conn
+            let sql = spec.render_up(SqlDialect::Sqlite)?;
+            let checksum = blake3_hash(sql.as_bytes());
+            let version = i64::from(spec.version);
+            let existing: Option<Vec<u8>> = conn
                 .query_row(
-                    "SELECT version FROM _cantus_migrations WHERE component = ?1 AND version = ?2",
-                    params![MIGRATION_COMPONENT, spec.version],
+                    "SELECT checksum FROM _cantus_migrations WHERE component = ?1 AND version = ?2",
+                    params![MIGRATION_COMPONENT, version],
                     |row| row.get(0),
                 )
                 .optional()
                 .map_err(map_err)?;
-            if applied.is_some() {
+            if let Some(applied_checksum) = existing {
+                if applied_checksum.as_slice() != checksum.as_slice() {
+                    return Err(ScoreError::Storage(format!(
+                        "checksum mismatch for {MIGRATION_COMPONENT} migration {} ({})",
+                        spec.version, spec.name
+                    )));
+                }
                 continue;
             }
-            let sql = spec.render_up(SqlDialect::Sqlite)?;
             let tx = conn.transaction().map_err(map_err)?;
             tx.execute_batch(&sql).map_err(map_err)?;
             tx.execute(
-                "INSERT INTO _cantus_migrations (component, version, name) VALUES (?1, ?2, ?3)",
-                params![MIGRATION_COMPONENT, spec.version, spec.name],
+                "INSERT INTO _cantus_migrations (component, version, name, checksum)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![MIGRATION_COMPONENT, version, spec.name, checksum.as_slice()],
             )
             .map_err(map_err)?;
             tx.commit().map_err(map_err)?;
@@ -546,6 +566,11 @@ pub mod sqlite {
                 run_migrations(&mut guard)?;
             }
             Ok(Self { conn })
+        }
+
+        /// Returns a cloned handle to the underlying [`SharedSqliteConnection`].
+        pub fn shared_connection(&self) -> SharedSqliteConnection {
+            Arc::clone(&self.conn)
         }
 
         fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, ScoreError> {

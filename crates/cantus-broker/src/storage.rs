@@ -92,7 +92,14 @@ impl BrokerRelayStore {
             let conn = shared
                 .lock()
                 .map_err(|_| BrokerError::Storage("SQLite lock poisoned".to_owned()))?;
-            let _ = conn.execute_batch("PRAGMA secure_delete = ON;");
+            let mode: i64 = conn
+                .query_row("PRAGMA secure_delete = ON;", [], |row| row.get(0))
+                .map_err(|e| BrokerError::Storage(format!("enabling secure_delete failed: {e}")))?;
+            if mode != 1 {
+                return Err(BrokerError::Storage(format!(
+                    "secure_delete not enabled (sqlite reported mode {mode})"
+                )));
+            }
         }
         Ok(Self {
             conn: shared,

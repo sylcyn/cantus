@@ -1687,8 +1687,26 @@ fn quarantine_overflow_holds_cursor_and_returns_quarantine_full() -> Result<(), 
         t0,
     );
 
-    // Fill the receiver's durable per-Octave quarantine to capacity with unopenable envelopes.
+    // Fill the receiver's durable per-Octave quarantine to capacity with pending-key envelopes
+    // (valid Vault framing sealed under an unheld EpochKey -> `RecipientNotFound`).
+    let filler_key = EpochKey::generate(99)?;
     let filler_device = DeviceId::from_bytes([0xa5; 16]);
+    let filler_template = SyncOp {
+        opus_id: opus,
+        octave_id: octave,
+        record_id: RecordId::from_bytes([0xf0; 16]),
+        collection: "notes".to_owned(),
+        hlc: Hlc::new(t0, filler_device),
+        kind: SyncOpKind::SetField {
+            field: "title".to_owned(),
+            value: text_field("pending key"),
+            policy: ConflictPolicy::LastWriteWins,
+            resolve_conflicts: false,
+            base_hlc: None,
+        },
+    }
+    .seal(&filler_key, PaddingProfile::Exact)?
+    .fermata_envelope;
     let mut first_filler: Option<OpId> = None;
     for i in 0..QUARANTINE_CAP {
         let mut id = [0xf0u8; 16];
@@ -1706,7 +1724,7 @@ fn quarantine_overflow_holds_cursor_and_returns_quarantine_full() -> Result<(), 
                         record_id: RecordId::from_bytes(id),
                         device_id: filler_device,
                         hlc: Hlc::new(t0, filler_device),
-                        fermata_envelope: vec![1, 2, 3],
+                        fermata_envelope: filler_template.clone(),
                         server_seq: None,
                     },
                     reason: "pending key".to_owned(),
@@ -2229,5 +2247,76 @@ fn sqlite_store_enforces_secure_delete_on_every_open_path() -> Result<(), Cadenc
     }
     let reattached = cantus_cadence::SqliteCadenceStore::from_shared(store.shared_connection())?;
     assert_eq!(secure_delete_mode(&reattached)?, 1);
+    Ok(())
+}
+
+#[test]
+fn malformed_envelope_flood_is_rejected_without_filling_quarantine() -> Result<(), CadenceError> {
+    let opus = cantus_cadence::OpusId::DEFAULT;
+    let octave = OctaveId::DEFAULT;
+    let key = EpochKey::generate(1)?;
+    let relay = BlindRelayHub::new();
+    let t0: u64 = 1_768_200_000_000;
+
+    let mut sender = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        opus,
+        octave,
+        DeviceId::from_bytes([0x61; 16]),
+        t0,
+    );
+    let mut receiver = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        opus,
+        octave,
+        DeviceId::from_bytes([0x62; 16]),
+        t0,
+    );
+
+    // Flood more than MAX_PERSISTED_QUARANTINE (4,096) structurally malformed garbage envelopes,
+    // followed by one legitimate encrypted op.
+    let mut batch = Vec::with_capacity(4_101);
+    for i in 0..4_100u32 {
+        let mut id_bytes = [0u8; 16];
+        id_bytes[..4].copy_from_slice(&i.to_be_bytes());
+        batch.push(EncryptedOpEnvelope {
+            op_id: OpId::from_bytes(id_bytes),
+            opus_id: opus,
+            octave_id: octave,
+            record_id: RecordId::from_bytes(id_bytes),
+            device_id: DeviceId::from_bytes([0x61; 16]),
+            hlc: Hlc::new(t0 + u64::from(i), DeviceId::from_bytes([0x61; 16])),
+            fermata_envelope: vec![0xDE, 0xAD, 0xBE],
+            server_seq: None,
+        });
+    }
+    let good_rec = RecordId::from_bytes([0xEE; 16]);
+    let good_env = sender.set_field(
+        good_rec,
+        "notes",
+        "title",
+        FieldValue::Text("Survived malformed flood".to_owned()),
+        ConflictPolicy::LastWriteWins,
+        &key,
+        t0 + 5_000,
+    )?;
+    batch.push(good_env);
+    let _ = relay.push_ops(opus, octave, &batch)?;
+
+    // Sync MUST NOT hit QuarantineFull: all 4,100 malformed envelopes are rejected outright and
+    // the trailing valid op applies cleanly!
+    let summary = receiver.sync_with(&relay, "relay", &key, t0 + 6_000)?;
+    assert_eq!(summary.rejected_ops, 4_100);
+    assert_eq!(summary.quarantined_ops, 0);
+    assert_eq!(summary.applied_remote_ops, 1);
+    assert_eq!(receiver.persisted_quarantined_ops()?.len(), 0);
+    assert_eq!(receiver.quarantined_ops(), []);
+    let rec = receiver
+        .get_record(good_rec, &key)?
+        .ok_or(CadenceError::InvalidOperation)?;
+    assert_eq!(
+        rec.fields.get("title").map(|f| &f.value),
+        Some(&FieldValue::Text("Survived malformed flood".to_owned()))
+    );
     Ok(())
 }

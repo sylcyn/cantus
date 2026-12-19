@@ -32,6 +32,7 @@ impl SqliteClefStore {
     /// Opens or creates a persistent SQLite database at `path` and runs embedded migrations.
     pub fn open_file(path: impl AsRef<Path>) -> Result<Self, ClefError> {
         let mut conn = Connection::open(path).map_err(|e| ClefError::Storage(e.to_string()))?;
+        enable_secure_delete(&conn)?;
         migrations::run_migrations(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -42,6 +43,7 @@ impl SqliteClefStore {
     pub fn open_in_memory() -> Result<Self, ClefError> {
         let mut conn =
             Connection::open_in_memory().map_err(|e| ClefError::Storage(e.to_string()))?;
+        enable_secure_delete(&conn)?;
         migrations::run_migrations(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -55,6 +57,7 @@ impl SqliteClefStore {
             let mut guard = conn
                 .lock()
                 .map_err(|_| ClefError::Storage("sqlite mutex poisoned".to_owned()))?;
+            enable_secure_delete(&guard)?;
             migrations::run_migrations(&mut guard)?;
         }
         Ok(Self { conn })
@@ -126,6 +129,21 @@ impl SqliteClefStore {
         self.conn
             .lock()
             .map_err(|_| ClefError::Storage("sqlite mutex poisoned".to_owned()))
+    }
+}
+
+/// Enables `secure_delete` so deleted one-time OPAQUE challenges, TOTP secrets, and credentials
+/// are zero-overwritten on freed SQLite pages; fails closed if SQLite rejects the pragma.
+fn enable_secure_delete(conn: &Connection) -> Result<(), ClefError> {
+    let mode: i64 = conn
+        .query_row("PRAGMA secure_delete = ON;", [], |row| row.get(0))
+        .map_err(|e| ClefError::Storage(format!("enabling secure_delete failed: {e}")))?;
+    if mode == 1 {
+        Ok(())
+    } else {
+        Err(ClefError::Storage(format!(
+            "secure_delete not enabled (sqlite reported mode {mode})"
+        )))
     }
 }
 
