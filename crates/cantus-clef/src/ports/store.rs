@@ -10,6 +10,11 @@ use crate::domain::entities::{GroupRecord, OctaveRecord, OpusRecord, UserRecord}
 use crate::domain::roster::SignedRosterEvent;
 use crate::error::ClefError;
 
+/// Maximum live login challenges one `(user, client tag)` pair may hold per challenge table.
+pub const MAX_CHALLENGES_PER_USER_CLIENT: usize = 16;
+/// Maximum live login challenges per challenge table across all users.
+pub const MAX_CHALLENGES_TOTAL: usize = 16_384;
+
 /// Domain-oriented persistence port for `cantus-clef`.
 ///
 /// Implementations guarantee atomicity on aggregate-level operations (`create_user_with_password`,
@@ -103,16 +108,29 @@ pub trait ClefStore {
     /// Removes a Passkey credential owned by `user_id`, returning `true` if deleted.
     fn delete_passkey(&self, user_id: UserId, credential_id: &[u8]) -> Result<bool, ClefError>;
 
-    /// Stores a short-lived one-time Passkey login challenge.
-    fn save_challenge(&self, challenge: &LoginChallenge) -> Result<(), ClefError>;
+    /// Stores a short-lived one-time Passkey login challenge, pruning expired challenges
+    /// (`<= now_ms`) and enforcing the bounds described on [`Self::save_opaque_challenge`].
+    fn save_challenge(
+        &self,
+        challenge: &LoginChallenge,
+        client_tag_hash: Option<&[u8; 32]>,
+        now_ms: u64,
+    ) -> Result<(), ClefError>;
     /// Atomically removes and returns a one-time Passkey login challenge (preventing replay).
     fn take_challenge(&self, challenge_id: &[u8; 16]) -> Result<Option<LoginChallenge>, ClefError>;
 
     /// Stores a short-lived one-time sealed `OPAQUE` server login state between `KE2` and `KE3`,
-    /// pruning expired challenges (`<= now_ms`) and enforcing per-user and global bounds.
+    /// pruning expired challenges (`<= now_ms`) and enforcing two bounds:
+    ///
+    /// * at most [`MAX_CHALLENGES_PER_USER_CLIENT`] live challenges per `(user_id,
+    ///   client_tag_hash)`; beyond that the oldest challenge *of that same pair* is evicted, so a
+    ///   client can only ever displace its own challenges (`None` is its own scope);
+    /// * at most [`MAX_CHALLENGES_TOTAL`] live challenges overall; beyond that the save is refused
+    ///   with [`ClefError::RateLimited`] rather than evicting another user's live challenge.
     fn save_opaque_challenge(
         &self,
         challenge: &StoredOpaqueChallenge,
+        client_tag_hash: Option<&[u8; 32]>,
         now_ms: u64,
     ) -> Result<(), ClefError>;
     /// Atomically removes and returns a one-time `OPAQUE` server login state (preventing replay).

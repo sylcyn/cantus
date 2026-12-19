@@ -138,6 +138,10 @@ pub trait CadenceStore {
     /// Atomically applies record op purges (for shreds), inserts new encrypted ops, and upserts
     /// materialized record snapshots as one batched `SaveChanges` unit of work.
     ///
+    /// Implementations MUST also delete every quarantined op envelope targeting a purged record
+    /// (callers rely on this instead of issuing a separate, non-atomic
+    /// [`Self::purge_quarantined_for_record`] after the commit).
+    ///
     /// Concrete database adapters override this to run inside a single native transaction.
     fn commit_batch(
         &self,
@@ -147,6 +151,19 @@ pub trait CadenceStore {
     ) -> Result<(), CadenceError> {
         for rec_id in purges {
             self.purge_record_ops(*rec_id)?;
+            let scope = ops
+                .iter()
+                .find(|op| op.record_id == *rec_id)
+                .map(|op| (op.opus_id, op.octave_id))
+                .or_else(|| {
+                    snapshots
+                        .iter()
+                        .find(|row| row.record_id == *rec_id)
+                        .map(|row| (row.opus_id, row.octave_id))
+                });
+            if let Some((opus_id, octave_id)) = scope {
+                let _ = self.purge_quarantined_for_record(opus_id, octave_id, *rec_id)?;
+            }
         }
         for op in ops {
             let _ = self.save_op(op)?;

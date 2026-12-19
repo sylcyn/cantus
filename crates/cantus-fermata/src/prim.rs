@@ -59,9 +59,10 @@ impl Argon2Params {
         lanes: 1,
     };
 
-    /// Minimum recommended production floor (16 MiB memory, 2 iterations, 1 lane).
+    /// Minimum production floor: 19 MiB (`19_456` KiB) memory, 2 iterations, 1 lane — the OWASP
+    /// minimum recommended `Argon2id` configuration.
     pub const MIN_PRODUCTION: Self = Self {
-        memory_kib: 16_384,
+        memory_kib: 19_456,
         iterations: 2,
         lanes: 1,
     };
@@ -570,6 +571,24 @@ mod tests {
             Argon2Params::TEST_FAST
                 .meets_floor(Argon2Params::MIN_PRODUCTION)
                 .is_err()
+        );
+        assert_eq!(
+            Argon2Params::MIN_PRODUCTION,
+            Argon2Params {
+                memory_kib: 19_456,
+                iterations: 2,
+                lanes: 1,
+            }
+        );
+        // The previous 16 MiB floor no longer satisfies the production minimum.
+        assert!(
+            Argon2Params {
+                memory_kib: 16_384,
+                iterations: 2,
+                lanes: 1,
+            }
+            .meets_floor(Argon2Params::MIN_PRODUCTION)
+            .is_err()
         );
 
         let invalid = [

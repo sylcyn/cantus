@@ -3,8 +3,11 @@
 //!
 //! Every arena slot stores an `Arc<...>` so lookups clone the reference under a brief read lock
 //! and drop the global arena lock **before** executing Argon2id, network I/O, IPC, or CRDT work.
-//! Lock acquisition also recovers gracefully from poisoning so a caught panic in one FFI call
-//! never permanently wedges or loses unrelated handles.
+//! The global map lock recovers from poisoning so a caught panic in one FFI call never wedges or
+//! loses unrelated handles, and [`remove`] always works. The per-object locks of stateful
+//! handles (`StreamSession`, `CadenceEngine`) instead fail closed: once a panic has unwound
+//! through a call on such a handle, its ratchet or store may be half-advanced, so every later
+//! call on it returns an error until the handle is freed and recreated.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -115,6 +118,9 @@ fn write_map() -> RwLockWriteGuard<'static, BTreeMap<CantusHandle, ManagedObject
         .unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Error returned for a stateful handle whose per-object lock was poisoned by an earlier panic.
+const POISONED_HANDLE: &str = "handle poisoned by an earlier panic; free it and create a new one";
+
 /// Inserts an object into the global arena and returns its non-zero opaque handle.
 pub fn insert(obj: ManagedObject) -> CantusHandle {
     let id = arena().next_id.fetch_add(1, Ordering::Relaxed);
@@ -125,6 +131,9 @@ pub fn insert(obj: ManagedObject) -> CantusHandle {
 
 /// Removes and drops (zeroizing any key material once in-flight calls finish) the object
 /// associated with `handle`.
+///
+/// If another thread is mid-call on the handle it holds its own `Arc` clone, so the object is
+/// dropped (and its secrets zeroized) when that call returns. Works on poisoned handles too.
 pub fn remove(handle: CantusHandle) -> bool {
     if handle == 0 {
         return false;
@@ -171,6 +180,9 @@ pub fn with_app_key<R>(
 
 /// Borrows a mutable reference to a [`StreamSession`] behind `handle` without holding the global
 /// arena lock during `f`.
+///
+/// Fails closed if an earlier call panicked while holding this session: the ratchet may be
+/// half-advanced, so the handle must be freed and recreated.
 pub fn with_stream_mut<R>(
     handle: CantusHandle,
     f: impl FnOnce(&mut StreamSession) -> R,
@@ -182,7 +194,9 @@ pub fn with_stream_mut<R>(
             _ => return Err("invalid or wrong-type StreamSession handle"),
         }
     };
-    let mut guard = sess.lock().unwrap_or_else(PoisonError::into_inner);
+    let Ok(mut guard) = sess.lock() else {
+        return Err(POISONED_HANDLE);
+    };
     Ok(f(&mut guard))
 }
 
@@ -238,6 +252,9 @@ pub fn with_clef<R>(
 
 /// Borrows a mutable `CadenceHandleState` AND an immutable `AppKey` simultaneously without holding
 /// the global arena lock during CRDT or SQLite work.
+///
+/// Like every `with_cadence_*` accessor, fails closed if an earlier call panicked while holding
+/// this engine (its store may be half-applied); the handle must be freed and recreated.
 pub fn with_cadence_and_app_key<R>(
     cadence_handle: CantusHandle,
     app_key_handle: CantusHandle,
@@ -256,7 +273,9 @@ pub fn with_cadence_and_app_key<R>(
         };
         (Arc::clone(eng), Arc::clone(ak))
     };
-    let mut guard = cadence.lock().unwrap_or_else(PoisonError::into_inner);
+    let Ok(mut guard) = cadence.lock() else {
+        return Err(POISONED_HANDLE);
+    };
     Ok(f(&mut guard, &app_key))
 }
 
@@ -284,7 +303,9 @@ pub fn with_cadence_relay_and_app_key<R>(
         };
         (Arc::clone(eng), Arc::clone(rel), Arc::clone(ak))
     };
-    let mut guard = cadence.lock().unwrap_or_else(PoisonError::into_inner);
+    let Ok(mut guard) = cadence.lock() else {
+        return Err(POISONED_HANDLE);
+    };
     Ok(f(&mut guard, &relay, &app_key))
 }
 
@@ -330,7 +351,9 @@ pub fn with_cadence_broker_and_app_key<R>(
         };
         (Arc::clone(eng), Arc::clone(cli), Arc::clone(ak))
     };
-    let mut guard = cadence.lock().unwrap_or_else(PoisonError::into_inner);
+    let Ok(mut guard) = cadence.lock() else {
+        return Err(POISONED_HANDLE);
+    };
     Ok(f(&mut guard, &client, &app_key))
 }
 
@@ -366,4 +389,156 @@ pub fn with_ipc_client<R>(
         }
     };
     Ok(f(&client))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use cantus_core::{DeviceId, OctaveId, OpusId};
+    use cantus_fermata::{FermataError, HybridKeyPair, SigningKeyPair, StreamMember};
+
+    use super::*;
+
+    fn new_stream_handle() -> Result<CantusHandle, FermataError> {
+        let enc = HybridKeyPair::generate()?;
+        let sig = SigningKeyPair::generate()?;
+        let member = StreamMember {
+            leaf_index: 0,
+            encryption_key: enc.public_key().clone(),
+            signing_key: sig.verifying_key(),
+        };
+        let (session, _genesis) = StreamSession::create(
+            OpusId::DEFAULT,
+            OctaveId::DEFAULT,
+            [0x5Au8; 16],
+            0,
+            &sig,
+            vec![member],
+        )?;
+        Ok(insert(ManagedObject::StreamSession(Arc::new(Mutex::new(
+            session,
+        )))))
+    }
+
+    fn new_cadence_handle() -> CantusHandle {
+        let engine = CadenceEngine::new(
+            MemoryCadenceStore::new(),
+            OpusId::DEFAULT,
+            OctaveId::DEFAULT,
+            DeviceId::from_bytes([0x01u8; 16]),
+            1_768_500_000_000,
+        );
+        insert(ManagedObject::CadenceEngine(Arc::new(Mutex::new(
+            CadenceHandleState::Memory(engine),
+        ))))
+    }
+
+    #[test]
+    fn poisoned_stateful_handles_fail_closed_while_free_and_other_handles_still_work()
+    -> Result<(), FermataError> {
+        let poisoned_stream = new_stream_handle()?;
+        let healthy_stream = new_stream_handle()?;
+        let poisoned_cadence = new_cadence_handle();
+        let app_key = insert(ManagedObject::AppKey(Arc::new(
+            UserMasterKey::generate()?.derive_app_key(
+                OpusId::DEFAULT,
+                OctaveId::DEFAULT,
+                "arena-test",
+            )?,
+        )));
+
+        // A panic unwinding through a call poisons only that handle's own lock.
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            with_stream_mut(poisoned_stream, |_| {
+                resume_unwind(Box::new("simulated panic mid-ratchet"));
+            })
+        }));
+        assert!(unwound.is_err());
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            with_cadence_and_app_key(poisoned_cadence, app_key, |_, _| {
+                resume_unwind(Box::new("simulated panic mid-apply"));
+            })
+        }));
+        assert!(unwound.is_err());
+
+        // Later calls on the poisoned handles fail closed instead of reusing the state.
+        assert_eq!(
+            with_stream_mut(poisoned_stream, |s| s.epoch()),
+            Err(POISONED_HANDLE)
+        );
+        assert_eq!(
+            with_cadence_and_app_key(poisoned_cadence, app_key, |_, _| ()),
+            Err(POISONED_HANDLE)
+        );
+
+        // Unrelated handles are unaffected, and new handles can still be created and used.
+        assert_eq!(with_stream_mut(healthy_stream, |s| s.epoch()), Ok(1));
+        let fresh_stream = new_stream_handle()?;
+        assert_eq!(with_stream_mut(fresh_stream, |s| s.epoch()), Ok(1));
+        let fresh_cadence = new_cadence_handle();
+        assert_eq!(
+            with_cadence_and_app_key(fresh_cadence, app_key, |_, _| ()),
+            Ok(())
+        );
+
+        // Freeing a poisoned handle still succeeds exactly once.
+        assert!(remove(poisoned_stream));
+        assert!(!remove(poisoned_stream));
+        assert!(remove(poisoned_cadence));
+        assert_eq!(
+            with_stream_mut(poisoned_stream, |s| s.epoch()),
+            Err("invalid or wrong-type StreamSession handle")
+        );
+
+        for handle in [healthy_stream, fresh_stream, fresh_cadence, app_key] {
+            assert!(remove(handle));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn global_map_lock_is_not_held_while_a_handle_is_in_use() -> Result<(), FermataError> {
+        let busy = new_stream_handle()?;
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+
+        // Thread A parks inside a `with_*` closure, holding only `busy`'s own lock.
+        let blocker = std::thread::spawn(move || {
+            with_stream_mut(busy, |s| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(30));
+                s.epoch()
+            })
+        });
+        assert!(entered_rx.recv_timeout(Duration::from_secs(30)).is_ok());
+
+        // Thread B inserts, uses and frees a different handle, then frees the busy one, all
+        // while A is still inside its closure. A watchdog timeout turns a deadlock into a failure.
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let outcome = new_stream_handle().map(|other| {
+                let used = with_stream_mut(other, |s| s.epoch());
+                (used, remove(other), remove(busy))
+            });
+            let _ = done_tx.send(outcome);
+        });
+        let outcome = done_rx.recv_timeout(Duration::from_secs(30));
+        let _ = release_tx.send(());
+        assert!(
+            matches!(outcome, Ok(Ok((Ok(1), true, true)))),
+            "arena map was blocked by an in-flight call"
+        );
+        assert!(worker.join().is_ok());
+
+        // The in-flight call finishes normally on its own `Arc` even though `busy` was freed.
+        assert!(matches!(blocker.join(), Ok(Ok(1))));
+        assert_eq!(
+            with_stream_mut(busy, |s| s.epoch()),
+            Err("invalid or wrong-type StreamSession handle")
+        );
+        Ok(())
+    }
 }

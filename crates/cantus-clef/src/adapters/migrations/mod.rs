@@ -7,6 +7,7 @@
 pub mod m0001_init;
 pub mod m0002_lifecycle_and_recovery_codes;
 pub mod m0003_opaque_credentials;
+pub mod m0004_challenge_client_tag;
 
 use core::fmt::Write;
 
@@ -21,6 +22,7 @@ pub const MIGRATIONS: &[MigrationSpec] = &[
     m0001_init::SPEC,
     m0002_lifecycle_and_recovery_codes::SPEC,
     m0003_opaque_credentials::SPEC,
+    m0004_challenge_client_tag::SPEC,
 ];
 
 /// Computes the live [`SchemaSnapshot`] for `cantus-clef` by replaying [`MIGRATIONS`].

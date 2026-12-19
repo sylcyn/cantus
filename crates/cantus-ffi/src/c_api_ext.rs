@@ -791,6 +791,10 @@ pub extern "C" fn cantus_cadence_sync_with_relay(
     out_applied: *mut u64,
 ) -> i32 {
     run_ffi(|| {
+        // Validate both out-pointers BEFORE syncing so a bad pointer cannot leave a completed
+        // (pushed + applied) sync reported as a failure.
+        ensure_out_ptr(out_pushed)?;
+        ensure_out_ptr(out_applied)?;
         let cursor = read_str(cursor_ptr, cursor_len)?;
         let summary = arena::with_cadence_relay_and_app_key(
             cadence_handle,
@@ -946,6 +950,53 @@ mod tests {
         assert_eq!(
             crate::c_api::cantus_master_key_generate(core::ptr::null_mut()),
             CantusStatus::InvalidArgument as i32
+        );
+    }
+
+    #[test]
+    fn sync_with_relay_validates_out_pointers_before_touching_handles() {
+        // Handles are deliberately invalid: an `InvalidArgument` (not `InvalidHandle`) status
+        // proves the null out-pointers are rejected before any handle lookup or sync work.
+        let cursor = b"relay";
+        let mut count = 0u64;
+        assert_eq!(
+            cantus_cadence_sync_with_relay(
+                0,
+                0,
+                cursor.as_ptr(),
+                cursor.len(),
+                0,
+                0,
+                core::ptr::null_mut(),
+                &raw mut count,
+            ),
+            CantusStatus::InvalidArgument as i32
+        );
+        assert_eq!(
+            cantus_cadence_sync_with_relay(
+                0,
+                0,
+                cursor.as_ptr(),
+                cursor.len(),
+                0,
+                0,
+                &raw mut count,
+                core::ptr::null_mut(),
+            ),
+            CantusStatus::InvalidArgument as i32
+        );
+        assert_eq!(
+            cantus_cadence_sync_with_relay(
+                0,
+                0,
+                cursor.as_ptr(),
+                cursor.len(),
+                0,
+                0,
+                &raw mut count,
+                &raw mut count,
+            ),
+            CantusStatus::InvalidHandle as i32
         );
     }
 }

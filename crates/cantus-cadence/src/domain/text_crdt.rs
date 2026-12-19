@@ -424,16 +424,17 @@ impl TextCrdt {
         }
     }
 
-    /// Computes a minimal edit script transforming `self`'s current visible text into `target`
-    /// using a bounded Myers LCS diff (falling back to a single prefix/suffix span only for
-    /// very large rewrites), applies those edits locally, and returns the resulting RGA [`TextOp`]s.
+    /// Computes a small edit script transforming `self`'s current visible text into `target`
+    /// using a bounded Myers LCS diff, applies those edits locally, and returns the resulting RGA
+    /// [`TextOp`]s.
     ///
-    /// Untouched middle spans preserve their original RGA `CharId`s so two distant edits inside a
-    /// single `save_entity` call merge cleanly with concurrent remote edits in the untouched span.
+    /// Edits beyond the character-level Myers bounds (e.g. a large paste plus a distant tweak) are
+    /// diffed hierarchically: line-level first, then word-level, then character-level inside each
+    /// changed hunk. Only a hunk that still exceeds every bound is replaced as one span.
+    ///
+    /// Unchanged regions preserve their original RGA `CharId`s so distant edits inside a single
+    /// `save_entity` call merge cleanly with concurrent remote edits in the untouched spans.
     pub fn diff_to_ops(&mut self, target: &str, hlc: Hlc) -> Vec<TextOp> {
-        const MAX_MYERS_CHARS: usize = 16_384;
-        const MAX_MYERS_D: usize = 256;
-
         let old_chars: Vec<char> = self.render_string().chars().collect();
         let new_chars: Vec<char> = target.chars().collect();
 
@@ -465,54 +466,46 @@ impl TextCrdt {
             return self.delete_range(prefix, old_mid.len());
         }
 
-        if old_mid.len().saturating_add(new_mid.len()) <= MAX_MYERS_CHARS
-            && let Some(steps) = myers_edit_script(old_mid, new_mid, MAX_MYERS_D)
-        {
-            let mut ops = Vec::new();
-            let mut cursor = prefix;
-            let mut next_offset = 0u32;
-            let mut idx = 0usize;
-            while idx < steps.len() {
-                match steps[idx] {
-                    DiffStep::Keep => {
-                        cursor += 1;
+        let mut steps = Vec::with_capacity(old_mid.len().saturating_add(new_mid.len()));
+        bounded_edit_script(old_mid, new_mid, Some(DiffGranularity::Line), &mut steps);
+        let mut ops = Vec::new();
+        let mut cursor = prefix;
+        let mut next_offset = 0u32;
+        let mut idx = 0usize;
+        while idx < steps.len() {
+            match steps[idx] {
+                DiffStep::Keep => {
+                    cursor += 1;
+                    idx += 1;
+                }
+                DiffStep::Delete => {
+                    let mut del_count = 0usize;
+                    while idx < steps.len() && matches!(steps[idx], DiffStep::Delete) {
+                        del_count += 1;
                         idx += 1;
                     }
-                    DiffStep::Delete => {
-                        let mut del_count = 0usize;
-                        while idx < steps.len() && matches!(steps[idx], DiffStep::Delete) {
-                            del_count += 1;
+                    ops.extend(self.delete_range(cursor, del_count));
+                }
+                DiffStep::Insert(_) => {
+                    let mut ins_buf = String::new();
+                    let mut ins_chars = 0usize;
+                    while idx < steps.len() {
+                        if let DiffStep::Insert(ch) = steps[idx] {
+                            ins_buf.push(ch);
+                            ins_chars += 1;
                             idx += 1;
+                        } else {
+                            break;
                         }
-                        ops.extend(self.delete_range(cursor, del_count));
                     }
-                    DiffStep::Insert(_) => {
-                        let mut ins_buf = String::new();
-                        let mut ins_chars = 0usize;
-                        while idx < steps.len() {
-                            if let DiffStep::Insert(ch) = steps[idx] {
-                                ins_buf.push(ch);
-                                ins_chars += 1;
-                                idx += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        let (ins_ops, updated_offset) =
-                            self.insert_str_from_offset(cursor, &ins_buf, hlc, next_offset);
-                        next_offset = updated_offset;
-                        ops.extend(ins_ops);
-                        cursor += ins_chars;
-                    }
+                    let (ins_ops, updated_offset) =
+                        self.insert_str_from_offset(cursor, &ins_buf, hlc, next_offset);
+                    next_offset = updated_offset;
+                    ops.extend(ins_ops);
+                    cursor += ins_chars;
                 }
             }
-            return ops;
         }
-
-        // Fallback for very large rewrites exceeding Myers bounds: single prefix/suffix span.
-        let mut ops = self.delete_range(prefix, old_mid.len());
-        let inserted: String = new_mid.iter().collect();
-        ops.extend(self.insert_str(prefix, &inserted, hlc));
         ops
     }
 
@@ -569,14 +562,130 @@ impl TextCrdt {
     }
 }
 
+const MAX_MYERS_CHARS: usize = 16_384;
+const MAX_MYERS_D: usize = 256;
+
 #[derive(Debug, Clone, Copy)]
-enum DiffStep {
+enum DiffStep<T> {
     Keep,
     Delete,
-    Insert(char),
+    Insert(T),
 }
 
-fn myers_edit_script(old_s: &[char], new_s: &[char], max_d: usize) -> Option<Vec<DiffStep>> {
+/// Coarse token granularity used once a span exceeds the character-level Myers bounds.
+#[derive(Debug, Clone, Copy)]
+enum DiffGranularity {
+    /// Tokens end after each `'\n'` (delimiter kept).
+    Line,
+    /// Tokens end after each Unicode whitespace character (delimiter kept).
+    Word,
+}
+
+impl DiffGranularity {
+    const fn finer(self) -> Option<Self> {
+        match self {
+            Self::Line => Some(Self::Word),
+            Self::Word => None,
+        }
+    }
+
+    fn ends_token(self, ch: char) -> bool {
+        match self {
+            Self::Line => ch == '\n',
+            Self::Word => ch.is_whitespace(),
+        }
+    }
+
+    /// Splits `text` into contiguous tokens that concatenate back to exactly `text`.
+    fn tokenize(self, text: &[char]) -> Vec<&[char]> {
+        text.split_inclusive(|ch| self.ends_token(*ch)).collect()
+    }
+}
+
+/// Appends a character-level edit script turning `old_s` into `new_s` onto `out`.
+///
+/// Tries a bounded character-level Myers diff first. When the span exceeds those bounds it diffs
+/// at `granularity` (lines, then words) with the same bounded Myers algorithm and recurses into
+/// each changed hunk, so unchanged tokens always keep their characters. A span is deleted and
+/// re-inserted wholesale only when no bounded diff at any granularity applies. Work stays bounded
+/// by `O(MAX_MYERS_D * (old_s.len() + new_s.len()))` per granularity level.
+fn bounded_edit_script(
+    old_s: &[char],
+    new_s: &[char],
+    granularity: Option<DiffGranularity>,
+    out: &mut Vec<DiffStep<char>>,
+) {
+    if old_s.is_empty() || new_s.is_empty() {
+        out.extend(old_s.iter().map(|_| DiffStep::Delete));
+        out.extend(new_s.iter().map(|ch| DiffStep::Insert(*ch)));
+        return;
+    }
+    if old_s.len().saturating_add(new_s.len()) <= MAX_MYERS_CHARS
+        && let Some(steps) = myers_edit_script(old_s, new_s, MAX_MYERS_D)
+    {
+        out.extend(steps);
+        return;
+    }
+    let Some(level) = granularity else {
+        // Last resort for a single hunk exceeding every bound: replace it as one span.
+        out.extend(old_s.iter().map(|_| DiffStep::Delete));
+        out.extend(new_s.iter().map(|ch| DiffStep::Insert(*ch)));
+        return;
+    };
+
+    let old_tokens = level.tokenize(old_s);
+    let new_tokens = level.tokenize(new_s);
+    let token_steps = if old_tokens.len() > 1 || new_tokens.len() > 1 {
+        myers_edit_script(&old_tokens, &new_tokens, MAX_MYERS_D)
+    } else {
+        None
+    };
+    let Some(token_steps) = token_steps else {
+        bounded_edit_script(old_s, new_s, level.finer(), out);
+        return;
+    };
+
+    // Walk the token script, re-diffing each maximal run of changed tokens at finer granularity.
+    let mut old_tokens_iter = old_tokens.iter();
+    let mut old_pos = 0usize;
+    let mut new_pos = 0usize;
+    let mut hunk_old_start = 0usize;
+    let mut hunk_new_start = 0usize;
+    for step in token_steps {
+        match step {
+            DiffStep::Keep => {
+                bounded_edit_script(
+                    &old_s[hunk_old_start..old_pos],
+                    &new_s[hunk_new_start..new_pos],
+                    level.finer(),
+                    out,
+                );
+                let kept = old_tokens_iter.next().map_or(0, |tok| tok.len());
+                out.extend((0..kept).map(|_| DiffStep::Keep));
+                old_pos += kept;
+                new_pos += kept;
+                hunk_old_start = old_pos;
+                hunk_new_start = new_pos;
+            }
+            DiffStep::Delete => {
+                old_pos += old_tokens_iter.next().map_or(0, |tok| tok.len());
+            }
+            DiffStep::Insert(tok) => new_pos += tok.len(),
+        }
+    }
+    bounded_edit_script(
+        &old_s[hunk_old_start..old_pos],
+        &new_s[hunk_new_start..new_pos],
+        level.finer(),
+        out,
+    );
+}
+
+fn myers_edit_script<T: Copy + PartialEq>(
+    old_s: &[T],
+    new_s: &[T],
+    max_d: usize,
+) -> Option<Vec<DiffStep<T>>> {
     let old_len = old_s.len();
     let new_len = new_s.len();
     let d_limit = max_d.min(old_len.saturating_add(new_len));

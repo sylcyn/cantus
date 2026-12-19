@@ -63,7 +63,7 @@ fn live_tcp_broker_blind_auth_sync_presence_blobs_and_zero_plaintext_on_disk()
 
     // Inspect pure-Rust migrations for both components.
     let (clef_migs, broker_migs) = broker.inspect_migrations()?;
-    assert_eq!(clef_migs.len(), 3);
+    assert_eq!(clef_migs.len(), 4);
     assert_eq!(clef_migs[0].status, MigrationStatus::Applied);
     assert_eq!(clef_migs[1].status, MigrationStatus::Applied);
     assert_eq!(clef_migs[2].status, MigrationStatus::Applied);
@@ -1146,6 +1146,82 @@ fn broker_shred_record_sync_purges_historical_ciphertexts_from_sqlite_relay()
     );
 
     drop(client);
+    broker.shutdown();
+    Ok(())
+}
+
+#[test]
+fn broker_budgets_unauthenticated_login_begins_per_peer_for_password_and_passkey()
+-> Result<(), BrokerError> {
+    let mut broker = BrokerServer::builder()
+        .bind("127.0.0.1:0")
+        .with_sqlite_in_memory()
+        .with_argon2_params(FAST_ARGON2)
+        .start()?;
+    let opus = OpusId::DEFAULT;
+    let t0: u64 = 1_767_500_000_000;
+    broker.clef().bootstrap_default_workspace(t0)?;
+
+    let username = Username::parse("budget_user")?;
+    let user = broker.clef().register_user(
+        &RegisterUserRequest::new(username.clone(), "Budget!Pass99#Ok"),
+        t0,
+    )?;
+    let cred_id = b"budget-passkey".to_vec();
+    broker
+        .clef()
+        .register_passkey(&cantus_clef::PasskeyCredentialRecord {
+            credential_id: cred_id.clone(),
+            user_id: user.user_id,
+            rp_id: "cantus.local".to_owned(),
+            public_key: SigningKeyPair::generate()?.verifying_key(),
+            sign_count: 1,
+            prf_wrapped_umk: None,
+            created_at_ms: t0,
+        })?;
+
+    let connect = || {
+        BrokerClient::builder()
+            .connect_to(broker.local_addr())
+            .expect_server_key(broker.node_verifying_key())
+            .connect()
+    };
+    let victim = connect()?;
+    let flooder = connect()?;
+
+    // The legitimate login is in flight (begin 1 of this peer's budget of 60)...
+    let (pending, ke1) = PendingPasswordLogin::start(b"Budget!Pass99#Ok")?;
+    let ch = victim.begin_password_login(opus, &username, &ke1)?;
+
+    // ...while the same peer address spends the rest of the budget on unauthenticated begins,
+    // both password (for an unknown account) and Passkey. (A flood for the SAME account from the
+    // SAME peer address shares the victim's per-(user, peer) challenge slots by design.)
+    let ghost = Username::parse("budget_ghost")?;
+    for i in 0..59u32 {
+        if i % 2 == 0 {
+            let (_p, flood_ke1) = PendingPasswordLogin::start(b"irrelevant")?;
+            flooder.begin_password_login(opus, &ghost, &flood_ke1)?;
+        } else {
+            flooder.begin_passkey_login(&cred_id)?;
+        }
+    }
+    let (_p, flood_ke1) = PendingPasswordLogin::start(b"irrelevant")?;
+    assert!(matches!(
+        flooder.begin_password_login(opus, &ghost, &flood_ke1),
+        Err(BrokerError::Protocol(msg)) if msg.contains("too many")
+    ));
+    assert!(matches!(
+        flooder.begin_passkey_login(&cred_id),
+        Err(BrokerError::Protocol(msg)) if msg.contains("too many")
+    ));
+
+    // The in-flight challenge was neither evicted nor blocked by the flood.
+    let (proof, _) = pending.finish_with_floor(&ch, None, FAST_ARGON2)?;
+    let sess = victim.finish_password_login(&proof)?;
+    assert_eq!(sess.token.claims.user_id, user.user_id);
+
+    drop(victim);
+    drop(flooder);
     broker.shutdown();
     Ok(())
 }

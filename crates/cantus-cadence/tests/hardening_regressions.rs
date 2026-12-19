@@ -11,9 +11,10 @@
 
 use cantus_cadence::{
     ArchiveExportOptions, ArchiveKey, BlindRelayHub, CadenceEngine, CadenceError, CadenceStore,
-    ConflictPolicy, DeviceId, EncryptedOpEnvelope, FieldValue, ImportMode, MemoryCadenceStore,
-    OctaveId, OpId, OpusId, QuarantinedOpEnvelope, RecordId, RecordState, SyncOp, SyncOpKind,
-    SyncTransport, TextCrdt, cantus_entity,
+    ConflictPolicy, DeviceId, EncryptedBlobChunk, EncryptedOpEnvelope, FieldValue, ImportMode,
+    MemoryCadenceStore, OctaveId, OpId, OpusId, PendingRecordPurge, QuarantinedOpEnvelope,
+    RecordFilter, RecordId, RecordState, StoredRecordRow, SyncOp, SyncOpKind, SyncTransport,
+    TextCrdt, cantus_entity,
 };
 use cantus_core::Hlc;
 use cantus_fermata::{EpochKey, PaddingProfile};
@@ -673,7 +674,8 @@ fn persisted_quarantine_recovers_after_key_rotation_clock_catchup_and_sqlite_res
     };
     let env_future = op_future.seal(&key_v1, PaddingProfile::Bucket256)?;
 
-    // Permanently corrupt envelope (tampered ciphertext) to test explicit discard
+    // Permanently corrupt envelope (tampered ciphertext under a held key): rejected outright
+    // instead of occupying quarantine until an explicit discard.
     let mut env_corrupt = sender.set_field(
         r_corrupt,
         "notes",
@@ -713,9 +715,12 @@ fn persisted_quarantine_recovers_after_key_rotation_clock_catchup_and_sqlite_res
             CadenceEngine::new(store1, opus, octave, DeviceId::from_bytes([0x09; 16]), t0);
         let summary = recv1.sync_with(&relay, "relay", &key_v1, t0 + 40)?;
         assert_eq!(summary.applied_remote_ops, 1);
-        assert_eq!(summary.quarantined_ops, 3);
+        assert_eq!(summary.quarantined_ops, 2);
+        assert_eq!(summary.rejected_ops, 1);
         assert_eq!(summary.new_cursor, 4);
-        assert_eq!(recv1.persisted_quarantined_ops()?.len(), 3);
+        assert_eq!(recv1.persisted_quarantined_ops()?.len(), 2);
+        assert_eq!(recv1.last_rejected_ops().len(), 1);
+        assert_eq!(recv1.last_rejected_ops()[0].op_id, env_corrupt.op_id);
     }
 
     // Reopen fresh engine over the SAME SQLite file -> quarantine survived restart!
@@ -738,16 +743,17 @@ fn persisted_quarantine_recovers_after_key_rotation_clock_catchup_and_sqlite_res
         );
         let summary = r.sync_with(&relay, "relay", &key_v1, t0 + 40)?;
         assert_eq!(summary.applied_remote_ops, 1);
-        assert_eq!(summary.quarantined_ops, 3);
+        assert_eq!(summary.quarantined_ops, 2);
+        assert_eq!(summary.rejected_ops, 1);
         r
     };
 
-    assert_eq!(receiver.persisted_quarantined_ops()?.len(), 3);
+    assert_eq!(receiver.persisted_quarantined_ops()?.len(), 2);
 
     // 1. Supply rotated EpochKey v2 during sync -> automatically recovers `env_v2`!
     let sum_v2 = receiver.sync_with(&relay, "relay", &key_v2, t0 + 50)?;
     assert_eq!(sum_v2.applied_remote_ops, 1);
-    assert_eq!(receiver.persisted_quarantined_ops()?.len(), 2);
+    assert_eq!(receiver.persisted_quarantined_ops()?.len(), 1);
     assert_eq!(
         receiver
             .get_record(r_v2, &key_v2)?
@@ -760,7 +766,7 @@ fn persisted_quarantine_recovers_after_key_rotation_clock_catchup_and_sqlite_res
     // 2. Local clock catches up -> `retry_quarantined_ops` recovers `env_future`!
     let recovered_clock = receiver.retry_quarantined_ops(&key_v1, t0 + 20 * 60 * 1_000)?;
     assert_eq!(recovered_clock, 1);
-    assert_eq!(receiver.persisted_quarantined_ops()?.len(), 1);
+    assert_eq!(receiver.persisted_quarantined_ops()?.len(), 0);
     assert_eq!(
         receiver
             .get_record(r_future, &key_v1)?
@@ -770,9 +776,9 @@ fn persisted_quarantine_recovers_after_key_rotation_clock_catchup_and_sqlite_res
         FieldValue::Text("Clock caught up".to_owned())
     );
 
-    // 3. Explicitly discard the permanently corrupt envelope.
-    assert!(receiver.discard_quarantined_op(env_corrupt.op_id)?);
-    assert_eq!(receiver.persisted_quarantined_ops()?.len(), 0);
+    // 3. The permanently corrupt envelope never entered quarantine, so nothing is left to discard.
+    assert!(!receiver.discard_quarantined_op(env_corrupt.op_id)?);
+    assert!(receiver.get_record(r_corrupt, &key_v1)?.is_none());
 
     #[cfg(feature = "sqlite")]
     let _ = std::fs::remove_file(&sqlite_path);
@@ -1191,8 +1197,8 @@ fn quarantine_cap_is_per_octave_and_broken_retry_never_blocks_sync_pulls()
     // 1. Non-blocking retry_quarantined_ops: Device A creates `r_old` under v1, NEVER adds v1 to
     //    its historical keyring, quarantines an op sealed under v2 touching `r_old` (wait: first
     //    quarantined while Device A only knew v1!). Then Device A switches to v2 without v1 in its
-    //    keyring: retrying `r_old` hits a non-quarantinable local-snapshot Storage error, which
-    //    MUST be recorded in `failed_quarantine_retries` WITHOUT blocking pull of `r_fresh`!
+    //    keyring: retrying `r_old` hits a missing local-snapshot key, which keeps the op parked in
+    //    quarantine (retryable once v1 is registered) WITHOUT blocking pull of `r_fresh`!
     let mut dev_a = CadenceEngine::new(
         MemoryCadenceStore::new(),
         opus,
@@ -1246,11 +1252,12 @@ fn quarantine_cap_is_per_octave_and_broken_retry_never_blocks_sync_pulls()
     let _ = relay.push_ops(opus, oct_a, &[v2_fresh])?;
 
     // Device A syncs under v2 WITHOUT registering v1 in historical_keys:
-    // the quarantined `r_old` retry fails with a local snapshot error and is SKIPPED & RECORDED,
-    // while `r_fresh` STILL pulls and applies cleanly!
+    // the quarantined `r_old` retry fails with a missing local snapshot key and STAYS QUARANTINED
+    // (it is not a broken entry), while `r_fresh` STILL pulls and applies cleanly!
     let s2 = dev_a.sync_with(&relay, "relay", &key_v2, t0 + 35)?;
-    assert_eq!(s2.failed_quarantine_retries, 1);
-    assert_eq!(dev_a.last_quarantine_retry_errors().len(), 1);
+    assert_eq!(s2.failed_quarantine_retries, 0);
+    assert_eq!(dev_a.last_quarantine_retry_errors().len(), 0);
+    assert_eq!(dev_a.persisted_quarantined_ops()?.len(), 1);
     assert_eq!(s2.applied_remote_ops, 1);
     assert!(dev_a.get_record(r_fresh, &key_v2)?.is_some());
 
@@ -1409,14 +1416,29 @@ fn shred_purges_quarantine_and_caps_failing_relay_purges() -> Result<(), Cadence
     assert_eq!(eng.persisted_quarantined_ops()?.len(), 0);
     assert_eq!(eng.quarantined_ops(), []);
 
-    // Syncing 10 times against a permanently failing purge relay caps attempts at 8 and surfaces
-    // `pending_purge_failures == 1` + `last_purge_errors()` cleanly!
+    // Syncing 10 times in quick succession against a permanently failing purge relay makes 8
+    // immediate attempts, then backs off, surfacing `pending_purge_failures == 1` +
+    // `last_purge_errors()` cleanly every time!
     for i in 0..10u64 {
         let sum = eng.sync_with(&transport, "relay", &key, t0 + 30 + i * 10)?;
         assert_eq!(sum.pending_purge_failures, 1);
         assert_eq!(eng.last_purge_errors().len(), 1);
     }
     assert_eq!(eng.purge_attempt_count(rec_id), 8);
+
+    // The purge is never abandoned: once the backoff delay elapses it is attempted again, and
+    // each further failure doubles the delay (no restart or manual reset required).
+    let minute: u64 = 60_000;
+    let t1 = t0 + 130 + minute;
+    let sum = eng.sync_with(&transport, "relay", &key, t1)?;
+    assert_eq!(sum.pending_purge_failures, 1);
+    assert_eq!(eng.purge_attempt_count(rec_id), 9);
+    let sum = eng.sync_with(&transport, "relay", &key, t1 + minute)?;
+    assert_eq!(sum.pending_purge_failures, 1);
+    assert_eq!(eng.purge_attempt_count(rec_id), 9);
+    let _ = eng.sync_with(&transport, "relay", &key, t1 + 2 * minute)?;
+    assert_eq!(eng.purge_attempt_count(rec_id), 10);
+    assert_eq!(eng.pending_purges()?.len(), 1);
     Ok(())
 }
 
@@ -1491,5 +1513,721 @@ fn collab_entity_save_with_two_distant_edits_merges_with_concurrent_middle_edit(
         .ok_or(CadenceError::NotFound)?;
     assert_eq!(note_a.body, "ALPHA CENTER OMEGA");
     assert_eq!(note_b.body, "ALPHA CENTER OMEGA");
+    Ok(())
+}
+
+/// [`CadenceStore`] wrapper whose standalone `purge_quarantined_for_record` always fails, proving
+/// no caller depends on that redundant post-commit call (`commit_batch` purges atomically).
+struct FailingQuarantinePurgeStore(MemoryCadenceStore);
+
+impl CadenceStore for FailingQuarantinePurgeStore {
+    fn save_op(&self, op: &EncryptedOpEnvelope) -> Result<bool, CadenceError> {
+        self.0.save_op(op)
+    }
+    fn list_unsynced_ops(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+    ) -> Result<Vec<EncryptedOpEnvelope>, CadenceError> {
+        self.0.list_unsynced_ops(opus_id, octave_id)
+    }
+    fn mark_op_synced(&self, op_id: OpId, server_seq: u64) -> Result<(), CadenceError> {
+        self.0.mark_op_synced(op_id, server_seq)
+    }
+    fn list_record_ops(
+        &self,
+        record_id: RecordId,
+    ) -> Result<Vec<EncryptedOpEnvelope>, CadenceError> {
+        self.0.list_record_ops(record_id)
+    }
+    fn purge_record_ops(&self, record_id: RecordId) -> Result<(), CadenceError> {
+        self.0.purge_record_ops(record_id)
+    }
+    fn count_ops(&self, opus_id: OpusId, octave_id: OctaveId) -> Result<usize, CadenceError> {
+        self.0.count_ops(opus_id, octave_id)
+    }
+    fn save_record_snapshot(&self, row: &StoredRecordRow) -> Result<(), CadenceError> {
+        self.0.save_record_snapshot(row)
+    }
+    fn get_record_snapshot(
+        &self,
+        record_id: RecordId,
+    ) -> Result<Option<StoredRecordRow>, CadenceError> {
+        self.0.get_record_snapshot(record_id)
+    }
+    fn list_record_snapshots(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        collection: Option<&str>,
+        filter: RecordFilter,
+    ) -> Result<Vec<StoredRecordRow>, CadenceError> {
+        self.0
+            .list_record_snapshots(opus_id, octave_id, collection, filter)
+    }
+    fn list_all_record_snapshots(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+    ) -> Result<Vec<StoredRecordRow>, CadenceError> {
+        self.0.list_all_record_snapshots(opus_id, octave_id)
+    }
+    fn list_all_blobs(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+    ) -> Result<Vec<EncryptedBlobChunk>, CadenceError> {
+        self.0.list_all_blobs(opus_id, octave_id)
+    }
+    fn get_sync_cursor(&self, cursor_key: &str) -> Result<u64, CadenceError> {
+        self.0.get_sync_cursor(cursor_key)
+    }
+    fn set_sync_cursor(
+        &self,
+        cursor_key: &str,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        last_server_seq: u64,
+    ) -> Result<(), CadenceError> {
+        self.0
+            .set_sync_cursor(cursor_key, opus_id, octave_id, last_server_seq)
+    }
+    fn save_blob_chunk(&self, chunk: &EncryptedBlobChunk) -> Result<(), CadenceError> {
+        self.0.save_blob_chunk(chunk)
+    }
+    fn get_blob_chunk(
+        &self,
+        chunk_hash: &[u8; 32],
+    ) -> Result<Option<EncryptedBlobChunk>, CadenceError> {
+        self.0.get_blob_chunk(chunk_hash)
+    }
+    fn commit_batch(
+        &self,
+        purges: &[RecordId],
+        ops: &[EncryptedOpEnvelope],
+        snapshots: &[StoredRecordRow],
+    ) -> Result<(), CadenceError> {
+        self.0.commit_batch(purges, ops, snapshots)
+    }
+    fn save_quarantined_op(&self, item: &QuarantinedOpEnvelope) -> Result<bool, CadenceError> {
+        self.0.save_quarantined_op(item)
+    }
+    fn list_quarantined_ops(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+    ) -> Result<Vec<QuarantinedOpEnvelope>, CadenceError> {
+        self.0.list_quarantined_ops(opus_id, octave_id)
+    }
+    fn delete_quarantined_op(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        op_id: OpId,
+    ) -> Result<bool, CadenceError> {
+        self.0.delete_quarantined_op(opus_id, octave_id, op_id)
+    }
+    fn purge_quarantined_for_record(
+        &self,
+        _opus_id: OpusId,
+        _octave_id: OctaveId,
+        _record_id: RecordId,
+    ) -> Result<usize, CadenceError> {
+        Err(CadenceError::Storage(
+            "standalone quarantine purge unavailable".to_owned(),
+        ))
+    }
+    fn queue_pending_purge(&self, purge: &PendingRecordPurge) -> Result<(), CadenceError> {
+        self.0.queue_pending_purge(purge)
+    }
+    fn list_pending_purges(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+    ) -> Result<Vec<PendingRecordPurge>, CadenceError> {
+        self.0.list_pending_purges(opus_id, octave_id)
+    }
+    fn clear_pending_purge(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        record_id: RecordId,
+    ) -> Result<bool, CadenceError> {
+        self.0.clear_pending_purge(opus_id, octave_id, record_id)
+    }
+}
+
+fn text_field(value: &str) -> FieldValue {
+    FieldValue::Text(value.to_owned())
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn quarantine_overflow_holds_cursor_and_returns_quarantine_full() -> Result<(), CadenceError> {
+    const QUARANTINE_CAP: u16 = 4_096;
+    let opus = OpusId::from_bytes([0xa1; 16]);
+    let octave = OctaveId::from_bytes([0xa2; 16]);
+    let t0: u64 = 1_768_700_000_000;
+    let key = EpochKey::generate(1)?;
+    let unknown_key = EpochKey::generate(7)?;
+    let relay = BlindRelayHub::new();
+
+    let mut sender = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        opus,
+        octave,
+        DeviceId::from_bytes([0xa3; 16]),
+        t0,
+    );
+    let mut receiver = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        opus,
+        octave,
+        DeviceId::from_bytes([0xa4; 16]),
+        t0,
+    );
+
+    // Fill the receiver's durable per-Octave quarantine to capacity with unopenable envelopes.
+    let filler_device = DeviceId::from_bytes([0xa5; 16]);
+    let mut first_filler: Option<OpId> = None;
+    for i in 0..QUARANTINE_CAP {
+        let mut id = [0xf0u8; 16];
+        id[..2].copy_from_slice(&i.to_be_bytes());
+        let op_id = OpId::from_bytes(id);
+        let _ = first_filler.get_or_insert(op_id);
+        assert!(
+            receiver
+                .store()
+                .save_quarantined_op(&QuarantinedOpEnvelope {
+                    envelope: EncryptedOpEnvelope {
+                        op_id,
+                        opus_id: opus,
+                        octave_id: octave,
+                        record_id: RecordId::from_bytes(id),
+                        device_id: filler_device,
+                        hlc: Hlc::new(t0, filler_device),
+                        fermata_envelope: vec![1, 2, 3],
+                        server_seq: None,
+                    },
+                    reason: "pending key".to_owned(),
+                    quarantined_at_ms: t0,
+                })?
+        );
+    }
+
+    let r_ok = RecordId::from_bytes([0xa6; 16]);
+    let r_future = RecordId::from_bytes([0xa7; 16]);
+    let r_after = RecordId::from_bytes([0xa8; 16]);
+    let ok_env = sender.set_field(
+        r_ok,
+        "notes",
+        "title",
+        text_field("applies"),
+        ConflictPolicy::LastWriteWins,
+        &key,
+        t0 + 10,
+    )?;
+    // Sealed under an epoch key the receiver does not hold yet: must be retryable, never lost.
+    let future_env = sender.set_field(
+        r_future,
+        "notes",
+        "title",
+        text_field("needs a key that arrives later"),
+        ConflictPolicy::LastWriteWins,
+        &unknown_key,
+        t0 + 20,
+    )?;
+    let after_env = sender.set_field(
+        r_after,
+        "notes",
+        "title",
+        text_field("after the blocked op"),
+        ConflictPolicy::LastWriteWins,
+        &key,
+        t0 + 30,
+    )?;
+    let _ = relay.push_ops(opus, octave, &[ok_env, future_env.clone(), after_env])?;
+
+    // The cap-full op is neither applied nor stored, so sync MUST stop before it with a typed
+    // error instead of advancing the cursor past it and reporting it as quarantined.
+    let blocked = receiver.sync_with(&relay, "relay", &key, t0 + 40);
+    assert_eq!(blocked, Err(CadenceError::QuarantineFull));
+    assert_eq!(receiver.store().get_sync_cursor("relay")?, 1);
+    assert!(receiver.get_record(r_ok, &key)?.is_some());
+    assert!(receiver.get_record(r_after, &key)?.is_none());
+    assert_eq!(
+        receiver.persisted_quarantined_ops()?.len(),
+        usize::from(QUARANTINE_CAP)
+    );
+    assert!(
+        receiver
+            .quarantined_ops()
+            .iter()
+            .all(|q| q.op_id != future_env.op_id)
+    );
+
+    // Still blocked (and still nothing lost) on the next attempt.
+    assert_eq!(
+        receiver.sync_with(&relay, "relay", &key, t0 + 50),
+        Err(CadenceError::QuarantineFull)
+    );
+    assert_eq!(receiver.store().get_sync_cursor("relay")?, 1);
+
+    // Once the app frees a slot the very same op is pulled again and durably quarantined.
+    let freed = first_filler.ok_or(CadenceError::NotFound)?;
+    assert!(receiver.discard_quarantined_op(freed)?);
+    let resumed = receiver.sync_with(&relay, "relay", &key, t0 + 60)?;
+    assert_eq!(resumed.quarantined_ops, 1);
+    assert_eq!(resumed.applied_remote_ops, 1);
+    assert_eq!(resumed.new_cursor, 3);
+    assert!(
+        receiver
+            .persisted_quarantined_ops()?
+            .iter()
+            .any(|q| q.envelope.op_id == future_env.op_id)
+    );
+    assert!(receiver.get_record(r_after, &key)?.is_some());
+
+    // ... and it finally applies once its epoch key is registered.
+    for filler in receiver.persisted_quarantined_ops()? {
+        if filler.envelope.op_id != future_env.op_id {
+            let _ = receiver.discard_quarantined_op(filler.envelope.op_id)?;
+        }
+    }
+    receiver.add_historical_key(unknown_key);
+    let recovered = receiver.sync_with(&relay, "relay", &key, t0 + 70)?;
+    assert_eq!(recovered.applied_remote_ops, 1);
+    assert_eq!(receiver.persisted_quarantined_ops()?.len(), 0);
+    assert!(receiver.get_record(r_future, &key)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn tampered_op_under_held_key_is_rejected_instead_of_quarantined() -> Result<(), CadenceError> {
+    let opus = OpusId::from_bytes([0xb1; 16]);
+    let octave = OctaveId::from_bytes([0xb2; 16]);
+    let t0: u64 = 1_768_800_000_000;
+    let key = EpochKey::generate(1)?;
+    let relay = BlindRelayHub::new();
+
+    let mut sender = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        opus,
+        octave,
+        DeviceId::from_bytes([0xb3; 16]),
+        t0,
+    );
+    let mut receiver = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        opus,
+        octave,
+        DeviceId::from_bytes([0xb4; 16]),
+        t0,
+    );
+
+    let tamper = |mut env: EncryptedOpEnvelope| {
+        if let Some(last) = env.fermata_envelope.last_mut() {
+            *last ^= 0x01;
+        }
+        env
+    };
+    let r_pulled = RecordId::from_bytes([0xb5; 16]);
+    let r_stale = RecordId::from_bytes([0xb6; 16]);
+    let r_valid = RecordId::from_bytes([0xb7; 16]);
+    let pulled_junk = tamper(sender.set_field(
+        r_pulled,
+        "notes",
+        "title",
+        text_field("tampered in transit"),
+        ConflictPolicy::LastWriteWins,
+        &key,
+        t0 + 10,
+    )?);
+    let stale_junk = tamper(sender.set_field(
+        r_stale,
+        "notes",
+        "title",
+        text_field("tampered and already quarantined"),
+        ConflictPolicy::LastWriteWins,
+        &key,
+        t0 + 20,
+    )?);
+    let valid = sender.set_field(
+        r_valid,
+        "notes",
+        "title",
+        text_field("valid"),
+        ConflictPolicy::LastWriteWins,
+        &key,
+        t0 + 30,
+    )?;
+
+    // One junk envelope already sits in durable quarantine (e.g. quarantined before its key was
+    // held); another arrives from the relay ahead of a valid op.
+    assert!(
+        receiver
+            .store()
+            .save_quarantined_op(&QuarantinedOpEnvelope {
+                envelope: stale_junk.clone(),
+                reason: "pending key".to_owned(),
+                quarantined_at_ms: t0,
+            })?
+    );
+    let _ = relay.push_ops(opus, octave, &[pulled_junk.clone(), valid])?;
+
+    // Both identify the held epoch key yet fail authentication: they can never succeed, so they
+    // are rejected (not counted as quarantined) and consume no quarantine capacity.
+    let summary = receiver.sync_with(&relay, "relay", &key, t0 + 40)?;
+    assert_eq!(summary.rejected_ops, 2);
+    assert_eq!(summary.quarantined_ops, 0);
+    assert_eq!(summary.applied_remote_ops, 1);
+    assert_eq!(summary.new_cursor, 2);
+    assert_eq!(receiver.persisted_quarantined_ops()?.len(), 0);
+    assert_eq!(receiver.quarantined_ops(), []);
+    let rejected: Vec<OpId> = receiver
+        .last_rejected_ops()
+        .iter()
+        .map(|q| q.op_id)
+        .collect();
+    assert_eq!(rejected, vec![stale_junk.op_id, pulled_junk.op_id]);
+    assert!(receiver.get_record(r_pulled, &key)?.is_none());
+    assert!(receiver.get_record(r_valid, &key)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn missing_local_snapshot_key_quarantines_remote_op_until_key_is_registered()
+-> Result<(), CadenceError> {
+    let opus = OpusId::from_bytes([0xc1; 16]);
+    let octave = OctaveId::from_bytes([0xc2; 16]);
+    let t0: u64 = 1_768_900_000_000;
+    let key_v1 = EpochKey::generate(1)?;
+    let key_v1_copy = EpochKey::from_bytes(
+        key_v1.key_id(),
+        key_v1.epoch(),
+        cantus_core::SecretBytes::from_vec(key_v1.as_bytes().to_vec()),
+    )?;
+    let key_v2 = EpochKey::generate(2)?;
+    let relay = BlindRelayHub::new();
+
+    let mut dev_a = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        opus,
+        octave,
+        DeviceId::from_bytes([0xca; 16]),
+        t0,
+    );
+    let mut dev_b = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        opus,
+        octave,
+        DeviceId::from_bytes([0xcb; 16]),
+        t0,
+    );
+
+    let r_old = RecordId::from_bytes([0xc3; 16]);
+    let r_fresh = RecordId::from_bytes([0xc4; 16]);
+    // Device A's local snapshot of `r_old` is sealed under epoch v1.
+    dev_a.set_field(
+        r_old,
+        "notes",
+        "title",
+        text_field("v1 local"),
+        ConflictPolicy::LastWriteWins,
+        &key_v1,
+        t0 + 10,
+    )?;
+    let remote_old = dev_b.set_field(
+        r_old,
+        "notes",
+        "title",
+        text_field("v2 remote"),
+        ConflictPolicy::LastWriteWins,
+        &key_v2,
+        t0 + 20,
+    )?;
+    let remote_fresh = dev_b.set_field(
+        r_fresh,
+        "notes",
+        "title",
+        text_field("later op must still arrive"),
+        ConflictPolicy::LastWriteWins,
+        &key_v2,
+        t0 + 30,
+    )?;
+    let _ = relay.push_ops(opus, octave, &[remote_old.clone(), remote_fresh])?;
+
+    // Device A rotated to v2 WITHOUT registering v1: the remote op for `r_old` cannot be merged
+    // into the unreadable local snapshot yet. That must quarantine the op, not abort this and
+    // every later sync at the same relay sequence.
+    let s1 = dev_a.sync_with(&relay, "relay", &key_v2, t0 + 40)?;
+    assert_eq!(s1.quarantined_ops, 1);
+    assert_eq!(s1.rejected_ops, 0);
+    assert_eq!(s1.applied_remote_ops, 1);
+    assert!(dev_a.get_record(r_fresh, &key_v2)?.is_some());
+    let persisted = dev_a.persisted_quarantined_ops()?;
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].envelope.op_id, remote_old.op_id);
+    assert!(persisted[0].reason.contains("local snapshot key missing"));
+
+    // Later syncs keep working and keep the op parked without flagging a broken retry.
+    let s2 = dev_a.sync_with(&relay, "relay", &key_v2, t0 + 50)?;
+    assert_eq!(s2.failed_quarantine_retries, 0);
+    assert_eq!(s2.new_cursor, s1.new_cursor);
+    assert_eq!(dev_a.persisted_quarantined_ops()?.len(), 1);
+
+    // Registering the historical key lets the quarantined op apply on the next sync.
+    dev_a.add_historical_key(key_v1_copy);
+    let s3 = dev_a.sync_with(&relay, "relay", &key_v2, t0 + 60)?;
+    assert_eq!(s3.applied_remote_ops, 1);
+    assert_eq!(dev_a.persisted_quarantined_ops()?.len(), 0);
+    let merged = dev_a
+        .get_record(r_old, &key_v2)?
+        .ok_or(CadenceError::NotFound)?;
+    assert_eq!(
+        merged.fields.get("title").map(|cell| &cell.value),
+        Some(&text_field("v2 remote"))
+    );
+    Ok(())
+}
+
+/// Device A saves `a_body` (a paste far beyond the character-level Myers bound plus a distant
+/// tweak) while Device B concurrently saves `b_body` (an edit in the region A left untouched).
+fn assert_large_paste_merges_with_concurrent_edit(
+    seed: u8,
+    base: &str,
+    a_body: &str,
+    b_body: &str,
+    expected: &str,
+) -> Result<(), CadenceError> {
+    let opus = OpusId::from_bytes([seed; 16]);
+    let octave = OctaveId::from_bytes([seed.wrapping_add(1); 16]);
+    let key = EpochKey::generate(1)?;
+    let t0: u64 = 1_769_000_000_000;
+    let relay = BlindRelayHub::new();
+    let note_id = RecordId::from_bytes([seed.wrapping_add(2); 16]);
+    let note = |body: &str| NoteDoc {
+        id: note_id,
+        title: "Doc".to_owned(),
+        body: body.to_owned(),
+    };
+
+    let mut dev_a = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        opus,
+        octave,
+        DeviceId::from_bytes([seed.wrapping_add(3); 16]),
+        t0,
+    );
+    let mut dev_b = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        opus,
+        octave,
+        DeviceId::from_bytes([seed.wrapping_add(4); 16]),
+        t0,
+    );
+
+    dev_a.save_entity(&note(base), &key, t0 + 10)?;
+    dev_a.sync_with(&relay, "relay", &key, t0 + 15)?;
+    dev_b.sync_with(&relay, "relay", &key, t0 + 20)?;
+
+    dev_a.save_entity(&note(a_body), &key, t0 + 30)?;
+    dev_b.save_entity(&note(b_body), &key, t0 + 35)?;
+
+    dev_a.sync_with(&relay, "relay", &key, t0 + 40)?;
+    dev_b.sync_with(&relay, "relay", &key, t0 + 45)?;
+    dev_a.sync_with(&relay, "relay", &key, t0 + 50)?;
+
+    let body_a = dev_a
+        .get_entity::<NoteDoc>(note_id, &key)?
+        .ok_or(CadenceError::NotFound)?
+        .body;
+    let body_b = dev_b
+        .get_entity::<NoteDoc>(note_id, &key)?
+        .ok_or(CadenceError::NotFound)?
+        .body;
+    assert_eq!(body_a, body_b);
+    assert_eq!(body_a, expected);
+    Ok(())
+}
+
+#[test]
+fn large_paste_with_distant_edit_preserves_concurrent_edit_in_untouched_middle()
+-> Result<(), CadenceError> {
+    // 1. Single paragraph (no line breaks, non-ASCII words): word-level diff keeps the middle.
+    let words: Vec<String> = (0..120).map(|i| format!("w\u{00e9}{i:03}")).collect();
+    let base = words.join(" ");
+    let paste = (0..80)
+        .map(|i| format!("p\u{00fc}{i:03} "))
+        .collect::<Vec<_>>()
+        .concat();
+    assert!(paste.chars().count() > 300);
+
+    let mut a_words = words.clone();
+    a_words[119] = "OMEGA".to_owned();
+    let a_body = format!("{paste}{}", a_words.join(" "));
+    let mut b_words = words;
+    b_words[60] = "CENTER".to_owned();
+    let b_body = b_words.join(" ");
+    let mut merged_words = a_words;
+    merged_words[60] = "CENTER".to_owned();
+    let expected = format!("{paste}{}", merged_words.join(" "));
+    assert_large_paste_merges_with_concurrent_edit(0xd1, &base, &a_body, &b_body, &expected)?;
+
+    // 2. Multi-line document: line-level diff keeps every untouched line.
+    let lines: Vec<String> = (0..40)
+        .map(|i| format!("line {i:02} \u{2014} unchanged text\n"))
+        .collect();
+    let base = lines.concat();
+    let pasted_lines = (0..12)
+        .map(|i| format!("pasted row {i:02} with brand new content here\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    assert!(pasted_lines.chars().count() > 300);
+
+    let mut a_lines = lines.clone();
+    a_lines[39] = "line 39 \u{2014} EDITED text\n".to_owned();
+    let a_body = format!("{pasted_lines}{}", a_lines.concat());
+    let mut b_lines = lines;
+    b_lines[20] = "line 20 \u{2014} CENTER text\n".to_owned();
+    let b_body = b_lines.concat();
+    let mut merged_lines = a_lines;
+    merged_lines[20] = "line 20 \u{2014} CENTER text\n".to_owned();
+    let expected = format!("{pasted_lines}{}", merged_lines.concat());
+    assert_large_paste_merges_with_concurrent_edit(0xe1, &base, &a_body, &b_body, &expected)
+}
+
+#[test]
+fn large_paste_diff_keeps_char_ids_of_unchanged_regions() {
+    let dev_a = DeviceId::from_bytes([1u8; 16]);
+    let words: Vec<String> = (0..120).map(|i| format!("w{i:03}")).collect();
+    let base = words.join(" ");
+    let mut crdt = TextCrdt::new();
+    let _ = crdt.insert_str(0, &base, Hlc::new(100, dev_a));
+
+    let paste = (0..80)
+        .map(|i| format!("p{i:03} "))
+        .collect::<Vec<_>>()
+        .concat();
+    let mut edited = words;
+    edited[119] = "OMEGA".to_owned();
+    let target = format!("{paste}{}", edited.join(" "));
+    let ops = crdt.diff_to_ops(&target, Hlc::new(200, dev_a));
+    assert_eq!(crdt.render_string(), target);
+
+    let deletes = ops
+        .iter()
+        .filter(|op| matches!(op, cantus_cadence::TextOp::Delete { .. }))
+        .count();
+    let inserts = ops.len() - deletes;
+    // Only the replaced last word may be deleted; the 595 untouched characters keep their ids.
+    assert!(deletes <= 4, "deleted {deletes} chars");
+    assert!(
+        inserts <= paste.chars().count() + 5,
+        "inserted {inserts} chars"
+    );
+}
+
+#[test]
+fn shred_save_changes_never_fails_after_commit_on_redundant_quarantine_purge()
+-> Result<(), CadenceError> {
+    let opus = OpusId::from_bytes([0xd8; 16]);
+    let octave = OctaveId::from_bytes([0xd9; 16]);
+    let t0: u64 = 1_769_100_000_000;
+    let key = EpochKey::generate(1)?;
+    let wrong_key = EpochKey::generate(9)?;
+    let relay = BlindRelayHub::new();
+
+    let mut eng = CadenceEngine::new(
+        FailingQuarantinePurgeStore(MemoryCadenceStore::new()),
+        opus,
+        octave,
+        DeviceId::from_bytes([0xda; 16]),
+        t0,
+    );
+    let mut other = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        opus,
+        octave,
+        DeviceId::from_bytes([0xdb; 16]),
+        t0,
+    );
+    let rec_uow = RecordId::from_bytes([0xdc; 16]);
+    let rec_direct = RecordId::from_bytes([0xdd; 16]);
+    for rec_id in [rec_uow, rec_direct] {
+        eng.set_field(
+            rec_id,
+            "notes",
+            "title",
+            text_field("to shred"),
+            ConflictPolicy::LastWriteWins,
+            &key,
+            t0 + 5,
+        )?;
+        let quarantined = other.set_field(
+            rec_id,
+            "notes",
+            "title",
+            text_field("quarantined ciphertext"),
+            ConflictPolicy::LastWriteWins,
+            &wrong_key,
+            t0 + 6,
+        )?;
+        let _ = relay.push_ops(opus, octave, &[quarantined])?;
+    }
+    let s0 = eng.sync_with(&relay, "relay", &key, t0 + 10)?;
+    assert_eq!(s0.quarantined_ops, 2);
+
+    // The batch commits atomically (including the quarantine purge); nothing fallible may run
+    // afterwards, otherwise `save_changes` reports failure for a committed batch and a retry
+    // would emit a duplicate shred op.
+    {
+        let mut uow = eng.begin_unit_of_work(&key, t0 + 20);
+        let _ = uow.shred_record(rec_uow, "notes");
+        let summary = uow.save_changes()?;
+        assert_eq!(summary.emitted_ops, 1);
+        assert_eq!(uow.pending_count(), 0);
+        assert_eq!(uow.save_changes()?.emitted_ops, 0);
+    }
+    // Prior ops for the record were purged; exactly one shred tombstone op replaced them.
+    assert_eq!(eng.store().list_record_ops(rec_uow)?.len(), 1);
+    assert_eq!(eng.persisted_quarantined_ops()?.len(), 1);
+
+    // Same guarantee for the direct (non-batched) shred path.
+    eng.shred_record(rec_direct, "notes", &key, t0 + 30)?;
+    assert_eq!(eng.store().list_record_ops(rec_direct)?.len(), 1);
+    assert_eq!(eng.persisted_quarantined_ops()?.len(), 0);
+    assert_eq!(eng.quarantined_ops(), []);
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn sqlite_store_enforces_secure_delete_on_every_open_path() -> Result<(), CadenceError> {
+    fn secure_delete_mode(store: &cantus_cadence::SqliteCadenceStore) -> Result<i64, CadenceError> {
+        let shared = store.shared_connection();
+        let conn = shared
+            .lock()
+            .map_err(|_| CadenceError::Storage("sqlite mutex poisoned".to_owned()))?;
+        conn.query_row("PRAGMA secure_delete;", [], |row| row.get(0))
+            .map_err(|e| CadenceError::Storage(e.to_string()))
+    }
+
+    let store = cantus_cadence::SqliteCadenceStore::open_in_memory()?;
+    assert_eq!(secure_delete_mode(&store)?, 1);
+
+    // A shared connection whose owner switched secure_delete off is re-hardened (or refused).
+    {
+        let shared = store.shared_connection();
+        let conn = shared
+            .lock()
+            .map_err(|_| CadenceError::Storage("sqlite mutex poisoned".to_owned()))?;
+        let off: i64 = conn
+            .query_row("PRAGMA secure_delete = OFF;", [], |row| row.get(0))
+            .map_err(|e| CadenceError::Storage(e.to_string()))?;
+        assert_eq!(off, 0);
+    }
+    let reattached = cantus_cadence::SqliteCadenceStore::from_shared(store.shared_connection())?;
+    assert_eq!(secure_delete_mode(&reattached)?, 1);
     Ok(())
 }

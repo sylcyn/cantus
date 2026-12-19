@@ -12,7 +12,41 @@ use crate::domain::auth::{
 use crate::domain::entities::{GroupRecord, OctaveRecord, OpusRecord, UserRecord};
 use crate::domain::roster::SignedRosterEvent;
 use crate::error::ClefError;
-use crate::ports::store::ClefStore;
+use crate::ports::store::{ClefStore, MAX_CHALLENGES_PER_USER_CLIENT, MAX_CHALLENGES_TOTAL};
+
+/// Hashed client tag recorded with each login challenge (`None` when issued without one).
+type ClientTagHash = Option<[u8; 32]>;
+
+/// Applies the [`ClefStore::save_opaque_challenge`] bounds to one challenge table before an
+/// insert: purges expired entries, evicts only `(user_id, client)`'s own oldest challenges at the
+/// per-pair cap, and refuses the insert at the global cap.
+fn make_room<V>(
+    table: &mut BTreeMap<[u8; 16], V>,
+    describe: impl Fn(&V) -> (UserId, ClientTagHash, u64),
+    user_id: UserId,
+    client: ClientTagHash,
+    now_ms: u64,
+) -> Result<(), ClefError> {
+    table.retain(|_, v| describe(v).2 > now_ms);
+    let mut own: Vec<([u8; 16], u64)> = table
+        .iter()
+        .filter_map(|(id, v)| {
+            let (uid, tag, expires_at_ms) = describe(v);
+            (uid == user_id && tag == client).then_some((*id, expires_at_ms))
+        })
+        .collect();
+    if own.len() >= MAX_CHALLENGES_PER_USER_CLIENT {
+        own.sort_by_key(|(_, expires_at_ms)| *expires_at_ms);
+        let excess = own.len() - MAX_CHALLENGES_PER_USER_CLIENT + 1;
+        for (id, _) in own.iter().take(excess) {
+            table.remove(id);
+        }
+    }
+    if table.len() >= MAX_CHALLENGES_TOTAL {
+        return Err(ClefError::RateLimited);
+    }
+    Ok(())
+}
 
 #[derive(Default)]
 struct InnerState {
@@ -24,8 +58,8 @@ struct InnerState {
     totp: BTreeMap<UserId, TotpCredentialRecord>,
     totp_recovery_codes: BTreeMap<UserId, Vec<[u8; 32]>>,
     passkeys: BTreeMap<Vec<u8>, PasskeyCredentialRecord>,
-    challenges: BTreeMap<[u8; 16], LoginChallenge>,
-    opaque_challenges: BTreeMap<[u8; 16], StoredOpaqueChallenge>,
+    challenges: BTreeMap<[u8; 16], (LoginChallenge, ClientTagHash)>,
+    opaque_challenges: BTreeMap<[u8; 16], (StoredOpaqueChallenge, ClientTagHash)>,
     groups: BTreeMap<GroupId, GroupRecord>,
     group_members: BTreeMap<GroupId, Vec<UserId>>,
     roster_events: BTreeMap<GroupId, Vec<SignedRosterEvent>>,
@@ -277,87 +311,51 @@ impl ClefStore for MemoryClefStore {
         }
     }
 
-    fn save_challenge(&self, challenge: &LoginChallenge) -> Result<(), ClefError> {
-        const MAX_PER_USER: usize = 16;
-        const MAX_TOTAL: usize = 16_384;
-
+    fn save_challenge(
+        &self,
+        challenge: &LoginChallenge,
+        client_tag_hash: Option<&[u8; 32]>,
+        now_ms: u64,
+    ) -> Result<(), ClefError> {
         let mut s = self.write_state()?;
-        let user_count = s
-            .challenges
-            .values()
-            .filter(|c| c.user_id == challenge.user_id)
-            .count();
-        if user_count >= MAX_PER_USER
-            && let Some(oldest_id) = s
-                .challenges
-                .iter()
-                .filter(|(_, c)| c.user_id == challenge.user_id)
-                .min_by_key(|(_, c)| c.expires_at_ms)
-                .map(|(k, _)| *k)
-        {
-            s.challenges.remove(&oldest_id);
-        }
-        if s.challenges.len() >= MAX_TOTAL
-            && let Some(oldest_id) = s
-                .challenges
-                .iter()
-                .min_by_key(|(_, c)| c.expires_at_ms)
-                .map(|(k, _)| *k)
-        {
-            s.challenges.remove(&oldest_id);
-        }
+        let client = client_tag_hash.copied();
+        make_room(
+            &mut s.challenges,
+            |(c, tag)| (c.user_id, *tag, c.expires_at_ms),
+            challenge.user_id,
+            client,
+            now_ms,
+        )?;
         s.challenges
-            .insert(challenge.challenge_id, challenge.clone());
+            .insert(challenge.challenge_id, (challenge.clone(), client));
         Ok(())
     }
 
     fn take_challenge(&self, challenge_id: &[u8; 16]) -> Result<Option<LoginChallenge>, ClefError> {
-        Ok(self.write_state()?.challenges.remove(challenge_id))
+        Ok(self
+            .write_state()?
+            .challenges
+            .remove(challenge_id)
+            .map(|(c, _)| c))
     }
 
     fn save_opaque_challenge(
         &self,
         challenge: &StoredOpaqueChallenge,
+        client_tag_hash: Option<&[u8; 32]>,
         now_ms: u64,
     ) -> Result<(), ClefError> {
-        const MAX_PER_USER: usize = 16;
-        const MAX_TOTAL: usize = 16_384;
-
         let mut s = self.write_state()?;
-        s.opaque_challenges.retain(|_, c| c.expires_at_ms > now_ms);
-        while s
-            .opaque_challenges
-            .values()
-            .filter(|c| c.user_id == challenge.user_id)
-            .count()
-            >= MAX_PER_USER
-        {
-            if let Some(oldest_id) = s
-                .opaque_challenges
-                .iter()
-                .filter(|(_, c)| c.user_id == challenge.user_id)
-                .min_by_key(|(_, c)| c.expires_at_ms)
-                .map(|(k, _)| *k)
-            {
-                s.opaque_challenges.remove(&oldest_id);
-            } else {
-                break;
-            }
-        }
-        while s.opaque_challenges.len() >= MAX_TOTAL {
-            if let Some(oldest_id) = s
-                .opaque_challenges
-                .iter()
-                .min_by_key(|(_, c)| c.expires_at_ms)
-                .map(|(k, _)| *k)
-            {
-                s.opaque_challenges.remove(&oldest_id);
-            } else {
-                break;
-            }
-        }
+        let client = client_tag_hash.copied();
+        make_room(
+            &mut s.opaque_challenges,
+            |(c, tag)| (c.user_id, *tag, c.expires_at_ms),
+            challenge.user_id,
+            client,
+            now_ms,
+        )?;
         s.opaque_challenges
-            .insert(challenge.challenge_id, challenge.clone());
+            .insert(challenge.challenge_id, (challenge.clone(), client));
         Ok(())
     }
 
@@ -365,7 +363,11 @@ impl ClefStore for MemoryClefStore {
         &self,
         challenge_id: &[u8; 16],
     ) -> Result<Option<StoredOpaqueChallenge>, ClefError> {
-        Ok(self.write_state()?.opaque_challenges.remove(challenge_id))
+        Ok(self
+            .write_state()?
+            .opaque_challenges
+            .remove(challenge_id)
+            .map(|(c, _)| c))
     }
 
     fn save_group_with_event(

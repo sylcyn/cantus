@@ -46,6 +46,12 @@ int32_t cantus_version_four_part(CantusBuffer *out_buf);
 int32_t cantus_version_info_string(CantusBuffer *out_buf);
 int32_t cantus_last_error(CantusBuffer *out_buf);
 void cantus_buffer_free(CantusBuffer *buf);
+/* Releases `handle`: it becomes invalid immediately and later calls using it fail with
+ * CANTUS_INVALID_HANDLE. The underlying object is dropped and its secrets are zeroized as soon
+ * as no call is using it. If another thread is in the middle of a call on this handle, that call
+ * runs to completion on the still-live object, and the object (including the zeroization of its
+ * secret key material) is released when that call returns, not when cantus_handle_free returns.
+ * Also valid for (and the only remedy for) a handle that reports it was poisoned by a panic. */
 int32_t cantus_handle_free(uint64_t handle);
 
 /* Fermata E2EE Vault & Per-App HKDF Isolation */

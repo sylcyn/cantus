@@ -31,7 +31,32 @@ use crate::service::unit_of_work::{SaveSummary, UnitOfWork};
 const SNAPSHOT_AAD_VERSION: u64 = 0x534e_4150; // "SNAP"
 const DEFAULT_PULL_BATCH_LIMIT: usize = 512;
 const MAX_QUARANTINED_OPS: usize = 1_024;
-const MAX_PURGE_ATTEMPTS: u32 = 8;
+/// Consecutive failed blind-relay purge attempts retried on every sync before backing off.
+const PURGE_IMMEDIATE_ATTEMPTS: u32 = 8;
+/// First backoff delay once [`PURGE_IMMEDIATE_ATTEMPTS`] is exhausted (doubles per failure).
+const PURGE_BACKOFF_BASE_MS: u64 = 60_000;
+/// Upper bound on the delay between two blind-relay purge attempts for one record.
+const PURGE_BACKOFF_MAX_MS: u64 = 24 * 60 * 60 * 1_000;
+
+/// In-memory retry bookkeeping for one queued blind-relay purge.
+#[derive(Debug, Clone, Copy)]
+struct PurgeBackoff {
+    attempts: u32,
+    last_attempt_ms: u64,
+}
+
+impl PurgeBackoff {
+    /// Returns `true` when another relay purge attempt is due at `now_ms`.
+    fn is_due(self, now_ms: u64) -> bool {
+        if self.attempts < PURGE_IMMEDIATE_ATTEMPTS {
+            return true;
+        }
+        let shift = (self.attempts - PURGE_IMMEDIATE_ATTEMPTS).min(16);
+        let delay = (PURGE_BACKOFF_BASE_MS << shift).min(PURGE_BACKOFF_MAX_MS);
+        // A rewound wall clock must never postpone a purge indefinitely.
+        now_ms < self.last_attempt_ms || now_ms - self.last_attempt_ms >= delay
+    }
+}
 
 /// Diagnostic record for a remote op that could not be decrypted, validated, or applied locally
 /// and was quarantined so [`CadenceEngine::sync_with`] can continue advancing past it.
@@ -54,14 +79,20 @@ pub struct SyncSummary {
     pub pushed_ops: usize,
     /// Number of new remote encrypted ops pulled, decrypted, and merged locally.
     pub applied_remote_ops: usize,
-    /// Number of corrupted, wrong-epoch, or invalid remote ops quarantined without stalling sync.
+    /// Number of wrong-epoch, clock-skewed, or otherwise not-yet-applicable remote ops durably
+    /// quarantined for a later retry without stalling sync.
     pub quarantined_ops: usize,
+    /// Number of remote ops (newly pulled or previously quarantined) permanently rejected because
+    /// they are addressed to an epoch key this engine holds yet fail authenticated decryption
+    /// (tampered or corrupted ciphertext that can never succeed; inspect via
+    /// [`CadenceEngine::last_rejected_ops`]).
+    pub rejected_ops: usize,
     /// Number of persisted quarantined entries that failed with a non-quarantinable error during
     /// retry and were skipped rather than blocking remote pulls (inspect via
     /// [`CadenceEngine::last_quarantine_retry_errors`]).
     pub failed_quarantine_retries: usize,
-    /// Number of queued blind-relay `ShredRecord` purge calls that failed or reached the retry cap
-    /// during this sync (inspect via [`CadenceEngine::last_purge_errors`]).
+    /// Number of queued blind-relay `ShredRecord` purge calls that failed or were deferred by
+    /// retry backoff during this sync (inspect via [`CadenceEngine::last_purge_errors`]).
     pub pending_purge_failures: usize,
     /// Updated relay sequence watermark.
     pub new_cursor: u64,
@@ -82,7 +113,9 @@ pub struct CadenceEngine<S: CadenceStore> {
     hooks: ChangeHub,
     quarantined_ops: Vec<QuarantinedOp>,
     quarantine_retry_errors: Vec<QuarantinedOp>,
-    purge_attempts: BTreeMap<RecordId, u32>,
+    rejected_ops: Vec<QuarantinedOp>,
+    rejected_op_count: usize,
+    purge_attempts: BTreeMap<RecordId, PurgeBackoff>,
     last_purge_errors: Vec<(RecordId, String)>,
 }
 
@@ -109,6 +142,8 @@ impl<S: CadenceStore> CadenceEngine<S> {
             hooks: ChangeHub::default(),
             quarantined_ops: Vec::new(),
             quarantine_retry_errors: Vec::new(),
+            rejected_ops: Vec::new(),
+            rejected_op_count: 0,
             purge_attempts: BTreeMap::new(),
             last_purge_errors: Vec::new(),
         }
@@ -175,11 +210,13 @@ impl<S: CadenceStore> CadenceEngine<S> {
 
     /// Returns the number of consecutive failed blind-relay purge attempts recorded for `record_id`.
     pub fn purge_attempt_count(&self, record_id: RecordId) -> u32 {
-        self.purge_attempts.get(&record_id).copied().unwrap_or(0)
+        self.purge_attempts
+            .get(&record_id)
+            .map_or(0, |backoff| backoff.attempts)
     }
 
-    /// Resets per-record blind-relay purge retry counters so previously capped purges are retried
-    /// on the next [`Self::sync_with`].
+    /// Resets per-record blind-relay purge retry counters so purges currently deferred by
+    /// exponential backoff are retried immediately on the next [`Self::sync_with`].
     pub fn reset_purge_attempts(&mut self) {
         self.purge_attempts.clear();
         self.last_purge_errors.clear();
@@ -203,12 +240,20 @@ impl<S: CadenceStore> CadenceEngine<S> {
         match decode_snapshot_row(row, active_key) {
             Ok(state) => Ok(state),
             Err(CadenceError::Fermata(FermataError::RecipientNotFound)) => {
+                // A failure under a key that DOES match the envelope slot (corruption) must not
+                // be reported as a merely missing key.
+                let mut held_key_failure = None;
                 for key in self.historical_keys.values() {
-                    if let Ok(state) = decode_snapshot_row(row, key) {
-                        return Ok(state);
+                    match decode_snapshot_row(row, key) {
+                        Ok(state) => return Ok(state),
+                        Err(CadenceError::Fermata(FermataError::RecipientNotFound)) => {}
+                        Err(err) => {
+                            let _ = held_key_failure.get_or_insert(err);
+                        }
                     }
                 }
-                Err(CadenceError::Fermata(FermataError::RecipientNotFound))
+                Err(held_key_failure
+                    .unwrap_or(CadenceError::Fermata(FermataError::RecipientNotFound)))
             }
             Err(err) => Err(err),
         }
@@ -222,12 +267,21 @@ impl<S: CadenceStore> CadenceEngine<S> {
         match env.open(active_key) {
             Ok(op) => Ok(op),
             Err(CadenceError::Fermata(FermataError::RecipientNotFound)) => {
+                // `RecipientNotFound` means "epoch key not held" (retryable); any other failure
+                // under a held key that matches the envelope slot is reported as-is so callers
+                // can tell tampered ciphertext from a missing key.
+                let mut held_key_failure = None;
                 for key in self.historical_keys.values() {
-                    if let Ok(op) = env.open(key) {
-                        return Ok(op);
+                    match env.open(key) {
+                        Ok(op) => return Ok(op),
+                        Err(CadenceError::Fermata(FermataError::RecipientNotFound)) => {}
+                        Err(err) => {
+                            let _ = held_key_failure.get_or_insert(err);
+                        }
                     }
                 }
-                Err(CadenceError::Fermata(FermataError::RecipientNotFound))
+                Err(held_key_failure
+                    .unwrap_or(CadenceError::Fermata(FermataError::RecipientNotFound)))
             }
             Err(err) => Err(err),
         }
@@ -243,6 +297,15 @@ impl<S: CadenceStore> CadenceEngine<S> {
         core::mem::take(&mut self.quarantined_ops)
     }
 
+    /// Returns diagnostics for remote ops permanently rejected during the most recent
+    /// [`Self::retry_quarantined_ops`] / [`Self::sync_with`] run (bounded to 1,024 newest entries).
+    ///
+    /// A rejected op identified an epoch key this engine holds but failed authenticated
+    /// decryption, so it can never be applied and is neither quarantined nor retried.
+    pub fn last_rejected_ops(&self) -> &[QuarantinedOp] {
+        &self.rejected_ops
+    }
+
     /// Lists all persisted quarantined remote op envelopes stored durably in [`CadenceStore`]
     /// for later retry after key rotation or clock catch-up.
     pub fn persisted_quarantined_ops(&self) -> Result<Vec<QuarantinedOpEnvelope>, CadenceError> {
@@ -255,7 +318,9 @@ impl<S: CadenceStore> CadenceEngine<S> {
     ///
     /// Ops that now decrypt, pass HLC drift validation, and merge cleanly are removed from
     /// quarantine. Ops that still fail with quarantinable errors remain persisted for a future
-    /// retry. Entries that hit non-quarantinable errors are recorded in
+    /// retry. Entries addressed to a held epoch key that fail authenticated decryption are
+    /// permanently rejected: removed from quarantine and recorded in
+    /// [`Self::last_rejected_ops`]. Entries that hit non-quarantinable errors are recorded in
     /// [`Self::last_quarantine_retry_errors`] and skipped so a single broken entry never blocks
     /// other retries or remote pulls. Returns the number of newly applied ops.
     pub fn retry_quarantined_ops(
@@ -267,6 +332,8 @@ impl<S: CadenceStore> CadenceEngine<S> {
             .store
             .list_quarantined_ops(self.opus_id, self.octave_id)?;
         self.quarantine_retry_errors.clear();
+        self.rejected_ops.clear();
+        self.rejected_op_count = 0;
         let mut recovered = 0usize;
         for item in items {
             match self.ingest_remote_op(&item.envelope, epoch_key, now_ms) {
@@ -281,6 +348,18 @@ impl<S: CadenceStore> CadenceEngine<S> {
                     if applied {
                         recovered += 1;
                     }
+                }
+                Err(err) if is_rejected_remote_error(&err) => {
+                    // Addressed to a held key yet unauthenticated: can never succeed, so free
+                    // its quarantine slot instead of retrying forever.
+                    let _ = self.store.delete_quarantined_op(
+                        self.opus_id,
+                        self.octave_id,
+                        item.envelope.op_id,
+                    )?;
+                    self.quarantined_ops
+                        .retain(|q| q.op_id != item.envelope.op_id);
+                    self.record_rejected_op(&item.envelope, &err);
                 }
                 Err(err) if is_quarantinable_remote_error(&err) => {
                     // Still undecryptable or clock-skewed under current keyring / now_ms.
@@ -880,13 +959,15 @@ impl<S: CadenceStore> CadenceEngine<S> {
 
         // 1b. Drain any queued blind-relay purges; track consecutive retry counts and surface
         //     failures in `SyncSummary` + `last_purge_errors()` without blocking remote pulls.
-        let pending_purge_failures = self.drain_pending_purges(transport)?;
+        let pending_purge_failures = self.drain_pending_purges(transport, now_ms)?;
 
         // 2. Retry any previously quarantined remote ops under the caller's current epoch key,
         //    historical keyring, and clock, then pull new remote ops past our cursor and merge
-        //    deterministically. Corrupted, wrong-epoch, or clock-skewed remote ops are durably
-        //    quarantined rather than stalling the Octave cursor forever; local storage or
-        //    transport failures still propagate.
+        //    deterministically. Wrong-epoch or clock-skewed remote ops are durably quarantined
+        //    rather than stalling the Octave cursor forever; ops that fail authentication under
+        //    a held key are rejected outright; local storage or transport failures still
+        //    propagate. The cursor never advances past an op that was neither applied, rejected,
+        //    nor durably quarantined.
         let mut cursor = self.store.get_sync_cursor(cursor_key)?;
         let mut applied_remote_ops = self.retry_quarantined_ops(epoch_key, now_ms)?;
         let failed_quarantine_retries = self.quarantine_retry_errors.len();
@@ -907,8 +988,21 @@ impl<S: CadenceStore> CadenceEngine<S> {
                 match self.ingest_remote_op(&env, epoch_key, now_ms) {
                     Ok(true) => applied_remote_ops += 1,
                     Ok(false) => {}
+                    Err(err) if is_rejected_remote_error(&err) => {
+                        self.record_rejected_op(&env, &err);
+                    }
                     Err(err) if is_quarantinable_remote_error(&err) => {
-                        self.record_quarantined_op(&env, &err, now_ms)?;
+                        if !self.record_quarantined_op(&env, &err, now_ms)? {
+                            // Quarantine is at capacity: stop BEFORE this op so it is pulled
+                            // again once the app frees space, instead of silently losing it.
+                            self.store.set_sync_cursor(
+                                cursor_key,
+                                self.opus_id,
+                                self.octave_id,
+                                cursor,
+                            )?;
+                            return Err(CadenceError::QuarantineFull);
+                        }
                         quarantined_ops += 1;
                     }
                     Err(err) => {
@@ -938,6 +1032,7 @@ impl<S: CadenceStore> CadenceEngine<S> {
             pushed_ops,
             applied_remote_ops,
             quarantined_ops,
+            rejected_ops: self.rejected_op_count,
             failed_quarantine_retries,
             pending_purge_failures,
             new_cursor: cursor,
@@ -1080,6 +1175,7 @@ impl<S: CadenceStore> CadenceEngine<S> {
     fn drain_pending_purges<T: SyncTransport>(
         &mut self,
         transport: &T,
+        now_ms: u64,
     ) -> Result<usize, CadenceError> {
         self.last_purge_errors.clear();
         let mut pending_purge_failures = 0usize;
@@ -1087,16 +1183,16 @@ impl<S: CadenceStore> CadenceEngine<S> {
             .store
             .list_pending_purges(self.opus_id, self.octave_id)?
         {
-            let attempts = self
-                .purge_attempts
-                .get(&pending.record_id)
-                .copied()
-                .unwrap_or(0);
-            if attempts >= MAX_PURGE_ATTEMPTS {
+            let backoff = self.purge_attempts.get(&pending.record_id).copied();
+            let attempts = backoff.map_or(0, |b| b.attempts);
+            if backoff.is_some_and(|b| !b.is_due(now_ms)) {
+                // Still pending: retried indefinitely, but with exponential backoff.
                 pending_purge_failures += 1;
                 self.last_purge_errors.push((
                     pending.record_id,
-                    format!("exceeded {MAX_PURGE_ATTEMPTS} consecutive blind-relay purge attempts"),
+                    format!(
+                        "blind-relay purge backing off after {attempts} consecutive failed attempts"
+                    ),
                 ));
                 continue;
             }
@@ -1115,8 +1211,13 @@ impl<S: CadenceStore> CadenceEngine<S> {
                     self.purge_attempts.remove(&pending.record_id);
                 }
                 Err(err) => {
-                    let next_attempts = attempts.saturating_add(1);
-                    self.purge_attempts.insert(pending.record_id, next_attempts);
+                    let _ = self.purge_attempts.insert(
+                        pending.record_id,
+                        PurgeBackoff {
+                            attempts: attempts.saturating_add(1),
+                            last_attempt_ms: now_ms,
+                        },
+                    );
                     pending_purge_failures += 1;
                     self.last_purge_errors
                         .push((pending.record_id, err.to_string()));
@@ -1126,18 +1227,36 @@ impl<S: CadenceStore> CadenceEngine<S> {
         Ok(pending_purge_failures)
     }
 
+    fn record_rejected_op(&mut self, env: &EncryptedOpEnvelope, err: &CadenceError) {
+        self.rejected_op_count += 1;
+        if self.rejected_ops.len() >= MAX_QUARANTINED_OPS {
+            self.rejected_ops.remove(0);
+        }
+        self.rejected_ops.push(QuarantinedOp {
+            op_id: env.op_id,
+            record_id: env.record_id,
+            server_seq: env.server_seq,
+            reason: err.to_string(),
+        });
+    }
+
+    /// Durably quarantines `env`; returns `Ok(false)` (recording nothing) when the per-Octave
+    /// quarantine is at capacity so the caller never advances past an unstored op.
     fn record_quarantined_op(
         &mut self,
         env: &EncryptedOpEnvelope,
         err: &CadenceError,
         now_ms: u64,
-    ) -> Result<(), CadenceError> {
+    ) -> Result<bool, CadenceError> {
         let reason = err.to_string();
-        let _ = self.store.save_quarantined_op(&QuarantinedOpEnvelope {
+        if !self.store.save_quarantined_op(&QuarantinedOpEnvelope {
             envelope: env.clone(),
             reason: reason.clone(),
             quarantined_at_ms: now_ms,
-        })?;
+        })? {
+            return Ok(false);
+        }
+        self.quarantined_ops.retain(|q| q.op_id != env.op_id);
         if self.quarantined_ops.len() >= MAX_QUARANTINED_OPS {
             self.quarantined_ops.remove(0);
         }
@@ -1147,7 +1266,7 @@ impl<S: CadenceStore> CadenceEngine<S> {
             server_seq: env.server_seq,
             reason,
         });
-        Ok(())
+        Ok(true)
     }
 
     fn record_and_apply_local_op(
@@ -1205,8 +1324,16 @@ impl<S: CadenceStore> CadenceEngine<S> {
             epoch_key,
         ) {
             Ok(s) => s,
+            Err(CadenceError::Fermata(FermataError::RecipientNotFound))
+                if local_decrypt_is_storage_err =>
+            {
+                // The local snapshot is sealed under an epoch key that is not registered yet:
+                // the remote op is fine and applies once the key is added, so surface a
+                // dedicated quarantinable error instead of wedging every later sync.
+                return Err(CadenceError::LocalSnapshotKeyMissing);
+            }
             Err(CadenceError::Fermata(err)) if local_decrypt_is_storage_err => {
-                // Never misclassify a local historical-key mismatch as a bad remote op.
+                // Never misclassify a corrupted local snapshot as a bad remote op.
                 return Err(CadenceError::Storage(format!(
                     "local snapshot unreadable under active epoch key or historical keyring: {err}"
                 )));
@@ -1261,14 +1388,9 @@ impl<S: CadenceStore> CadenceEngine<S> {
             core::slice::from_ref(env),
             core::slice::from_ref(&row),
         )?;
-        if !purges.is_empty() {
-            let _ = self.store.purge_quarantined_for_record(
-                self.opus_id,
-                self.octave_id,
-                op.record_id,
-            )?;
-            self.prune_in_memory_quarantine_for_records(&purges);
-        }
+        // `commit_batch` already deleted quarantined envelopes for shredded records atomically;
+        // a second fallible store call here could report failure after a successful commit.
+        self.prune_in_memory_quarantine_for_records(&purges);
         self.index.upsert_record(&state);
         self.search_index.upsert_record(&state);
         self.hooks.emit(&ChangeEvent {
@@ -1289,8 +1411,17 @@ const fn is_quarantinable_remote_error(err: &CadenceError) -> bool {
         CadenceError::Fermata(_)
             | CadenceError::InvalidOperation
             | CadenceError::FieldTypeMismatch
+            | CadenceError::LocalSnapshotKeyMissing
             | CadenceError::Core(cantus_core::CoreError::ClockDriftExceeded { .. })
     )
+}
+
+/// Returns `true` for a remote op that is certainly junk: `open_op_envelope` only yields
+/// `DecryptionFailed` once the envelope's wrapped-key slot matched an epoch key we hold (a key
+/// that is simply not held yields `RecipientNotFound`), and local snapshot decryption failures
+/// are never surfaced as `Fermata` errors on the remote-ingest path.
+const fn is_rejected_remote_error(err: &CadenceError) -> bool {
+    matches!(err, CadenceError::Fermata(FermataError::DecryptionFailed))
 }
 
 pub(crate) fn encode_snapshot_row(

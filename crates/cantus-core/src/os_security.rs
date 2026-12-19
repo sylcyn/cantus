@@ -1,9 +1,14 @@
 //! Platform-native OS security primitives with zero external crate dependencies.
 //!
-//! * **Unix**: Atomic `0600` file creation (`OpenOptionsExt::mode(0o600)` + `set_permissions`).
+//! * **Unix**: Atomic `0600` file creation (`OpenOptionsExt::mode(0o600)` + `set_permissions`),
+//!   `0700` for any parent directories it has to create, and an `fsync` of the parent directory
+//!   after the rename.
 //! * **Windows**: Dynamic current-user SID extraction (`OpenProcessToken` + `GetTokenInformation`)
-//!   and Protected Owner-Only DACLs (`D:P(A;;GA;;;<USER_SID>)`) applied atomically to both NTFS
-//!   files (`write_owner_only_file`) and Named Pipes (`OwnerOnlySecurityDescriptor`).
+//!   and an explicit owner plus Protected Owner-Only DACL (`O:<USER_SID>D:P(A;;GA;;;<USER_SID>)`)
+//!   applied atomically to both NTFS files (`write_owner_only_file`) and Named Pipes
+//!   (`OwnerOnlySecurityDescriptor`).
+//! * **Other targets**: [`write_owner_only_file`] fails with [`io::ErrorKind::Unsupported`]
+//!   rather than writing a file with default permissions.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -28,15 +33,19 @@ fn sibling_temp_path(target: &Path, attempt: u32) -> PathBuf {
 
 /// Atomically writes `bytes` to `path` with strict owner-only OS permissions:
 /// * **Unix**: Creates a fresh sibling temp file via `O_CREAT | O_EXCL` (`create_new(true)`) with
-///   mode `0600` (never follows symlinks), writes + `sync_all`, and atomically renames into `path`.
-/// * **Windows**: Creates a fresh sibling temp file via `CREATE_NEW` with a Protected Owner-Only
-///   NTFS DACL (`D:P(A;;GA;;;<USER_SID>)`, owned strictly by the current user), writes +
-///   `FlushFileBuffers`, and atomically replaces `path` via `MoveFileExW`.
+///   mode `0600` (never follows symlinks), writes + `sync_all`, atomically renames into `path`,
+///   and `fsync`s the parent directory. Missing parent directories are created with mode `0700`;
+///   directories that already exist are left untouched.
+/// * **Windows**: Creates a fresh sibling temp file via `CREATE_NEW` with an explicit owner and a
+///   Protected Owner-Only NTFS DACL (`O:<USER_SID>D:P(A;;GA;;;<USER_SID>)`, owned strictly by the
+///   current user even when the process is elevated), writes + `FlushFileBuffers`, and atomically
+///   replaces `path` via `MoveFileExW`.
+/// * **Other targets**: Returns [`io::ErrorKind::Unsupported`] without touching the filesystem.
 pub fn write_owner_only_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent)?;
+        platform::create_parent_dirs(parent)?;
     }
     platform::write_owner_only_file_impl(path, bytes)
 }
@@ -44,10 +53,28 @@ pub fn write_owner_only_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(unix)]
 mod platform {
     use std::io::{self, Write};
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
     use std::path::Path;
 
     use super::sibling_temp_path;
+
+    /// Creates any missing components of `parent` with mode `0700`. Directories that already
+    /// exist keep their current mode.
+    pub fn create_parent_dirs(parent: &Path) -> io::Result<()> {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+    }
+
+    /// Flushes the directory entry created by the rename so the new file survives a crash.
+    fn sync_parent_dir(path: &Path) -> io::Result<()> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::File::open(parent)?.sync_all()
+    }
 
     pub fn write_owner_only_file_impl(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let mut last_err = None;
@@ -82,7 +109,7 @@ mod platform {
                 let _ = std::fs::remove_file(&tmp_path);
                 return Err(err);
             }
-            return Ok(());
+            return sync_parent_dir(path);
         }
         Err(last_err.unwrap_or_else(|| io::Error::other("failed to allocate unique temp file")))
     }
@@ -251,8 +278,10 @@ pub mod windows {
         }
     }
 
-    /// Owned Win32 `SECURITY_DESCRIPTOR` granting `GENERIC_ALL` exclusively to the current
-    /// Windows user SID with a Protected DACL (`D:P`, blocking inherited parent ACEs).
+    /// Owned Win32 `SECURITY_DESCRIPTOR` naming the current Windows user SID as owner and granting
+    /// `GENERIC_ALL` exclusively to that SID with a Protected DACL (`D:P`, blocking inherited
+    /// parent ACEs). Objects created with it (files, Named Pipes) are owned by the user itself,
+    /// not by `BUILTIN\Administrators`, even when the creating process is elevated.
     pub struct OwnerOnlySecurityDescriptor {
         sd: *mut c_void,
         user_sid: String,
@@ -276,11 +305,14 @@ pub mod windows {
     }
 
     impl OwnerOnlySecurityDescriptor {
-        /// Queries the current process token's owner SID and builds a Protected Owner-Only
-        /// `SECURITY_DESCRIPTOR` (`D:P(A;;GA;;;<USER_SID>)`).
+        /// Queries the current process token's user SID and builds a Protected Owner-Only
+        /// `SECURITY_DESCRIPTOR` (`O:<USER_SID>D:P(A;;GA;;;<USER_SID>)`).
+        ///
+        /// The explicit `O:` owner matters for elevated processes, whose default owner for new
+        /// objects is `BUILTIN\Administrators`; a process may always name its own user SID.
         pub fn for_current_user() -> io::Result<Self> {
             let user_sid = current_user_sid_string()?;
-            let sddl = format!("D:P(A;;GA;;;{user_sid})");
+            let sddl = format!("O:{user_sid}D:P(A;;GA;;;{user_sid})");
             let wide_sddl: Vec<u16> = sddl.encode_utf16().chain(core::iter::once(0)).collect();
 
             let mut sd: *mut c_void = null_mut();
@@ -317,6 +349,11 @@ pub mod windows {
                 security_descriptor: self.sd,
                 inherit_handle: 0,
             }
+        }
+
+        /// Renders this descriptor's owner + DACL as a Windows SDDL string (for auditing/tests).
+        pub fn sddl_string(&self) -> io::Result<String> {
+            security_descriptor_to_sddl(self.sd)
         }
 
         fn dacl_ptr(&self) -> io::Result<*mut c_void> {
@@ -423,14 +460,18 @@ pub mod windows {
             return Err(io::Error::from_raw_os_error(win_err.cast_signed()));
         }
         let _sd_guard = LocalAllocPtr(sd_raw);
+        security_descriptor_to_sddl(sd_raw)
+    }
 
+    fn security_descriptor_to_sddl(sd: *mut c_void) -> io::Result<String> {
         let mut sddl_ptr: *mut u16 = null_mut();
-        // SAFETY: `sd_raw` is valid; `sddl_ptr` is freed via `LocalAllocPtr`.
+        // SAFETY: Callers pass a valid live `SECURITY_DESCRIPTOR`; `sddl_ptr` is freed via
+        // `LocalAllocPtr`.
         let ok = unsafe {
             ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                sd_raw,
+                sd,
                 SDDL_REVISION_1,
-                info_flags,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
                 &raw mut sddl_ptr,
                 null_mut(),
             )
@@ -515,6 +556,10 @@ pub mod windows {
         Ok(())
     }
 
+    pub(super) fn create_parent_dirs(parent: &Path) -> io::Result<()> {
+        std::fs::create_dir_all(parent)
+    }
+
     pub(super) fn write_owner_only_file_impl(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let sd = OwnerOnlySecurityDescriptor::for_current_user()?;
         let sa = sd.as_security_attributes();
@@ -534,8 +579,9 @@ pub mod windows {
                 .chain(core::iter::once(0))
                 .collect();
 
-            // `CREATE_NEW` guarantees a brand-new file owned by the current user SID with our
-            // Protected Owner-Only DACL from byte 0 (never opens existing files or symlinks).
+            // `CREATE_NEW` guarantees a brand-new file; the descriptor's explicit `O:<USER_SID>`
+            // makes the current user its owner (even when elevated) and applies our Protected
+            // Owner-Only DACL from byte 0 (never opens existing files or symlinks).
             // SAFETY: `wide_tmp` is NUL-terminated UTF-16 and `sa` borrows `sd` cleanly.
             let handle_raw = unsafe {
                 CreateFileW(
@@ -593,8 +639,16 @@ mod platform {
     use std::io;
     use std::path::Path;
 
-    pub fn write_owner_only_file_impl(path: &Path, bytes: &[u8]) -> io::Result<()> {
-        std::fs::write(path, bytes)
+    const UNSUPPORTED: &str = "owner-only file storage is not supported on this target";
+
+    pub fn create_parent_dirs(_parent: &Path) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, UNSUPPORTED))
+    }
+
+    /// Fails closed: this target has no owner-only permission model we can enforce, so secrets
+    /// are never written with default permissions.
+    pub fn write_owner_only_file_impl(_path: &Path, _bytes: &[u8]) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, UNSUPPORTED))
     }
 }
 
@@ -642,6 +696,42 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn owner_only_descriptor_names_current_user_as_owner() -> io::Result<()> {
+        let sd = windows::OwnerOnlySecurityDescriptor::for_current_user()?;
+        let sid = sd.user_sid_string().to_owned();
+        let sddl = sd.sddl_string()?;
+        assert!(
+            sddl.starts_with(&format!("O:{sid}")),
+            "descriptor must carry an explicit owner, got {sddl}"
+        );
+        assert!(
+            sddl.contains(&format!("D:P(A;;GA;;;{sid})")),
+            "expected Protected Owner-Only DACL, got {sddl}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_owner_only_file_creates_missing_parents_with_0700() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("cantus_core_parents_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let path = root.join("a").join("b").join("secret.bin");
+
+        write_owner_only_file(&path, b"secret")?;
+        assert_eq!(std::fs::read(&path)?, b"secret");
+        for dir in [root.clone(), root.join("a"), root.join("a").join("b")] {
+            let mode = std::fs::metadata(&dir)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "unexpected mode on {}", dir.display());
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
 }

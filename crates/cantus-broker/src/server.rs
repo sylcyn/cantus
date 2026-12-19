@@ -449,13 +449,65 @@ struct BrokerSharedState {
     io_timeout: Duration,
 }
 
+/// Derives the per-connection client tag that `ClefService` rate limits on from the TCP peer IP.
+///
+/// The tag identifies a *network origin*, not an address: IPv4-mapped IPv6 (`::ffff:a.b.c.d`)
+/// collapses to its IPv4 form (so dual-stack listeners see one tag per IPv4 host), and any other
+/// IPv6 address collapses to its `/64` prefix, because a single host (or customer line) normally
+/// controls a whole `/64` and could otherwise rotate through 2^64 addresses to get fresh limits.
+///
+/// The tag is only as good as the peer address the broker sees: behind a reverse proxy, load
+/// balancer, or NAT every user shares the proxy's address and therefore ONE tag, so the
+/// per-client limits (failures and login begins) are shared by all of them. Terminate client
+/// connections on the broker itself where per-client limiting matters.
+fn rate_limit_client_tag(ip: IpAddr) -> Vec<u8> {
+    let v6 = match ip {
+        IpAddr::V4(v4) => return v4.to_string().into_bytes(),
+        IpAddr::V6(v6) => v6,
+    };
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return v4.to_string().into_bytes();
+    }
+    let s = v6.segments();
+    format!("{}/64", Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0)).into_bytes()
+}
+
+#[cfg(test)]
+mod client_tag_tests {
+    use super::*;
+
+    fn tag(ip: &str) -> Option<String> {
+        let ip: IpAddr = ip.parse().ok()?;
+        String::from_utf8(rate_limit_client_tag(ip)).ok()
+    }
+
+    #[test]
+    fn client_tag_collapses_mapped_ipv4_and_ipv6_to_slash_64() {
+        assert_eq!(tag("203.0.113.9").as_deref(), Some("203.0.113.9"));
+        // IPv4-mapped IPv6 is the same client as its IPv4 form.
+        assert_eq!(tag("::ffff:203.0.113.9"), tag("203.0.113.9"));
+        // One host cannot rotate addresses inside its /64 to obtain fresh limits...
+        assert_eq!(
+            tag("2001:db8:1:2:aaaa:bbbb:cccc:dddd").as_deref(),
+            Some("2001:db8:1:2::/64")
+        );
+        assert_eq!(
+            tag("2001:db8:1:2::1"),
+            tag("2001:db8:1:2:ffff:ffff:ffff:ffff")
+        );
+        // ...while a different /64 is a different client.
+        assert_ne!(tag("2001:db8:1:2::1"), tag("2001:db8:1:3::1"));
+        assert_eq!(tag("::1").as_deref(), Some("::/64"));
+    }
+}
+
 fn handle_connection(mut stream: TcpStream, state: &BrokerSharedState) -> Result<(), BrokerError> {
     let _ = stream.set_read_timeout(Some(state.io_timeout));
     let _ = stream.set_write_timeout(Some(state.io_timeout));
     let peer_tag = stream
         .peer_addr()
         .ok()
-        .map(|addr| addr.ip().to_string().into_bytes());
+        .map(|addr| rate_limit_client_tag(addr.ip()));
     let mut session_claims: Option<IdentityClaims> = None;
 
     match state.security {
@@ -747,14 +799,17 @@ fn dispatch_broker_bytes(
         BrokerRequest::BeginPasskeyLogin { credential_id } => {
             match state
                 .clef
-                .begin_passkey_login(&credential_id, server_now_ms)
+                .begin_passkey_login_for_client(&credential_id, peer_tag, server_now_ms)
             {
                 Ok(ch) => BrokerResponse::LoginChallenge(ch),
                 Err(e) => BrokerResponse::Error(e.to_string()),
             }
         }
         BrokerRequest::FinishPasskeyLogin { assertion } => {
-            match state.clef.finish_passkey_login(&assertion, server_now_ms) {
+            match state
+                .clef
+                .finish_passkey_login_for_client(&assertion, peer_tag, server_now_ms)
+            {
                 Ok(session) => {
                     *session_claims = Some(session.token.claims.clone());
                     BrokerResponse::AuthenticatedSession(session)

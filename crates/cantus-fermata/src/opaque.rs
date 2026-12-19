@@ -7,8 +7,10 @@
 //! * The server never sees plaintext passwords (only blinded Ristretto255 points `r * H(password)`).
 //! * Persisted database records contain **zero** offline-testable password verifiers without the
 //!   server's separate `oprf_seed`.
-//! * Unknown or disabled accounts execute an indistinguishable dummy `3DH` + fake `KE2` path,
-//!   preventing account enumeration.
+//! * Unknown or disabled accounts execute a dummy `3DH` + fake `KE2` path that produces messages
+//!   of the same sizes and performs the same cryptographic work as a real login. This alone does
+//!   not make the two cases indistinguishable: callers must also equalise storage access (lookups
+//!   and challenge writes) and rate-limit behaviour between real and fake accounts.
 //! * `3DH` mutual authentication binds application context, `KE1`, `KE2`, `credential_id`, and
 //!   `Argon2Params` into `server_mac`, `client_mac`, and a shared `session_key` returned to both
 //!   client and server.
@@ -196,10 +198,12 @@ impl OpaqueServerSetup {
             &eph_public,
             argon2_params,
         )?;
-        let (km2, km3, session_key) = derive_3dh_keys(&dh1, &dh2, &dh3, &preamble);
+        let (mut km2, mut km3, session_key) = derive_3dh_keys(&dh1, &dh2, &dh3, &preamble);
         let server_mac = prim::keyed_hash(&km2, &preamble);
         let client_mac_input = hash_two(&preamble, &server_mac);
         let expected_client_mac = prim::keyed_hash(&km3, &client_mac_input);
+        zeroize_slice(&mut km2);
+        zeroize_slice(&mut km3);
 
         Ok((
             OpaqueLoginResponse {
@@ -219,9 +223,11 @@ impl OpaqueServerSetup {
         ))
     }
 
-    /// Server-side fake `KE2` for unknown or disabled accounts executing the exact same OPRF,
-    /// credential masking, and 3DH computation path so Step 1 leaks neither wire structure nor
-    /// timing differences about whether a username exists or is disabled.
+    /// Server-side fake `KE2` for unknown or disabled accounts executing the same OPRF,
+    /// credential masking, and 3DH computation path as [`Self::start_login`], so the response has
+    /// the same wire structure and costs the same cryptographic work. Callers must still equalise
+    /// storage access and rate limiting around this call to avoid revealing whether a username
+    /// exists or is disabled.
     pub fn start_fake_login(
         &self,
         ke1: &OpaqueLoginRequest,
@@ -272,10 +278,12 @@ impl OpaqueServerSetup {
             &server_eph_pk,
             argon2_params,
         )?;
-        let (km2, km3, session_key) = derive_3dh_keys(&dh1, &dh2, &dh3, &preamble);
+        let (mut km2, mut km3, session_key) = derive_3dh_keys(&dh1, &dh2, &dh3, &preamble);
         let server_mac = prim::keyed_hash(&km2, &preamble);
         let client_mac_input = hash_two(&preamble, &server_mac);
         let expected_client_mac = prim::keyed_hash(&km3, &client_mac_input);
+        zeroize_slice(&mut km2);
+        zeroize_slice(&mut km3);
 
         Ok((
             OpaqueLoginResponse {
@@ -334,9 +342,10 @@ impl OpaqueServerSetup {
         let ct = &sealed[AEAD_NONCE_LEN..];
         let mut seal_key = prim::kdf_derive_key(CTX_LOGIN_STATE_SEAL, self.oprf_seed.as_slice());
         let aad = build_login_state_aad(challenge_id);
-        let mut plain = prim::aead_open(&seal_key, &nonce, &aad, ct)
-            .map_err(|_| FermataError::HandshakeFailed)?;
+        let opened = prim::aead_open(&seal_key, &nonce, &aad, ct);
+        // Wipe before `?` so the key is cleared on the authentication-failure path too.
         zeroize_slice(&mut seal_key);
+        let mut plain = opened.map_err(|_| FermataError::HandshakeFailed)?;
         let state = OpaqueServerLoginState::from_plain_bytes(&plain);
         zeroize_slice(&mut plain);
         state
@@ -469,7 +478,7 @@ impl OpaqueClientRegistration {
 
         let masking_key = prim::kdf_derive_key(CTX_MASKING_KEY, randomized_pwd.as_slice());
         let envelope_nonce = prim::random_array::<32>()?;
-        let (auth_key, export_key, _client_sk, client_public_key) =
+        let (mut auth_key, export_key, _client_sk, client_public_key) =
             derive_envelope_keys(randomized_pwd.as_slice(), &envelope_nonce)?;
 
         let envelope_auth_tag = compute_envelope_auth_tag(
@@ -479,6 +488,7 @@ impl OpaqueClientRegistration {
             &client_public_key,
             credential_id,
         );
+        zeroize_slice(&mut auth_key);
 
         Ok((
             OpaqueRegistrationRecord {
@@ -661,7 +671,7 @@ impl OpaqueClientLogin {
             unmask_credential_response(&masking_key, &ke2.masking_nonce, &ke2.masked_response);
         zeroize_slice(&mut masking_key);
 
-        let (auth_key, export_key, client_secret, client_public) =
+        let (mut auth_key, export_key, client_secret, client_public) =
             derive_envelope_keys(randomized_pwd.as_slice(), &envelope_nonce)?;
         let expected_tag = compute_envelope_auth_tag(
             &auth_key,
@@ -670,6 +680,7 @@ impl OpaqueClientLogin {
             &client_public,
             credential_id,
         );
+        zeroize_slice(&mut auth_key);
         if !ct_eq(&expected_tag, &envelope_auth_tag) {
             return Err(FermataError::HandshakeFailed);
         }
@@ -691,14 +702,16 @@ impl OpaqueClientLogin {
             &ke2.server_ephemeral_pk,
             ke2.argon2_params,
         )?;
-        let (km2, km3, session_key) = derive_3dh_keys(&dh1, &dh2, &dh3, &preamble);
+        let (mut km2, mut km3, session_key) = derive_3dh_keys(&dh1, &dh2, &dh3, &preamble);
         let expected_server_mac = prim::keyed_hash(&km2, &preamble);
+        // Both MACs are computed before the check so `km2`/`km3` are wiped on every path.
+        let client_mac_input = hash_two(&preamble, &ke2.server_mac);
+        let client_mac = prim::keyed_hash(&km3, &client_mac_input);
+        zeroize_slice(&mut km2);
+        zeroize_slice(&mut km3);
         if !ct_eq(&expected_server_mac, &ke2.server_mac) {
             return Err(FermataError::HandshakeFailed);
         }
-
-        let client_mac_input = hash_two(&preamble, &ke2.server_mac);
-        let client_mac = prim::keyed_hash(&km3, &client_mac_input);
         Ok((OpaqueLoginFinish { client_mac }, export_key, session_key))
     }
 }

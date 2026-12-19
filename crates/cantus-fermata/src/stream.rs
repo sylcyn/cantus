@@ -361,8 +361,11 @@ fn validate_roster_members(roster: &[StreamMember]) -> Result<BTreeSet<u32>, Fer
         return Err(FermataError::NoRecipients);
     }
     let mut leaves = BTreeSet::new();
+    let mut signing_keys = BTreeSet::new();
     for m in roster {
-        if !leaves.insert(m.leaf_index) {
+        // One leaf per index and one leaf per `Ed25519` identity: a signing key occupying two
+        // leaves would make "which leaf is the admin / this sender" ambiguous.
+        if !leaves.insert(m.leaf_index) || !signing_keys.insert(*m.signing_key.as_bytes()) {
             return Err(FermataError::InvalidEnvelope);
         }
     }
@@ -590,7 +593,11 @@ impl StreamSession {
                 if !is_admin {
                     return Err(FermataError::SignatureInvalid);
                 }
-                if next_roster.contains_key(&member.leaf_index) {
+                if next_roster.contains_key(&member.leaf_index)
+                    || next_roster
+                        .values()
+                        .any(|m| m.signing_key == member.signing_key)
+                {
                     return Err(FermataError::InvalidKeyMaterial);
                 }
                 next_roster.insert(member.leaf_index, member);
@@ -659,7 +666,8 @@ impl StreamSession {
     /// Verifies and applies a peer's signed [`StreamCommit`], advancing to `epoch + 1`.
     ///
     /// Fails closed if the commit breaks hash chaining, has an invalid `Ed25519` signature,
-    /// contains duplicate leaves or missing/extra grants, attempts unauthorized membership or key
+    /// contains duplicate leaves, duplicate signing keys or missing/extra grants, moves or drops
+    /// the pinned admin key from its current leaf, attempts unauthorized membership or key
     /// rewrites by a non-admin leaf, or excludes `own_leaf` (revocation).
     pub fn apply_commit(
         &mut self,
@@ -681,13 +689,15 @@ impl StreamSession {
         let committer_vk = verify_commit_signature(commit, &prev_roster)?;
 
         // Enforce strict commit authorization:
-        // - Pinned admin may add/remove/update members, while keeping its own admin signing key intact.
+        // - Pinned admin may add/remove/update members, while keeping its own admin signing key at
+        //   the same leaf it holds in the current roster (`committer_leaf`, whose current key was
+        //   just verified to be the admin key). Finding the admin key at any other leaf is not
+        //   enough: that would let a commit hand the admin's leaf to different key material.
         // - Non-admin members may ONLY rotate their own `encryption_key` (`UpdateSelf`).
         if committer_vk == self.admin_verifying_key {
-            let admin_retained = commit
-                .roster
-                .iter()
-                .any(|m| m.signing_key == self.admin_verifying_key);
+            let admin_retained = commit.roster.iter().any(|m| {
+                m.leaf_index == commit.committer_leaf && m.signing_key == self.admin_verifying_key
+            });
             if !admin_retained {
                 return Err(FermataError::SignatureInvalid);
             }
@@ -832,28 +842,28 @@ impl StreamSession {
     }
 
     fn enforce_global_skipped_cap(&mut self) {
-        let mut total_skipped: usize = self.chains.values().map(|c| c.skipped.len()).sum();
-        while total_skipped > self.max_total_skipped {
-            let oldest = self
-                .chains
-                .iter()
-                .filter_map(|(&leaf, ch)| {
-                    ch.skipped
-                        .iter()
-                        .min_by_key(|(_, (seq, _, _))| *seq)
-                        .map(|(&generation, (seq, _, _))| (*seq, leaf, generation))
-                })
-                .min_by_key(|(seq, _, _)| *seq)
-                .map(|(_, leaf, generation)| (leaf, generation));
-            let Some((oldest_leaf, oldest_gen)) = oldest else {
-                break;
-            };
-            if let Some(ch) = self.chains.get_mut(&oldest_leaf)
-                && ch.skipped.remove(&oldest_gen).is_some()
-            {
-                total_skipped -= 1;
-            } else {
-                break;
+        let total_skipped = self.total_skipped_keys();
+        let Some(excess) = total_skipped
+            .checked_sub(self.max_total_skipped)
+            .filter(|&n| n > 0)
+        else {
+            return;
+        };
+        // Single pass: `skip_seq` values are unique across all chains, so the `excess` smallest
+        // sequence numbers are exactly the globally oldest skipped keys.
+        let mut by_age: Vec<(u64, u32, u32)> = self
+            .chains
+            .iter()
+            .flat_map(|(&leaf, ch)| {
+                ch.skipped
+                    .iter()
+                    .map(move |(&generation, (seq, _, _))| (*seq, leaf, generation))
+            })
+            .collect();
+        by_age.sort_unstable();
+        for (_, leaf, generation) in by_age.into_iter().take(excess) {
+            if let Some(ch) = self.chains.get_mut(&leaf) {
+                let _ = ch.skipped.remove(&generation);
             }
         }
     }
@@ -1443,6 +1453,224 @@ mod tests {
         assert_eq!(carol.open_message(&a1)?.1, b"a1");
         assert_eq!(carol.open_message(&b1)?.1, b"b1");
         assert_eq!(carol.total_skipped_keys(), 1);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn stream_rejects_admin_key_moved_to_another_leaf_and_duplicate_signing_keys()
+    -> Result<(), FermataError> {
+        let opus = OpusId::DEFAULT;
+        let octave = OctaveId::DEFAULT;
+        let group_id = [0x55u8; 16];
+
+        let alice_enc = HybridKeyPair::generate()?;
+        let alice_sig = SigningKeyPair::generate()?;
+        let bob_enc = HybridKeyPair::generate()?;
+        let bob_sig = SigningKeyPair::generate()?;
+        let carol_enc = HybridKeyPair::generate()?;
+        let carol_sig = SigningKeyPair::generate()?;
+
+        let m_alice = StreamMember {
+            leaf_index: 0,
+            encryption_key: alice_enc.public_key().clone(),
+            signing_key: alice_sig.verifying_key(),
+        };
+        let m_bob = StreamMember {
+            leaf_index: 1,
+            encryption_key: bob_enc.public_key().clone(),
+            signing_key: bob_sig.verifying_key(),
+        };
+        let m_carol = StreamMember {
+            leaf_index: 2,
+            encryption_key: carol_enc.public_key().clone(),
+            signing_key: carol_sig.verifying_key(),
+        };
+        // Carol's encryption key under Bob's signing key at a third leaf.
+        let bob_key_at_leaf_2 = StreamMember {
+            leaf_index: 2,
+            encryption_key: carol_enc.public_key().clone(),
+            signing_key: bob_sig.verifying_key(),
+        };
+
+        // 1. A roster with one signing key at two leaves is rejected by `create`.
+        assert_eq!(
+            StreamSession::create(
+                opus,
+                octave,
+                group_id,
+                0,
+                &alice_sig,
+                vec![m_alice.clone(), m_bob.clone(), bob_key_at_leaf_2.clone()],
+            )
+            .err(),
+            Some(FermataError::InvalidEnvelope)
+        );
+
+        let (mut alice, genesis) = StreamSession::create(
+            opus,
+            octave,
+            group_id,
+            0,
+            &alice_sig,
+            vec![m_alice.clone(), m_bob.clone()],
+        )?;
+        let mut bob = StreamSession::join_from_commit(
+            &genesis,
+            1,
+            &bob_enc,
+            &bob_sig,
+            &alice_sig.verifying_key(),
+        )?;
+        let fake_secret = SecretBytes::from_vec(vec![0x42u8; 32]);
+
+        // 2. Admin-signed commit that keeps the admin key in the roster but moves it from leaf 0
+        //    to leaf 2, handing leaf 0 to Carol's keys. MUST fail closed!
+        let moved_admin_commit = build_signed_commit(
+            opus,
+            octave,
+            group_id,
+            2,
+            0,
+            &alice_sig,
+            *bob.transcript_hash(),
+            vec![
+                StreamMember {
+                    leaf_index: 0,
+                    ..m_carol.clone()
+                },
+                m_bob.clone(),
+                StreamMember {
+                    leaf_index: 2,
+                    ..m_alice.clone()
+                },
+            ],
+            &fake_secret,
+        )?;
+        assert_eq!(
+            bob.apply_commit(&moved_admin_commit, &bob_enc),
+            Err(FermataError::SignatureInvalid)
+        );
+        assert_eq!(bob.epoch(), 1);
+
+        // 3. Admin-signed commit placing Bob's signing key at a second leaf is rejected by
+        //    `apply_commit` and `join_from_commit`, and the admin cannot author one either.
+        let dup_key_commit = build_signed_commit(
+            opus,
+            octave,
+            group_id,
+            2,
+            0,
+            &alice_sig,
+            *bob.transcript_hash(),
+            vec![m_alice.clone(), m_bob.clone(), bob_key_at_leaf_2.clone()],
+            &fake_secret,
+        )?;
+        assert_eq!(
+            bob.apply_commit(&dup_key_commit, &bob_enc),
+            Err(FermataError::InvalidEnvelope)
+        );
+        assert_eq!(
+            StreamSession::join_from_commit(
+                &dup_key_commit,
+                1,
+                &bob_enc,
+                &bob_sig,
+                &alice_sig.verifying_key(),
+            )
+            .err(),
+            Some(FermataError::InvalidEnvelope)
+        );
+        assert_eq!(
+            alice
+                .commit(StreamCommitKind::AddMember(bob_key_at_leaf_2), &alice_sig)
+                .err(),
+            Some(FermataError::InvalidKeyMaterial)
+        );
+        assert_eq!(alice.epoch(), 1);
+        assert_eq!(bob.epoch(), 1);
+
+        // 4. A legitimate admin commit (admin key stays at leaf 0) still applies.
+        let add_carol = alice.commit(StreamCommitKind::AddMember(m_carol), &alice_sig)?;
+        bob.apply_commit(&add_carol, &bob_enc)?;
+        assert_eq!(bob.epoch(), 2);
+        assert_eq!(bob.member_count(), 3);
+        let msg = alice.seal_message(b"still-works", PaddingProfile::Exact)?;
+        assert_eq!(bob.open_message(&msg)?.1, b"still-works");
+        Ok(())
+    }
+
+    #[test]
+    fn stream_global_skipped_cap_evicts_several_oldest_keys_in_one_pass() -> Result<(), FermataError>
+    {
+        let opus = OpusId::DEFAULT;
+        let octave = OctaveId::DEFAULT;
+        let group_id = [0x66u8; 16];
+
+        let alice_enc = HybridKeyPair::generate()?;
+        let alice_sig = SigningKeyPair::generate()?;
+        let bob_enc = HybridKeyPair::generate()?;
+        let bob_sig = SigningKeyPair::generate()?;
+        let carol_enc = HybridKeyPair::generate()?;
+        let carol_sig = SigningKeyPair::generate()?;
+        let members = vec![
+            StreamMember {
+                leaf_index: 0,
+                encryption_key: alice_enc.public_key().clone(),
+                signing_key: alice_sig.verifying_key(),
+            },
+            StreamMember {
+                leaf_index: 1,
+                encryption_key: bob_enc.public_key().clone(),
+                signing_key: bob_sig.verifying_key(),
+            },
+            StreamMember {
+                leaf_index: 2,
+                encryption_key: carol_enc.public_key().clone(),
+                signing_key: carol_sig.verifying_key(),
+            },
+        ];
+        let (mut alice, genesis) =
+            StreamSession::create(opus, octave, group_id, 0, &alice_sig, members)?;
+        let mut bob = StreamSession::join_from_commit(
+            &genesis,
+            1,
+            &bob_enc,
+            &bob_sig,
+            &alice_sig.verifying_key(),
+        )?;
+        let mut carol = StreamSession::join_from_commit(
+            &genesis,
+            2,
+            &carol_enc,
+            &carol_sig,
+            &alice_sig.verifying_key(),
+        )?
+        .with_max_total_skipped(4);
+
+        // Alice skips generations 0..=2 (seq 1..=3), then Bob skips 0..=3 (seq 4..=7): total 7
+        // against a cap of 4, so the three oldest keys (all of Alice's) go in a single pass.
+        let a: Vec<Vec<u8>> = (0..4)
+            .map(|_| alice.seal_message(b"a", PaddingProfile::Exact))
+            .collect::<Result<_, _>>()?;
+        let b: Vec<Vec<u8>> = (0..5)
+            .map(|_| bob.seal_message(b"b", PaddingProfile::Exact))
+            .collect::<Result<_, _>>()?;
+
+        assert_eq!(carol.open_message(&a[3])?.1, b"a");
+        assert_eq!(carol.total_skipped_keys(), 3);
+        assert_eq!(carol.open_message(&b[4])?.1, b"b");
+        assert_eq!(carol.total_skipped_keys(), 4);
+        for evicted in &a[..3] {
+            assert_eq!(
+                carol.open_message(evicted),
+                Err(FermataError::DecryptionFailed)
+            );
+        }
+        for kept in &b[..4] {
+            assert_eq!(carol.open_message(kept)?.1, b"b");
+        }
+        assert_eq!(carol.total_skipped_keys(), 0);
         Ok(())
     }
 }

@@ -17,7 +17,7 @@ use crate::domain::auth::{
 use crate::domain::entities::{GroupRecord, OctaveRecord, OpusRecord, UserRecord};
 use crate::domain::roster::SignedRosterEvent;
 use crate::error::ClefError;
-use crate::ports::store::ClefStore;
+use crate::ports::store::{ClefStore, MAX_CHALLENGES_PER_USER_CLIENT, MAX_CHALLENGES_TOTAL};
 
 /// Shared handle to a SQLite [`Connection`] reusable across `cantus-clef`, `cantus-cadence`,
 /// and downstream application repositories inside a single database file.
@@ -155,6 +155,62 @@ fn u64_to_i64(v: u64) -> i64 {
 
 fn u32_from_i64(v: i64) -> Result<u32, ClefError> {
     u32::try_from(v).map_err(|_| ClefError::Storage(format!("integer out of u32 range: {v}")))
+}
+
+/// Applies the [`ClefStore::save_opaque_challenge`] bounds to challenge `table` (a fixed
+/// internal table name, never caller input) inside `tx` before an insert: purges expired rows,
+/// evicts only `(user_id, client_tag_hash)`'s own oldest rows at the per-pair cap, and refuses the
+/// insert at the global cap instead of evicting another user's live challenge.
+fn make_challenge_room(
+    tx: &rusqlite::Transaction<'_>,
+    table: &'static str,
+    user_id: UserId,
+    client_tag_hash: Option<&[u8; 32]>,
+    now_ms: u64,
+) -> Result<(), ClefError> {
+    let client = client_tag_hash.map(<[u8; 32]>::as_slice);
+    let max_per_pair = i64::try_from(MAX_CHALLENGES_PER_USER_CLIENT).unwrap_or(i64::MAX);
+    let max_total = i64::try_from(MAX_CHALLENGES_TOTAL).unwrap_or(i64::MAX);
+
+    tx.execute(
+        &format!("DELETE FROM {table} WHERE expires_at_ms <= ?1"),
+        params![u64_to_i64(now_ms)],
+    )
+    .map_err(map_sql_err)?;
+
+    // `IS` (not `=`) so the untagged scope (`NULL`) matches itself.
+    let pair_count: i64 = tx
+        .query_row(
+            &format!("SELECT COUNT(*) FROM {table} WHERE user_id = ?1 AND client_tag_hash IS ?2"),
+            params![user_id.as_bytes().as_slice(), client],
+            |row| row.get(0),
+        )
+        .map_err(map_sql_err)?;
+    if pair_count >= max_per_pair {
+        let excess = pair_count - max_per_pair + 1;
+        tx.execute(
+            &format!(
+                "DELETE FROM {table}
+                 WHERE rowid IN (
+                     SELECT rowid FROM {table}
+                     WHERE user_id = ?1 AND client_tag_hash IS ?2
+                     ORDER BY expires_at_ms ASC LIMIT ?3
+                 )"
+            ),
+            params![user_id.as_bytes().as_slice(), client, excess],
+        )
+        .map_err(map_sql_err)?;
+    }
+
+    let total_count: i64 = tx
+        .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .map_err(map_sql_err)?;
+    if total_count >= max_total {
+        return Err(ClefError::RateLimited);
+    }
+    Ok(())
 }
 
 fn decode_user_row(row: &rusqlite::Row<'_>) -> Result<UserRecord, ClefError> {
@@ -851,54 +907,27 @@ impl ClefStore for SqliteClefStore {
         Ok(deleted > 0)
     }
 
-    fn save_challenge(&self, challenge: &LoginChallenge) -> Result<(), ClefError> {
-        const MAX_PER_USER: i64 = 16;
-        const MAX_TOTAL: i64 = 16_384;
-
+    fn save_challenge(
+        &self,
+        challenge: &LoginChallenge,
+        client_tag_hash: Option<&[u8; 32]>,
+        now_ms: u64,
+    ) -> Result<(), ClefError> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction().map_err(map_sql_err)?;
-        let user_count: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM clef_login_challenges WHERE user_id = ?1",
-                params![challenge.user_id.as_bytes().as_slice()],
-                |row| row.get(0),
-            )
-            .map_err(map_sql_err)?;
-        if user_count >= MAX_PER_USER {
-            let excess = user_count - MAX_PER_USER + 1;
-            tx.execute(
-                "DELETE FROM clef_login_challenges
-                 WHERE rowid IN (
-                     SELECT rowid FROM clef_login_challenges
-                     WHERE user_id = ?1
-                     ORDER BY expires_at_ms ASC LIMIT ?2
-                 )",
-                params![challenge.user_id.as_bytes().as_slice(), excess],
-            )
-            .map_err(map_sql_err)?;
-        }
-        let total_count: i64 = tx
-            .query_row("SELECT COUNT(*) FROM clef_login_challenges", [], |row| {
-                row.get(0)
-            })
-            .map_err(map_sql_err)?;
-        if total_count >= MAX_TOTAL {
-            let excess = total_count - MAX_TOTAL + 1;
-            tx.execute(
-                "DELETE FROM clef_login_challenges
-                 WHERE rowid IN (
-                     SELECT rowid FROM clef_login_challenges
-                     ORDER BY expires_at_ms ASC LIMIT ?1
-                 )",
-                params![excess],
-            )
-            .map_err(map_sql_err)?;
-        }
+        make_challenge_room(
+            &tx,
+            "clef_login_challenges",
+            challenge.user_id,
+            client_tag_hash,
+            now_ms,
+        )?;
         tx.execute(
             "INSERT INTO clef_login_challenges (
                 challenge_id, user_id, opus_id, octave_id, pw_salt,
-                argon2_memory_kib, argon2_iterations, argon2_lanes, server_nonce, expires_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                argon2_memory_kib, argon2_iterations, argon2_lanes, server_nonce, expires_at_ms,
+                client_tag_hash
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 challenge.challenge_id.as_slice(),
                 challenge.user_id.as_bytes().as_slice(),
@@ -910,6 +939,7 @@ impl ClefStore for SqliteClefStore {
                 i64::from(challenge.argon2_params.lanes),
                 challenge.server_nonce.as_slice(),
                 u64_to_i64(challenge.expires_at_ms),
+                client_tag_hash.map(<[u8; 32]>::as_slice),
             ],
         )
         .map_err(map_sql_err)?;
@@ -973,65 +1003,24 @@ impl ClefStore for SqliteClefStore {
     fn save_opaque_challenge(
         &self,
         challenge: &StoredOpaqueChallenge,
+        client_tag_hash: Option<&[u8; 32]>,
         now_ms: u64,
     ) -> Result<(), ClefError> {
-        const MAX_PER_USER: i64 = 16;
-        const MAX_TOTAL: i64 = 16_384;
-
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction().map_err(map_sql_err)?;
-        // 1. Purge expired challenges first.
-        tx.execute(
-            "DELETE FROM clef_opaque_challenges WHERE expires_at_ms <= ?1",
-            params![u64_to_i64(now_ms)],
-        )
-        .map_err(map_sql_err)?;
-
-        // 2. Enforce per-user cap (keep at most MAX_PER_USER - 1 before inserting).
-        let user_count: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM clef_opaque_challenges WHERE user_id = ?1",
-                params![challenge.user_id.as_bytes().as_slice()],
-                |row| row.get(0),
-            )
-            .map_err(map_sql_err)?;
-        if user_count >= MAX_PER_USER {
-            let excess = user_count - MAX_PER_USER + 1;
-            tx.execute(
-                "DELETE FROM clef_opaque_challenges
-                 WHERE rowid IN (
-                     SELECT rowid FROM clef_opaque_challenges
-                     WHERE user_id = ?1
-                     ORDER BY expires_at_ms ASC LIMIT ?2
-                 )",
-                params![challenge.user_id.as_bytes().as_slice(), excess],
-            )
-            .map_err(map_sql_err)?;
-        }
-
-        // 3. Enforce global cap across all users.
-        let total_count: i64 = tx
-            .query_row("SELECT COUNT(*) FROM clef_opaque_challenges", [], |row| {
-                row.get(0)
-            })
-            .map_err(map_sql_err)?;
-        if total_count >= MAX_TOTAL {
-            let excess = total_count - MAX_TOTAL + 1;
-            tx.execute(
-                "DELETE FROM clef_opaque_challenges
-                 WHERE rowid IN (
-                     SELECT rowid FROM clef_opaque_challenges
-                     ORDER BY expires_at_ms ASC LIMIT ?1
-                 )",
-                params![excess],
-            )
-            .map_err(map_sql_err)?;
-        }
+        make_challenge_room(
+            &tx,
+            "clef_opaque_challenges",
+            challenge.user_id,
+            client_tag_hash,
+            now_ms,
+        )?;
 
         tx.execute(
             "INSERT INTO clef_opaque_challenges (
-                challenge_id, user_id, opus_id, octave_id, opaque_state, expires_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                challenge_id, user_id, opus_id, octave_id, opaque_state, expires_at_ms,
+                client_tag_hash
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 challenge.challenge_id.as_slice(),
                 challenge.user_id.as_bytes().as_slice(),
@@ -1039,6 +1028,7 @@ impl ClefStore for SqliteClefStore {
                 challenge.octave_id.as_bytes().as_slice(),
                 challenge.sealed_state.as_slice(),
                 u64_to_i64(challenge.expires_at_ms),
+                client_tag_hash.map(<[u8; 32]>::as_slice),
             ],
         )
         .map_err(map_sql_err)?;

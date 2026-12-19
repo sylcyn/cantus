@@ -32,6 +32,14 @@ pub enum CadenceError {
     Storage(String),
     /// Pure-Rust schema migration error.
     MigrationFailed(String),
+    /// The durable per-Octave remote-op quarantine is at capacity, so a pulled remote op could be
+    /// neither applied nor stored. The sync cursor was left **before** that op (nothing is lost):
+    /// register the missing epoch key(s) or discard unrecoverable quarantined ops, then sync again.
+    QuarantineFull,
+    /// A remote op targets a record whose local snapshot is sealed under an epoch key that is not
+    /// registered in the engine's historical keyring; the op is quarantined and applies once the
+    /// key is added.
+    LocalSnapshotKeyMissing,
 }
 
 impl From<CoreError> for CadenceError {
@@ -61,6 +69,12 @@ impl fmt::Display for CadenceError {
             Self::Transport(msg) => write!(f, "transport error: {msg}"),
             Self::Storage(msg) => write!(f, "storage error: {msg}"),
             Self::MigrationFailed(msg) => write!(f, "migration error: {msg}"),
+            Self::QuarantineFull => {
+                f.write_str("remote op quarantine is full; sync cursor held before the unstored op")
+            }
+            Self::LocalSnapshotKeyMissing => {
+                f.write_str("local snapshot key missing from historical keyring")
+            }
         }
     }
 }

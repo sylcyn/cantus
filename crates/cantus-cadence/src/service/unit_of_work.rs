@@ -200,13 +200,9 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
         self.engine
             .store()
             .commit_batch(&purges, &envelopes, &snapshots)?;
-        for rec_id in &purges {
-            let _ = self.engine.store().purge_quarantined_for_record(
-                self.engine.opus_id(),
-                self.engine.octave_id(),
-                *rec_id,
-            )?;
-        }
+        // Nothing fallible may run past this point: `commit_batch` has durably committed (and
+        // already deleted quarantined envelopes for shredded records in the same transaction), so
+        // an `Err` here would restore `pending` and make a retry emit duplicate ops.
         self.engine.prune_in_memory_quarantine_for_records(&purges);
 
         let summary = SaveSummary {
@@ -421,8 +417,9 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
             },
             None => TextCrdt::new(),
         };
-        // Bounded Myers LCS diff preserves untouched middle RGA CharIds so two distant edits in a
-        // single whole-entity save still merge cleanly with concurrent remote edits in the middle.
+        // Bounded hierarchical (char -> line -> word) Myers LCS diff preserves untouched RGA
+        // CharIds so distant edits (even alongside a large paste) in a single whole-entity save
+        // still merge cleanly with concurrent remote edits in the unchanged regions.
         let text_ops = crdt.diff_to_ops(text, hlc);
 
         let op = SyncOp {

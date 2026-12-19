@@ -461,12 +461,12 @@ fn shared_sqlite_db_coexists_with_app_migrations_and_supports_rollback() -> Resu
         Err(ClefError::MigrationFailed(_))
     ));
 
-    // Roll back `cantus-clef` latest migration (v3) cleanly via `down()` and re-apply `up()` without error
+    // Roll back `cantus-clef` latest migration (v4) cleanly via `down()` and re-apply `up()` without error
     let rolled = store.rollback_last_component_migration(
         cantus_clef::adapters::migrations::MIGRATION_COMPONENT,
         cantus_clef::adapters::migrations::MIGRATIONS,
     )?;
-    assert_eq!(rolled, Some(3));
+    assert_eq!(rolled, Some(4));
     store.apply_component_migrations(
         cantus_clef::adapters::migrations::MIGRATION_COMPONENT,
         cantus_clef::adapters::migrations::MIGRATIONS,
@@ -529,7 +529,7 @@ fn inspect_migrations_and_shared_connection_work_end_to_end() -> Result<(), Clef
     // 1. Create a SQLite store and inspect both Clef (Applied) and app-notes (Pending)
     let primary_store = cantus_clef::SqliteClefStore::open_in_memory()?;
     let clef_reports = primary_store.inspect_migrations()?;
-    assert_eq!(clef_reports.len(), 3);
+    assert_eq!(clef_reports.len(), 4);
     assert_eq!(clef_reports[0].status, MigrationStatus::Applied);
     assert_eq!(clef_reports[1].status, MigrationStatus::Applied);
     assert_eq!(clef_reports[2].status, MigrationStatus::Applied);
@@ -544,6 +544,10 @@ fn inspect_migrations_and_shared_connection_work_end_to_end() -> Result<(), Clef
     assert_eq!(
         clef_reports[2].to_string(),
         "[APPLIED] cantus-clef v3 (m0003_opaque_credentials)"
+    );
+    assert_eq!(
+        clef_reports[3].to_string(),
+        "[APPLIED] cantus-clef v4 (m0004_challenge_client_tag)"
     );
 
     let pending_notes = primary_store.inspect_component_migrations("app-notes", NOTES_SPECS)?;
@@ -1103,5 +1107,321 @@ fn clef_round3_sealed_challenges_caps_audience_and_peer_throttling() -> Result<(
             .verify_audience(&svc.authority_verifying_key(), "other-app", t0 + 401_100),
         Err(ClefError::Unauthorized)
     );
+    Ok(())
+}
+
+fn forged_proof(challenge_id: [u8; 16]) -> LoginProof {
+    LoginProof {
+        challenge_id,
+        ke3: OpaqueLoginFinish {
+            client_mac: [0x5a; 32],
+        },
+        totp_code: None,
+        totp_recovery_code: None,
+    }
+}
+
+fn client_ip(n: u64) -> Vec<u8> {
+    format!("203.0.113.{n}").into_bytes()
+}
+
+/// One wrong-password attempt against `lookup_hash` from `ip`; returns the begin error if the
+/// begin itself was refused.
+fn failed_login_attempt<S: ClefStore>(
+    svc: &ClefService<S>,
+    lookup_hash: &[u8; 32],
+    ip: &[u8],
+    now_ms: u64,
+) -> Result<(), ClefError> {
+    let (_p, ke1) = PendingPasswordLogin::start(b"Wrong!Guess99#Bad")?;
+    let ch = svc.begin_login_by_lookup_hash_for_client(
+        OpusId::DEFAULT,
+        lookup_hash,
+        &ke1,
+        Some(ip),
+        now_ms,
+    )?;
+    assert_eq!(
+        svc.finish_password_login_for_client(&forged_proof(ch.challenge_id), Some(ip), now_ms + 1),
+        Err(ClefError::AuthenticationFailed)
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_login_abuse_suite<S: ClefStore>(svc: &ClefService<S>) -> Result<(), ClefError> {
+    let t0: u64 = 1_768_000_000_000;
+    let password = "Abuse!Victim99#Ok";
+    let victim_name = Username::parse("abuse_victim")?;
+    let victim = svc.register_user(&RegisterUserRequest::new(victim_name.clone(), password), t0)?;
+    let victim_hash = victim_name.lookup_hash(OpusId::DEFAULT);
+    let victim_ip = b"198.51.100.7";
+
+    // 1. Challenge eviction isolation: another client flooding begins for the victim's lookup
+    //    hash must not evict the victim's in-flight challenge.
+    let (pending, ke1) = PendingPasswordLogin::start(password.as_bytes())?;
+    let victim_ch = svc.begin_login_by_lookup_hash_for_client(
+        OpusId::DEFAULT,
+        &victim_hash,
+        &ke1,
+        Some(victim_ip),
+        t0 + 10,
+    )?;
+    let flood_ip = client_ip(200);
+    for i in 0..24u64 {
+        let (_p, flood_ke1) = PendingPasswordLogin::start(b"irrelevant")?;
+        svc.begin_login_by_lookup_hash_for_client(
+            OpusId::DEFAULT,
+            &victim_hash,
+            &flood_ke1,
+            Some(&flood_ip),
+            t0 + 20 + i,
+        )?;
+    }
+    let (proof, _) = pending.finish_with_floor(&victim_ch, None, FAST_ARGON2)?;
+    let sess = svc.finish_password_login_for_client(&proof, Some(victim_ip), t0 + 100)?;
+    assert_eq!(sess.token.claims.user_id, victim.user_id);
+
+    // 2. Same for Passkey challenges, with the client tag threaded through.
+    let passkey_kp = SigningKeyPair::generate()?;
+    let cred_id = b"abuse-passkey-01".to_vec();
+    svc.register_passkey(&PasskeyCredentialRecord {
+        credential_id: cred_id.clone(),
+        user_id: victim.user_id,
+        rp_id: "cantus.local".to_owned(),
+        public_key: passkey_kp.verifying_key(),
+        sign_count: 1,
+        prf_wrapped_umk: None,
+        created_at_ms: t0,
+    })?;
+    let pk_ch = svc.begin_passkey_login_for_client(&cred_id, Some(victim_ip), t0 + 200)?;
+    for i in 0..24u64 {
+        svc.begin_passkey_login_for_client(&cred_id, Some(&flood_ip), t0 + 210 + i)?;
+    }
+    let nonce = random_array::<32>()?;
+    let transcript = build_passkey_transcript("cantus.local", &pk_ch, &nonce, 2)?;
+    let pk_sess = svc.finish_passkey_login_for_client(
+        &PasskeyAssertion {
+            credential_id: cred_id.clone(),
+            challenge_id: pk_ch.challenge_id,
+            client_nonce: nonce,
+            sign_count: 2,
+            signature: passkey_kp.sign(&transcript)?,
+        },
+        Some(victim_ip),
+        t0 + 300,
+    )?;
+    assert_eq!(pk_sess.token.claims.user_id, victim.user_id);
+
+    // 3. Begin budget: the flooding client (48 begins so far) runs out of begins within the
+    //    window; other clients are unaffected.
+    let mut refused_at = None;
+    for i in 0..32u64 {
+        let (_p, flood_ke1) = PendingPasswordLogin::start(b"irrelevant")?;
+        if let Err(e) = svc.begin_login_by_lookup_hash_for_client(
+            OpusId::DEFAULT,
+            &victim_hash,
+            &flood_ke1,
+            Some(&flood_ip),
+            t0 + 400 + i,
+        ) {
+            assert_eq!(e, ClefError::RateLimited);
+            refused_at = Some(48 + i);
+            break;
+        }
+    }
+    assert_eq!(refused_at, Some(60), "begin budget is 60 per client window");
+    assert_eq!(
+        svc.begin_passkey_login_for_client(&cred_id, Some(&flood_ip), t0 + 500),
+        Err(ClefError::RateLimited)
+    );
+    let (_p, ok_ke1) = PendingPasswordLogin::start(password.as_bytes())?;
+    svc.begin_login_by_lookup_hash_for_client(
+        OpusId::DEFAULT,
+        &victim_hash,
+        &ok_ke1,
+        Some(victim_ip),
+        t0 + 500,
+    )?;
+
+    // 4. Passkey failures are scoped per client: an abusive client locks only itself out.
+    let pk_attacker_ip = client_ip(201);
+    for i in 0..5u64 {
+        let ch = svc.begin_passkey_login_for_client(
+            &cred_id,
+            Some(&pk_attacker_ip),
+            t0 + 1_000 + i * 10,
+        )?;
+        assert_eq!(
+            svc.finish_passkey_login_for_client(
+                &PasskeyAssertion {
+                    credential_id: cred_id.clone(),
+                    challenge_id: ch.challenge_id,
+                    client_nonce: [0u8; 32],
+                    sign_count: 9,
+                    signature: passkey_kp.sign(b"not the transcript")?,
+                },
+                Some(&pk_attacker_ip),
+                t0 + 1_005 + i * 10,
+            ),
+            Err(ClefError::PasskeyInvalid)
+        );
+    }
+    assert_eq!(
+        svc.begin_passkey_login_for_client(&cred_id, Some(&pk_attacker_ip), t0 + 2_000),
+        Err(ClefError::RateLimited)
+    );
+    svc.begin_passkey_login_for_client(&cred_id, Some(victim_ip), t0 + 2_000)?;
+
+    // 5. Unknown accounts are rate limited exactly like real ones from the same client.
+    let ghost_hash = Username::parse("abuse_ghost")?.lookup_hash(OpusId::DEFAULT);
+    for (hash, ip) in [
+        (&victim_hash, client_ip(202)),
+        (&ghost_hash, client_ip(203)),
+    ] {
+        for i in 0..5u64 {
+            failed_login_attempt(svc, hash, &ip, t0 + 3_000 + i * 10)?;
+        }
+        assert_eq!(
+            failed_login_attempt(svc, hash, &ip, t0 + 3_100),
+            Err(ClefError::RateLimited)
+        );
+    }
+
+    // 6. Aggregate per-account ceiling: an attacker rotating client tags (one guess each, so no
+    //    per-(user, client) bucket ever locks) is still capped at 50 failures per window.
+    let target_name = Username::parse("abuse_target")?;
+    svc.register_user(&RegisterUserRequest::new(target_name.clone(), password), t0)?;
+    let target_hash = target_name.lookup_hash(OpusId::DEFAULT);
+    let t1 = t0 + 10_000;
+    for n in 0..50u64 {
+        failed_login_attempt(svc, &target_hash, &client_ip(1_000 + n), t1 + n * 10)?;
+    }
+    assert_eq!(
+        failed_login_attempt(svc, &target_hash, &client_ip(2_000), t1 + 1_000),
+        Err(ClefError::RateLimited)
+    );
+    // The aggregate lockout is short (5 windows), after which the owner can log in again.
+    let (pending, ke1) = PendingPasswordLogin::start(password.as_bytes())?;
+    let ch = svc.begin_login_by_lookup_hash_for_client(
+        OpusId::DEFAULT,
+        &target_hash,
+        &ke1,
+        Some(victim_ip),
+        t1 + 301_000,
+    )?;
+    let (proof, _) = pending.finish_with_floor(&ch, None, FAST_ARGON2)?;
+    svc.finish_password_login_for_client(&proof, Some(victim_ip), t1 + 301_010)?;
+
+    // 7. Fake logins report a stable, keyed choice among the Opus's Octaves (not always the
+    //    first one).
+    let opus = svc.create_opus(Vec::new(), t0)?;
+    let mut octaves = Vec::new();
+    for _ in 0..8 {
+        octaves.push(
+            svc.create_octave(opus.opus_id, None, Vec::new(), t0)?
+                .octave_id,
+        );
+    }
+    let mut seen = Vec::new();
+    for n in 0..32u8 {
+        let hash = [n; 32];
+        let (_p, ke1) = PendingPasswordLogin::start(b"irrelevant")?;
+        let first = svc.begin_login_by_lookup_hash(opus.opus_id, &hash, &ke1, t1 + 400_000)?;
+        let again = svc.begin_login_by_lookup_hash(opus.opus_id, &hash, &ke1, t1 + 400_001)?;
+        assert_eq!(first.octave_id, again.octave_id);
+        assert_eq!(first.user_id, again.user_id);
+        assert!(octaves.contains(&first.octave_id));
+        if !seen.contains(&first.octave_id) {
+            seen.push(first.octave_id);
+        }
+    }
+    assert!(seen.len() > 1, "fake Octave must vary with the lookup hash");
+    Ok(())
+}
+
+#[test]
+fn clef_login_abuse_limits_memory_and_sqlite() -> Result<(), ClefError> {
+    let mem_svc = build_service(MemoryClefStore::new())?;
+    run_login_abuse_suite(&mem_svc)?;
+
+    #[cfg(feature = "sqlite")]
+    {
+        let sql_svc = build_service(cantus_clef::SqliteClefStore::open_in_memory()?)?;
+        run_login_abuse_suite(&sql_svc)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn clef_sqlite_challenge_tables_work_matched_and_bounded() -> Result<(), ClefError> {
+    let store = cantus_clef::SqliteClefStore::open_in_memory()?;
+    let shared_conn = store.shared_connection();
+    let svc = build_service(store)?;
+    let t0: u64 = 1_768_100_000_000;
+    let count = |table: &str| -> Result<i64, ClefError> {
+        let conn = shared_conn
+            .lock()
+            .map_err(|_| ClefError::Storage("lock poisoned".to_owned()))?;
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .map_err(|e| ClefError::Storage(e.to_string()))
+    };
+
+    // A fake login (unknown account) stores a sealed challenge row just like a real one, and
+    // that challenge can never be finished.
+    let ghost_hash = Username::parse("bounded_ghost")?.lookup_hash(OpusId::DEFAULT);
+    let (_p, ke1) = PendingPasswordLogin::start(b"irrelevant")?;
+    let fake = svc.begin_login_by_lookup_hash(OpusId::DEFAULT, &ghost_hash, &ke1, t0)?;
+    assert_eq!(count("clef_opaque_challenges")?, 1);
+    assert_eq!(
+        svc.finish_password_login(&forged_proof(fake.challenge_id), t0 + 1),
+        Err(ClefError::AuthenticationFailed)
+    );
+
+    // Passkey challenges are purged on insert once expired.
+    let user = svc.register_user(
+        &RegisterUserRequest::new(Username::parse("bounded_user")?, "Bounded!User99#Ok"),
+        t0,
+    )?;
+    let cred_id = b"bounded-passkey".to_vec();
+    svc.register_passkey(&PasskeyCredentialRecord {
+        credential_id: cred_id.clone(),
+        user_id: user.user_id,
+        rp_id: "cantus.local".to_owned(),
+        public_key: SigningKeyPair::generate()?.verifying_key(),
+        sign_count: 1,
+        prf_wrapped_umk: None,
+        created_at_ms: t0,
+    })?;
+    for i in 0..4u64 {
+        svc.begin_passkey_login(&cred_id, t0 + i)?;
+    }
+    assert_eq!(count("clef_login_challenges")?, 4);
+    svc.begin_passkey_login(&cred_id, t0 + 300_000)?;
+    assert_eq!(count("clef_login_challenges")?, 1);
+
+    // Global cap: with the table full of other users' live challenges a new begin is refused
+    // instead of evicting any of them.
+    {
+        let conn = shared_conn
+            .lock()
+            .map_err(|_| ClefError::Storage("lock poisoned".to_owned()))?;
+        conn.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 16384)
+             INSERT INTO clef_opaque_challenges
+                 (challenge_id, user_id, opus_id, octave_id, opaque_state, expires_at_ms)
+             SELECT randomblob(16), randomblob(16), zeroblob(16), zeroblob(16), zeroblob(105), ?1
+             FROM n",
+            rusqlite::params![i64::try_from(t0 + 900_000).unwrap_or(i64::MAX)],
+        )
+        .map_err(|e| ClefError::Storage(e.to_string()))?;
+    }
+    let (_p, ke1) = PendingPasswordLogin::start(b"irrelevant")?;
+    assert_eq!(
+        svc.begin_login_by_lookup_hash(OpusId::DEFAULT, &ghost_hash, &ke1, t0 + 400_000),
+        Err(ClefError::RateLimited)
+    );
+    assert_eq!(count("clef_opaque_challenges")?, 16_384);
     Ok(())
 }
