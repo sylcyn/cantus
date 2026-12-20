@@ -327,32 +327,32 @@ public final class CantusNative {
         )
     );
 
-    // Live Encrypted TCP Broker & Mode 2 Local OS IPC
-    private static final MethodHandle FN_BROKER_START = downcall(
-        "cantus_broker_start_in_memory",
+    // Live Encrypted TCP Echo & Mode 2 Local OS IPC
+    private static final MethodHandle FN_ECHO_START = downcall(
+        "cantus_echo_start_in_memory",
         FunctionDescriptor.of(
             ValueLayout.JAVA_INT,
             ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
             ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS
         )
     );
-    private static final MethodHandle FN_BROKER_CONNECT = downcall(
-        "cantus_broker_connect",
+    private static final MethodHandle FN_ECHO_CONNECT = downcall(
+        "cantus_echo_connect",
         FunctionDescriptor.of(
             ValueLayout.JAVA_INT,
             ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
             ValueLayout.ADDRESS, ValueLayout.ADDRESS
         )
     );
-    private static final MethodHandle FN_BROKER_SERVER_VER = downcall(
-        "cantus_broker_client_server_version",
+    private static final MethodHandle FN_ECHO_SERVER_VER = downcall(
+        "cantus_echo_client_server_version",
         FunctionDescriptor.of(
             ValueLayout.JAVA_INT,
             ValueLayout.JAVA_LONG, ValueLayout.ADDRESS
         )
     );
-    private static final MethodHandle FN_BROKER_REGISTER = downcall(
-        "cantus_broker_client_register_user",
+    private static final MethodHandle FN_ECHO_REGISTER = downcall(
+        "cantus_echo_client_register_user",
         FunctionDescriptor.of(
             ValueLayout.JAVA_INT,
             ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
@@ -362,8 +362,8 @@ public final class CantusNative {
             ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS
         )
     );
-    private static final MethodHandle FN_BROKER_LOGIN = downcall(
-        "cantus_broker_client_login_password",
+    private static final MethodHandle FN_ECHO_LOGIN = downcall(
+        "cantus_echo_client_login_password",
         FunctionDescriptor.of(
             ValueLayout.JAVA_INT,
             ValueLayout.JAVA_LONG, ValueLayout.ADDRESS,
@@ -373,15 +373,15 @@ public final class CantusNative {
             ValueLayout.ADDRESS, ValueLayout.ADDRESS
         )
     );
-    private static final MethodHandle FN_BROKER_AUTH = downcall(
-        "cantus_broker_client_authenticate",
+    private static final MethodHandle FN_ECHO_AUTH = downcall(
+        "cantus_echo_client_authenticate",
         FunctionDescriptor.of(
             ValueLayout.JAVA_INT,
             ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG
         )
     );
-    private static final MethodHandle FN_CADENCE_SYNC_BROKER = downcall(
-        "cantus_cadence_sync_with_broker",
+    private static final MethodHandle FN_CADENCE_SYNC_ECHO = downcall(
+        "cantus_cadence_sync_with_echo",
         FunctionDescriptor.of(
             ValueLayout.JAVA_INT,
             ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG,
@@ -1052,12 +1052,12 @@ public final class CantusNative {
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
         }
 
-        public long[] syncWithBroker(BrokerClient client, String cursor, AppKey ak, long nowMs) {
+        public long[] SyncWithEcho(EchoClient client, String cursor, AppKey ak, long nowMs) {
             try (Arena arena = Arena.ofConfined()) {
                 byte[] cb = cursor.getBytes(StandardCharsets.UTF_8);
                 MemorySegment pushed = arena.allocate(ValueLayout.JAVA_LONG);
                 MemorySegment applied = arena.allocate(ValueLayout.JAVA_LONG);
-                checkStatus((int) FN_CADENCE_SYNC_BROKER.invokeExact(
+                checkStatus((int) FN_CADENCE_SYNC_ECHO.invokeExact(
                     raw(), client.raw(), copyBytes(arena, cb), (long) cb.length, ak.raw(), nowMs, pushed, applied
                 ));
                 return new long[] { pushed.get(ValueLayout.JAVA_LONG, 0), applied.get(ValueLayout.JAVA_LONG, 0) };
@@ -1065,27 +1065,27 @@ public final class CantusNative {
         }
     }
 
-    public static final class BrokerServer extends ManagedHandle {
+    public static final class EchoServer extends ManagedHandle {
         private final String localAddr;
         private final byte[] nodeVerifyingKey;
 
-        private BrokerServer(long handle, String localAddr, byte[] nodeVerifyingKey) {
+        private EchoServer(long handle, String localAddr, byte[] nodeVerifyingKey) {
             super(handle);
             this.localAddr = localAddr;
             this.nodeVerifyingKey = nodeVerifyingKey;
         }
 
-        public static BrokerServer startInMemory(String bindAddr) {
+        public static EchoServer startInMemory(String bindAddr) {
             try (Arena arena = Arena.ofConfined()) {
                 byte[] bb = bindAddr.getBytes(StandardCharsets.UTF_8);
                 MemorySegment outH = arena.allocate(ValueLayout.JAVA_LONG);
                 MemorySegment addrBuf = arena.allocate(BUFFER_LAYOUT);
                 MemorySegment vkOut = arena.allocate(32);
-                checkStatus((int) FN_BROKER_START.invokeExact(
+                checkStatus((int) FN_ECHO_START.invokeExact(
                     copyBytes(arena, bb), (long) bb.length, outH, addrBuf, vkOut
                 ));
                 String addr = new String(takeAndFree(addrBuf), StandardCharsets.UTF_8);
-                return new BrokerServer(outH.get(ValueLayout.JAVA_LONG, 0), addr, vkOut.toArray(ValueLayout.JAVA_BYTE));
+                return new EchoServer(outH.get(ValueLayout.JAVA_LONG, 0), addr, vkOut.toArray(ValueLayout.JAVA_BYTE));
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
         }
 
@@ -1093,10 +1093,10 @@ public final class CantusNative {
         public byte[] nodeVerifyingKey() { return nodeVerifyingKey.clone(); }
     }
 
-    public static final class BrokerClient extends ManagedHandle {
-        private BrokerClient(long handle) { super(handle); }
+    public static final class EchoClient extends ManagedHandle {
+        private EchoClient(long handle) { super(handle); }
 
-        public static BrokerClient connect(String addr, byte[] expectedNodeVk) {
+        public static EchoClient connect(String addr, byte[] expectedNodeVk) {
             java.util.Objects.requireNonNull(expectedNodeVk, "expectedNodeVk is required for MITM key pinning");
             if (expectedNodeVk.length != 32) {
                 throw new IllegalArgumentException("Expected verifying key must be 32 bytes");
@@ -1105,17 +1105,17 @@ public final class CantusNative {
                 byte[] ab = addr.getBytes(StandardCharsets.UTF_8);
                 MemorySegment vkSeg = copyBytes(arena, expectedNodeVk);
                 MemorySegment outH = arena.allocate(ValueLayout.JAVA_LONG);
-                checkStatus((int) FN_BROKER_CONNECT.invokeExact(
+                checkStatus((int) FN_ECHO_CONNECT.invokeExact(
                     copyBytes(arena, ab), (long) ab.length, vkSeg, outH
                 ));
-                return new BrokerClient(outH.get(ValueLayout.JAVA_LONG, 0));
+                return new EchoClient(outH.get(ValueLayout.JAVA_LONG, 0));
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
         }
 
         public String serverVersion() {
             try (Arena arena = Arena.ofConfined()) {
                 MemorySegment outBuf = arena.allocate(BUFFER_LAYOUT);
-                checkStatus((int) FN_BROKER_SERVER_VER.invokeExact(raw(), outBuf));
+                checkStatus((int) FN_ECHO_SERVER_VER.invokeExact(raw(), outBuf));
                 return new String(takeAndFree(outBuf), StandardCharsets.UTF_8);
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
         }
@@ -1129,7 +1129,7 @@ public final class CantusNative {
                 MemorySegment mkOut = arena.allocate(ValueLayout.JAVA_LONG);
                 MemorySegment kitBuf = arena.allocate(BUFFER_LAYOUT);
                 try {
-                    checkStatus((int) FN_BROKER_REGISTER.invokeExact(
+                    checkStatus((int) FN_ECHO_REGISTER.invokeExact(
                         raw(), copyId16(arena, opusId), copyId16(arena, octaveId),
                         copyBytes(arena, ub), (long) ub.length,
                         pbSeg, (long) pb.length,
@@ -1157,7 +1157,7 @@ public final class CantusNative {
                 MemorySegment tokBuf = arena.allocate(BUFFER_LAYOUT);
                 MemorySegment mkOut = arena.allocate(ValueLayout.JAVA_LONG);
                 try {
-                    checkStatus((int) FN_BROKER_LOGIN.invokeExact(
+                    checkStatus((int) FN_ECHO_LOGIN.invokeExact(
                         raw(), copyId16(arena, opusId),
                         copyBytes(arena, ub), (long) ub.length,
                         pbSeg, (long) pb.length,
@@ -1175,7 +1175,7 @@ public final class CantusNative {
 
         public void authenticate(byte[] tokenBytes) {
             try (Arena arena = Arena.ofConfined()) {
-                checkStatus((int) FN_BROKER_AUTH.invokeExact(
+                checkStatus((int) FN_ECHO_AUTH.invokeExact(
                     raw(), copyBytes(arena, tokenBytes), (long) tokenBytes.length
                 ));
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }

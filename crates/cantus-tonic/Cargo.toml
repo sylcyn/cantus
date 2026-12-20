@@ -1,5 +1,5 @@
 [package]
-name = "cantus-core"
+name = "cantus-tonic"
 description = "Zero-dependency core domain IDs, Hybrid Logical Clock, canonical binary codec, and zeroizing secret memory for Cantus."
 version.workspace = true
 edition.workspace = true

@@ -29,8 +29,8 @@ pub use adapters::wire::{
     MAX_WIRE_FRAME_LEN, SyncWireRequest, SyncWireResponse, dispatch_sync_request,
     read_length_prefixed, write_length_prefixed,
 };
-pub use cantus_core::{DeviceId, Hlc, OctaveId, OpusId, RecordFilter, RecordId};
 pub use cantus_fermata::EnvelopeMode;
+pub use cantus_tonic::{DeviceId, Hlc, OctaveId, OpusId, RecordFilter, RecordId};
 pub use domain::blobs::{
     BlobManifest, DEFAULT_BLOB_CHUNK_BYTES, EncryptedBlobChunk, open_blob_chunks, seal_blob_chunks,
 };

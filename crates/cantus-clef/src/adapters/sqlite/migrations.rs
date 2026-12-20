@@ -3,10 +3,10 @@
 //! Tracks applied migrations in `_cantus_migrations(component, version, name, checksum)` so
 //! `cantus-clef`, `cantus-cadence`, and downstream app tables coexist cleanly in one database.
 
-use cantus_core::migration::{
+use cantus_fermata::blake3_hash;
+use cantus_tonic::migration::{
     MigrationReport, MigrationSpec, MigrationStatus, SqlDialect, migration_history_table_sql,
 };
-use cantus_fermata::blake3_hash;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::adapters::migrations::{MIGRATION_COMPONENT, MIGRATIONS};

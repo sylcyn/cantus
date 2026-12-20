@@ -3,12 +3,12 @@
 //! Large binaries (PDFs, images, backups) are split into encrypted chunks fetched lazily on demand
 //! so the live CRDT sync log stays compact and fast on mobile devices.
 
-use cantus_core::codec::{WireDecoder, WireEncoder};
-use cantus_core::{OctaveId, OpusId, RecordId};
 use cantus_fermata::{
     EnvelopeContext, EpochKey, PaddingProfile, VaultEnvelope, VaultRecipient, blake3_hash,
     random_array,
 };
+use cantus_tonic::codec::{WireDecoder, WireEncoder};
+use cantus_tonic::{OctaveId, OpusId, RecordId};
 
 use crate::error::CadenceError;
 
@@ -185,7 +185,7 @@ where
         };
         let mut pt = VaultEnvelope::open_with_epoch(&ctx, &chunk.fermata_envelope, epoch_key)?;
         out.extend_from_slice(&pt);
-        cantus_core::secret::zeroize_slice(&mut pt);
+        cantus_tonic::secret::zeroize_slice(&mut pt);
     }
 
     if out.len() != expected_len || blake3_hash(&out) != manifest.plaintext_hash {

@@ -3,8 +3,8 @@
 
 use std::collections::BTreeMap;
 
-use cantus_core::codec::{WireDecoder, WireEncoder};
-use cantus_core::{Hlc, OctaveId, OpusId, RecordFilter, RecordId};
+use cantus_tonic::codec::{WireDecoder, WireEncoder};
+use cantus_tonic::{Hlc, OctaveId, OpusId, RecordFilter, RecordId};
 
 use crate::domain::text_crdt::{TextCrdt, TextOp};
 use crate::error::CadenceError;

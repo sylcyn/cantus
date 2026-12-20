@@ -4,9 +4,9 @@
 //! mobile authenticator apps (`otpauth://totp/...`), with constant-time code comparison and
 //! replay tracking.
 
-use cantus_core::SecretBytes;
-use cantus_core::secret::{ct_eq, zeroize_slice};
 use cantus_fermata::random_array;
+use cantus_tonic::SecretBytes;
+use cantus_tonic::secret::{ct_eq, zeroize_slice};
 
 use crate::error::ClefError;
 

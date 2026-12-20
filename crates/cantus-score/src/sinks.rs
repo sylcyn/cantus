@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::RwLock;
 
-use cantus_core::{OctaveId, OpusId};
+use cantus_tonic::{OctaveId, OpusId};
 
 use crate::domain::{
     AuditBundle, AuditCheckpoint, AuditPayloadMode, PrunedRangeSummary, SignedAuditEntry,
@@ -304,7 +304,7 @@ impl ColdBundleStore for FileColdBundleStore {
     fn put_bundle(&self, bundle: &AuditBundle) -> Result<(), ScoreError> {
         let bytes = bundle.to_canonical_bytes()?;
         let final_path = self.bundle_path(&bundle.bundle_hash);
-        cantus_core::os_security::write_owner_only_file(&final_path, &bytes)
+        cantus_tonic::os_security::write_owner_only_file(&final_path, &bytes)
             .map_err(|e| ScoreError::Storage(format!("write cold bundle file failed: {e}")))?;
         Ok(())
     }
@@ -398,9 +398,9 @@ pub mod sqlite {
     use std::path::Path;
     use std::sync::{Arc, Mutex};
 
-    use cantus_core::migration::migration_history_table_sql;
-    use cantus_core::{MigrationBuilder, MigrationSpec, SqlDialect};
     use cantus_fermata::{KeyId, blake3_hash};
+    use cantus_tonic::migration::migration_history_table_sql;
+    use cantus_tonic::{MigrationBuilder, MigrationSpec, SqlDialect};
     use rusqlite::{Connection, OptionalExtension, params};
 
     use super::{

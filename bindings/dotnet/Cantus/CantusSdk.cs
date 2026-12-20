@@ -532,68 +532,68 @@ namespace Cantus.Cadence
             CancellationToken cancellationToken = default) =>
             Task.Run(() => SyncWith(relay, cursorKey, appKey, nowMs), cancellationToken);
 
-        public SyncStats SyncWith(Cantus.Broker.BrokerClient brokerClient, string cursorKey, AppKeyHandle appKey, ulong nowMs)
+        public SyncStats SyncWith(Cantus.Echo.EchoClient EchoClient, string cursorKey, AppKeyHandle appKey, ulong nowMs)
         {
             byte[] cur = Encoding.UTF8.GetBytes(cursorKey);
-            NativeMethods.CheckStatus(NativeMethods.cantus_cadence_sync_with_broker(
-                _handle.RawId, brokerClient.Handle.RawId, cur, (nuint)cur.Length,
+            NativeMethods.CheckStatus(NativeMethods.cantus_cadence_sync_with_echo(
+                _handle.RawId, EchoClient.Handle.RawId, cur, (nuint)cur.Length,
                 appKey.RawId, nowMs, out ulong pushed, out ulong applied));
             return new SyncStats(pushed, applied);
         }
 
-        /// <summary>Runs encrypted TCP broker CRDT sync asynchronously off the calling thread.</summary>
+        /// <summary>Runs encrypted TCP Echo CRDT sync asynchronously off the calling thread.</summary>
         public Task<SyncStats> SyncWithAsync(
-            Cantus.Broker.BrokerClient brokerClient,
+            Cantus.Echo.EchoClient EchoClient,
             string cursorKey,
             AppKeyHandle appKey,
             ulong nowMs,
             CancellationToken cancellationToken = default) =>
-            Task.Run(() => SyncWith(brokerClient, cursorKey, appKey, nowMs), cancellationToken);
+            Task.Run(() => SyncWith(EchoClient, cursorKey, appKey, nowMs), cancellationToken);
 
         public void Dispose() => _handle.Dispose();
     }
 }
 
-namespace Cantus.Broker
+namespace Cantus.Echo
 {
-    /// <summary>Live encrypted TCP Cantus broker server (Fermata Noise transport).</summary>
-    public sealed class BrokerServer : IDisposable
+    /// <summary>Live encrypted TCP Cantus Echo server (Fermata Noise transport).</summary>
+    public sealed class EchoServer : IDisposable
     {
-        private readonly BrokerServerHandle _handle;
+        private readonly EchoServerHandle _handle;
 
         public string LocalAddr { get; }
         public byte[] NodeVerifyingKey { get; }
 
-        private BrokerServer(ulong raw, string localAddr, byte[] nodeVerifyingKey)
+        private EchoServer(ulong raw, string localAddr, byte[] nodeVerifyingKey)
         {
-            _handle = new BrokerServerHandle(raw);
+            _handle = new EchoServerHandle(raw);
             LocalAddr = localAddr;
             NodeVerifyingKey = nodeVerifyingKey;
         }
 
-        public static BrokerServer StartInMemory(string bindAddr = "127.0.0.1:0")
+        public static EchoServer StartInMemory(string bindAddr = "127.0.0.1:0")
         {
             NativeMethods.EnsureAbiCompatible();
             byte[] bindBytes = Encoding.UTF8.GetBytes(bindAddr);
             CantusBuffer addrBuf = default;
             byte[] vk = new byte[32];
-            NativeMethods.CheckStatus(NativeMethods.cantus_broker_start_in_memory(
+            NativeMethods.CheckStatus(NativeMethods.cantus_echo_start_in_memory(
                 bindBytes, (nuint)bindBytes.Length, out ulong h, ref addrBuf, vk));
             string actualAddr = Encoding.UTF8.GetString(NativeMethods.TakeAndFree(ref addrBuf));
-            return new BrokerServer(h, actualAddr, vk);
+            return new EchoServer(h, actualAddr, vk);
         }
 
         public void Dispose() => _handle.Dispose();
     }
 
-    /// <summary>Live encrypted TCP client connected to a Cantus BrokerServer.</summary>
-    public sealed class BrokerClient : IDisposable
+    /// <summary>Live encrypted TCP client connected to a Cantus EchoServer.</summary>
+    public sealed class EchoClient : IDisposable
     {
-        internal readonly BrokerClientHandle Handle;
+        internal readonly EchoClientHandle Handle;
 
-        private BrokerClient(ulong raw) => Handle = new BrokerClientHandle(raw);
+        private EchoClient(ulong raw) => Handle = new EchoClientHandle(raw);
 
-        public static BrokerClient Connect(string addr, byte[] expectedNodeVerifyingKey)
+        public static EchoClient Connect(string addr, byte[] expectedNodeVerifyingKey)
         {
             NativeMethods.EnsureAbiCompatible();
             ArgumentNullException.ThrowIfNull(expectedNodeVerifyingKey);
@@ -602,13 +602,13 @@ namespace Cantus.Broker
                 throw new ArgumentException("Verifying key must be exactly 32 bytes.", nameof(expectedNodeVerifyingKey));
             }
             byte[] addrBytes = Encoding.UTF8.GetBytes(addr);
-            NativeMethods.CheckStatus(NativeMethods.cantus_broker_connect(
+            NativeMethods.CheckStatus(NativeMethods.cantus_echo_connect(
                 addrBytes, (nuint)addrBytes.Length, expectedNodeVerifyingKey, out ulong h));
-            return new BrokerClient(h);
+            return new EchoClient(h);
         }
 
         /// <summary>Connects and completes the mutually authenticated Fermata TCP handshake off the calling thread.</summary>
-        public static Task<BrokerClient> ConnectAsync(
+        public static Task<EchoClient> ConnectAsync(
             string addr,
             byte[] expectedNodeVerifyingKey,
             CancellationToken cancellationToken = default) =>
@@ -617,7 +617,7 @@ namespace Cantus.Broker
         public string ServerVersion()
         {
             CantusBuffer outBuf = default;
-            NativeMethods.CheckStatus(NativeMethods.cantus_broker_client_server_version(Handle.RawId, ref outBuf));
+            NativeMethods.CheckStatus(NativeMethods.cantus_echo_client_server_version(Handle.RawId, ref outBuf));
             return Encoding.UTF8.GetString(NativeMethods.TakeAndFree(ref outBuf));
         }
 
@@ -638,7 +638,7 @@ namespace Cantus.Broker
             {
                 byte[] userId = new byte[16];
                 CantusBuffer kitBuf = default;
-                NativeMethods.CheckStatus(NativeMethods.cantus_broker_client_register_user(
+                NativeMethods.CheckStatus(NativeMethods.cantus_echo_client_register_user(
                     Handle.RawId, opusId16, octaveId16, uBytes, (nuint)uBytes.Length,
                     pBytes, (nuint)pBytes.Length, nowMs, userId, out ulong mkHandle, ref kitBuf));
                 string kit = Encoding.UTF8.GetString(NativeMethods.TakeAndFree(ref kitBuf));
@@ -671,7 +671,7 @@ namespace Cantus.Broker
             {
                 CantusBuffer tokBuf = default;
                 long totpArg = totpCode.HasValue ? totpCode.Value : -1;
-                NativeMethods.CheckStatus(NativeMethods.cantus_broker_client_login_password(
+                NativeMethods.CheckStatus(NativeMethods.cantus_echo_client_login_password(
                     Handle.RawId, opusId16, uBytes, (nuint)uBytes.Length,
                     pBytes, (nuint)pBytes.Length, totpArg, ref tokBuf, out ulong mkHandle));
                 return new Cantus.Clef.LoginResult(NativeMethods.TakeAndFree(ref tokBuf), new MasterKeyHandle(mkHandle));
@@ -692,7 +692,7 @@ namespace Cantus.Broker
 
         public void Authenticate(byte[] identityTokenBytes)
         {
-            NativeMethods.CheckStatus(NativeMethods.cantus_broker_client_authenticate(
+            NativeMethods.CheckStatus(NativeMethods.cantus_echo_client_authenticate(
                 Handle.RawId, identityTokenBytes, (nuint)identityTokenBytes.Length));
         }
 

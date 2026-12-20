@@ -1,6 +1,6 @@
 //! Bounded-drift Hybrid Logical Clock (HLC) for deterministic offline-first CRDT ordering.
 
-use crate::error::CoreError;
+use crate::error::TonicError;
 use crate::id::DeviceId;
 
 /// Default maximum permitted forward clock skew (5 minutes in milliseconds).
@@ -37,7 +37,7 @@ impl Hlc {
     }
 
     /// Advances the local clock for a newly generated local operation.
-    pub fn tick(&mut self, now_ms: u64) -> Result<Self, CoreError> {
+    pub fn tick(&mut self, now_ms: u64) -> Result<Self, TonicError> {
         if now_ms > self.physical_ms {
             self.physical_ms = now_ms;
             self.logical = 0;
@@ -45,7 +45,7 @@ impl Hlc {
             self.logical = self
                 .logical
                 .checked_add(1)
-                .ok_or(CoreError::ClockOverflow)?;
+                .ok_or(TonicError::ClockOverflow)?;
         }
         Ok(*self)
     }
@@ -56,16 +56,16 @@ impl Hlc {
         remote: Self,
         now_ms: u64,
         max_drift_ms: u64,
-    ) -> Result<Self, CoreError> {
+    ) -> Result<Self, TonicError> {
         if remote.physical_ms > now_ms.saturating_add(max_drift_ms) {
-            return Err(CoreError::ClockDriftExceeded {
+            return Err(TonicError::ClockDriftExceeded {
                 remote_ms: remote.physical_ms,
                 local_ms: now_ms,
                 max_drift_ms,
             });
         }
         if remote.logical > MAX_REMOTE_LOGICAL_COUNTER {
-            return Err(CoreError::ClockOverflow);
+            return Err(TonicError::ClockOverflow);
         }
 
         let max_phys = self.physical_ms.max(remote.physical_ms).max(now_ms);
@@ -74,17 +74,17 @@ impl Hlc {
                 .logical
                 .max(remote.logical)
                 .checked_add(1)
-                .ok_or(CoreError::ClockOverflow)?;
+                .ok_or(TonicError::ClockOverflow)?;
         } else if max_phys == self.physical_ms {
             self.logical = self
                 .logical
                 .checked_add(1)
-                .ok_or(CoreError::ClockOverflow)?;
+                .ok_or(TonicError::ClockOverflow)?;
         } else if max_phys == remote.physical_ms {
             let next_logical = remote
                 .logical
                 .checked_add(1)
-                .ok_or(CoreError::ClockOverflow)?;
+                .ok_or(TonicError::ClockOverflow)?;
             self.physical_ms = remote.physical_ms;
             self.logical = next_logical;
         } else {
@@ -125,7 +125,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn monotonic_tick_even_when_wall_clock_moves_backward() -> Result<(), CoreError> {
+    fn monotonic_tick_even_when_wall_clock_moves_backward() -> Result<(), TonicError> {
         let dev = DeviceId::from_bytes([1u8; 16]);
         let mut clock = Hlc::new(1_000, dev);
         let t1 = clock.tick(1_000)?;
@@ -148,7 +148,7 @@ mod tests {
         let remote = Hlc::new(10_000 + DEFAULT_MAX_DRIFT_MS + 1, dev_b);
         assert!(matches!(
             local.receive(remote, 10_000, DEFAULT_MAX_DRIFT_MS),
-            Err(CoreError::ClockDriftExceeded { .. })
+            Err(TonicError::ClockDriftExceeded { .. })
         ));
     }
 
@@ -177,7 +177,7 @@ mod tests {
         };
         assert_eq!(
             local.receive(remote, 10_000, DEFAULT_MAX_DRIFT_MS),
-            Err(CoreError::ClockOverflow)
+            Err(TonicError::ClockOverflow)
         );
         assert_eq!(local, before);
 
@@ -190,7 +190,7 @@ mod tests {
         };
         assert_eq!(
             local.receive(near_max, 10_000, DEFAULT_MAX_DRIFT_MS),
-            Err(CoreError::ClockOverflow)
+            Err(TonicError::ClockOverflow)
         );
         assert_eq!(local, before);
         assert!(local.tick(10_001).is_ok());

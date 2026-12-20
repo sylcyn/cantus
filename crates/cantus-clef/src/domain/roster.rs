@@ -6,12 +6,12 @@
 
 use std::collections::BTreeSet;
 
-use cantus_core::codec::WireEncoder;
-use cantus_core::{GroupId, OctaveId, OpusId, RecordId, SecretBytes, UserId};
 use cantus_fermata::{
     EnvelopeContext, EpochKey, HybridKeyPair, HybridPublicKey, KeyId, PaddingProfile,
     SigningKeyPair, VaultEnvelope, VaultRecipient, VerifyingKey, blake3_hash,
 };
+use cantus_tonic::codec::WireEncoder;
+use cantus_tonic::{GroupId, OctaveId, OpusId, RecordId, SecretBytes, UserId};
 
 use crate::error::ClefError;
 
@@ -134,7 +134,7 @@ impl SignedRosterEvent {
 
     /// Decodes a [`SignedRosterEvent`] from canonical binary bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ClefError> {
-        let mut frame = cantus_core::codec::WireDecoder::new(bytes);
+        let mut frame = cantus_tonic::codec::WireDecoder::new(bytes);
         let signable = frame.read_bytes()?;
         let signature: [u8; 64] = frame
             .read_bytes()?
@@ -142,7 +142,7 @@ impl SignedRosterEvent {
             .map_err(|_| ClefError::RosterChainInvalid)?;
         frame.finish()?;
 
-        let mut dec = cantus_core::codec::WireDecoder::new(signable);
+        let mut dec = cantus_tonic::codec::WireDecoder::new(signable);
         if dec.read_bytes()? != ROSTER_EVENT_DOMAIN {
             return Err(ClefError::RosterChainInvalid);
         }
@@ -266,7 +266,7 @@ fn encode_single_grant(enc: &mut WireEncoder, grant: &WrappedEpochGrant) -> Resu
 }
 
 fn decode_grants(
-    dec: &mut cantus_core::codec::WireDecoder<'_>,
+    dec: &mut cantus_tonic::codec::WireDecoder<'_>,
 ) -> Result<Vec<WrappedEpochGrant>, ClefError> {
     let count = dec.enter_array()? as usize;
     if count > 4096 {
@@ -281,7 +281,7 @@ fn decode_grants(
 }
 
 fn decode_single_grant(
-    dec: &mut cantus_core::codec::WireDecoder<'_>,
+    dec: &mut cantus_tonic::codec::WireDecoder<'_>,
 ) -> Result<WrappedEpochGrant, ClefError> {
     let recipient_user_id = UserId::from_bytes(dec.read_id16()?);
     let epoch_key_id = KeyId::from_bytes(dec.read_id16()?);
@@ -475,7 +475,7 @@ pub fn wrap_epoch_key_for_recipient(
         &[VaultRecipient::HybridPq(recipient_pk)],
         PaddingProfile::Bucket256,
     );
-    cantus_core::secret::zeroize_slice(&mut payload);
+    cantus_tonic::secret::zeroize_slice(&mut payload);
 
     Ok(WrappedEpochGrant {
         recipient_user_id,
@@ -501,12 +501,12 @@ pub fn unwrap_epoch_key_grant(
     };
     let mut raw =
         VaultEnvelope::open_with_hybrid(&ctx, &grant.fermata_envelope, recipient_keypair)?;
-    let mut dec = cantus_core::codec::WireDecoder::new(&raw);
+    let mut dec = cantus_tonic::codec::WireDecoder::new(&raw);
     let key_id = KeyId::from_bytes(dec.read_id16()?);
     let epoch = dec.read_u32()?;
     let secret_bytes = dec.read_bytes()?.to_vec();
     dec.finish()?;
-    cantus_core::secret::zeroize_slice(&mut raw);
+    cantus_tonic::secret::zeroize_slice(&mut raw);
 
     if key_id != grant.epoch_key_id || epoch != grant.epoch {
         return Err(ClefError::RosterChainInvalid);

@@ -26,12 +26,12 @@ pub use adapters::ipc::{
 pub use adapters::memory::MemoryClefStore;
 #[cfg(feature = "sqlite")]
 pub use adapters::sqlite::{SharedSqliteConnection, SqliteClefStore};
-pub use cantus_core::{GroupId, OctaveId, OpusId, UserId};
 pub use cantus_fermata::{
     EnvelopeMode, OpaqueLoginFinish, OpaqueLoginRequest, OpaqueLoginResponse,
     OpaqueRegistrationRecord, OpaqueRegistrationRequest, OpaqueRegistrationResponse,
     OpaqueServerSetup, RecoveryCode,
 };
+pub use cantus_tonic::{GroupId, OctaveId, OpusId, UserId};
 pub use domain::auth::{
     BlindRegistrationStartRequest, BlindRegistrationStartResponse, LoginChallenge, LoginProof,
     OpaqueLoginChallenge, PasskeyAssertion, PasskeyCredentialRecord, PasswordCredentialRecord,
@@ -67,6 +67,6 @@ pub enum ClefMode {
     Embedded,
     /// Shared local IPC vault broker for multi-application offline authentication on one device.
     LocalBroker,
-    /// Network identity node (`cantus-broker`) serving a home LAN or multi-location organization.
+    /// Network identity node (`cantus-echo`) serving a home LAN or multi-location organization.
     NetworkNode,
 }

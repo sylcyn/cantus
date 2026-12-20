@@ -18,7 +18,7 @@ default = []
 fast-test-kdf = []
 
 [dependencies]
-cantus-core = { workspace = true }
+cantus-tonic = { workspace = true }
 cantus-fermata = { workspace = true }
 cantus-clef = { workspace = true }
 cantus-keysig = { workspace = true }
@@ -27,7 +27,7 @@ cantus-cadence = { workspace = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cantus-clef = { workspace = true, features = ["sqlite"] }
 cantus-cadence = { workspace = true, features = ["sqlite"] }
-cantus-broker = { workspace = true }
+cantus-echo = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { workspace = true }

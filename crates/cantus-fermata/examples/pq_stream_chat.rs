@@ -4,11 +4,11 @@
 //! Run with:
 //! `cargo run -p cantus-fermata --example pq_stream_chat`
 
-use cantus_core::{OctaveId, OpusId};
 use cantus_fermata::{
     FermataError, HybridKeyPair, PaddingProfile, SigningKeyPair, StreamCommitKind, StreamMember,
     StreamSession,
 };
+use cantus_tonic::{OctaveId, OpusId};
 
 fn main() -> Result<(), FermataError> {
     let opus = OpusId::DEFAULT;

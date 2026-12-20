@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cantus_core::RecordId;
+use cantus_tonic::RecordId;
 
 use crate::domain::record::{FieldValue, RecordState};
 

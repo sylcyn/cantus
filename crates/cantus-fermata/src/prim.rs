@@ -14,8 +14,8 @@ use ml_kem::array::Array;
 use ml_kem::kem::{Decapsulate, KeyExport};
 use ml_kem::{B32, DecapsulationKey, EncapsulationKey, MlKem768, Seed as MlKemSeed};
 
-use cantus_core::SecretBytes;
-use cantus_core::secret::zeroize_slice;
+use cantus_tonic::SecretBytes;
+use cantus_tonic::secret::zeroize_slice;
 
 use crate::error::FermataError;
 

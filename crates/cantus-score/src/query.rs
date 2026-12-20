@@ -1,11 +1,12 @@
 //! Fluent [`AuditQuery`] builder over any [`HotAuditStore`].
 
-use cantus_core::{OctaveId, OpusId, UserId};
 use cantus_fermata::EpochKey;
+use cantus_tonic::{OctaveId, OpusId, SpanId, TraceId, UserId};
 
 use crate::domain::{AuditEvent, AuditSeverity, SignedAuditEntry};
 use crate::error::ScoreError;
 use crate::sinks::HotAuditStore;
+use crate::trace::{TraceSummary, summarize_trace};
 
 /// Result item yielded by [`AuditQuery`] containing the signed wire entry and optionally its
 /// decrypted/decoded [`AuditEvent`].
@@ -29,6 +30,9 @@ pub struct AuditQuery<'a, H: HotAuditStore> {
     decryption_key: Option<&'a EpochKey>,
     action_prefix: Option<String>,
     actor_user: Option<UserId>,
+    trace_id: Option<TraceId>,
+    span_id: Option<SpanId>,
+    parent_span_id: Option<SpanId>,
     descending: bool,
     skip: usize,
     take: Option<usize>,
@@ -48,6 +52,9 @@ impl<'a, H: HotAuditStore> AuditQuery<'a, H> {
             decryption_key: None,
             action_prefix: None,
             actor_user: None,
+            trace_id: None,
+            span_id: None,
+            parent_span_id: None,
             descending: false,
             skip: 0,
             take: None,
@@ -96,10 +103,31 @@ impl<'a, H: HotAuditStore> AuditQuery<'a, H> {
         self
     }
 
-    /// Filters entries whose decoded `actor_user_id == Some(user_id)`.
+    /// Filters entries whose decoded `actor_user == Some(user_id)`.
     #[must_use]
     pub const fn where_actor_user(mut self, user_id: UserId) -> Self {
         self.actor_user = Some(user_id);
+        self
+    }
+
+    /// Filters entries belonging to a single correlated [`TraceId`].
+    #[must_use]
+    pub const fn where_trace(mut self, trace_id: TraceId) -> Self {
+        self.trace_id = Some(trace_id);
+        self
+    }
+
+    /// Filters entries belonging to a specific [`SpanId`].
+    #[must_use]
+    pub const fn where_span(mut self, span_id: SpanId) -> Self {
+        self.span_id = Some(span_id);
+        self
+    }
+
+    /// Filters entries whose `parent_span_id == Some(parent_span_id)` (direct child spans).
+    #[must_use]
+    pub const fn where_parent_span(mut self, parent_span_id: SpanId) -> Self {
+        self.parent_span_id = Some(parent_span_id);
         self
     }
 
@@ -131,9 +159,12 @@ impl<'a, H: HotAuditStore> AuditQuery<'a, H> {
             entries.reverse();
         }
 
-        let needs_event = self.action_prefix.is_some()
+        let has_event_filter = self.action_prefix.is_some()
             || self.actor_user.is_some()
-            || self.decryption_key.is_some();
+            || self.trace_id.is_some()
+            || self.span_id.is_some()
+            || self.parent_span_id.is_some();
+        let needs_event = has_event_filter || self.decryption_key.is_some();
 
         let mut matched = Vec::new();
         for entry in entries {
@@ -161,11 +192,7 @@ impl<'a, H: HotAuditStore> AuditQuery<'a, H> {
             let event = if needs_event {
                 match entry.open_event(self.decryption_key) {
                     Ok(ev) => Some(ev),
-                    Err(ScoreError::Config(_))
-                        if self.action_prefix.is_none() && self.actor_user.is_none() =>
-                    {
-                        None
-                    }
+                    Err(ScoreError::Config(_)) if !has_event_filter => None,
                     Err(err) => return Err(err),
                 }
             } else if entry.payload_mode == crate::domain::AuditPayloadMode::PlaintextOptIn {
@@ -183,6 +210,23 @@ impl<'a, H: HotAuditStore> AuditQuery<'a, H> {
             }
             if let Some(actor) = self.actor_user
                 && event.as_ref().is_none_or(|ev| ev.actor_user != Some(actor))
+            {
+                continue;
+            }
+            if let Some(trace) = self.trace_id
+                && event.as_ref().is_none_or(|ev| ev.trace_id != Some(trace))
+            {
+                continue;
+            }
+            if let Some(span) = self.span_id
+                && event.as_ref().is_none_or(|ev| ev.span_id != Some(span))
+            {
+                continue;
+            }
+            if let Some(parent) = self.parent_span_id
+                && event
+                    .as_ref()
+                    .is_none_or(|ev| ev.parent_span_id != Some(parent))
             {
                 continue;
             }
@@ -212,5 +256,15 @@ impl<'a, H: HotAuditStore> AuditQuery<'a, H> {
     /// Returns `true` if at least one entry matches the query.
     pub fn any(self) -> Result<bool, ScoreError> {
         Ok(self.first_or_default()?.is_some())
+    }
+
+    /// Filters to `trace_id` (in ascending chronological order) and computes its [`TraceSummary`].
+    pub fn trace_summary(mut self, trace_id: TraceId) -> Result<Option<TraceSummary>, ScoreError> {
+        self.trace_id = Some(trace_id);
+        self.descending = false;
+        self.skip = 0;
+        self.take = None;
+        let records = self.to_vec()?;
+        Ok(summarize_trace(&records))
     }
 }

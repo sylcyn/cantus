@@ -1,7 +1,7 @@
 //! Migration `4`: records the (hashed) client tag that created each login challenge so bounded
 //! challenge tables only ever evict a client's own challenges, never another client's.
 
-use cantus_core::migration::{ColumnType, MigrationBuilder, MigrationSpec};
+use cantus_tonic::migration::{ColumnType, MigrationBuilder, MigrationSpec};
 
 /// Migration specification `4`: nullable `client_tag_hash` on both login challenge tables.
 pub const SPEC: MigrationSpec = MigrationSpec {

@@ -5,9 +5,9 @@
 
 use std::collections::BTreeMap;
 
-use cantus_core::codec::{WireDecoder, WireEncoder};
-use cantus_core::{DeviceId, OctaveId, OpusId, RecordId, UserId};
 use cantus_fermata::{EnvelopeContext, EpochKey, PaddingProfile, VaultEnvelope, VaultRecipient};
+use cantus_tonic::codec::{WireDecoder, WireEncoder};
+use cantus_tonic::{DeviceId, OctaveId, OpusId, RecordId, UserId};
 
 use crate::domain::text_crdt::{CharId, CursorAnchor};
 use crate::error::CadenceError;

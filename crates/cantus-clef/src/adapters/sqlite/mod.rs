@@ -5,8 +5,8 @@ pub mod migrations;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use cantus_core::{GroupId, MigrationReport, MigrationSpec, OctaveId, OpusId, UserId};
 use cantus_fermata::{Argon2Params, HybridPublicKey, OpaqueRegistrationRecord, VerifyingKey};
+use cantus_tonic::{GroupId, MigrationReport, MigrationSpec, OctaveId, OpusId, UserId};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::adapters::migrations::{MIGRATION_COMPONENT, MIGRATIONS};
@@ -806,7 +806,7 @@ impl ClefStore for SqliteClefStore {
         };
         let mut matched: Option<Vec<u8>> = None;
         for item in stored {
-            if item.len() == 32 && cantus_core::ct_eq(&item, code_hash) {
+            if item.len() == 32 && cantus_tonic::ct_eq(&item, code_hash) {
                 matched = Some(item);
             }
         }

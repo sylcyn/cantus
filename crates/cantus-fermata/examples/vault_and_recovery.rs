@@ -4,10 +4,10 @@
 //! Run with:
 //! `cargo run -p cantus-fermata --example vault_and_recovery`
 
-use cantus_core::{OctaveId, OpusId, RecordId};
 use cantus_fermata::{
     EnvelopeContext, FermataError, PaddingProfile, RecoveryKit, UserMasterKey, VaultEnvelope,
 };
+use cantus_tonic::{OctaveId, OpusId, RecordId};
 
 fn main() -> Result<(), FermataError> {
     let opus = OpusId::DEFAULT;

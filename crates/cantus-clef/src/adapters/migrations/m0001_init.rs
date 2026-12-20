@@ -1,6 +1,6 @@
 //! Initial `cantus-clef` schema (`clef_*` prefixed tables, zero plaintext credentials/attributes).
 
-use cantus_core::migration::{MigrationBuilder, MigrationSpec, OnDelete};
+use cantus_tonic::migration::{MigrationBuilder, MigrationSpec, OnDelete};
 
 /// Migration specification `1`: initial `cantus-clef` identity schema.
 pub const SPEC: MigrationSpec = MigrationSpec {

@@ -5,9 +5,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cantus_core::secret::ct_eq;
-use cantus_core::{GroupId, OctaveId, OpusId, UserId};
 use cantus_fermata::{blake3_hash, random_array};
+use cantus_tonic::secret::ct_eq;
+use cantus_tonic::{GroupId, OctaveId, OpusId, UserId};
 
 use crate::domain::entities::{AttributeValue, UserProfile, Username};
 use crate::error::ClefError;

@@ -5,8 +5,8 @@
 
 use std::collections::BTreeSet;
 
-use cantus_core::Hlc;
-use cantus_core::codec::{WireDecoder, WireEncoder};
+use cantus_tonic::Hlc;
+use cantus_tonic::codec::{WireDecoder, WireEncoder};
 
 use crate::error::CadenceError;
 
@@ -775,7 +775,7 @@ fn myers_edit_script<T: Copy + PartialEq>(
 
 #[cfg(test)]
 mod tests {
-    use cantus_core::DeviceId;
+    use cantus_tonic::DeviceId;
 
     use super::*;
 

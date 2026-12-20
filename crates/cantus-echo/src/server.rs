@@ -1,4 +1,4 @@
-//! Live standalone `BrokerServer` with fluent [`BrokerServerBuilder`].
+//! Live standalone `EchoServer` with fluent [`EchoServerBuilder`].
 //!
 //! Serves both blind `Clef` identity endpoints and blind `Cadence` sync/presence/blob relay
 //! endpoints over `std::net::TcpListener` with zero async runtime dependencies.
@@ -19,26 +19,26 @@ use cantus_clef::{
     ClefService, ClefStore, IdentityClaims, MAX_TOKEN_CLOCK_SKEW_MS, OctaveRecord, OpusRecord,
     PasswordPolicy, SharedSqliteConnection, SqliteClefStore,
 };
-use cantus_core::migration::MigrationReport;
-use cantus_core::{OctaveId, OpusId};
 use cantus_fermata::{
     Argon2Params, ChannelResponder, EpochKey, OpaqueServerSetup, SigningKeyPair, VerifyingKey,
     kdf_derive_key, random_array,
 };
+use cantus_tonic::migration::MigrationReport;
+use cantus_tonic::{OctaveId, OpusId};
 
-use crate::config::{BrokerConfig, BrokerKeyBundle, RegistrationPolicy};
-use crate::error::BrokerError;
+use crate::config::{EchoConfig, EchoKeyBundle, RegistrationPolicy};
+use crate::error::EchoError;
 use crate::protocol::{
-    BrokerRequest, BrokerResponse, BrokerServerInfo, OctaveWatchEvent, TransportSecurity,
+    EchoRequest, EchoResponse, EchoServerInfo, OctaveWatchEvent, TransportSecurity,
 };
-use crate::storage::BrokerRelayStore;
+use crate::storage::EchoRelayStore;
 
-/// Handshake prologue separating `cantus-broker` connections from LAN P2P or other channels.
-pub const BROKER_CHANNEL_PROLOGUE: &[u8] = b"cantus.broker.v1";
-/// Audience claim stamped into `IdentityToken`s issued by `cantus-broker` and required on RPCs.
-pub const BROKER_TOKEN_AUDIENCE: &str = "cantus-broker";
+/// Handshake prologue separating `cantus-echo` connections from LAN P2P or other channels.
+pub const ECHO_CHANNEL_PROLOGUE: &[u8] = b"cantus.echo.v1";
+/// Audience claim stamped into `IdentityToken`s issued by `cantus-echo` and required on RPCs.
+pub const ECHO_TOKEN_AUDIENCE: &str = "cantus-echo";
 const MAX_WATCH_TIMEOUT_MS: u64 = 30_000;
-const DEFAULT_MAX_BROKER_CONNECTIONS: usize = 256;
+const DEFAULT_MAX_ECHO_CONNECTIONS: usize = 256;
 const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 16;
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 5 * 60;
 const MAX_ACTIVE_INVITES: usize = 4_096;
@@ -64,7 +64,7 @@ struct RegistrationGate {
 
 impl RegistrationGate {
     fn hash_invite(token: &[u8; 32]) -> [u8; 32] {
-        kdf_derive_key("cantus.broker.v1.registration-invite", token)
+        kdf_derive_key("cantus.echo.v1.registration-invite", token)
     }
 
     fn issue_invite(
@@ -73,16 +73,16 @@ impl RegistrationGate {
         octave_id: OctaveId,
         now_ms: u64,
         ttl_ms: u64,
-    ) -> Result<[u8; 32], BrokerError> {
+    ) -> Result<[u8; 32], EchoError> {
         let raw = random_array::<32>()?;
         let hash = Self::hash_invite(&raw);
         let mut map = self
             .invites
             .lock()
-            .map_err(|_| BrokerError::Storage("registration invite lock poisoned".to_owned()))?;
+            .map_err(|_| EchoError::Storage("registration invite lock poisoned".to_owned()))?;
         map.retain(|_, inv| inv.expires_at_ms > now_ms);
         if map.len() >= MAX_ACTIVE_INVITES {
-            return Err(BrokerError::Protocol(
+            return Err(EchoError::Protocol(
                 "registration invite capacity reached".to_owned(),
             ));
         }
@@ -276,10 +276,10 @@ fn system_wall_clock_ms() -> u64 {
         .unwrap_or(0)
 }
 
-type BrokerClockFn = Arc<dyn Fn() -> u64 + Send + Sync>;
+type EchoClockFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 
-/// Fluent builder for [`BrokerServer`].
-pub struct BrokerServerBuilder {
+/// Fluent builder for [`EchoServer`].
+pub struct EchoServerBuilder {
     bind_addr: String,
     sqlite_target: SqliteTarget,
     node_identity: Option<SigningKeyPair>,
@@ -290,7 +290,7 @@ pub struct BrokerServerBuilder {
     argon2_params: Argon2Params,
     security: TransportSecurity,
     require_session_auth: bool,
-    clock: BrokerClockFn,
+    clock: EchoClockFn,
     io_timeout: Duration,
     max_connections: usize,
     max_connections_per_ip: usize,
@@ -298,7 +298,7 @@ pub struct BrokerServerBuilder {
     registration_policy: RegistrationPolicy,
 }
 
-impl BrokerServerBuilder {
+impl EchoServerBuilder {
     /// Sets the TCP listen address (defaults to `"127.0.0.1:0"`).
     #[must_use]
     pub fn bind(mut self, addr: impl Into<String>) -> Self {
@@ -313,7 +313,7 @@ impl BrokerServerBuilder {
         self
     }
 
-    /// Configures a persistent file-backed SQLite database shared by `clef_*` and `broker_*` tables.
+    /// Configures a persistent file-backed SQLite database shared by `clef_*` and `echo_*` tables.
     #[must_use]
     pub fn with_sqlite_file(mut self, path: impl Into<PathBuf>) -> Self {
         self.sqlite_target = SqliteTarget::File(path.into());
@@ -327,7 +327,7 @@ impl BrokerServerBuilder {
         self
     }
 
-    /// Sets the broker's static `Ed25519` transport identity keypair (auto-generated if omitted).
+    /// Sets the echo's static `Ed25519` transport identity keypair (auto-generated if omitted).
     #[must_use]
     pub fn with_node_identity(mut self, keypair: SigningKeyPair) -> Self {
         self.node_identity = Some(keypair);
@@ -346,10 +346,10 @@ impl BrokerServerBuilder {
         self
     }
 
-    /// Applies a persistent [`BrokerKeyBundle`] (node transport key, authority key, TOTP seal key,
+    /// Applies a persistent [`EchoKeyBundle`] (node transport key, authority key, TOTP seal key,
     /// and RFC 9807 `OPAQUE` server setup).
     #[must_use]
-    pub fn with_key_bundle(mut self, bundle: BrokerKeyBundle) -> Self {
+    pub fn with_key_bundle(mut self, bundle: EchoKeyBundle) -> Self {
         self.node_identity = Some(bundle.node_identity);
         self.authority_keypair = Some(bundle.authority_keypair);
         self.totp_seal_key = Some(bundle.totp_seal_key);
@@ -364,9 +364,9 @@ impl BrokerServerBuilder {
         self
     }
 
-    /// Applies a declarative [`BrokerConfig`] loaded from `cantus-broker.toml`.
+    /// Applies a declarative [`EchoConfig`] loaded from `cantus-echo.toml`.
     #[must_use]
-    pub fn with_config(mut self, config: &BrokerConfig) -> Self {
+    pub fn with_config(mut self, config: &EchoConfig) -> Self {
         self.bind_addr.clone_from(&config.bind);
         if let Some(ref db) = config.db_path {
             self.sqlite_target = SqliteTarget::File(db.clone());
@@ -475,17 +475,17 @@ impl BrokerServerBuilder {
     }
 
     /// Applies pure-Rust migrations, binds the TCP socket, spawns the accept loop, and returns
-    /// the running [`BrokerServer`].
+    /// the running [`EchoServer`].
     #[allow(clippy::too_many_lines)]
-    pub fn start(self) -> Result<BrokerServer, BrokerError> {
+    pub fn start(self) -> Result<EchoServer, EchoError> {
         let shared_conn = match self.sqlite_target {
-            SqliteTarget::InMemory => BrokerRelayStore::open_in_memory_connection()?,
-            SqliteTarget::File(ref path) => BrokerRelayStore::open_file_connection(path)?,
+            SqliteTarget::InMemory => EchoRelayStore::open_in_memory_connection()?,
+            SqliteTarget::File(ref path) => EchoRelayStore::open_file_connection(path)?,
             SqliteTarget::Shared(conn) => conn,
         };
 
         let clef_store = SqliteClefStore::from_shared(Arc::clone(&shared_conn))?;
-        let relay = Arc::new(BrokerRelayStore::attach(&clef_store)?);
+        let relay = Arc::new(EchoRelayStore::attach(&clef_store)?);
 
         let node_identity = match self.node_identity {
             Some(kp) => kp,
@@ -503,23 +503,23 @@ impl BrokerServerBuilder {
         let mut clef_builder = ClefService::new(clef_store, authority_keypair, totp_seal_key)
             .with_password_policy(self.password_policy)
             .with_argon2_params(self.argon2_params)
-            .with_token_audience(BROKER_TOKEN_AUDIENCE);
+            .with_token_audience(ECHO_TOKEN_AUDIENCE);
         if let Some(setup) = self.opaque_setup {
             clef_builder = clef_builder.with_opaque_setup(setup);
         }
         let clef = Arc::new(clef_builder);
 
         let listener = TcpListener::bind(&self.bind_addr)
-            .map_err(|e| BrokerError::Io(format!("failed to bind {}: {e}", self.bind_addr)))?;
+            .map_err(|e| EchoError::Io(format!("failed to bind {}: {e}", self.bind_addr)))?;
         let local_addr = listener
             .local_addr()
-            .map_err(|e| BrokerError::Io(format!("local_addr failed: {e}")))?;
+            .map_err(|e| EchoError::Io(format!("local_addr failed: {e}")))?;
 
         let node_verifying_key = node_identity.verifying_key();
         let authority_verifying_key = clef.authority_verifying_key();
         let watch_hub = Arc::new(OctaveWatchHub::default());
         let reg_gate = Arc::new(RegistrationGate::default());
-        let state = Arc::new(BrokerSharedState {
+        let state = Arc::new(EchoSharedState {
             node_identity,
             clef: Arc::clone(&clef),
             relay: Arc::clone(&relay),
@@ -605,7 +605,7 @@ impl BrokerServerBuilder {
             }
         });
 
-        Ok(BrokerServer {
+        Ok(EchoServer {
             local_addr,
             node_verifying_key,
             authority_verifying_key,
@@ -621,16 +621,16 @@ impl BrokerServerBuilder {
     }
 }
 
-struct BrokerSharedState {
+struct EchoSharedState {
     node_identity: SigningKeyPair,
     clef: Arc<ClefService<SqliteClefStore>>,
-    relay: Arc<BrokerRelayStore>,
+    relay: Arc<EchoRelayStore>,
     watch_hub: Arc<OctaveWatchHub>,
     reg_gate: Arc<RegistrationGate>,
     security: TransportSecurity,
     require_session_auth: bool,
     registration_policy: RegistrationPolicy,
-    clock: BrokerClockFn,
+    clock: EchoClockFn,
     io_timeout: Duration,
     idle_timeout: Duration,
 }
@@ -642,10 +642,10 @@ struct BrokerSharedState {
 /// IPv6 address collapses to its `/64` prefix, because a single host (or customer line) normally
 /// controls a whole `/64` and could otherwise rotate through 2^64 addresses to get fresh limits.
 ///
-/// The tag is only as good as the peer address the broker sees: behind a reverse proxy, load
+/// The tag is only as good as the peer address the echo sees: behind a reverse proxy, load
 /// balancer, or NAT every user shares the proxy's address and therefore ONE tag, so the
 /// per-client limits (failures and login begins) are shared by all of them. Terminate client
-/// connections on the broker itself where per-client limiting matters.
+/// connections on the echo itself where per-client limiting matters.
 fn rate_limit_client_tag(ip: IpAddr) -> Vec<u8> {
     let v6 = match ip {
         IpAddr::V4(v4) => return v4.to_string().into_bytes(),
@@ -689,9 +689,9 @@ mod client_tag_tests {
 
 fn handle_connection(
     mut stream: TcpStream,
-    state: &BrokerSharedState,
+    state: &EchoSharedState,
     peer_tag: &[u8],
-) -> Result<(), BrokerError> {
+) -> Result<(), EchoError> {
     let _ = stream.set_read_timeout(Some(state.io_timeout));
     let _ = stream.set_write_timeout(Some(state.io_timeout));
     let mut session_claims: Option<IdentityClaims> = None;
@@ -702,12 +702,8 @@ fn handle_connection(
             let Some(msg1) = read_length_prefixed(&mut stream)? else {
                 return Ok(());
             };
-            let (responder, msg2) = ChannelResponder::accept(
-                &state.node_identity,
-                BROKER_CHANNEL_PROLOGUE,
-                &msg1,
-                None,
-            )?;
+            let (responder, msg2) =
+                ChannelResponder::accept(&state.node_identity, ECHO_CHANNEL_PROLOGUE, &msg1, None)?;
             write_length_prefixed(&mut stream, &msg2)?;
             let Some(msg3) = read_length_prefixed(&mut stream)? else {
                 return Ok(());
@@ -721,7 +717,7 @@ fn handle_connection(
                 }
                 let plain_req = session.open_frame(&enc_req)?;
                 let resp =
-                    dispatch_broker_bytes(state, &mut session_claims, Some(peer_tag), &plain_req);
+                    dispatch_echo_bytes(state, &mut session_claims, Some(peer_tag), &plain_req);
                 let plain_resp = resp.encode()?;
                 let enc_resp = session.seal_frame(&plain_resp)?;
                 write_length_prefixed(&mut stream, &enc_resp)?;
@@ -734,7 +730,7 @@ fn handle_connection(
                     return Ok(());
                 }
                 let resp =
-                    dispatch_broker_bytes(state, &mut session_claims, Some(peer_tag), &plain_req);
+                    dispatch_echo_bytes(state, &mut session_claims, Some(peer_tag), &plain_req);
                 let plain_resp = resp.encode()?;
                 write_length_prefixed(&mut stream, &plain_resp)?;
                 last_activity = Instant::now();
@@ -745,7 +741,7 @@ fn handle_connection(
 }
 
 fn authorize_octave(
-    state: &BrokerSharedState,
+    state: &EchoSharedState,
     session_claims: Option<&IdentityClaims>,
     opus_id: OpusId,
     octave_id: OctaveId,
@@ -754,14 +750,14 @@ fn authorize_octave(
         return Ok(session_claims.cloned());
     }
     let Some(claims) = session_claims else {
-        return Err("unauthorized: broker session is not authenticated".to_owned());
+        return Err("unauthorized: echo session is not authenticated".to_owned());
     };
     let server_now_ms = (state.clock)();
     if claims.issued_at_ms >= claims.expires_at_ms
         || claims.issued_at_ms > server_now_ms.saturating_add(MAX_TOKEN_CLOCK_SKEW_MS)
         || server_now_ms >= claims.expires_at_ms
     {
-        return Err("unauthorized: broker session token has expired".to_owned());
+        return Err("unauthorized: echo session token has expired".to_owned());
     }
     let user = state
         .clef
@@ -772,8 +768,8 @@ fn authorize_octave(
     if user.disabled || claims.issued_at_ms < user.min_token_issued_at_ms {
         return Err("unauthorized: session has been revoked or disabled".to_owned());
     }
-    if claims.audience.as_deref() != Some(BROKER_TOKEN_AUDIENCE) {
-        return Err("unauthorized: session token audience does not match broker".to_owned());
+    if claims.audience.as_deref() != Some(ECHO_TOKEN_AUDIENCE) {
+        return Err("unauthorized: session token audience does not match echo".to_owned());
     }
     if claims.opus_id != opus_id || claims.octave_id != octave_id {
         return Err("unauthorized: session scope does not match target opus/octave".to_owned());
@@ -787,7 +783,7 @@ fn authorize_octave(
 /// or `Ok(false)` when authorized via a valid invite token or authenticated session in the target
 /// `(opus_id, octave_id)`.
 fn authorize_registration(
-    state: &BrokerSharedState,
+    state: &EchoSharedState,
     session_claims: Option<&IdentityClaims>,
     invite_token: Option<&[u8; 32]>,
     opus_id: OpusId,
@@ -891,20 +887,20 @@ fn extract_sync_scope(req: &SyncWireRequest) -> (OpusId, OctaveId) {
 }
 
 fn handle_sync_request(
-    state: &BrokerSharedState,
+    state: &EchoSharedState,
     session_claims: Option<&IdentityClaims>,
     sync_req: &SyncWireRequest,
-) -> BrokerResponse {
+) -> EchoResponse {
     let (opus_id, octave_id) = extract_sync_scope(sync_req);
     if let Err(msg) = authorize_octave(state, session_claims, opus_id, octave_id) {
-        return BrokerResponse::Error(msg);
+        return EchoResponse::Error(msg);
     }
     if let SyncWireRequest::PushOps { ops, .. } = sync_req
         && ops
             .iter()
             .any(|op| op.opus_id != opus_id || op.octave_id != octave_id)
     {
-        return BrokerResponse::Error(
+        return EchoResponse::Error(
             "unauthorized: op envelope opus/octave does not match push scope".to_owned(),
         );
     }
@@ -927,17 +923,17 @@ fn handle_sync_request(
         }
         _ => {}
     }
-    BrokerResponse::Sync(sync_resp)
+    EchoResponse::Sync(sync_resp)
 }
 
 fn handle_watch_octave(
-    state: &BrokerSharedState,
+    state: &EchoSharedState,
     opus_id: OpusId,
     octave_id: OctaveId,
     after_op_seq: u64,
     after_presence_version: u64,
     timeout_ms: u64,
-) -> BrokerResponse {
+) -> EchoResponse {
     if let Ok(existing) = state.relay.pull_ops(opus_id, octave_id, after_op_seq, 1)
         && let Some(first_seq) = existing.first().and_then(|op| op.server_seq)
     {
@@ -951,42 +947,42 @@ fn handle_watch_octave(
         after_presence_version,
         clamped,
     );
-    BrokerResponse::WatchUpdate(ev)
+    EchoResponse::WatchUpdate(ev)
 }
 
 #[allow(clippy::too_many_lines)]
-fn dispatch_broker_bytes(
-    state: &BrokerSharedState,
+fn dispatch_echo_bytes(
+    state: &EchoSharedState,
     session_claims: &mut Option<IdentityClaims>,
     peer_tag: Option<&[u8]>,
     req_bytes: &[u8],
-) -> BrokerResponse {
-    let req = match BrokerRequest::decode(req_bytes) {
+) -> EchoResponse {
+    let req = match EchoRequest::decode(req_bytes) {
         Ok(r) => r,
-        Err(e) => return BrokerResponse::Error(e.to_string()),
+        Err(e) => return EchoResponse::Error(e.to_string()),
     };
 
     let server_now_ms = (state.clock)();
 
     match req {
-        BrokerRequest::ServerInfo => BrokerResponse::ServerInfo(BrokerServerInfo {
-            four_part_version: cantus_core::version_info().four_part.to_owned(),
+        EchoRequest::ServerInfo => EchoResponse::ServerInfo(EchoServerInfo {
+            four_part_version: cantus_tonic::version_info().four_part.to_owned(),
             node_verifying_key: state.node_identity.verifying_key(),
             authority_verifying_key: state.clef.authority_verifying_key(),
         }),
-        BrokerRequest::AuthenticateSession { token } => {
+        EchoRequest::AuthenticateSession { token } => {
             match state.clef.verify_session_token(&token, server_now_ms) {
                 Ok(()) => {
                     *session_claims = Some(token.claims);
-                    BrokerResponse::OkEmpty
+                    EchoResponse::OkEmpty
                 }
-                Err(e) => BrokerResponse::Error(e.to_string()),
+                Err(e) => EchoResponse::Error(e.to_string()),
             }
         }
-        BrokerRequest::Sync(sync_req) => {
+        EchoRequest::Sync(sync_req) => {
             handle_sync_request(state, session_claims.as_ref(), &sync_req)
         }
-        BrokerRequest::WatchOctave {
+        EchoRequest::WatchOctave {
             opus_id,
             octave_id,
             after_op_seq,
@@ -994,7 +990,7 @@ fn dispatch_broker_bytes(
             timeout_ms,
         } => {
             if let Err(msg) = authorize_octave(state, session_claims.as_ref(), opus_id, octave_id) {
-                return BrokerResponse::Error(msg);
+                return EchoResponse::Error(msg);
             }
             handle_watch_octave(
                 state,
@@ -1005,23 +1001,23 @@ fn dispatch_broker_bytes(
                 timeout_ms,
             )
         }
-        BrokerRequest::RegisterPresencePeer {
+        EchoRequest::RegisterPresencePeer {
             opus_id,
             octave_id,
             device_id,
         } => {
             if let Err(msg) = authorize_octave(state, session_claims.as_ref(), opus_id, octave_id) {
-                return BrokerResponse::Error(msg);
+                return EchoResponse::Error(msg);
             }
             match state
                 .relay
                 .register_presence_peer(opus_id, octave_id, device_id)
             {
-                Ok(()) => BrokerResponse::OkEmpty,
-                Err(e) => BrokerResponse::Error(e.to_string()),
+                Ok(()) => EchoResponse::OkEmpty,
+                Err(e) => EchoResponse::Error(e.to_string()),
             }
         }
-        BrokerRequest::BeginPasswordLogin {
+        EchoRequest::BeginPasswordLogin {
             opus_id,
             username_lookup_hash,
             ke1,
@@ -1032,29 +1028,29 @@ fn dispatch_broker_bytes(
             peer_tag,
             server_now_ms,
         ) {
-            Ok(ch) => BrokerResponse::OpaqueLoginChallenge(Box::new(ch)),
-            Err(e) => BrokerResponse::Error(e.to_string()),
+            Ok(ch) => EchoResponse::OpaqueLoginChallenge(Box::new(ch)),
+            Err(e) => EchoResponse::Error(e.to_string()),
         },
-        BrokerRequest::FinishPasswordLogin { proof } => {
+        EchoRequest::FinishPasswordLogin { proof } => {
             match state
                 .clef
                 .finish_password_login_for_client(&proof, peer_tag, server_now_ms)
             {
                 Ok(session) => {
                     *session_claims = Some(session.token.claims.clone());
-                    BrokerResponse::AuthenticatedSession(session)
+                    EchoResponse::AuthenticatedSession(session)
                 }
-                Err(e) => BrokerResponse::Error(e.to_string()),
+                Err(e) => EchoResponse::Error(e.to_string()),
             }
         }
-        BrokerRequest::BeginBlindRegistration {
+        EchoRequest::BeginBlindRegistration {
             request: start_req,
             invite_token,
         } => {
             if let Some(tag) = peer_tag
                 && let Err(msg) = state.reg_gate.check_peer_rate(tag, server_now_ms)
             {
-                return BrokerResponse::Error(msg);
+                return EchoResponse::Error(msg);
             }
             let auto_create_opus = match authorize_registration(
                 state,
@@ -1066,7 +1062,7 @@ fn dispatch_broker_bytes(
                 false,
             ) {
                 Ok(create_new) => create_new,
-                Err(msg) => return BrokerResponse::Error(msg),
+                Err(msg) => return EchoResponse::Error(msg),
             };
             if auto_create_opus {
                 let _ = state.clef.store().save_opus(&OpusRecord {
@@ -1084,18 +1080,18 @@ fn dispatch_broker_bytes(
                 });
             }
             match state.clef.begin_blind_registration(&start_req) {
-                Ok(resp) => BrokerResponse::BlindRegistrationStart(resp),
-                Err(e) => BrokerResponse::Error(e.to_string()),
+                Ok(resp) => EchoResponse::BlindRegistrationStart(resp),
+                Err(e) => EchoResponse::Error(e.to_string()),
             }
         }
-        BrokerRequest::FinishBlindRegistration {
+        EchoRequest::FinishBlindRegistration {
             payload,
             invite_token,
         } => {
             if let Some(tag) = peer_tag
                 && let Err(msg) = state.reg_gate.check_peer_rate(tag, server_now_ms)
             {
-                return BrokerResponse::Error(msg);
+                return EchoResponse::Error(msg);
             }
             let auto_create_opus = match authorize_registration(
                 state,
@@ -1107,7 +1103,7 @@ fn dispatch_broker_bytes(
                 true,
             ) {
                 Ok(create_new) => create_new,
-                Err(msg) => return BrokerResponse::Error(msg),
+                Err(msg) => return EchoResponse::Error(msg),
             };
             if auto_create_opus {
                 let _ = state.clef.store().save_opus(&OpusRecord {
@@ -1125,11 +1121,11 @@ fn dispatch_broker_bytes(
                 });
             }
             match state.clef.commit_blind_registration(&payload) {
-                Ok(()) => BrokerResponse::OkEmpty,
-                Err(e) => BrokerResponse::Error(e.to_string()),
+                Ok(()) => EchoResponse::OkEmpty,
+                Err(e) => EchoResponse::Error(e.to_string()),
             }
         }
-        BrokerRequest::RegisterPasskey {
+        EchoRequest::RegisterPasskey {
             session_token,
             passkey,
         } => {
@@ -1137,32 +1133,32 @@ fn dispatch_broker_bytes(
                 .clef
                 .register_passkey_authenticated(&session_token, &passkey, server_now_ms)
             {
-                Ok(()) => BrokerResponse::OkEmpty,
-                Err(e) => BrokerResponse::Error(e.to_string()),
+                Ok(()) => EchoResponse::OkEmpty,
+                Err(e) => EchoResponse::Error(e.to_string()),
             }
         }
-        BrokerRequest::BeginPasskeyLogin { credential_id } => {
+        EchoRequest::BeginPasskeyLogin { credential_id } => {
             match state
                 .clef
                 .begin_passkey_login_for_client(&credential_id, peer_tag, server_now_ms)
             {
-                Ok(ch) => BrokerResponse::LoginChallenge(ch),
-                Err(e) => BrokerResponse::Error(e.to_string()),
+                Ok(ch) => EchoResponse::LoginChallenge(ch),
+                Err(e) => EchoResponse::Error(e.to_string()),
             }
         }
-        BrokerRequest::FinishPasskeyLogin { assertion } => {
+        EchoRequest::FinishPasskeyLogin { assertion } => {
             match state
                 .clef
                 .finish_passkey_login_for_client(&assertion, peer_tag, server_now_ms)
             {
                 Ok(session) => {
                     *session_claims = Some(session.token.claims.clone());
-                    BrokerResponse::AuthenticatedSession(session)
+                    EchoResponse::AuthenticatedSession(session)
                 }
-                Err(e) => BrokerResponse::Error(e.to_string()),
+                Err(e) => EchoResponse::Error(e.to_string()),
             }
         }
-        BrokerRequest::CommitGroupCreate { group, event } => {
+        EchoRequest::CommitGroupCreate { group, event } => {
             let claims = match authorize_octave(
                 state,
                 session_claims.as_ref(),
@@ -1170,35 +1166,35 @@ fn dispatch_broker_bytes(
                 group.octave_id,
             ) {
                 Ok(c) => c,
-                Err(msg) => return BrokerResponse::Error(msg),
+                Err(msg) => return EchoResponse::Error(msg),
             };
             if let Some(c) = claims {
                 if c.user_id != event.actor_user_id {
-                    return BrokerResponse::Error(
+                    return EchoResponse::Error(
                         "unauthorized: roster actor does not match authenticated user".to_owned(),
                     );
                 }
                 match state.clef.store().get_user(c.user_id) {
                     Ok(Some(user)) if user.signing_verifying_key == group.admin_verifying_key => {}
                     Ok(_) => {
-                        return BrokerResponse::Error(
+                        return EchoResponse::Error(
                             "unauthorized: group admin_verifying_key does not match caller"
                                 .to_owned(),
                         );
                     }
-                    Err(e) => return BrokerResponse::Error(e.to_string()),
+                    Err(e) => return EchoResponse::Error(e.to_string()),
                 }
             }
             match state.clef.commit_signed_group_create(&group, &event) {
-                Ok(()) => BrokerResponse::OkEmpty,
-                Err(e) => BrokerResponse::Error(e.to_string()),
+                Ok(()) => EchoResponse::OkEmpty,
+                Err(e) => EchoResponse::Error(e.to_string()),
             }
         }
-        BrokerRequest::CommitRosterUpdate { group_id, event } => {
+        EchoRequest::CommitRosterUpdate { group_id, event } => {
             let group = match state.clef.store().get_group(group_id) {
                 Ok(Some(g)) => g,
-                Ok(None) => return BrokerResponse::Error("group not found".to_owned()),
-                Err(e) => return BrokerResponse::Error(e.to_string()),
+                Ok(None) => return EchoResponse::Error("group not found".to_owned()),
+                Err(e) => return EchoResponse::Error(e.to_string()),
             };
             let claims = match authorize_octave(
                 state,
@@ -1207,25 +1203,25 @@ fn dispatch_broker_bytes(
                 group.octave_id,
             ) {
                 Ok(c) => c,
-                Err(msg) => return BrokerResponse::Error(msg),
+                Err(msg) => return EchoResponse::Error(msg),
             };
             if let Some(c) = claims
                 && c.user_id != event.actor_user_id
             {
-                return BrokerResponse::Error(
+                return EchoResponse::Error(
                     "unauthorized: roster actor does not match authenticated user".to_owned(),
                 );
             }
             match state.clef.commit_signed_roster_update(group_id, &event) {
-                Ok(()) => BrokerResponse::OkEmpty,
-                Err(e) => BrokerResponse::Error(e.to_string()),
+                Ok(()) => EchoResponse::OkEmpty,
+                Err(e) => EchoResponse::Error(e.to_string()),
             }
         }
-        BrokerRequest::ListGroupRoster { group_id } => {
+        EchoRequest::ListGroupRoster { group_id } => {
             let group = match state.clef.store().get_group(group_id) {
                 Ok(Some(g)) => g,
-                Ok(None) => return BrokerResponse::Error("group not found".to_owned()),
-                Err(e) => return BrokerResponse::Error(e.to_string()),
+                Ok(None) => return EchoResponse::Error("group not found".to_owned()),
+                Err(e) => return EchoResponse::Error(e.to_string()),
             };
             if let Err(msg) = authorize_octave(
                 state,
@@ -1233,11 +1229,11 @@ fn dispatch_broker_bytes(
                 group.opus_id,
                 group.octave_id,
             ) {
-                return BrokerResponse::Error(msg);
+                return EchoResponse::Error(msg);
             }
             match state.clef.verify_group_roster(group_id) {
-                Ok(events) => BrokerResponse::GroupRoster(events),
-                Err(e) => BrokerResponse::Error(e.to_string()),
+                Ok(events) => EchoResponse::GroupRoster(events),
+                Err(e) => EchoResponse::Error(e.to_string()),
             }
         }
     }
@@ -1245,14 +1241,14 @@ fn dispatch_broker_bytes(
 
 /// Cloneable handle allowing external threads or OS signal hooks to trigger graceful shutdown.
 #[derive(Clone)]
-pub struct BrokerShutdownHandle {
+pub struct EchoShutdownHandle {
     local_addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
     watch_hub: Arc<OctaveWatchHub>,
 }
 
-impl BrokerShutdownHandle {
-    /// Signals the broker accept loop to exit cleanly and wakes the listening socket and any
+impl EchoShutdownHandle {
+    /// Signals the echo accept loop to exit cleanly and wakes the listening socket and any
     /// waiting `WatchOctave` clients.
     pub fn trigger(&self) {
         self.watch_hub.close();
@@ -1272,26 +1268,26 @@ impl BrokerShutdownHandle {
     }
 }
 
-/// Running standalone `cantus-broker` server hosting blind `Clef` auth and blind `Cadence` relay.
-pub struct BrokerServer {
+/// Running standalone `cantus-echo` server hosting blind `Clef` auth and blind `Cadence` relay.
+pub struct EchoServer {
     local_addr: SocketAddr,
     node_verifying_key: VerifyingKey,
     authority_verifying_key: VerifyingKey,
     security: TransportSecurity,
     clef: Arc<ClefService<SqliteClefStore>>,
-    relay: Arc<BrokerRelayStore>,
+    relay: Arc<EchoRelayStore>,
     watch_hub: Arc<OctaveWatchHub>,
     reg_gate: Arc<RegistrationGate>,
-    clock: BrokerClockFn,
+    clock: EchoClockFn,
     shutdown: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
 }
 
-impl BrokerServer {
-    /// Starts a fluent [`BrokerServerBuilder`] with secure defaults (encrypted `FermataChannel`,
+impl EchoServer {
+    /// Starts a fluent [`EchoServerBuilder`] with secure defaults (encrypted `FermataChannel`,
     /// invite-only registration).
-    pub fn builder() -> BrokerServerBuilder {
-        BrokerServerBuilder {
+    pub fn builder() -> EchoServerBuilder {
+        EchoServerBuilder {
             bind_addr: "127.0.0.1:0".to_owned(),
             sqlite_target: SqliteTarget::InMemory,
             node_identity: None,
@@ -1304,7 +1300,7 @@ impl BrokerServer {
             require_session_auth: true,
             clock: Arc::new(system_wall_clock_ms),
             io_timeout: Duration::from_secs(10),
-            max_connections: DEFAULT_MAX_BROKER_CONNECTIONS,
+            max_connections: DEFAULT_MAX_ECHO_CONNECTIONS,
             max_connections_per_ip: DEFAULT_MAX_CONNECTIONS_PER_IP,
             idle_timeout: Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
             registration_policy: RegistrationPolicy::InviteOnly,
@@ -1318,7 +1314,7 @@ impl BrokerServer {
         opus_id: OpusId,
         octave_id: OctaveId,
         ttl_ms: u64,
-    ) -> Result<[u8; 32], BrokerError> {
+    ) -> Result<[u8; 32], EchoError> {
         let now_ms = (self.clock)();
         self.reg_gate
             .issue_invite(opus_id, octave_id, now_ms, ttl_ms)
@@ -1329,7 +1325,7 @@ impl BrokerServer {
         self.local_addr
     }
 
-    /// Returns the broker node's `Ed25519` public transport key for client pinning.
+    /// Returns the echo node's `Ed25519` public transport key for client pinning.
     pub const fn node_verifying_key(&self) -> VerifyingKey {
         self.node_verifying_key
     }
@@ -1350,22 +1346,22 @@ impl BrokerServer {
     }
 
     /// Returns a handle to the blind SQLite relay store.
-    pub fn relay(&self) -> Arc<BrokerRelayStore> {
+    pub fn relay(&self) -> Arc<EchoRelayStore> {
         Arc::clone(&self.relay)
     }
 
-    /// Returns read-only migration reports for both `"cantus-clef"` and `"cantus-broker"`.
+    /// Returns read-only migration reports for both `"cantus-clef"` and `"cantus-echo"`.
     pub fn inspect_migrations(
         &self,
-    ) -> Result<(Vec<MigrationReport>, Vec<MigrationReport>), BrokerError> {
+    ) -> Result<(Vec<MigrationReport>, Vec<MigrationReport>), EchoError> {
         let clef_report = self.clef.store().inspect_migrations()?;
-        let broker_report = BrokerRelayStore::inspect_migrations(self.clef.store())?;
-        Ok((clef_report, broker_report))
+        let echo_report = EchoRelayStore::inspect_migrations(self.clef.store())?;
+        Ok((clef_report, echo_report))
     }
 
-    /// Returns a cloneable [`BrokerShutdownHandle`] for triggering graceful shutdown asynchronously.
-    pub fn shutdown_handle(&self) -> BrokerShutdownHandle {
-        BrokerShutdownHandle {
+    /// Returns a cloneable [`EchoShutdownHandle`] for triggering graceful shutdown asynchronously.
+    pub fn shutdown_handle(&self) -> EchoShutdownHandle {
+        EchoShutdownHandle {
             local_addr: self.local_addr,
             shutdown: Arc::clone(&self.shutdown),
             watch_hub: Arc::clone(&self.watch_hub),
@@ -1381,7 +1377,7 @@ impl BrokerServer {
     }
 }
 
-impl Drop for BrokerServer {
+impl Drop for EchoServer {
     fn drop(&mut self) {
         self.shutdown();
     }

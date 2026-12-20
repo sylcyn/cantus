@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use cantus_core::{Hlc, RecordId};
+use cantus_tonic::{Hlc, RecordId};
 
 /// Origin of a materialized record mutation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

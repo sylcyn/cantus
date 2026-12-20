@@ -10,13 +10,13 @@
 use core::fmt::Write as _;
 use std::collections::{BTreeMap, BTreeSet};
 
-use cantus_core::codec::{WireDecoder, WireEncoder};
-use cantus_core::secret::{ct_eq, zeroize_slice};
-use cantus_core::{OctaveId, OpusId, RecordFilter, RecordId, SecretBytes};
 use cantus_fermata::{
     Argon2Params, EnvelopeContext, EpochKey, KeyId, PaddingProfile, RecoveryKit, VaultEnvelope,
     VaultRecipient, blake3_hash, derive_password_key, kdf_derive_key, random_array,
 };
+use cantus_tonic::codec::{WireDecoder, WireEncoder};
+use cantus_tonic::secret::{ct_eq, zeroize_slice};
+use cantus_tonic::{OctaveId, OpusId, RecordFilter, RecordId, SecretBytes};
 
 use crate::domain::blobs::EncryptedBlobChunk;
 use crate::domain::ops::SyncOp;

@@ -13,11 +13,11 @@ use cantus_clef::{
     ClefError, ClefService, LocalIdentityBroker, LocalIpcClient, LocalIpcServer, OctaveId, OpusId,
     PendingPasswordLogin, RegisterUserRequest, SqliteClefStore, UserProfile, Username,
 };
-use cantus_core::RecordId;
 use cantus_fermata::{
     Argon2Params, EnvelopeContext, EpochKey, FermataError, PaddingProfile, SigningKeyPair,
     VaultEnvelope,
 };
+use cantus_tonic::RecordId;
 
 const DEMO_ARGON2: Argon2Params = Argon2Params {
     memory_kib: 1_024,

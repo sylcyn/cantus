@@ -16,8 +16,8 @@ use cantus_cadence::{
     RecordFilter, RecordId, RecordState, StoredRecordRow, SyncOp, SyncOpKind, SyncTransport,
     TextCrdt, cantus_entity,
 };
-use cantus_core::Hlc;
 use cantus_fermata::{EpochKey, PaddingProfile};
+use cantus_tonic::Hlc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NoteDoc {
@@ -954,7 +954,7 @@ fn legacy_v1_record_snapshot_and_unkeyed_op_id_decode_and_open_cleanly() -> Resu
 
     // 1. Construct an exact legacy v1 `RecordState` snapshot with a CollaborativeText field
     //    (omitting pending_inserts/pending_deletes) followed by a second scalar field.
-    let mut enc = cantus_core::codec::WireEncoder::new();
+    let mut enc = cantus_tonic::codec::WireEncoder::new();
     enc.write_u8(1); // SNAPSHOT_SCHEMA_V1
     enc.write_id16(rec_id.as_bytes());
     enc.write_id16(opus.as_bytes());
@@ -1071,12 +1071,12 @@ fn epoch_rotation_keyring_syncs_queries_mixed_records_and_rekeys_cleanly()
     let key_v1_clone_a = EpochKey::from_bytes(
         key_v1.key_id(),
         key_v1.epoch(),
-        cantus_core::SecretBytes::from_vec(key_v1.as_bytes().to_vec()),
+        cantus_tonic::SecretBytes::from_vec(key_v1.as_bytes().to_vec()),
     )?;
     let key_v1_clone_b = EpochKey::from_bytes(
         key_v1.key_id(),
         key_v1.epoch(),
-        cantus_core::SecretBytes::from_vec(key_v1.as_bytes().to_vec()),
+        cantus_tonic::SecretBytes::from_vec(key_v1.as_bytes().to_vec()),
     )?;
     let key_v2 = EpochKey::generate(2)?;
     let relay = BlindRelayHub::new();
@@ -1152,7 +1152,7 @@ fn epoch_rotation_keyring_syncs_queries_mixed_records_and_rekeys_cleanly()
     assert_eq!(sum.failed_quarantine_retries, 0);
 
     let all_notes =
-        dev_a.query_records(Some("notes"), cantus_core::RecordFilter::Active, &key_v2)?;
+        dev_a.query_records(Some("notes"), cantus_tonic::RecordFilter::Active, &key_v2)?;
     assert_eq!(all_notes.len(), 3);
     let rec_old = dev_a
         .get_record(r_old, &key_v2)?
@@ -1927,7 +1927,7 @@ fn missing_local_snapshot_key_quarantines_remote_op_until_key_is_registered()
     let key_v1_copy = EpochKey::from_bytes(
         key_v1.key_id(),
         key_v1.epoch(),
-        cantus_core::SecretBytes::from_vec(key_v1.as_bytes().to_vec()),
+        cantus_tonic::SecretBytes::from_vec(key_v1.as_bytes().to_vec()),
     )?;
     let key_v2 = EpochKey::generate(2)?;
     let relay = BlindRelayHub::new();
@@ -2335,12 +2335,12 @@ fn round5_historical_key_cutoff_clock_overflow_and_quarantine_ttl() -> Result<()
     let key_v1_clone_local = EpochKey::from_bytes(
         key_v1.key_id(),
         key_v1.epoch(),
-        cantus_core::SecretBytes::from_vec(key_v1.as_bytes().to_vec()),
+        cantus_tonic::SecretBytes::from_vec(key_v1.as_bytes().to_vec()),
     )?;
     let key_v1_clone_cutoff = EpochKey::from_bytes(
         key_v1.key_id(),
         key_v1.epoch(),
-        cantus_core::SecretBytes::from_vec(key_v1.as_bytes().to_vec()),
+        cantus_tonic::SecretBytes::from_vec(key_v1.as_bytes().to_vec()),
     )?;
     let key_v2 = EpochKey::generate(2)?;
     let unknown_key = EpochKey::generate(99)?;

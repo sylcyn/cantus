@@ -2,14 +2,14 @@
 
 use core::fmt;
 
-use cantus_core::CoreError;
 use cantus_fermata::FermataError;
+use cantus_tonic::TonicError;
 
 /// Errors returned by `cantus-cadence` CRDT, sync, blob, and storage operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CadenceError {
-    /// Underlying `cantus-core` error.
-    Core(CoreError),
+    /// Underlying `cantus-tonic` error.
+    Tonic(TonicError),
     /// Underlying `cantus-fermata` encryption or authentication error.
     Fermata(FermataError),
     /// Operation targeted a record that has already been permanently crypto-shredded.
@@ -42,9 +42,9 @@ pub enum CadenceError {
     LocalSnapshotKeyMissing,
 }
 
-impl From<CoreError> for CadenceError {
-    fn from(err: CoreError) -> Self {
-        Self::Core(err)
+impl From<TonicError> for CadenceError {
+    fn from(err: TonicError) -> Self {
+        Self::Tonic(err)
     }
 }
 
@@ -57,7 +57,7 @@ impl From<FermataError> for CadenceError {
 impl fmt::Display for CadenceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Core(e) => write!(f, "core error: {e}"),
+            Self::Tonic(e) => write!(f, "tonic error: {e}"),
             Self::Fermata(e) => write!(f, "fermata error: {e}"),
             Self::RecordShredded => f.write_str("record has been permanently crypto-shredded"),
             Self::NotFound => f.write_str("record or chunk not found"),

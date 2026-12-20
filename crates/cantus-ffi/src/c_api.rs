@@ -7,11 +7,11 @@ use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, RwLock};
 
-use cantus_core::{OctaveId, OpusId, RecordId, UserId};
 use cantus_fermata::{
     EnvelopeContext, FermataError, PaddingProfile, RecoveryKit, UserMasterKey, VaultEnvelope,
 };
 use cantus_keysig::{Condition, PolicyEngine, PolicyStatement, PrincipalContext, ResourceContext};
+use cantus_tonic::{OctaveId, OpusId, RecordId, UserId};
 
 use crate::abi_version;
 use crate::arena::{self, CantusHandle, ManagedObject};
@@ -192,7 +192,7 @@ pub extern "C" fn cantus_abi_version() -> u32 {
 pub extern "C" fn cantus_version_four_part(out_buf: *mut CantusBuffer) -> i32 {
     run_ffi(|| {
         ensure_out_ptr(out_buf)?;
-        let info = cantus_core::version_info();
+        let info = cantus_tonic::version_info();
         write_out(
             out_buf,
             CantusBuffer::from_vec(info.four_part.as_bytes().to_vec()),
@@ -205,7 +205,7 @@ pub extern "C" fn cantus_version_four_part(out_buf: *mut CantusBuffer) -> i32 {
 pub extern "C" fn cantus_version_info_string(out_buf: *mut CantusBuffer) -> i32 {
     run_ffi(|| {
         ensure_out_ptr(out_buf)?;
-        let text = cantus_core::version_info().to_string();
+        let text = cantus_tonic::version_info().to_string();
         write_out(out_buf, CantusBuffer::from_vec(text.into_bytes()))
     })
 }

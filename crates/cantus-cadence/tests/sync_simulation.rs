@@ -7,8 +7,8 @@ use cantus_cadence::{
     EncryptedBlobChunk, FieldValue, MemoryCadenceStore, OctaveId, OpusId, PresenceUpdate,
     RecordFilter, RecordId, SyncTransport,
 };
-use cantus_core::UserId;
 use cantus_fermata::EpochKey;
+use cantus_tonic::UserId;
 
 fn make_device_id(n: u8) -> DeviceId {
     DeviceId::from_bytes([n; 16])
@@ -524,9 +524,9 @@ fn chunked_encrypted_attachments_lazy_fetch_and_reject_tampering() -> Result<(),
 fn cadence_pure_rust_migrations_render_sqlite_and_postgres_and_snapshot() -> Result<(), CadenceError>
 {
     let sqlite_sql =
-        cantus_cadence::adapters::migrations::preview_full_sql(cantus_core::SqlDialect::Sqlite)?;
+        cantus_cadence::adapters::migrations::preview_full_sql(cantus_tonic::SqlDialect::Sqlite)?;
     let pg_sql =
-        cantus_cadence::adapters::migrations::preview_full_sql(cantus_core::SqlDialect::Postgres)?;
+        cantus_cadence::adapters::migrations::preview_full_sql(cantus_tonic::SqlDialect::Postgres)?;
     let snap = cantus_cadence::adapters::migrations::schema_snapshot()?;
 
     assert!(sqlite_sql.contains("CREATE TABLE IF NOT EXISTS cadence_ops"));
@@ -543,8 +543,8 @@ fn cadence_pure_rust_migrations_render_sqlite_and_postgres_and_snapshot() -> Res
 #[test]
 fn shared_sqlite_connection_coexists_with_clef_and_supports_rollback() -> Result<(), CadenceError> {
     use cantus_clef::{ClefService, ClefStore, SqliteClefStore};
-    use cantus_core::MigrationStatus;
     use cantus_fermata::SigningKeyPair;
+    use cantus_tonic::MigrationStatus;
 
     // 1. Open ONE SQLite database via SqliteClefStore and attach SqliteCadenceStore via from_shared()
     let clef_store =

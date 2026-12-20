@@ -6,8 +6,8 @@
 
 use std::collections::BTreeMap;
 
-use cantus_core::codec::WireEncoder;
 use cantus_fermata::{SigningKeyPair, VerifyingKey};
+use cantus_tonic::codec::WireEncoder;
 
 use crate::error::ClefError;
 use crate::federation::FederatedIdentity;

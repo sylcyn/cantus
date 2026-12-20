@@ -1,9 +1,9 @@
 //! Component-namespaced SQLite migration runner for `cantus-cadence`.
 
-use cantus_core::migration::{
+use cantus_fermata::blake3_hash;
+use cantus_tonic::migration::{
     MigrationReport, MigrationSpec, MigrationStatus, SqlDialect, migration_history_table_sql,
 };
-use cantus_fermata::blake3_hash;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::adapters::migrations::{MIGRATION_COMPONENT, MIGRATIONS};

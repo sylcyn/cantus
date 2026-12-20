@@ -4,14 +4,14 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use cantus_core::secret::zeroize_slice;
-use cantus_core::{GroupId, OctaveId, OpusId, RecordId, SecretBytes, UserId};
 use cantus_fermata::{
     Argon2Params, EnvelopeContext, EpochKey, HybridKeyPair, HybridPublicKey, OpaqueClientLogin,
     OpaqueClientRegistration, OpaqueLoginRequest, OpaqueServerSetup, PaddingProfile, RecoveryCode,
     RecoveryKit, SigningKeyPair, UserMasterKey, VaultEnvelope, VaultRecipient, VerifyingKey,
     kdf_derive_key, random_array,
 };
+use cantus_tonic::secret::zeroize_slice;
+use cantus_tonic::{GroupId, OctaveId, OpusId, RecordId, SecretBytes, UserId};
 
 use crate::domain::auth::{
     BlindRegistrationStartRequest, BlindRegistrationStartResponse, LoginChallenge, LoginProof,
@@ -666,7 +666,7 @@ impl<S: ClefStore> ClefService<S> {
         self
     }
 
-    /// Stamps an explicit `audience` claim (e.g. `"cantus-broker"`) into all issued
+    /// Stamps an explicit `audience` claim (e.g. `"cantus-echo"`) into all issued
     /// [`IdentityToken`]s and enforces that exact audience in [`Self::verify_session_token`].
     #[must_use]
     pub fn with_token_audience(mut self, audience: impl Into<String>) -> Self {
@@ -1373,7 +1373,7 @@ impl<S: ClefStore> ClefService<S> {
         let mut raw = profile.to_canonical_bytes()?;
         let sealed =
             VaultEnvelope::seal_for_app(&ctx, &raw, &profile_app_key, PaddingProfile::Bucket256);
-        cantus_core::secret::zeroize_slice(&mut raw);
+        cantus_tonic::secret::zeroize_slice(&mut raw);
         user.encrypted_profile = sealed?;
         self.store.update_user(&user)
     }

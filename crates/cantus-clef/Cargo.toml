@@ -9,7 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-cantus-core = { workspace = true }
+cantus-tonic = { workspace = true }
 cantus-fermata = { workspace = true }
 rusqlite = { workspace = true, optional = true }
 

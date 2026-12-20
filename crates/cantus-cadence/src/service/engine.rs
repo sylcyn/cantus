@@ -3,11 +3,11 @@
 
 use std::collections::BTreeMap;
 
-use cantus_core::hlc::DEFAULT_MAX_DRIFT_MS;
-use cantus_core::{DeviceId, Hlc, OctaveId, OpusId, RecordFilter, RecordId};
 use cantus_fermata::{
     EnvelopeContext, EpochKey, FermataError, KeyId, PaddingProfile, VaultEnvelope, VaultRecipient,
 };
+use cantus_tonic::hlc::DEFAULT_MAX_DRIFT_MS;
+use cantus_tonic::{DeviceId, Hlc, OctaveId, OpusId, RecordFilter, RecordId};
 
 use crate::domain::blobs::{BlobManifest, open_blob_chunks, seal_blob_chunks};
 use crate::domain::entity::{CantusEntity, EntityReader};
@@ -1509,7 +1509,7 @@ const fn is_quarantinable_remote_error(err: &CadenceError) -> bool {
             | CadenceError::InvalidOperation
             | CadenceError::FieldTypeMismatch
             | CadenceError::LocalSnapshotKeyMissing
-            | CadenceError::Core(cantus_core::CoreError::ClockDriftExceeded { .. })
+            | CadenceError::Tonic(cantus_tonic::TonicError::ClockDriftExceeded { .. })
     )
 }
 
@@ -1521,7 +1521,7 @@ const fn is_quarantinable_remote_error(err: &CadenceError) -> bool {
 ///   quarantine with garbage bytes to force `QuarantineFull`).
 /// - `InvalidOperation`: structurally invalid op, mismatched metadata/shred flag, or remote write
 ///   sealed under a retired historical epoch key past its cutoff.
-/// - Non-drift `CoreError` (`TrailingBytes`, `UnexpectedEof`, `ClockOverflow`, etc.): bad wire
+/// - Non-drift `TonicError` (`TrailingBytes`, `UnexpectedEof`, `ClockOverflow`, etc.): bad wire
 ///   encoding or abusive remote HLC counter that would otherwise stall the Octave cursor forever.
 ///
 /// Unknown-key (`RecipientNotFound`), newer-protocol (`UnsupportedVersion` /
@@ -1534,16 +1534,16 @@ const fn is_rejected_remote_error(err: &CadenceError) -> bool {
         CadenceError::Fermata(
             FermataError::DecryptionFailed | FermataError::InvalidEnvelope | FermataError::Codec(_)
         ) | CadenceError::InvalidOperation
-            | CadenceError::Core(
-                cantus_core::CoreError::InvalidHex
-                    | cantus_core::CoreError::UnexpectedEof
-                    | cantus_core::CoreError::PayloadTooLarge { .. }
-                    | cantus_core::CoreError::MaxDepthExceeded { .. }
-                    | cantus_core::CoreError::UnexpectedTag { .. }
-                    | cantus_core::CoreError::InvalidBool(_)
-                    | cantus_core::CoreError::TrailingBytes(_)
-                    | cantus_core::CoreError::InvalidIdentifier(_)
-                    | cantus_core::CoreError::ClockOverflow
+            | CadenceError::Tonic(
+                cantus_tonic::TonicError::InvalidHex
+                    | cantus_tonic::TonicError::UnexpectedEof
+                    | cantus_tonic::TonicError::PayloadTooLarge { .. }
+                    | cantus_tonic::TonicError::MaxDepthExceeded { .. }
+                    | cantus_tonic::TonicError::UnexpectedTag { .. }
+                    | cantus_tonic::TonicError::InvalidBool(_)
+                    | cantus_tonic::TonicError::TrailingBytes(_)
+                    | cantus_tonic::TonicError::InvalidIdentifier(_)
+                    | cantus_tonic::TonicError::ClockOverflow
             )
     )
 }
@@ -1569,7 +1569,7 @@ pub(crate) fn encode_snapshot_row(
             &[VaultRecipient::Epoch(epoch_key)],
             PaddingProfile::Bucket256,
         );
-        cantus_core::secret::zeroize_slice(&mut raw);
+        cantus_tonic::secret::zeroize_slice(&mut raw);
         sealed?
     };
 
@@ -1616,6 +1616,6 @@ pub(crate) fn decode_snapshot_row(
     };
     let mut pt = VaultEnvelope::open_with_epoch(&ctx, &row.fermata_snapshot, epoch_key)?;
     let state = RecordState::from_canonical_bytes(&pt);
-    cantus_core::secret::zeroize_slice(&mut pt);
+    cantus_tonic::secret::zeroize_slice(&mut pt);
     state
 }

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::RwLock;
 
-use cantus_core::{GroupId, OctaveId, OpusId, UserId};
+use cantus_tonic::{GroupId, OctaveId, OpusId, UserId};
 
 use crate::domain::auth::{
     LoginChallenge, PasskeyCredentialRecord, PasswordCredentialRecord, StoredOpaqueChallenge,
@@ -260,7 +260,7 @@ impl ClefStore for MemoryClefStore {
         };
         let mut matched_idx = None;
         for (idx, stored) in hashes.iter().enumerate() {
-            if cantus_core::ct_eq(stored, code_hash) {
+            if cantus_tonic::ct_eq(stored, code_hash) {
                 matched_idx = Some(idx);
             }
         }

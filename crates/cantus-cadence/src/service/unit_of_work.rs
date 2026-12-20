@@ -3,8 +3,8 @@
 
 use std::collections::BTreeMap;
 
-use cantus_core::{Hlc, RecordId};
 use cantus_fermata::{EpochKey, PaddingProfile};
+use cantus_tonic::{Hlc, RecordId};
 
 use crate::domain::entity::{CantusEntity, EntityFieldWrite, EntityWriter, IntoFieldValue};
 use crate::domain::ops::{EncryptedOpEnvelope, SyncOp, SyncOpKind};

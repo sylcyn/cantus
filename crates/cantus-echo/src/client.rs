@@ -1,4 +1,4 @@
-//! Fluent [`BrokerClient`] connecting to a live [`crate::BrokerServer`] over TCP.
+//! Fluent [`EchoClient`] connecting to a live [`crate::EchoServer`] over TCP.
 //!
 //! Directly implements `cantus_cadence::SyncTransport` so any `CadenceEngine` can sync over the
 //! network, while also exposing blind Mode 3 `Clef` password authentication over the exact same
@@ -21,19 +21,19 @@ use cantus_clef::{
     PasskeyCredentialRecord, PasswordPolicy, RegisterUserRequest, RegisteredUser,
     SignedRosterEvent, Username, VerifiedRosterState, replay_and_verify_roster_pinned,
 };
-use cantus_core::{DeviceId, GroupId, OctaveId, OpusId, RecordId};
 use cantus_fermata::{
     Argon2Params, ChannelInitiator, SigningKeyPair, TransportSession, VerifyingKey,
 };
+use cantus_tonic::{DeviceId, GroupId, OctaveId, OpusId, RecordId};
 
-use crate::error::BrokerError;
+use crate::error::EchoError;
 use crate::protocol::{
-    BrokerRequest, BrokerResponse, BrokerServerInfo, OctaveWatchEvent, TransportSecurity,
+    EchoRequest, EchoResponse, EchoServerInfo, OctaveWatchEvent, TransportSecurity,
 };
-use crate::server::BROKER_CHANNEL_PROLOGUE;
+use crate::server::ECHO_CHANNEL_PROLOGUE;
 
-/// Fluent builder for [`BrokerClient`].
-pub struct BrokerClientBuilder {
+/// Fluent builder for [`EchoClient`].
+pub struct EchoClientBuilder {
     identity: Option<SigningKeyPair>,
     target_addr: Option<SocketAddr>,
     expected_server_key: Option<VerifyingKey>,
@@ -42,8 +42,8 @@ pub struct BrokerClientBuilder {
     io_timeout: Duration,
 }
 
-impl BrokerClientBuilder {
-    /// Sets the target broker TCP address (e.g., `127.0.0.1:7443`).
+impl EchoClientBuilder {
+    /// Sets the target echo TCP address (e.g., `127.0.0.1:7443`).
     #[must_use]
     pub const fn connect_to(mut self, addr: SocketAddr) -> Self {
         self.target_addr = Some(addr);
@@ -57,7 +57,7 @@ impl BrokerClientBuilder {
         self
     }
 
-    /// Pins the broker's expected `Ed25519` public transport key to block MITM attacks.
+    /// Pins the echo's expected `Ed25519` public transport key to block MITM attacks.
     #[must_use]
     pub const fn expect_server_key(mut self, key: VerifyingKey) -> Self {
         self.expected_server_key = Some(key);
@@ -68,7 +68,7 @@ impl BrokerClientBuilder {
     ///
     /// Disabled (`false`) by default so [`Self::connect`] fails closed unless
     /// [`Self::expect_server_key`] is provided. Only enable this during initial out-of-band
-    /// provisioning where the user verifies [`BrokerClient::server_verifying_key`] before trusting
+    /// provisioning where the user verifies [`EchoClient::server_verifying_key`] before trusting
     /// the connection.
     #[must_use]
     pub const fn allow_unpinned_tofu(mut self, allow: bool) -> Self {
@@ -76,7 +76,7 @@ impl BrokerClientBuilder {
         self
     }
 
-    /// Explicitly opts into plaintext dev mode (must match broker `--allow-plaintext-dev`).
+    /// Explicitly opts into plaintext dev mode (must match echo `--allow-plaintext-dev`).
     #[must_use]
     pub const fn allow_plaintext_dev(mut self, allow: bool) -> Self {
         self.security = if allow {
@@ -94,25 +94,25 @@ impl BrokerClientBuilder {
         self
     }
 
-    /// Connects to the broker, completes the mutual `Fermata` Noise handshake (unless in dev mode),
-    /// and returns a live [`BrokerClient`].
+    /// Connects to the echo, completes the mutual `Fermata` Noise handshake (unless in dev mode),
+    /// and returns a live [`EchoClient`].
     ///
     /// Fails closed under [`TransportSecurity::FermataChannel`] unless [`Self::expect_server_key`]
     /// is pinned or [`Self::allow_unpinned_tofu`] is explicitly opted in.
-    pub fn connect(self) -> Result<BrokerClient, BrokerError> {
+    pub fn connect(self) -> Result<EchoClient, EchoError> {
         let addr = self
             .target_addr
-            .ok_or_else(|| BrokerError::Config("broker target address not set".to_owned()))?;
+            .ok_or_else(|| EchoError::Config("echo target address not set".to_owned()))?;
         if self.security == TransportSecurity::FermataChannel
             && self.expected_server_key.is_none()
             && !self.allow_unpinned_tofu
         {
-            return Err(BrokerError::Config(
+            return Err(EchoError::Config(
                 "expected_server_key must be pinned for FermataChannel connections (call expect_server_key(...) or opt in explicitly via allow_unpinned_tofu(true))".to_owned(),
             ));
         }
         let mut stream = TcpStream::connect_timeout(&addr, self.io_timeout)
-            .map_err(|e| BrokerError::Io(format!("connect to {addr} failed: {e}")))?;
+            .map_err(|e| EchoError::Io(format!("connect to {addr} failed: {e}")))?;
         let _ = stream.set_read_timeout(Some(self.io_timeout));
         let _ = stream.set_write_timeout(Some(self.io_timeout));
 
@@ -123,10 +123,10 @@ impl BrokerClientBuilder {
                     None => SigningKeyPair::generate()?,
                 };
                 let (init, msg1) =
-                    ChannelInitiator::start(id, BROKER_CHANNEL_PROLOGUE, self.expected_server_key)?;
+                    ChannelInitiator::start(id, ECHO_CHANNEL_PROLOGUE, self.expected_server_key)?;
                 write_length_prefixed(&mut stream, &msg1)?;
                 let msg2 = read_length_prefixed(&mut stream)?.ok_or_else(|| {
-                    BrokerError::Io("broker closed connection during handshake".to_owned())
+                    EchoError::Io("echo closed connection during handshake".to_owned())
                 })?;
                 let (msg3, sess) = init.finish(&msg2)?;
                 write_length_prefixed(&mut stream, &msg3)?;
@@ -136,7 +136,7 @@ impl BrokerClientBuilder {
         };
 
         let server_key = session.as_ref().map(TransportSession::peer_verifying_key);
-        Ok(BrokerClient {
+        Ok(EchoClient {
             server_key,
             conn: Mutex::new(ClientConn { stream, session }),
         })
@@ -148,16 +148,16 @@ struct ClientConn {
     session: Option<TransportSession>,
 }
 
-/// Persistent client session connected to a live [`crate::BrokerServer`].
-pub struct BrokerClient {
+/// Persistent client session connected to a live [`crate::EchoServer`].
+pub struct EchoClient {
     server_key: Option<VerifyingKey>,
     conn: Mutex<ClientConn>,
 }
 
-impl BrokerClient {
-    /// Starts a fluent [`BrokerClientBuilder`].
-    pub const fn builder() -> BrokerClientBuilder {
-        BrokerClientBuilder {
+impl EchoClient {
+    /// Starts a fluent [`EchoClientBuilder`].
+    pub const fn builder() -> EchoClientBuilder {
+        EchoClientBuilder {
             identity: None,
             target_addr: None,
             expected_server_key: None,
@@ -167,26 +167,26 @@ impl BrokerClient {
         }
     }
 
-    /// Returns the authenticated `Ed25519` public transport key of the connected broker
+    /// Returns the authenticated `Ed25519` public transport key of the connected echo
     /// (`None` only when explicitly running in `PlaintextDev` mode).
     pub const fn server_verifying_key(&self) -> Option<VerifyingKey> {
         self.server_key
     }
 
-    fn rpc(&self, req: &BrokerRequest) -> Result<BrokerResponse, BrokerError> {
+    fn rpc(&self, req: &EchoRequest) -> Result<EchoResponse, EchoError> {
         self.rpc_with_read_timeout(req, None)
     }
 
     fn rpc_with_read_timeout(
         &self,
-        req: &BrokerRequest,
+        req: &EchoRequest,
         override_read_timeout: Option<Duration>,
-    ) -> Result<BrokerResponse, BrokerError> {
+    ) -> Result<EchoResponse, EchoError> {
         let plain_req = req.encode()?;
         let mut guard = self
             .conn
             .lock()
-            .map_err(|_| BrokerError::Io("client connection lock poisoned".to_owned()))?;
+            .map_err(|_| EchoError::Io("client connection lock poisoned".to_owned()))?;
         let ClientConn { stream, session } = &mut *guard;
         let prev_timeout = if let Some(t) = override_read_timeout {
             let old = stream.read_timeout().ok().flatten();
@@ -199,13 +199,13 @@ impl BrokerClient {
             let enc_req = sess.seal_frame(&plain_req)?;
             write_length_prefixed(stream, &enc_req)?;
             read_length_prefixed(stream)?.map_or_else(
-                || Err(BrokerError::Io("broker closed connection".to_owned())),
-                |enc| sess.open_frame(&enc).map_err(BrokerError::from),
+                || Err(EchoError::Io("echo closed connection".to_owned())),
+                |enc| sess.open_frame(&enc).map_err(EchoError::from),
             )
         } else {
             write_length_prefixed(stream, &plain_req)?;
             read_length_prefixed(stream)?
-                .ok_or_else(|| BrokerError::Io("broker closed connection".to_owned()))
+                .ok_or_else(|| EchoError::Io("echo closed connection".to_owned()))
         };
         if let Some(old) = prev_timeout {
             let _ = stream.set_read_timeout(old);
@@ -213,14 +213,14 @@ impl BrokerClient {
         drop(guard);
 
         let raw_resp = raw_resp_res?;
-        let resp = BrokerResponse::decode(&raw_resp)?;
-        if let BrokerResponse::Error(msg) = resp {
-            return Err(BrokerError::Protocol(msg));
+        let resp = EchoResponse::decode(&raw_resp)?;
+        if let EchoResponse::Error(msg) = resp {
+            return Err(EchoError::Protocol(msg));
         }
         Ok(resp)
     }
 
-    /// Watches `(opus_id, octave_id)` over the encrypted broker channel, waking up immediately when
+    /// Watches `(opus_id, octave_id)` over the encrypted echo channel, waking up immediately when
     /// a sibling device pushes new encrypted ops or presence frames (or after `timeout`).
     pub fn watch_octave(
         &self,
@@ -229,11 +229,11 @@ impl BrokerClient {
         after_op_seq: u64,
         after_presence_version: u64,
         timeout: Duration,
-    ) -> Result<OctaveWatchEvent, BrokerError> {
+    ) -> Result<OctaveWatchEvent, EchoError> {
         let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
         let read_budget = timeout.saturating_add(Duration::from_secs(2));
         match self.rpc_with_read_timeout(
-            &BrokerRequest::WatchOctave {
+            &EchoRequest::WatchOctave {
                 opus_id,
                 octave_id,
                 after_op_seq,
@@ -242,14 +242,14 @@ impl BrokerClient {
             },
             Some(read_budget),
         )? {
-            BrokerResponse::WatchUpdate(ev) => Ok(ev),
-            _ => Err(BrokerError::Protocol(
+            EchoResponse::WatchUpdate(ev) => Ok(ev),
+            _ => Err(EchoError::Protocol(
                 "unexpected WatchOctave response".to_owned(),
             )),
         }
     }
 
-    /// Spawns a non-blocking background [`BrokerWatcher`] thread using this dedicated connection
+    /// Spawns a non-blocking background [`EchoWatcher`] thread using this dedicated connection
     /// to deliver live [`OctaveWatchEvent`] wake-ups to `on_event` without blocking the caller.
     pub fn spawn_watcher<F>(
         self,
@@ -258,7 +258,7 @@ impl BrokerClient {
         initial_op_seq: u64,
         poll_interval: Duration,
         mut on_event: F,
-    ) -> BrokerWatcher
+    ) -> EchoWatcher
     where
         F: FnMut(OctaveWatchEvent) + Send + 'static,
     {
@@ -283,17 +283,17 @@ impl BrokerClient {
             }
         });
 
-        BrokerWatcher {
+        EchoWatcher {
             stop,
             handle: Some(handle),
         }
     }
 
-    /// Queries the connected broker's 4-part version and public verifying keys.
-    pub fn server_info(&self) -> Result<BrokerServerInfo, BrokerError> {
-        match self.rpc(&BrokerRequest::ServerInfo)? {
-            BrokerResponse::ServerInfo(info) => Ok(info),
-            _ => Err(BrokerError::Protocol(
+    /// Queries the connected echo's 4-part version and public verifying keys.
+    pub fn server_info(&self) -> Result<EchoServerInfo, EchoError> {
+        match self.rpc(&EchoRequest::ServerInfo)? {
+            EchoResponse::ServerInfo(info) => Ok(info),
+            _ => Err(EchoError::Protocol(
                 "unexpected ServerInfo response".to_owned(),
             )),
         }
@@ -301,32 +301,32 @@ impl BrokerClient {
 
     /// Authenticates this TCP connection using an already-issued signed [`IdentityToken`].
     ///
-    /// Expiration and revocation are enforced strictly against the broker's own server-side clock.
-    pub fn authenticate_session(&self, token: &IdentityToken) -> Result<(), BrokerError> {
-        match self.rpc(&BrokerRequest::AuthenticateSession {
+    /// Expiration and revocation are enforced strictly against the echo's own server-side clock.
+    pub fn authenticate_session(&self, token: &IdentityToken) -> Result<(), EchoError> {
+        match self.rpc(&EchoRequest::AuthenticateSession {
             token: token.clone(),
         })? {
-            BrokerResponse::OkEmpty => Ok(()),
-            _ => Err(BrokerError::Protocol(
+            EchoResponse::OkEmpty => Ok(()),
+            _ => Err(EchoError::Protocol(
                 "unexpected AuthenticateSession response".to_owned(),
             )),
         }
     }
 
-    /// Subscribes `device_id` to in-memory ephemeral live cursor broadcasts on this broker.
+    /// Subscribes `device_id` to in-memory ephemeral live cursor broadcasts on this echo.
     pub fn register_presence_peer(
         &self,
         opus_id: OpusId,
         octave_id: OctaveId,
         device_id: DeviceId,
-    ) -> Result<(), BrokerError> {
-        match self.rpc(&BrokerRequest::RegisterPresencePeer {
+    ) -> Result<(), EchoError> {
+        match self.rpc(&EchoRequest::RegisterPresencePeer {
             opus_id,
             octave_id,
             device_id,
         })? {
-            BrokerResponse::OkEmpty => Ok(()),
-            _ => Err(BrokerError::Protocol(
+            EchoResponse::OkEmpty => Ok(()),
+            _ => Err(EchoError::Protocol(
                 "unexpected RegisterPresencePeer response".to_owned(),
             )),
         }
@@ -339,15 +339,15 @@ impl BrokerClient {
         opus_id: OpusId,
         username: &Username,
         ke1: &OpaqueLoginRequest,
-    ) -> Result<OpaqueLoginChallenge, BrokerError> {
+    ) -> Result<OpaqueLoginChallenge, EchoError> {
         let lookup_hash = username.lookup_hash(opus_id);
-        match self.rpc(&BrokerRequest::BeginPasswordLogin {
+        match self.rpc(&EchoRequest::BeginPasswordLogin {
             opus_id,
             username_lookup_hash: lookup_hash,
             ke1: *ke1,
         })? {
-            BrokerResponse::OpaqueLoginChallenge(ch) => Ok(*ch),
-            _ => Err(BrokerError::Protocol(
+            EchoResponse::OpaqueLoginChallenge(ch) => Ok(*ch),
+            _ => Err(EchoError::Protocol(
                 "unexpected BeginPasswordLogin response".to_owned(),
             )),
         }
@@ -359,12 +359,12 @@ impl BrokerClient {
     pub fn finish_password_login(
         &self,
         proof: &LoginProof,
-    ) -> Result<AuthenticatedSession, BrokerError> {
-        match self.rpc(&BrokerRequest::FinishPasswordLogin {
+    ) -> Result<AuthenticatedSession, EchoError> {
+        match self.rpc(&EchoRequest::FinishPasswordLogin {
             proof: proof.clone(),
         })? {
-            BrokerResponse::AuthenticatedSession(sess) => Ok(sess),
-            _ => Err(BrokerError::Protocol(
+            EchoResponse::AuthenticatedSession(sess) => Ok(sess),
+            _ => Err(EchoError::Protocol(
                 "unexpected FinishPasswordLogin response".to_owned(),
             )),
         }
@@ -375,7 +375,7 @@ impl BrokerClient {
     pub fn begin_blind_registration(
         &self,
         req: &BlindRegistrationStartRequest,
-    ) -> Result<BlindRegistrationStartResponse, BrokerError> {
+    ) -> Result<BlindRegistrationStartResponse, EchoError> {
         self.begin_blind_registration_with_invite(req, None)
     }
 
@@ -384,24 +384,24 @@ impl BrokerClient {
         &self,
         req: &BlindRegistrationStartRequest,
         invite_token: Option<[u8; 32]>,
-    ) -> Result<BlindRegistrationStartResponse, BrokerError> {
-        match self.rpc(&BrokerRequest::BeginBlindRegistration {
+    ) -> Result<BlindRegistrationStartResponse, EchoError> {
+        match self.rpc(&EchoRequest::BeginBlindRegistration {
             request: req.clone(),
             invite_token,
         })? {
-            BrokerResponse::BlindRegistrationStart(resp) => Ok(resp),
-            _ => Err(BrokerError::Protocol(
+            EchoResponse::BlindRegistrationStart(resp) => Ok(resp),
+            _ => Err(EchoError::Protocol(
                 "unexpected BeginBlindRegistration response".to_owned(),
             )),
         }
     }
 
     /// Blind Mode 3 `OPAQUE` registration Step 2: commits the client-constructed blind user record
-    /// and `OpaqueRegistrationRecord` to the broker.
+    /// and `OpaqueRegistrationRecord` to the echo.
     pub fn finish_blind_registration(
         &self,
         payload: &BlindRegistrationPayload,
-    ) -> Result<(), BrokerError> {
+    ) -> Result<(), EchoError> {
         self.finish_blind_registration_with_invite(payload, None)
     }
 
@@ -410,13 +410,13 @@ impl BrokerClient {
         &self,
         payload: &BlindRegistrationPayload,
         invite_token: Option<[u8; 32]>,
-    ) -> Result<(), BrokerError> {
-        match self.rpc(&BrokerRequest::FinishBlindRegistration {
+    ) -> Result<(), EchoError> {
+        match self.rpc(&EchoRequest::FinishBlindRegistration {
             payload: Box::new(payload.clone()),
             invite_token,
         })? {
-            BrokerResponse::OkEmpty => Ok(()),
-            _ => Err(BrokerError::Protocol(
+            EchoResponse::OkEmpty => Ok(()),
+            _ => Err(EchoError::Protocol(
                 "unexpected FinishBlindRegistration response".to_owned(),
             )),
         }
@@ -429,7 +429,7 @@ impl BrokerClient {
         req: &RegisterUserRequest,
         password_policy: &PasswordPolicy,
         now_ms: u64,
-    ) -> Result<RegisteredUser, BrokerError> {
+    ) -> Result<RegisteredUser, EchoError> {
         self.register_blind_user_opaque_with_options(
             req,
             password_policy,
@@ -447,7 +447,7 @@ impl BrokerClient {
         password_policy: &PasswordPolicy,
         min_argon2_floor: Argon2Params,
         now_ms: u64,
-    ) -> Result<RegisteredUser, BrokerError> {
+    ) -> Result<RegisteredUser, EchoError> {
         self.register_blind_user_opaque_with_options(
             req,
             password_policy,
@@ -464,7 +464,7 @@ impl BrokerClient {
         password_policy: &PasswordPolicy,
         invite_token: [u8; 32],
         now_ms: u64,
-    ) -> Result<RegisteredUser, BrokerError> {
+    ) -> Result<RegisteredUser, EchoError> {
         self.register_blind_user_opaque_with_options(
             req,
             password_policy,
@@ -482,7 +482,7 @@ impl BrokerClient {
         min_argon2_floor: Argon2Params,
         invite_token: Option<[u8; 32]>,
         now_ms: u64,
-    ) -> Result<RegisteredUser, BrokerError> {
+    ) -> Result<RegisteredUser, EchoError> {
         let (client_state, start_req) = OpaqueRegistrationClient::start(req, password_policy)?;
         let start_resp = self.begin_blind_registration_with_invite(&start_req, invite_token)?;
         let (payload, registered) =
@@ -497,25 +497,25 @@ impl BrokerClient {
         &self,
         session_token: &IdentityToken,
         passkey: &PasskeyCredentialRecord,
-    ) -> Result<(), BrokerError> {
-        match self.rpc(&BrokerRequest::RegisterPasskey {
+    ) -> Result<(), EchoError> {
+        match self.rpc(&EchoRequest::RegisterPasskey {
             session_token: session_token.clone(),
             passkey: passkey.clone(),
         })? {
-            BrokerResponse::OkEmpty => Ok(()),
-            _ => Err(BrokerError::Protocol(
+            EchoResponse::OkEmpty => Ok(()),
+            _ => Err(EchoError::Protocol(
                 "unexpected RegisterPasskey response".to_owned(),
             )),
         }
     }
 
     /// Begins passwordless discoverable Passkey login over encrypted TCP.
-    pub fn begin_passkey_login(&self, credential_id: &[u8]) -> Result<LoginChallenge, BrokerError> {
-        match self.rpc(&BrokerRequest::BeginPasskeyLogin {
+    pub fn begin_passkey_login(&self, credential_id: &[u8]) -> Result<LoginChallenge, EchoError> {
+        match self.rpc(&EchoRequest::BeginPasskeyLogin {
             credential_id: credential_id.to_vec(),
         })? {
-            BrokerResponse::LoginChallenge(ch) => Ok(ch),
-            _ => Err(BrokerError::Protocol(
+            EchoResponse::LoginChallenge(ch) => Ok(ch),
+            _ => Err(EchoError::Protocol(
                 "unexpected BeginPasskeyLogin response".to_owned(),
             )),
         }
@@ -525,12 +525,12 @@ impl BrokerClient {
     pub fn finish_passkey_login(
         &self,
         assertion: &PasskeyAssertion,
-    ) -> Result<AuthenticatedSession, BrokerError> {
-        match self.rpc(&BrokerRequest::FinishPasskeyLogin {
+    ) -> Result<AuthenticatedSession, EchoError> {
+        match self.rpc(&EchoRequest::FinishPasskeyLogin {
             assertion: assertion.clone(),
         })? {
-            BrokerResponse::AuthenticatedSession(sess) => Ok(sess),
-            _ => Err(BrokerError::Protocol(
+            EchoResponse::AuthenticatedSession(sess) => Ok(sess),
+            _ => Err(EchoError::Protocol(
                 "unexpected FinishPasskeyLogin response".to_owned(),
             )),
         }
@@ -543,13 +543,13 @@ impl BrokerClient {
         &self,
         group: &GroupRecord,
         event: &SignedRosterEvent,
-    ) -> Result<(), BrokerError> {
-        match self.rpc(&BrokerRequest::CommitGroupCreate {
+    ) -> Result<(), EchoError> {
+        match self.rpc(&EchoRequest::CommitGroupCreate {
             group: group.clone(),
             event: event.clone(),
         })? {
-            BrokerResponse::OkEmpty => Ok(()),
-            _ => Err(BrokerError::Protocol(
+            EchoResponse::OkEmpty => Ok(()),
+            _ => Err(EchoError::Protocol(
                 "unexpected CommitGroupCreate response".to_owned(),
             )),
         }
@@ -562,13 +562,13 @@ impl BrokerClient {
         &self,
         group_id: GroupId,
         event: &SignedRosterEvent,
-    ) -> Result<(), BrokerError> {
-        match self.rpc(&BrokerRequest::CommitRosterUpdate {
+    ) -> Result<(), EchoError> {
+        match self.rpc(&EchoRequest::CommitRosterUpdate {
             group_id,
             event: event.clone(),
         })? {
-            BrokerResponse::OkEmpty => Ok(()),
-            _ => Err(BrokerError::Protocol(
+            EchoResponse::OkEmpty => Ok(()),
+            _ => Err(EchoError::Protocol(
                 "unexpected CommitRosterUpdate response".to_owned(),
             )),
         }
@@ -583,7 +583,7 @@ impl BrokerClient {
         pinned_admin_vk: &VerifyingKey,
         min_seq: u64,
         expected_min_seq_hash: Option<[u8; 32]>,
-    ) -> Result<(Vec<SignedRosterEvent>, VerifiedRosterState), BrokerError> {
+    ) -> Result<(Vec<SignedRosterEvent>, VerifiedRosterState), EchoError> {
         let events = self.list_group_roster_unverified_raw(group_id)?;
         let state = replay_and_verify_roster_pinned(
             &events,
@@ -602,7 +602,7 @@ impl BrokerClient {
         pinned_admin_vk: &VerifyingKey,
         min_seq: u64,
         expected_min_seq_hash: Option<[u8; 32]>,
-    ) -> Result<(Vec<SignedRosterEvent>, VerifiedRosterState), BrokerError> {
+    ) -> Result<(Vec<SignedRosterEvent>, VerifiedRosterState), EchoError> {
         self.list_group_roster(group_id, pinned_admin_vk, min_seq, expected_min_seq_hash)
     }
 
@@ -615,10 +615,10 @@ impl BrokerClient {
     pub fn list_group_roster_unverified_raw(
         &self,
         group_id: GroupId,
-    ) -> Result<Vec<SignedRosterEvent>, BrokerError> {
-        match self.rpc(&BrokerRequest::ListGroupRoster { group_id })? {
-            BrokerResponse::GroupRoster(events) => Ok(events),
-            _ => Err(BrokerError::Protocol(
+    ) -> Result<Vec<SignedRosterEvent>, EchoError> {
+        match self.rpc(&EchoRequest::ListGroupRoster { group_id })? {
+            EchoResponse::GroupRoster(events) => Ok(events),
+            _ => Err(EchoError::Protocol(
                 "unexpected ListGroupRoster response".to_owned(),
             )),
         }
@@ -626,21 +626,21 @@ impl BrokerClient {
 
     fn sync_rpc(&self, sync_req: SyncWireRequest) -> Result<SyncWireResponse, CadenceError> {
         let resp = self
-            .rpc(&BrokerRequest::Sync(sync_req))
+            .rpc(&EchoRequest::Sync(sync_req))
             .map_err(|e| CadenceError::Transport(e.to_string()))?;
         match resp {
-            BrokerResponse::Sync(SyncWireResponse::Error { message }) => {
+            EchoResponse::Sync(SyncWireResponse::Error { message }) => {
                 Err(CadenceError::Transport(message))
             }
-            BrokerResponse::Sync(inner) => Ok(inner),
+            EchoResponse::Sync(inner) => Ok(inner),
             _ => Err(CadenceError::Transport(
-                "unexpected broker sync response".to_owned(),
+                "unexpected echo sync response".to_owned(),
             )),
         }
     }
 }
 
-impl SyncTransport for BrokerClient {
+impl SyncTransport for EchoClient {
     fn push_ops(
         &self,
         opus_id: OpusId,
@@ -761,15 +761,15 @@ impl SyncTransport for BrokerClient {
     }
 }
 
-/// Non-blocking background push watcher spawned by [`BrokerClient::spawn_watcher`].
+/// Non-blocking background push watcher spawned by [`EchoClient::spawn_watcher`].
 ///
-/// Dropping `BrokerWatcher` signals cancellation and joins the watcher thread cleanly.
-pub struct BrokerWatcher {
+/// Dropping `EchoWatcher` signals cancellation and joins the watcher thread cleanly.
+pub struct EchoWatcher {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
-impl BrokerWatcher {
+impl EchoWatcher {
     /// Signals the background watcher loop to stop without waiting for it to exit.
     pub fn signal_stop(&self) {
         self.stop.store(true, Ordering::Release);
@@ -784,7 +784,7 @@ impl BrokerWatcher {
     }
 }
 
-impl Drop for BrokerWatcher {
+impl Drop for EchoWatcher {
     fn drop(&mut self) {
         self.stop();
     }

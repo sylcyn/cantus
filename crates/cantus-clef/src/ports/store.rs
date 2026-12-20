@@ -1,6 +1,6 @@
 //! Storage-agnostic persistence port (`ClefStore`) implemented by `memory`, `sqlite`, and future `postgres` adapters.
 
-use cantus_core::{GroupId, OctaveId, OpusId, UserId};
+use cantus_tonic::{GroupId, OctaveId, OpusId, UserId};
 
 use crate::domain::auth::{
     LoginChallenge, PasskeyCredentialRecord, PasswordCredentialRecord, StoredOpaqueChallenge,

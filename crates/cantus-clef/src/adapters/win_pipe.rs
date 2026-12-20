@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cantus_core::os_security::windows::{OwnerOnlySecurityDescriptor, WinSecurityAttributes};
+use cantus_tonic::os_security::windows::{OwnerOnlySecurityDescriptor, WinSecurityAttributes};
 
 const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
 
@@ -718,7 +718,7 @@ mod tests {
         let sddl = srv_thread
             .join()
             .map_err(|_| io::Error::other("server thread panicked"))??;
-        let sid = cantus_core::os_security::windows::current_user_sid_string()?;
+        let sid = cantus_tonic::os_security::windows::current_user_sid_string()?;
         assert!(
             sddl.starts_with("D:P"),
             "expected Protected DACL (D:P) on pipe, got {sddl}"

@@ -10,8 +10,8 @@ use cantus_cadence::{
     LanBeaconSocket, LanPeerNode, LanPeerTransport, MemoryCadenceStore, OctaveId, OpusId,
     PresenceUpdate, RecordId,
 };
-use cantus_core::UserId;
 use cantus_fermata::{EpochKey, SigningKeyPair};
+use cantus_tonic::UserId;
 
 #[allow(clippy::too_many_lines)]
 #[test]

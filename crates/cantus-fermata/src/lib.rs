@@ -20,7 +20,7 @@ pub(crate) mod prim;
 pub mod recovery;
 pub mod stream;
 
-pub use cantus_core::{OctaveId, OpusId, RecordId, SecretBytes};
+pub use cantus_tonic::{OctaveId, OpusId, RecordId, SecretBytes};
 pub use channel::{
     CHANNEL_PROTOCOL_VERSION, ChannelInitiator, ChannelResponder, ChannelRole, TransportSession,
 };

@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::RwLock;
 
-use cantus_core::{DeviceId, OctaveId, OpusId, RecordId};
+use cantus_tonic::{DeviceId, OctaveId, OpusId, RecordId};
 
 use crate::domain::blobs::EncryptedBlobChunk;
 use crate::domain::ops::{EncryptedOpEnvelope, OpId};
@@ -27,7 +27,7 @@ struct ScopeLog {
     blobs: BTreeMap<[u8; 32], EncryptedBlobChunk>,
 }
 
-/// Blind, zero-knowledge relay hub usable both in `cantus-broker` and in-process simulations.
+/// Blind, zero-knowledge relay hub usable both in `cantus-echo` and in-process simulations.
 #[derive(Default)]
 pub struct BlindRelayHub {
     scopes: RwLock<BTreeMap<ScopeKey, ScopeLog>>,

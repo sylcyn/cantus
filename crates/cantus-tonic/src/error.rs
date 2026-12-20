@@ -1,10 +1,10 @@
-//! Structured error types for `cantus-core`.
+//! Structured error types for `cantus-tonic`.
 
 use core::fmt;
 
-/// Errors produced by `cantus-core` primitives.
+/// Errors produced by `cantus-tonic` primitives.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CoreError {
+pub enum TonicError {
     /// Hex string did not have the exact expected length or contained non-hex characters.
     InvalidHex,
     /// Input byte slice was shorter than required.
@@ -49,7 +49,7 @@ pub enum CoreError {
     },
 }
 
-impl fmt::Display for CoreError {
+impl fmt::Display for TonicError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidHex => f.write_str("invalid hexadecimal identifier"),
@@ -87,4 +87,4 @@ impl fmt::Display for CoreError {
     }
 }
 
-impl std::error::Error for CoreError {}
+impl std::error::Error for TonicError {}

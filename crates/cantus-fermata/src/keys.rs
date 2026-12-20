@@ -2,9 +2,9 @@
 
 use core::fmt;
 
-use cantus_core::codec::WireEncoder;
-use cantus_core::secret::zeroize_slice;
-use cantus_core::{OctaveId, OpusId, SecretBytes};
+use cantus_tonic::codec::WireEncoder;
+use cantus_tonic::secret::zeroize_slice;
+use cantus_tonic::{OctaveId, OpusId, SecretBytes};
 
 use crate::error::FermataError;
 use crate::prim::{
@@ -114,7 +114,7 @@ impl UserMasterKey {
 
         let derived = prim::kdf_derive_key(APP_KEY_CONTEXT, &material);
         let id_digest = prim::kdf_derive_key(APP_KEY_ID_CONTEXT, &material);
-        cantus_core::secret::zeroize_slice(&mut material);
+        cantus_tonic::secret::zeroize_slice(&mut material);
 
         let mut id_bytes = [0u8; 16];
         id_bytes.copy_from_slice(&id_digest[..16]);

@@ -252,20 +252,20 @@ func TestCantusFfiEndToEnd(t *testing.T) {
 		t.Fatalf("expected Shredded (3), got %d %v", st, err)
 	}
 
-	// Live encrypted TCP BrokerServer + pinned BrokerClient + OPAQUE auth + Cadence TCP sync
-	srv, err := StartBrokerInMemory("127.0.0.1:0")
+	// Live encrypted TCP EchoServer + pinned EchoClient + OPAQUE auth + Cadence TCP sync
+	srv, err := StartEchoInMemory("127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer srv.Close()
 
 	vk := srv.NodeVerifyingKey
-	bcli, err := ConnectBroker(srv.LocalAddr, vk)
+	bcli, err := ConnectEcho(srv.LocalAddr, vk)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer bcli.Close()
-	bcliB, err := ConnectBroker(srv.LocalAddr, vk)
+	bcliB, err := ConnectEcho(srv.LocalAddr, vk)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +290,7 @@ func TestCantusFfiEndToEnd(t *testing.T) {
 	if err := ta.SetTextField(ak, tcpRec, "notes", "title", "Go TCP Sync", t0+210); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := ta.SyncWithBroker(bcli, "go-a", ak, t0+215); err == nil {
+	if _, _, err := ta.SyncWithEcho(bcli, "go-a", ak, t0+215); err == nil {
 		t.Fatal("expected unauthenticated broker sync to fail closed")
 	}
 
@@ -308,10 +308,10 @@ func TestCantusFfiEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if pushed, _, err := ta.SyncWithBroker(bcli, "go-a", ak, t0+220); err != nil || pushed != 1 {
+	if pushed, _, err := ta.SyncWithEcho(bcli, "go-a", ak, t0+220); err != nil || pushed != 1 {
 		t.Fatalf("tcp push failed: pushed=%d err=%v", pushed, err)
 	}
-	if _, applied, err := tb.SyncWithBroker(bcliB, "go-b", ak, t0+230); err != nil || applied != 1 {
+	if _, applied, err := tb.SyncWithEcho(bcliB, "go-b", ak, t0+230); err != nil || applied != 1 {
 		t.Fatalf("tcp pull failed: applied=%d err=%v", applied, err)
 	}
 	if got, err := tb.GetTextField(ak, tcpRec, "title"); err != nil || got != "Go TCP Sync" {

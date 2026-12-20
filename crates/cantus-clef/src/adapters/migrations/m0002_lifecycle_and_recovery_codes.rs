@@ -1,7 +1,7 @@
 //! Migration `2`: account lifecycle session revocation watermark and single-use
 //! hyphenated TOTP recovery code hashes (`clef_totp_recovery_codes`).
 
-use cantus_core::migration::{ColumnType, MigrationBuilder, MigrationSpec, OnDelete};
+use cantus_tonic::migration::{ColumnType, MigrationBuilder, MigrationSpec, OnDelete};
 
 /// Migration specification `2`: session revocation watermark and TOTP recovery codes.
 pub const SPEC: MigrationSpec = MigrationSpec {

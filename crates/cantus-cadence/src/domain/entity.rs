@@ -1,7 +1,7 @@
 //! Typed entity mapping (`CantusEntity`), `FieldValue` conversions, and the zero-dependency
 //! [`cantus_entity!`] declarative macro for strongly-typed collection ergonomics.
 
-use cantus_core::{DeviceId, GroupId, OctaveId, OpusId, RecordId, UserId};
+use cantus_tonic::{DeviceId, GroupId, OctaveId, OpusId, RecordId, UserId};
 
 use crate::domain::record::{ConflictPolicy, FieldConflict, FieldValue, RecordState};
 use crate::domain::text_crdt::TextCrdt;

@@ -1,12 +1,12 @@
 //! Canonical Sans-I/O wire framing for [`SyncTransport`] operations.
 //!
-//! Shared by both `cantus-broker` (`TcpRelayTransport`) and `cantus-cadence` (`LanPeerTransport`)
+//! Shared by both `cantus-echo` (`TcpRelayTransport`) and `cantus-cadence` (`LanPeerTransport`)
 //! so cloud relays and direct LAN peers speak the exact same deterministic binary protocol.
 
 use std::io::{Read, Write};
 
-use cantus_core::codec::{WireDecoder, WireEncoder};
-use cantus_core::{DeviceId, OctaveId, OpusId, RecordId};
+use cantus_tonic::codec::{WireDecoder, WireEncoder};
+use cantus_tonic::{DeviceId, OctaveId, OpusId, RecordId};
 
 use crate::domain::blobs::EncryptedBlobChunk;
 use crate::domain::ops::{EncryptedOpEnvelope, OpId};

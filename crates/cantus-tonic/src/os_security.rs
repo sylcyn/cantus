@@ -658,8 +658,10 @@ mod tests {
 
     #[test]
     fn write_owner_only_file_creates_and_enforces_strict_owner_permissions() -> io::Result<()> {
-        let path =
-            std::env::temp_dir().join(format!("cantus_core_owner_only_{}.bin", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "cantus_tonic_owner_only_{}.bin",
+            std::process::id()
+        ));
         let _ = std::fs::remove_file(&path);
 
         write_owner_only_file(&path, b"secret-v1")?;
@@ -720,7 +722,8 @@ mod tests {
     #[test]
     fn write_owner_only_file_creates_missing_parents_with_0700() -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("cantus_core_parents_{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("cantus_tonic_parents_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let path = root.join("a").join("b").join("secret.bin");
 

@@ -10,7 +10,7 @@ pub mod c_api_net;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm_rng;
 
-use cantus_core::VersionInfo;
+use cantus_tonic::VersionInfo;
 
 pub use c_api::{CantusBuffer, CantusStatus};
 
@@ -21,7 +21,7 @@ pub const fn abi_version() -> u32 {
 
 /// Returns the compile-time `SemVer`, four-part build number, and git commit metadata.
 pub const fn version_info() -> VersionInfo {
-    cantus_core::version_info()
+    cantus_tonic::version_info()
 }
 
 /// Returns the Fermata envelope format version compiled into this binary.

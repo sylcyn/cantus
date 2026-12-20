@@ -1,8 +1,8 @@
 //! Tiered retention & compaction policy (`Hot -> Weekly/Monthly Cold Bundles -> Hard Expiry`
 //! plus opt-in signed range thinning) for `cantus-score`.
 
-use cantus_core::{OctaveId, OpusId};
 use cantus_fermata::SigningKeyPair;
+use cantus_tonic::{OctaveId, OpusId};
 
 use crate::domain::{
     AuditBundle, AuditCheckpoint, PrunedRangeSummary, SignedAuditEntry, verify_audit_chain,

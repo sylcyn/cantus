@@ -4,7 +4,7 @@
 //! configured bucket multiple before AEAD encryption, concealing exact payload lengths from
 //! untrusted storage relays.
 
-use cantus_core::secret::zeroize_slice;
+use cantus_tonic::secret::zeroize_slice;
 
 use crate::error::FermataError;
 

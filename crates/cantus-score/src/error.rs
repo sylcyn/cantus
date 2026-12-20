@@ -2,8 +2,8 @@
 
 use core::fmt;
 
-use cantus_core::CoreError;
 use cantus_fermata::FermataError;
+use cantus_tonic::TonicError;
 
 use crate::domain::SignedAuditEntry;
 
@@ -11,7 +11,7 @@ use crate::domain::SignedAuditEntry;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScoreError {
     /// Core codec or migration failure.
-    Core(CoreError),
+    Tonic(TonicError),
     /// Cryptographic signing, verification, or `Fermata` sealing/opening failure.
     Fermata(FermataError),
     /// Logger configuration is incomplete or invalid (e.g., no encryption key and no plaintext opt-in).
@@ -50,7 +50,7 @@ pub enum ScoreError {
 impl fmt::Display for ScoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Core(e) => write!(f, "core error: {e}"),
+            Self::Tonic(e) => write!(f, "tonic error: {e}"),
             Self::Fermata(e) => write!(f, "fermata error: {e}"),
             Self::Config(msg) => write!(f, "audit configuration error: {msg}"),
             Self::Storage(msg) => write!(f, "audit storage error: {msg}"),
@@ -82,9 +82,9 @@ impl fmt::Display for ScoreError {
 
 impl std::error::Error for ScoreError {}
 
-impl From<CoreError> for ScoreError {
-    fn from(value: CoreError) -> Self {
-        Self::Core(value)
+impl From<TonicError> for ScoreError {
+    fn from(value: TonicError) -> Self {
+        Self::Tonic(value)
     }
 }
 

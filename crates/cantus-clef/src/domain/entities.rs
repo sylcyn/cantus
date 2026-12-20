@@ -2,9 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use cantus_core::codec::{WireDecoder, WireEncoder};
-use cantus_core::{GroupId, OctaveId, OpusId, UserId};
 use cantus_fermata::{HybridPublicKey, VerifyingKey, kdf_derive_key};
+use cantus_tonic::codec::{WireDecoder, WireEncoder};
+use cantus_tonic::{GroupId, OctaveId, OpusId, UserId};
 
 use crate::error::ClefError;
 

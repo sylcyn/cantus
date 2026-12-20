@@ -1,21 +1,21 @@
-//! Zero-dependency `cantus-broker.toml` configuration and persistent broker key bundles.
+//! Zero-dependency `cantus-echo.toml` configuration and persistent echo key bundles.
 //!
-//! Ensures self-hosted `cantus-broker` deployments retain stable `node_verifying_key` (for Noise
+//! Ensures self-hosted `cantus-echo` deployments retain stable `node_verifying_key` (for Noise
 //! channel pinning), `authority_verifying_key` (for offline `IdentityToken` verification), and
 //! `totp_seal_key` across server restarts—optionally sealed at rest with `Argon2id` + `Fermata`.
 
 use std::path::{Path, PathBuf};
 
 use cantus_clef::PasswordPolicy;
-use cantus_core::codec::{WireDecoder, WireEncoder};
-use cantus_core::secret::zeroize_slice;
-use cantus_core::{OctaveId, OpusId, RecordId, SecretBytes};
 use cantus_fermata::{
     Argon2Params, EnvelopeContext, EpochKey, KeyId, OpaqueServerSetup, PaddingProfile,
     SigningKeyPair, VaultEnvelope, VaultRecipient, derive_password_key, random_array,
 };
+use cantus_tonic::codec::{WireDecoder, WireEncoder};
+use cantus_tonic::secret::zeroize_slice;
+use cantus_tonic::{OctaveId, OpusId, RecordId, SecretBytes};
 
-use crate::error::BrokerError;
+use crate::error::EchoError;
 
 const KEY_BUNDLE_MAGIC: &[u8; 4] = b"CNKB";
 const KEY_BUNDLE_VERSION_V1: u8 = 1;
@@ -23,8 +23,8 @@ const KEY_BUNDLE_VERSION_V2: u8 = 2;
 const SEALED_BUNDLE_MAGIC: &[u8; 4] = b"CNSK";
 const SEALED_BUNDLE_VERSION: u8 = 1;
 
-/// Persistent cryptographic identities owned by a standalone `cantus-broker` node.
-pub struct BrokerKeyBundle {
+/// Persistent cryptographic identities owned by a standalone `cantus-echo` node.
+pub struct EchoKeyBundle {
     /// Static `Ed25519` transport keypair pinned by clients during `cantus-fermata::channel` handshakes.
     pub node_identity: SigningKeyPair,
     /// `Opus` authority `Ed25519` keypair signing offline-verifiable `IdentityToken`s.
@@ -36,9 +36,9 @@ pub struct BrokerKeyBundle {
     pub opaque_setup: OpaqueServerSetup,
 }
 
-impl BrokerKeyBundle {
-    /// Generates a fresh random set of broker identities.
-    pub fn generate() -> Result<Self, BrokerError> {
+impl EchoKeyBundle {
+    /// Generates a fresh random set of echo identities.
+    pub fn generate() -> Result<Self, EchoError> {
         Ok(Self {
             node_identity: SigningKeyPair::generate()?,
             authority_keypair: SigningKeyPair::generate()?,
@@ -48,7 +48,7 @@ impl BrokerKeyBundle {
     }
 
     /// Encodes the bundle into canonical binary bytes (`CNKB` v2).
-    pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, BrokerError> {
+    pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, EchoError> {
         let mut opaque_bytes = self.opaque_setup.to_canonical_bytes()?;
         let mut enc = WireEncoder::with_capacity(256);
         enc.write_bytes(KEY_BUNDLE_MAGIC)?;
@@ -65,17 +65,17 @@ impl BrokerKeyBundle {
     }
 
     /// Decodes a canonical binary `CNKB` v1 or v2 key bundle.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, BrokerError> {
+    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, EchoError> {
         let mut dec = WireDecoder::new(bytes);
         if dec.read_bytes()? != KEY_BUNDLE_MAGIC {
-            return Err(BrokerError::Config(
-                "invalid broker key bundle header".to_owned(),
+            return Err(EchoError::Config(
+                "invalid echo key bundle header".to_owned(),
             ));
         }
         let version = dec.read_u8()?;
         if version != KEY_BUNDLE_VERSION_V1 && version != KEY_BUNDLE_VERSION_V2 {
-            return Err(BrokerError::Config(
-                "unsupported broker key bundle version".to_owned(),
+            return Err(EchoError::Config(
+                "unsupported echo key bundle version".to_owned(),
             ));
         }
         let node_seed = SecretBytes::from_vec(dec.read_bytes()?.to_vec());
@@ -113,7 +113,7 @@ impl BrokerKeyBundle {
         &self,
         passphrase: &[u8],
         params: Argon2Params,
-    ) -> Result<Vec<u8>, BrokerError> {
+    ) -> Result<Vec<u8>, EchoError> {
         let salt = random_array::<16>()?;
         let kek_raw = derive_password_key(passphrase, &salt, params)?;
         let kek = EpochKey::from_bytes(KeyId::from_bytes(salt), 1, kek_raw)?;
@@ -146,17 +146,15 @@ impl BrokerKeyBundle {
     }
 
     /// Unseals a passphrase-protected key bundle produced by [`Self::seal_with_passphrase`].
-    pub fn unseal_with_passphrase(sealed: &[u8], passphrase: &[u8]) -> Result<Self, BrokerError> {
+    pub fn unseal_with_passphrase(sealed: &[u8], passphrase: &[u8]) -> Result<Self, EchoError> {
         let mut dec = WireDecoder::new(sealed);
         if dec.read_bytes()? != SEALED_BUNDLE_MAGIC || dec.read_u8()? != SEALED_BUNDLE_VERSION {
-            return Err(BrokerError::Config(
-                "invalid sealed broker key file".to_owned(),
-            ));
+            return Err(EchoError::Config("invalid sealed echo key file".to_owned()));
         }
         let salt: [u8; 16] = dec
             .read_bytes()?
             .try_into()
-            .map_err(|_| BrokerError::Config("invalid salt in broker key file".to_owned()))?;
+            .map_err(|_| EchoError::Config("invalid salt in echo key file".to_owned()))?;
         let params = Argon2Params {
             memory_kib: dec.read_u32()?,
             iterations: dec.read_u32()?,
@@ -185,10 +183,10 @@ impl BrokerKeyBundle {
         path: &Path,
         passphrase: &[u8],
         params: Argon2Params,
-    ) -> Result<Self, BrokerError> {
+    ) -> Result<Self, EchoError> {
         if path.exists() {
             let bytes = std::fs::read(path)
-                .map_err(|e| BrokerError::Io(format!("read key file failed: {e}")))?;
+                .map_err(|e| EchoError::Io(format!("read key file failed: {e}")))?;
             Self::unseal_with_passphrase(&bytes, passphrase)
         } else {
             let bundle = Self::generate()?;
@@ -200,10 +198,10 @@ impl BrokerKeyBundle {
 
     /// Loads an existing unattended local key file from `path`, or generates and persists one
     /// (mode `0600` on Unix) if `path` does not exist yet.
-    pub fn load_or_create_unsealed(path: &Path) -> Result<Self, BrokerError> {
+    pub fn load_or_create_unsealed(path: &Path) -> Result<Self, EchoError> {
         if path.exists() {
             let mut bytes = std::fs::read(path)
-                .map_err(|e| BrokerError::Io(format!("read key file failed: {e}")))?;
+                .map_err(|e| EchoError::Io(format!("read key file failed: {e}")))?;
             let bundle = Self::from_canonical_bytes(&bytes);
             zeroize_slice(&mut bytes);
             bundle
@@ -218,12 +216,12 @@ impl BrokerKeyBundle {
     }
 }
 
-fn write_restricted_file(path: &Path, bytes: &[u8]) -> Result<(), BrokerError> {
-    cantus_core::os_security::write_owner_only_file(path, bytes)
-        .map_err(|e| BrokerError::Io(format!("write key file failed: {e}")))
+fn write_restricted_file(path: &Path, bytes: &[u8]) -> Result<(), EchoError> {
+    cantus_tonic::os_security::write_owner_only_file(path, bytes)
+        .map_err(|e| EchoError::Io(format!("write key file failed: {e}")))
 }
 
-/// Password policy preset selectable in `cantus-broker.toml`.
+/// Password policy preset selectable in `cantus-echo.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PasswordPolicyPreset {
     /// Standard home/small-team password policy.
@@ -236,7 +234,7 @@ pub enum PasswordPolicyPreset {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegistrationPolicy {
     /// Default hardened policy: registration requires either a single-use admin-issued invite
-    /// token bound to `(opus_id, octave_id)` or an authenticated broker session in that scope.
+    /// token bound to `(opus_id, octave_id)` or an authenticated echo session in that scope.
     InviteOnly,
     /// Explicit opt-in for public self-signup (`registration_policy = "open"`): rate-limited per
     /// peer and restricted to brand-new `OpusId`s (never lets strangers join an existing `Opus`).
@@ -253,14 +251,14 @@ impl PasswordPolicyPreset {
     }
 }
 
-/// Declarative configuration parsed from `cantus-broker.toml` without external parser crates.
+/// Declarative configuration parsed from `cantus-echo.toml` without external parser crates.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BrokerConfig {
+pub struct EchoConfig {
     /// TCP bind address (e.g., `"127.0.0.1:7443"` or `"0.0.0.0:7443"`).
     pub bind: String,
     /// Optional path to the persistent SQLite database (`None` = in-memory).
     pub db_path: Option<PathBuf>,
-    /// Optional path to the persistent broker key bundle (`None` = ephemeral keys).
+    /// Optional path to the persistent echo key bundle (`None` = ephemeral keys).
     pub key_file: Option<PathBuf>,
     /// Per-connection socket I/O timeout in seconds.
     pub io_timeout_secs: u64,
@@ -272,12 +270,12 @@ pub struct BrokerConfig {
     pub registration_policy: RegistrationPolicy,
 }
 
-impl Default for BrokerConfig {
+impl Default for EchoConfig {
     fn default() -> Self {
         Self {
             bind: "127.0.0.1:7443".to_owned(),
-            db_path: Some(PathBuf::from("cantus-broker.db")),
-            key_file: Some(PathBuf::from("cantus-broker.keys")),
+            db_path: Some(PathBuf::from("cantus-echo.db")),
+            key_file: Some(PathBuf::from("cantus-echo.keys")),
             io_timeout_secs: 10,
             allow_plaintext_dev: false,
             password_policy: PasswordPolicyPreset::Standard,
@@ -286,16 +284,16 @@ impl Default for BrokerConfig {
     }
 }
 
-impl BrokerConfig {
-    /// Renders a clean starter `cantus-broker.toml` configuration file.
+impl EchoConfig {
+    /// Renders a clean starter `cantus-echo.toml` configuration file.
     pub fn to_toml_string(&self) -> String {
         let db_line = match &self.db_path {
             Some(p) => format!("db_path = \"{}\"", escape_toml_str(&p.to_string_lossy())),
-            None => "# db_path = \"cantus-broker.db\"".to_owned(),
+            None => "# db_path = \"cantus-echo.db\"".to_owned(),
         };
         let key_line = match &self.key_file {
             Some(p) => format!("key_file = \"{}\"", escape_toml_str(&p.to_string_lossy())),
-            None => "# key_file = \"cantus-broker.keys\"".to_owned(),
+            None => "# key_file = \"cantus-echo.keys\"".to_owned(),
         };
         let policy_str = match self.password_policy {
             PasswordPolicyPreset::Standard => "standard",
@@ -306,8 +304,8 @@ impl BrokerConfig {
             RegistrationPolicy::OpenIsolatedOpus => "open",
         };
         format!(
-            "# Cantus Broker Configuration\n\
-             [broker]\n\
+            "# Cantus Echo Configuration\n\
+             [echo]\n\
              bind = \"{}\"\n\
              {db_line}\n\
              {key_line}\n\
@@ -321,15 +319,15 @@ impl BrokerConfig {
         )
     }
 
-    /// Parses a `cantus-broker.toml` file from disk.
-    pub fn from_toml_file(path: &Path) -> Result<Self, BrokerError> {
+    /// Parses a `cantus-echo.toml` file from disk.
+    pub fn from_toml_file(path: &Path) -> Result<Self, EchoError> {
         let text = std::fs::read_to_string(path)
-            .map_err(|e| BrokerError::Config(format!("failed to read {}: {e}", path.display())))?;
+            .map_err(|e| EchoError::Config(format!("failed to read {}: {e}", path.display())))?;
         Self::from_toml_str(&text)
     }
 
-    /// Parses a `cantus-broker.toml` document string.
-    pub fn from_toml_str(input: &str) -> Result<Self, BrokerError> {
+    /// Parses a `cantus-echo.toml` document string.
+    pub fn from_toml_str(input: &str) -> Result<Self, EchoError> {
         let mut cfg = Self {
             db_path: None,
             key_file: None,
@@ -343,8 +341,8 @@ impl BrokerConfig {
             }
             if line.starts_with('[') && line.ends_with(']') {
                 let section = line[1..line.len() - 1].trim();
-                if section != "broker" {
-                    return Err(BrokerError::Config(format!(
+                if section != "echo" {
+                    return Err(EchoError::Config(format!(
                         "line {}: unknown TOML section [{section}]",
                         line_idx + 1
                     )));
@@ -352,7 +350,7 @@ impl BrokerConfig {
                 continue;
             }
             let Some((raw_k, raw_v)) = line.split_once('=') else {
-                return Err(BrokerError::Config(format!(
+                return Err(EchoError::Config(format!(
                     "line {}: expected 'key = value'",
                     line_idx + 1
                 )));
@@ -379,7 +377,7 @@ impl BrokerConfig {
                 }
                 "io_timeout_secs" => {
                     cfg.io_timeout_secs = val.parse::<u64>().map_err(|_| {
-                        BrokerError::Config(format!(
+                        EchoError::Config(format!(
                             "line {}: invalid integer for io_timeout_secs",
                             line_idx + 1
                         ))
@@ -390,7 +388,7 @@ impl BrokerConfig {
                         "true" => true,
                         "false" => false,
                         _ => {
-                            return Err(BrokerError::Config(format!(
+                            return Err(EchoError::Config(format!(
                                 "line {}: expected boolean for allow_plaintext_dev",
                                 line_idx + 1
                             )));
@@ -402,7 +400,7 @@ impl BrokerConfig {
                         "standard" => PasswordPolicyPreset::Standard,
                         "enterprise" => PasswordPolicyPreset::Enterprise,
                         other => {
-                            return Err(BrokerError::Config(format!(
+                            return Err(EchoError::Config(format!(
                                 "line {}: unknown password_policy '{other}'",
                                 line_idx + 1
                             )));
@@ -414,7 +412,7 @@ impl BrokerConfig {
                         "invite_only" => RegistrationPolicy::InviteOnly,
                         "open" => RegistrationPolicy::OpenIsolatedOpus,
                         other => {
-                            return Err(BrokerError::Config(format!(
+                            return Err(EchoError::Config(format!(
                                 "line {}: unknown registration_policy '{other}'",
                                 line_idx + 1
                             )));
@@ -422,7 +420,7 @@ impl BrokerConfig {
                     };
                 }
                 other => {
-                    return Err(BrokerError::Config(format!(
+                    return Err(EchoError::Config(format!(
                         "line {}: unknown config key '{other}'",
                         line_idx + 1
                     )));
@@ -451,9 +449,9 @@ fn strip_toml_comment(line: &str) -> &str {
     line
 }
 
-fn parse_toml_string(raw: &str, line_no: usize) -> Result<String, BrokerError> {
+fn parse_toml_string(raw: &str, line_no: usize) -> Result<String, EchoError> {
     if !(raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2) {
-        return Err(BrokerError::Config(format!(
+        return Err(EchoError::Config(format!(
             "line {line_no}: expected quoted string"
         )));
     }
@@ -468,7 +466,7 @@ fn parse_toml_string(raw: &str, line_no: usize) -> Result<String, BrokerError> {
                 Some('n') => out.push('\n'),
                 Some('t') => out.push('\t'),
                 _ => {
-                    return Err(BrokerError::Config(format!(
+                    return Err(EchoError::Config(format!(
                         "line {line_no}: unsupported escape sequence"
                     )));
                 }
@@ -489,29 +487,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn toml_config_roundtrip_and_sealed_key_bundle_persist_identically() -> Result<(), BrokerError>
-    {
-        let cfg = BrokerConfig {
+    fn toml_config_roundtrip_and_sealed_key_bundle_persist_identically() -> Result<(), EchoError> {
+        let cfg = EchoConfig {
             bind: "127.0.0.1:8443".to_owned(),
-            db_path: Some(PathBuf::from("data\\broker.db")),
-            key_file: Some(PathBuf::from("data\\broker.keys")),
+            db_path: Some(PathBuf::from("data\\echo.db")),
+            key_file: Some(PathBuf::from("data\\echo.keys")),
             io_timeout_secs: 15,
             allow_plaintext_dev: false,
             password_policy: PasswordPolicyPreset::Enterprise,
             registration_policy: RegistrationPolicy::InviteOnly,
         };
         let toml = cfg.to_toml_string();
-        assert_eq!(BrokerConfig::from_toml_str(&toml)?, cfg);
+        assert_eq!(EchoConfig::from_toml_str(&toml)?, cfg);
 
         let fast = Argon2Params {
             memory_kib: 1_024,
             iterations: 1,
             lanes: 1,
         };
-        let bundle = BrokerKeyBundle::generate()?;
-        let sealed = bundle.seal_with_passphrase(b"broker-admin-passphrase", fast)?;
-        let restored =
-            BrokerKeyBundle::unseal_with_passphrase(&sealed, b"broker-admin-passphrase")?;
+        let bundle = EchoKeyBundle::generate()?;
+        let sealed = bundle.seal_with_passphrase(b"echo-admin-passphrase", fast)?;
+        let restored = EchoKeyBundle::unseal_with_passphrase(&sealed, b"echo-admin-passphrase")?;
         assert_eq!(
             restored.node_identity.verifying_key(),
             bundle.node_identity.verifying_key()
@@ -529,26 +525,24 @@ mod tests {
             bundle.opaque_setup.server_public_key()
         );
         // Wrong passphrase fails closed.
-        assert!(BrokerKeyBundle::unseal_with_passphrase(&sealed, b"wrong-pass").is_err());
+        assert!(EchoKeyBundle::unseal_with_passphrase(&sealed, b"wrong-pass").is_err());
 
         // Persistent key file enforces atomic owner-only OS permissions on disk!
-        let key_path = std::env::temp_dir().join(format!(
-            "cantus_broker_acl_test_{}.keys",
-            std::process::id()
-        ));
+        let key_path =
+            std::env::temp_dir().join(format!("cantus_echo_acl_test_{}.keys", std::process::id()));
         let _ = std::fs::remove_file(&key_path);
-        let created = BrokerKeyBundle::load_or_create_unsealed(&key_path)?;
-        let reloaded = BrokerKeyBundle::load_or_create_unsealed(&key_path)?;
+        let created = EchoKeyBundle::load_or_create_unsealed(&key_path)?;
+        let reloaded = EchoKeyBundle::load_or_create_unsealed(&key_path)?;
         assert_eq!(
             created.authority_keypair.verifying_key(),
             reloaded.authority_keypair.verifying_key()
         );
         #[cfg(windows)]
         {
-            let sid = cantus_core::os_security::windows::current_user_sid_string()
-                .map_err(|e| BrokerError::Io(e.to_string()))?;
-            let sddl = cantus_core::os_security::windows::read_file_dacl_sddl(&key_path)
-                .map_err(|e| BrokerError::Io(e.to_string()))?;
+            let sid = cantus_tonic::os_security::windows::current_user_sid_string()
+                .map_err(|e| EchoError::Io(e.to_string()))?;
+            let sddl = cantus_tonic::os_security::windows::read_file_dacl_sddl(&key_path)
+                .map_err(|e| EchoError::Io(e.to_string()))?;
             assert!(
                 sddl.contains("D:P"),
                 "expected Protected DACL in key file SDDL: {sddl}"

@@ -9,8 +9,8 @@ pub mod m0002_quarantine_and_pending_purges;
 
 use core::fmt::Write;
 
-use cantus_core::CoreError;
-use cantus_core::migration::{MigrationSpec, SchemaSnapshot, SqlDialect};
+use cantus_tonic::TonicError;
+use cantus_tonic::migration::{MigrationSpec, SchemaSnapshot, SqlDialect};
 
 /// Component key recorded in `_cantus_migrations(component, version)`.
 pub const MIGRATION_COMPONENT: &str = "cantus-cadence";
@@ -20,12 +20,12 @@ pub const MIGRATIONS: &[MigrationSpec] =
     &[m0001_init::SPEC, m0002_quarantine_and_pending_purges::SPEC];
 
 /// Computes the live [`SchemaSnapshot`] for `cantus-cadence` by replaying [`MIGRATIONS`].
-pub fn schema_snapshot() -> Result<SchemaSnapshot, CoreError> {
+pub fn schema_snapshot() -> Result<SchemaSnapshot, TonicError> {
     SchemaSnapshot::from_migrations(MIGRATIONS)
 }
 
 /// Renders the complete forward DDL script for `cantus-cadence` in `dialect`.
-pub fn preview_full_sql(dialect: SqlDialect) -> Result<String, CoreError> {
+pub fn preview_full_sql(dialect: SqlDialect) -> Result<String, TonicError> {
     let mut out = String::new();
     for spec in MIGRATIONS {
         let _ = writeln!(out, "-- {}: {}", spec.version, spec.name);

@@ -94,17 +94,17 @@ class TestCantusFfi(unittest.TestCase):
                         c1.shred(ak, rec, "notes", t0 + 200)
                         self.assertEqual(c1.record_status(ak, rec), 3)
 
-                        # Live encrypted TCP BrokerServer + pinned BrokerClient + OPAQUE auth + Cadence TCP sync
+                        # Live encrypted TCP EchoServer + pinned EchoClient + OPAQUE auth + Cadence TCP sync
                         tcp_rec = bytes([0xBC] * 16)
-                        with cantus.BrokerServer.start_in_memory("127.0.0.1:0") as srv, \
-                             cantus.BrokerClient.connect(srv.local_addr, srv.node_verifying_key) as bcli, \
-                             cantus.BrokerClient.connect(srv.local_addr, srv.node_verifying_key) as bcli_b, \
+                        with cantus.EchoServer.start_in_memory("127.0.0.1:0") as srv, \
+                             cantus.EchoClient.connect(srv.local_addr, srv.node_verifying_key) as bcli, \
+                             cantus.EchoClient.connect(srv.local_addr, srv.node_verifying_key) as bcli_b, \
                              cantus.CadenceEngine.create_in_memory(cantus.DEFAULT_ID, cantus.DEFAULT_ID, bytes([1]*16), t0) as ta, \
                              cantus.CadenceEngine.create_in_memory(cantus.DEFAULT_ID, cantus.DEFAULT_ID, bytes([2]*16), t0) as tb:
                             self.assertEqual(bcli.server_version(), cantus.four_part_version())
                             ta.set_text_field(ak, tcp_rec, "notes", "title", "Python TCP Sync", t0 + 210)
                             with self.assertRaises(cantus.CantusError):
-                                ta.sync_with_broker(bcli, "py-a", ak, t0 + 215)
+                                ta.sync_with_echo(bcli, "py-a", ak, t0 + 215)
                             _, b_reg_mk, _ = bcli.register_user(
                                 cantus.DEFAULT_ID, cantus.DEFAULT_ID, "py_tcp_alice", "Strong!Pass99#Broker", t0
                             )
@@ -114,9 +114,9 @@ class TestCantusFfi(unittest.TestCase):
                                 )
                                 with b_login_mk:
                                     bcli_b.authenticate(b_tok)
-                                    pushed, _ = ta.sync_with_broker(bcli, "py-a", ak, t0 + 220)
+                                    pushed, _ = ta.sync_with_echo(bcli, "py-a", ak, t0 + 220)
                                     self.assertEqual(pushed, 1)
-                                    _, applied = tb.sync_with_broker(bcli_b, "py-b", ak, t0 + 230)
+                                    _, applied = tb.sync_with_echo(bcli_b, "py-b", ak, t0 + 230)
                                     self.assertEqual(applied, 1)
                                     self.assertEqual(tb.get_text_field(ak, tcp_rec, "title"), "Python TCP Sync")
 

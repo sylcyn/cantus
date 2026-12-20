@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cantus_core::codec::{WireDecoder, WireEncoder};
-use cantus_core::{GroupId, UserId};
+use cantus_tonic::codec::{WireDecoder, WireEncoder};
+use cantus_tonic::{GroupId, UserId};
 
 use crate::domain::policy::{Effect, PolicyStatement};
 use crate::domain::rebac::{EntityRef, RelationshipGraph, RelationshipTuple};

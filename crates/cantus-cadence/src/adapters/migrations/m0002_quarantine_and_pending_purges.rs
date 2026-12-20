@@ -2,7 +2,7 @@
 //! ops (allowing automatic retry once rotated keys or clock catch-up arrive) and a durable queue
 //! for blind-relay `ShredRecord` op purges.
 
-use cantus_core::migration::{ColumnType, MigrationBuilder, MigrationSpec};
+use cantus_tonic::migration::{ColumnType, MigrationBuilder, MigrationSpec};
 
 /// Migration specification `v2` (`m0002_quarantine_and_pending_purges`).
 pub const SPEC: MigrationSpec = MigrationSpec {

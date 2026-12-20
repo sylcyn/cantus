@@ -1,8 +1,8 @@
 //! Storage-agnostic persistence port (`CadenceStore`) for durable ops, encrypted snapshots,
 //! sync cursors, and content-addressed encrypted attachment chunks.
 
-use cantus_core::hlc::HLC_ENCODED_LEN;
-use cantus_core::{OctaveId, OpusId, RecordFilter, RecordId};
+use cantus_tonic::hlc::HLC_ENCODED_LEN;
+use cantus_tonic::{OctaveId, OpusId, RecordFilter, RecordId};
 
 use crate::domain::blobs::EncryptedBlobChunk;
 use crate::domain::ops::{EncryptedOpEnvelope, OpId};

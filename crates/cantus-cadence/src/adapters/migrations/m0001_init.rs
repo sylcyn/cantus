@@ -1,6 +1,6 @@
 //! Initial `cantus-cadence` schema (`cadence_*` prefixed tables).
 
-use cantus_core::migration::{MigrationBuilder, MigrationSpec};
+use cantus_tonic::migration::{MigrationBuilder, MigrationSpec};
 
 /// Migration specification `1`: initial `cantus-cadence` encrypted sync & blob schema.
 pub const SPEC: MigrationSpec = MigrationSpec {

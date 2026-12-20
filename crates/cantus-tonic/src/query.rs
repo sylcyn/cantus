@@ -1,6 +1,6 @@
 //! Shared query-filter conventions for global soft-delete filtering.
 
-use crate::error::CoreError;
+use crate::error::TonicError;
 use crate::migration::validate_identifier;
 
 /// Global soft-delete visibility filter shared across `cantus-cadence` and application queries.
@@ -29,7 +29,7 @@ impl RecordFilter {
     }
 
     /// Renders a safe SQL `WHERE` predicate for the validated nullable soft-delete column name.
-    pub fn sql_predicate(self, trashed_at_column: &str) -> Result<String, CoreError> {
+    pub fn sql_predicate(self, trashed_at_column: &str) -> Result<String, TonicError> {
         validate_identifier(trashed_at_column)?;
         Ok(match self {
             Self::Active => format!("{trashed_at_column} IS NULL"),
@@ -44,7 +44,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_filter_hides_trashed_records() -> Result<(), CoreError> {
+    fn default_filter_hides_trashed_records() -> Result<(), TonicError> {
         let default_filter = RecordFilter::default();
         assert_eq!(default_filter, RecordFilter::Active);
         assert!(default_filter.matches(false));
@@ -67,7 +67,7 @@ mod tests {
 
         assert!(matches!(
             RecordFilter::Active.sql_predicate("bad; DROP TABLE x"),
-            Err(CoreError::InvalidIdentifier(_))
+            Err(TonicError::InvalidIdentifier(_))
         ));
         Ok(())
     }

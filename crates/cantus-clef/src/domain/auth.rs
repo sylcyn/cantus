@@ -6,15 +6,15 @@
 //! `oprf_seed`. Unknown or disabled accounts receive RFC 9807 fake `KE2` responses to eliminate
 //! account enumeration.
 
-use cantus_core::codec::WireEncoder;
-use cantus_core::secret::zeroize_slice;
-use cantus_core::{OctaveId, OpusId, RecordId, SecretBytes, UserId};
 use cantus_fermata::{
     Argon2Params, EnvelopeContext, EpochKey, KeyId, OpaqueClientLogin, OpaqueLoginFinish,
     OpaqueLoginRequest, OpaqueLoginResponse, OpaqueRegistrationRecord, OpaqueRegistrationRequest,
     OpaqueRegistrationResponse, PaddingProfile, UserMasterKey, VaultEnvelope, VaultRecipient,
     VerifyingKey, kdf_derive_key,
 };
+use cantus_tonic::codec::WireEncoder;
+use cantus_tonic::secret::zeroize_slice;
+use cantus_tonic::{OctaveId, OpusId, RecordId, SecretBytes, UserId};
 
 use crate::error::ClefError;
 

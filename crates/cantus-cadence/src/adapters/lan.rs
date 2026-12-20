@@ -14,12 +14,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cantus_core::secret::ct_eq;
-use cantus_core::{DeviceId, OctaveId, OpusId, RecordId, SecretBytes};
 use cantus_fermata::{
     ChannelInitiator, ChannelResponder, SigningKeyPair, TransportSession, VerifyingKey,
     blake3_keyed_hash, kdf_derive_key, random_array,
 };
+use cantus_tonic::secret::ct_eq;
+use cantus_tonic::{DeviceId, OctaveId, OpusId, RecordId, SecretBytes};
 
 use crate::adapters::relay::BlindRelayHub;
 use crate::adapters::wire::{

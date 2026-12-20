@@ -1,7 +1,7 @@
 //! Migration `3`: RFC 9807 `OPAQUE` credential records (`opaque_record`) and short-lived
 //! server login challenge state (`clef_opaque_challenges`).
 
-use cantus_core::migration::{ColumnType, MigrationBuilder, MigrationSpec};
+use cantus_tonic::migration::{ColumnType, MigrationBuilder, MigrationSpec};
 
 /// Migration specification `3`: `OPAQUE` credential record column and challenge table.
 pub const SPEC: MigrationSpec = MigrationSpec {

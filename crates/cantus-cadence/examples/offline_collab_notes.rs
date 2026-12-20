@@ -8,8 +8,8 @@ use cantus_cadence::{
     BlindRelayHub, CadenceEngine, CadenceError, ConflictPolicy, DeviceId, FieldValue,
     MemoryCadenceStore, OctaveId, OpusId, PresenceUpdate, RecordId,
 };
-use cantus_core::UserId;
 use cantus_fermata::EpochKey;
+use cantus_tonic::UserId;
 
 fn verify_trash_restore_shred(
     engine: &mut CadenceEngine<MemoryCadenceStore>,

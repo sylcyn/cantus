@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-use cantus_core::CoreError;
+use cantus_tonic::TonicError;
 
 /// Errors returned by `cantus-fermata` cryptographic and envelope operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,11 +36,11 @@ pub enum FermataError {
     /// Transport session sequence counter reached its safety limit.
     NonceExhausted,
     /// Underlying canonical codec error.
-    Codec(CoreError),
+    Codec(TonicError),
 }
 
-impl From<CoreError> for FermataError {
-    fn from(err: CoreError) -> Self {
+impl From<TonicError> for FermataError {
+    fn from(err: TonicError) -> Self {
         Self::Codec(err)
     }
 }

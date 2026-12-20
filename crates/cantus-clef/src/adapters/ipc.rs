@@ -43,17 +43,17 @@ use std::thread::{self, JoinHandle};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[cfg(not(target_arch = "wasm32"))]
-use cantus_core::codec::{WireDecoder, WireEncoder};
-#[cfg(not(target_arch = "wasm32"))]
-use cantus_core::secret::{ct_eq, zeroize_slice};
-#[cfg(not(target_arch = "wasm32"))]
-use cantus_core::{OctaveId, OpusId, SecretBytes};
 use cantus_fermata::{AppKey, UserMasterKey, VerifyingKey};
 #[cfg(not(target_arch = "wasm32"))]
 use cantus_fermata::{
     ChannelInitiator, ChannelResponder, KeyId, SigningKeyPair, TransportSession, random_array,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use cantus_tonic::codec::{WireDecoder, WireEncoder};
+#[cfg(not(target_arch = "wasm32"))]
+use cantus_tonic::secret::{ct_eq, zeroize_slice};
+#[cfg(not(target_arch = "wasm32"))]
+use cantus_tonic::{OctaveId, OpusId, SecretBytes};
 
 use crate::domain::token::IdentityToken;
 use crate::error::ClefError;
@@ -255,7 +255,7 @@ impl LocalIpcDescriptor {
     /// (`0600` on Unix; Protected Owner-Only NTFS SID DACL on Windows).
     pub fn write_restricted(&self, path: &Path) -> Result<(), ClefError> {
         let mut bytes = self.to_bytes()?;
-        let write_res = cantus_core::os_security::write_owner_only_file(path, &bytes)
+        let write_res = cantus_tonic::os_security::write_owner_only_file(path, &bytes)
             .map_err(|e| ClefError::Storage(format!("write IPC descriptor failed: {e}")));
         zeroize_slice(&mut bytes);
         write_res
@@ -467,7 +467,7 @@ fn spawn_platform_ipc_listener(
         name
     } else {
         let rand_bytes = random_array::<16>()?;
-        let suffix = cantus_core::RecordId::from_bytes(rand_bytes);
+        let suffix = cantus_tonic::RecordId::from_bytes(rand_bytes);
         format!(r"\\.\pipe\cantus-clef-{suffix}")
     };
 
@@ -1019,7 +1019,7 @@ mod tests {
 
     use super::*;
     use crate::domain::token::IdentityClaims;
-    use cantus_core::UserId;
+    use cantus_tonic::UserId;
 
     #[allow(clippy::too_many_lines)]
     #[test]
@@ -1071,10 +1071,10 @@ mod tests {
                 "expected local Windows Named Pipe endpoint, got {}",
                 server.descriptor().endpoint
             );
-            let sid = cantus_core::os_security::windows::current_user_sid_string()
+            let sid = cantus_tonic::os_security::windows::current_user_sid_string()
                 .map_err(|e| ClefError::Storage(e.to_string()))?;
             for desc_file in [&ctrl_path, &todo_path] {
-                let sddl = cantus_core::os_security::windows::read_file_dacl_sddl(desc_file)
+                let sddl = cantus_tonic::os_security::windows::read_file_dacl_sddl(desc_file)
                     .map_err(|e| ClefError::Storage(e.to_string()))?;
                 assert!(
                     sddl.contains("D:P"),

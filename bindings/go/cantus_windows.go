@@ -87,13 +87,13 @@ var (
 	procCadenceShred      *syscall.LazyProc
 	procCadenceStatus     *syscall.LazyProc
 	procCadenceSync       *syscall.LazyProc
-	procBrokerStart       *syscall.LazyProc
-	procBrokerConnect     *syscall.LazyProc
-	procBrokerServerVer   *syscall.LazyProc
-	procBrokerRegUser     *syscall.LazyProc
-	procBrokerLoginPw     *syscall.LazyProc
-	procBrokerAuth        *syscall.LazyProc
-	procCadenceSyncBroker *syscall.LazyProc
+	procEchoStart       *syscall.LazyProc
+	procEchoConnect     *syscall.LazyProc
+	procEchoServerVer   *syscall.LazyProc
+	procEchoRegUser     *syscall.LazyProc
+	procEchoLoginPw     *syscall.LazyProc
+	procEchoAuth        *syscall.LazyProc
+	procCadenceSyncEcho *syscall.LazyProc
 	procIpcServerStart    *syscall.LazyProc
 	procIpcIssueAppDesc   *syscall.LazyProc
 	procIpcRevokeAppToken *syscall.LazyProc
@@ -165,13 +165,13 @@ func ensureLoaded() error {
 		procCadenceShred = dll.NewProc("cantus_cadence_shred")
 		procCadenceStatus = dll.NewProc("cantus_cadence_record_status")
 		procCadenceSync = dll.NewProc("cantus_cadence_sync_with_relay")
-		procBrokerStart = dll.NewProc("cantus_broker_start_in_memory")
-		procBrokerConnect = dll.NewProc("cantus_broker_connect")
-		procBrokerServerVer = dll.NewProc("cantus_broker_client_server_version")
-		procBrokerRegUser = dll.NewProc("cantus_broker_client_register_user")
-		procBrokerLoginPw = dll.NewProc("cantus_broker_client_login_password")
-		procBrokerAuth = dll.NewProc("cantus_broker_client_authenticate")
-		procCadenceSyncBroker = dll.NewProc("cantus_cadence_sync_with_broker")
+		procEchoStart = dll.NewProc("cantus_echo_start_in_memory")
+		procEchoConnect = dll.NewProc("cantus_echo_connect")
+		procEchoServerVer = dll.NewProc("cantus_echo_client_server_version")
+		procEchoRegUser = dll.NewProc("cantus_echo_client_register_user")
+		procEchoLoginPw = dll.NewProc("cantus_echo_client_login_password")
+		procEchoAuth = dll.NewProc("cantus_echo_client_authenticate")
+		procCadenceSyncEcho = dll.NewProc("cantus_cadence_sync_with_echo")
 		procIpcServerStart = dll.NewProc("cantus_ipc_server_start_unlocked")
 		procIpcIssueAppDesc = dll.NewProc("cantus_ipc_server_issue_app_descriptor")
 		procIpcRevokeAppToken = dll.NewProc("cantus_ipc_server_revoke_app_token")
@@ -908,12 +908,12 @@ func (e *CadenceEngine) SyncWith(relay *BlindRelay, cursor string, ak *AppKey, n
 	return pushed, applied, checkStatus(r)
 }
 
-func (e *CadenceEngine) SyncWithBroker(client *BrokerClient, cursor string, ak *AppKey, nowMs uint64) (uint64, uint64, error) {
+func (e *CadenceEngine) SyncWithEcho(client *EchoClient, cursor string, ak *AppKey, nowMs uint64) (uint64, uint64, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	cb := []byte(cursor)
 	var pushed, applied uint64
-	r, _, _ := procCadenceSyncBroker.Call(
+	r, _, _ := procCadenceSyncEcho.Call(
 		uintptr(e.handle), uintptr(client.handle),
 		uintptr(sliceDataPtr(cb)), uintptr(len(cb)),
 		uintptr(ak.handle), uintptr(nowMs),
@@ -925,13 +925,13 @@ func (e *CadenceEngine) SyncWithBroker(client *BrokerClient, cursor string, ak *
 	return pushed, applied, checkStatus(r)
 }
 
-type BrokerServer struct {
+type EchoServer struct {
 	handle           uint64
 	LocalAddr        string
 	NodeVerifyingKey [32]byte
 }
 
-func StartBrokerInMemory(bindAddr string) (*BrokerServer, error) {
+func StartEchoInMemory(bindAddr string) (*EchoServer, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if err := ensureLoaded(); err != nil {
@@ -941,7 +941,7 @@ func StartBrokerInMemory(bindAddr string) (*BrokerServer, error) {
 	var h uint64
 	var addrBuf cantusBuffer
 	var vk [32]byte
-	r, _, _ := procBrokerStart.Call(
+	r, _, _ := procEchoStart.Call(
 		uintptr(sliceDataPtr(bb)), uintptr(len(bb)),
 		uintptr(unsafe.Pointer(&h)),
 		uintptr(unsafe.Pointer(&addrBuf)),
@@ -954,14 +954,14 @@ func StartBrokerInMemory(bindAddr string) (*BrokerServer, error) {
 	if err := checkStatus(r); err != nil {
 		return nil, err
 	}
-	return &BrokerServer{
+	return &EchoServer{
 		handle:           h,
 		LocalAddr:        string(takeAndFree(&addrBuf)),
 		NodeVerifyingKey: vk,
 	}, nil
 }
 
-func (s *BrokerServer) Close() error {
+func (s *EchoServer) Close() error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if s == nil || s.handle == 0 {
@@ -973,9 +973,9 @@ func (s *BrokerServer) Close() error {
 	return checkStatus(r)
 }
 
-type BrokerClient struct{ handle uint64 }
+type EchoClient struct{ handle uint64 }
 
-func ConnectBroker(addr string, expectedNodeVK [32]byte) (*BrokerClient, error) {
+func ConnectEcho(addr string, expectedNodeVK [32]byte) (*EchoClient, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if err := ensureLoaded(); err != nil {
@@ -983,7 +983,7 @@ func ConnectBroker(addr string, expectedNodeVK [32]byte) (*BrokerClient, error) 
 	}
 	ab := []byte(addr)
 	var h uint64
-	r, _, _ := procBrokerConnect.Call(
+	r, _, _ := procEchoConnect.Call(
 		uintptr(sliceDataPtr(ab)), uintptr(len(ab)),
 		uintptr(unsafe.Pointer(&expectedNodeVK[0])),
 		uintptr(unsafe.Pointer(&h)),
@@ -994,14 +994,14 @@ func ConnectBroker(addr string, expectedNodeVK [32]byte) (*BrokerClient, error) 
 	if err := checkStatus(r); err != nil {
 		return nil, err
 	}
-	return &BrokerClient{handle: h}, nil
+	return &EchoClient{handle: h}, nil
 }
 
-func (c *BrokerClient) ServerVersion() (string, error) {
+func (c *EchoClient) ServerVersion() (string, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	var out cantusBuffer
-	r, _, _ := procBrokerServerVer.Call(uintptr(c.handle), uintptr(unsafe.Pointer(&out)))
+	r, _, _ := procEchoServerVer.Call(uintptr(c.handle), uintptr(unsafe.Pointer(&out)))
 	runtime.KeepAlive(&out)
 	if err := checkStatus(r); err != nil {
 		return "", err
@@ -1009,7 +1009,7 @@ func (c *BrokerClient) ServerVersion() (string, error) {
 	return string(takeAndFree(&out)), nil
 }
 
-func (c *BrokerClient) RegisterUser(opusID, octaveID [16]byte, username, password string, nowMs uint64) ([16]byte, *MasterKey, string, error) {
+func (c *EchoClient) RegisterUser(opusID, octaveID [16]byte, username, password string, nowMs uint64) ([16]byte, *MasterKey, string, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	ub, pb := []byte(username), []byte(password)
@@ -1017,7 +1017,7 @@ func (c *BrokerClient) RegisterUser(opusID, octaveID [16]byte, username, passwor
 	var uid [16]byte
 	var mk uint64
 	var kitBuf cantusBuffer
-	r, _, _ := procBrokerRegUser.Call(
+	r, _, _ := procEchoRegUser.Call(
 		uintptr(c.handle),
 		uintptr(unsafe.Pointer(&opusID[0])),
 		uintptr(unsafe.Pointer(&octaveID[0])),
@@ -1041,7 +1041,7 @@ func (c *BrokerClient) RegisterUser(opusID, octaveID [16]byte, username, passwor
 	return uid, &MasterKey{handle: mk}, string(takeAndFree(&kitBuf)), nil
 }
 
-func (c *BrokerClient) LoginPassword(opusID [16]byte, username, password string) ([]byte, *MasterKey, error) {
+func (c *EchoClient) LoginPassword(opusID [16]byte, username, password string) ([]byte, *MasterKey, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	ub, pb := []byte(username), []byte(password)
@@ -1049,7 +1049,7 @@ func (c *BrokerClient) LoginPassword(opusID [16]byte, username, password string)
 	var tokBuf cantusBuffer
 	var mk uint64
 	negOne := int64(-1)
-	r, _, _ := procBrokerLoginPw.Call(
+	r, _, _ := procEchoLoginPw.Call(
 		uintptr(c.handle),
 		uintptr(unsafe.Pointer(&opusID[0])),
 		uintptr(sliceDataPtr(ub)), uintptr(len(ub)),
@@ -1069,10 +1069,10 @@ func (c *BrokerClient) LoginPassword(opusID [16]byte, username, password string)
 	return takeAndFree(&tokBuf), &MasterKey{handle: mk}, nil
 }
 
-func (c *BrokerClient) Authenticate(token []byte) error {
+func (c *EchoClient) Authenticate(token []byte) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	r, _, _ := procBrokerAuth.Call(
+	r, _, _ := procEchoAuth.Call(
 		uintptr(c.handle),
 		uintptr(sliceDataPtr(token)), uintptr(len(token)),
 	)
@@ -1080,7 +1080,7 @@ func (c *BrokerClient) Authenticate(token []byte) error {
 	return checkStatus(r)
 }
 
-func (c *BrokerClient) Close() error {
+func (c *EchoClient) Close() error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if c == nil || c.handle == 0 {

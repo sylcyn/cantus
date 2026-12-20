@@ -3,15 +3,16 @@
 
 use std::collections::BTreeMap;
 
-use cantus_core::codec::{WireDecoder, WireEncoder};
-use cantus_core::secret::ct_eq;
-use cantus_core::{DeviceId, OctaveId, OpusId, RecordId, UserId};
 use cantus_fermata::{
     EnvelopeContext, EpochKey, KeyId, PaddingProfile, SigningKeyPair, VaultEnvelope,
     VaultRecipient, VerifyingKey, blake3_hash,
 };
+use cantus_tonic::codec::{WireDecoder, WireEncoder};
+use cantus_tonic::secret::ct_eq;
+use cantus_tonic::{DeviceId, OctaveId, OpusId, RecordId, SpanId, TraceId, UserId};
 
 use crate::error::ScoreError;
+use crate::trace::TraceContext;
 
 const ENTRY_HASH_DOMAIN: &[u8] = b"cantus.score.v1.entry-hash\0";
 const CHECKPOINT_DOMAIN: &[u8] = b"cantus.score.v1.checkpoint\0";
@@ -19,6 +20,8 @@ const BUNDLE_DOMAIN: &[u8] = b"cantus.score.v1.bundle\0";
 const PRUNED_DOMAIN: &[u8] = b"cantus.score.v1.pruned-range\0";
 const ENTRY_MAGIC: &[u8; 4] = b"SCOR";
 const ENTRY_VERSION: u8 = 1;
+const EVENT_VERSION_V1: u8 = 1;
+const EVENT_VERSION_V2: u8 = 2;
 const BUNDLE_MAGIC: &[u8; 4] = b"SCBD";
 
 /// Severity tier for configurable sink filtering.
@@ -71,7 +74,7 @@ impl AuditPayloadMode {
     }
 }
 
-/// Extensible structured audit event usable by `Clef`, `Broker`, or any downstream application.
+/// Extensible structured audit event usable by `Clef`, `Echo`, or any downstream application.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditEvent {
     /// Severity level for sink filtering.
@@ -88,6 +91,12 @@ pub struct AuditEvent {
     pub target_id: Option<String>,
     /// Extensible structured key-value attributes.
     pub attributes: BTreeMap<String, String>,
+    /// Optional correlated trace identifier grouping related actions end-to-end.
+    pub trace_id: Option<TraceId>,
+    /// Optional span identifier for this unit of work within a trace.
+    pub span_id: Option<SpanId>,
+    /// Optional parent span identifier for nested sub-tasks within a trace.
+    pub parent_span_id: Option<SpanId>,
 }
 
 impl AuditEvent {
@@ -101,6 +110,9 @@ impl AuditEvent {
             target_kind: None,
             target_id: None,
             attributes: BTreeMap::new(),
+            trace_id: None,
+            span_id: None,
+            parent_span_id: None,
         }
     }
 
@@ -133,10 +145,58 @@ impl AuditEvent {
         self
     }
 
+    /// Attaches a correlated [`TraceId`] to this event.
+    #[must_use]
+    pub const fn with_trace(mut self, trace_id: TraceId) -> Self {
+        self.trace_id = Some(trace_id);
+        self
+    }
+
+    /// Attaches explicit trace and span correlation identifiers to this event.
+    #[must_use]
+    pub const fn with_span(
+        mut self,
+        trace_id: TraceId,
+        span_id: SpanId,
+        parent_span_id: Option<SpanId>,
+    ) -> Self {
+        self.trace_id = Some(trace_id);
+        self.span_id = Some(span_id);
+        self.parent_span_id = parent_span_id;
+        self
+    }
+
+    /// Attaches a [`TraceContext`] (`trace_id`, `span_id`, and optional `parent_span_id`).
+    #[must_use]
+    pub const fn with_trace_context(mut self, ctx: TraceContext) -> Self {
+        self.trace_id = Some(ctx.trace_id);
+        self.span_id = Some(ctx.span_id);
+        self.parent_span_id = ctx.parent_span_id;
+        self
+    }
+
     /// Encodes this event into canonical binary bytes.
+    ///
+    /// Events without trace/span correlation use `v1` encoding for full backward compatibility;
+    /// events carrying trace or span metadata use `v2` encoding.
     pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, ScoreError> {
+        let has_trace =
+            self.trace_id.is_some() || self.span_id.is_some() || self.parent_span_id.is_some();
+        if has_trace && self.trace_id.is_none() {
+            return Err(ScoreError::InvalidEncoding);
+        }
+        if self.trace_id.is_some_and(|t| t.is_nil())
+            || self.span_id.is_some_and(|s| s.is_nil())
+            || self.parent_span_id.is_some_and(|p| p.is_nil())
+        {
+            return Err(ScoreError::InvalidEncoding);
+        }
         let mut enc = WireEncoder::new();
-        enc.write_u8(ENTRY_VERSION);
+        enc.write_u8(if has_trace {
+            EVENT_VERSION_V2
+        } else {
+            EVENT_VERSION_V1
+        });
         enc.write_u8(self.severity as u8);
         enc.write_str(&self.action)?;
         write_opt_id16(&mut enc, self.actor_user.map(|u| *u.as_bytes()));
@@ -150,13 +210,19 @@ impl AuditEvent {
             enc.write_str(k)?;
             enc.write_str(v)?;
         }
+        if has_trace {
+            write_opt_id16(&mut enc, self.trace_id.map(|t| *t.as_bytes()));
+            write_opt_id16(&mut enc, self.span_id.map(|s| *s.as_bytes()));
+            write_opt_id16(&mut enc, self.parent_span_id.map(|p| *p.as_bytes()));
+        }
         Ok(enc.finish())
     }
 
-    /// Decodes a canonical binary [`AuditEvent`].
+    /// Decodes a canonical binary [`AuditEvent`] (`v1` or `v2`).
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, ScoreError> {
         let mut dec = WireDecoder::new(bytes);
-        if dec.read_u8()? != ENTRY_VERSION {
+        let version = dec.read_u8()?;
+        if version != EVENT_VERSION_V1 && version != EVENT_VERSION_V2 {
             return Err(ScoreError::InvalidEncoding);
         }
         let severity = AuditSeverity::from_u8(dec.read_u8()?)?;
@@ -173,6 +239,20 @@ impl AuditEvent {
             attributes.insert(k, v);
         }
         dec.exit_array();
+        let (trace_id, span_id, parent_span_id) = if version == EVENT_VERSION_V2 {
+            let trace_id = read_opt_id16(&mut dec)?.map(TraceId::from_bytes);
+            let span_id = read_opt_id16(&mut dec)?.map(SpanId::from_bytes);
+            let parent_span_id = read_opt_id16(&mut dec)?.map(SpanId::from_bytes);
+            if trace_id.is_none_or(|t| t.is_nil())
+                || span_id.is_some_and(|s| s.is_nil())
+                || parent_span_id.is_some_and(|p| p.is_nil())
+            {
+                return Err(ScoreError::InvalidEncoding);
+            }
+            (trace_id, span_id, parent_span_id)
+        } else {
+            (None, None, None)
+        };
         dec.finish()?;
         Ok(Self {
             severity,
@@ -182,6 +262,9 @@ impl AuditEvent {
             target_kind,
             target_id,
             attributes,
+            trace_id,
+            span_id,
+            parent_span_id,
         })
     }
 }
@@ -235,7 +318,7 @@ impl SignedAuditEntry {
                 &[VaultRecipient::Epoch(ek)],
                 PaddingProfile::Bucket256,
             );
-            cantus_core::secret::zeroize_slice(&mut raw_event);
+            cantus_tonic::secret::zeroize_slice(&mut raw_event);
             (AuditPayloadMode::EncryptedFermata, sealed?)
         } else {
             (AuditPayloadMode::PlaintextOptIn, raw_event)
@@ -314,7 +397,7 @@ impl SignedAuditEntry {
                 let ctx = audit_envelope_ctx(self.opus_id, self.octave_id, self.seq);
                 let mut pt = VaultEnvelope::open_with_epoch(&ctx, &self.payload_bytes, ek)?;
                 let res = AuditEvent::from_canonical_bytes(&pt);
-                cantus_core::secret::zeroize_slice(&mut pt);
+                cantus_tonic::secret::zeroize_slice(&mut pt);
                 res
             }
             AuditPayloadMode::PlaintextOptIn => {

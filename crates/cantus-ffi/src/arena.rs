@@ -14,13 +14,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 #[cfg(not(target_arch = "wasm32"))]
-use cantus_broker::{BrokerClient, BrokerServer};
-#[cfg(not(target_arch = "wasm32"))]
 use cantus_cadence::SqliteCadenceStore;
 use cantus_cadence::{BlindRelayHub, CadenceEngine, MemoryCadenceStore};
 use cantus_clef::{ClefService, MemoryClefStore};
 #[cfg(not(target_arch = "wasm32"))]
 use cantus_clef::{LocalIpcClient, LocalIpcServer, SqliteClefStore};
+#[cfg(not(target_arch = "wasm32"))]
+use cantus_echo::{EchoClient, EchoServer};
 use cantus_fermata::{AppKey, StreamSession, UserMasterKey};
 use cantus_keysig::PolicyEngine;
 
@@ -70,12 +70,12 @@ pub enum ManagedObject {
     CadenceEngine(Arc<Mutex<CadenceHandleState>>),
     /// Blind in-memory `Cadence` relay hub.
     BlindRelay(Arc<BlindRelayHub>),
-    /// Live TCP `cantus-broker` server (native targets only).
+    /// Live TCP `cantus-echo` server (native targets only).
     #[cfg(not(target_arch = "wasm32"))]
-    BrokerServer(Arc<BrokerServer>),
-    /// Live encrypted TCP `BrokerClient` session (native targets only).
+    EchoServer(Arc<EchoServer>),
+    /// Live encrypted TCP `EchoClient` session (native targets only).
     #[cfg(not(target_arch = "wasm32"))]
-    BrokerClient(Arc<BrokerClient>),
+    EchoClient(Arc<EchoClient>),
     /// Mode 2 cross-process local OS IPC vault server (native targets only).
     #[cfg(not(target_arch = "wasm32"))]
     LocalIpcServer(Arc<LocalIpcServer>),
@@ -142,7 +142,7 @@ pub fn remove(handle: CantusHandle) -> bool {
         let mut map = write_map();
         map.remove(&handle)
     };
-    // Drop outside the global arena lock (e.g., BrokerServer/LocalIpcServer shutdown joins threads).
+    // Drop outside the global arena lock (e.g., EchoServer/LocalIpcServer shutdown joins threads).
     removed.is_some()
 }
 
@@ -309,18 +309,18 @@ pub fn with_cadence_relay_and_app_key<R>(
     Ok(f(&mut guard, &relay, &app_key))
 }
 
-/// Borrows an immutable reference to a [`BrokerClient`] behind `handle` without holding the global
+/// Borrows an immutable reference to a [`EchoClient`] behind `handle` without holding the global
 /// arena lock during network I/O or Argon2id work.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn with_broker_client<R>(
+pub fn with_echo_client<R>(
     handle: CantusHandle,
-    f: impl FnOnce(&BrokerClient) -> R,
+    f: impl FnOnce(&EchoClient) -> R,
 ) -> Result<R, &'static str> {
     let client = {
         let map = read_map();
         match map.get(&handle) {
-            Some(ManagedObject::BrokerClient(client)) => Arc::clone(client),
-            _ => return Err("invalid or wrong-type BrokerClient handle"),
+            Some(ManagedObject::EchoClient(client)) => Arc::clone(client),
+            _ => return Err("invalid or wrong-type EchoClient handle"),
         }
     };
     Ok(f(&client))
@@ -329,13 +329,13 @@ pub fn with_broker_client<R>(
 /// Runs a `CadenceEngine::sync_with` call borrowing `cadence`, `broker_client`, and `app_key`
 /// completely outside the global arena lock (never removing handles from the map).
 #[cfg(not(target_arch = "wasm32"))]
-pub fn with_cadence_broker_and_app_key<R>(
+pub fn with_cadence_echo_and_app_key<R>(
     cadence_handle: CantusHandle,
-    broker_client_handle: CantusHandle,
+    echo_client_handle: CantusHandle,
     app_key_handle: CantusHandle,
-    f: impl FnOnce(&mut CadenceHandleState, &BrokerClient, &AppKey) -> R,
+    f: impl FnOnce(&mut CadenceHandleState, &EchoClient, &AppKey) -> R,
 ) -> Result<R, &'static str> {
-    if cadence_handle == broker_client_handle || cadence_handle == app_key_handle {
+    if cadence_handle == echo_client_handle || cadence_handle == app_key_handle {
         return Err("handles must be distinct");
     }
     let (cadence, client, app_key) = {
@@ -343,8 +343,8 @@ pub fn with_cadence_broker_and_app_key<R>(
         let Some(ManagedObject::CadenceEngine(eng)) = map.get(&cadence_handle) else {
             return Err("invalid or wrong-type CadenceEngine handle");
         };
-        let Some(ManagedObject::BrokerClient(cli)) = map.get(&broker_client_handle) else {
-            return Err("invalid or wrong-type BrokerClient handle");
+        let Some(ManagedObject::EchoClient(cli)) = map.get(&echo_client_handle) else {
+            return Err("invalid or wrong-type EchoClient handle");
         };
         let Some(ManagedObject::AppKey(ak)) = map.get(&app_key_handle) else {
             return Err("invalid or wrong-type AppKey handle");
@@ -397,8 +397,8 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    use cantus_core::{DeviceId, OctaveId, OpusId};
     use cantus_fermata::{FermataError, HybridKeyPair, SigningKeyPair, StreamMember};
+    use cantus_tonic::{DeviceId, OctaveId, OpusId};
 
     use super::*;
 

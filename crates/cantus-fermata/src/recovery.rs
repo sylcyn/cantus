@@ -5,9 +5,9 @@
 
 use core::fmt;
 
-use cantus_core::SecretBytes;
-use cantus_core::codec::{WireDecoder, WireEncoder};
-use cantus_core::secret::{ct_eq, zeroize_slice};
+use cantus_tonic::SecretBytes;
+use cantus_tonic::codec::{WireDecoder, WireEncoder};
+use cantus_tonic::secret::{ct_eq, zeroize_slice};
 
 use crate::error::FermataError;
 use crate::keys::UserMasterKey;

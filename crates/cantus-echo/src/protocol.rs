@@ -1,4 +1,4 @@
-//! Canonical binary RPC wire protocol for `cantus-broker` (Clef OPAQUE blind auth + Cadence relay).
+//! Canonical binary RPC wire protocol for `cantus-echo` (Clef OPAQUE blind auth + Cadence relay).
 
 use cantus_cadence::{SyncWireRequest, SyncWireResponse};
 use cantus_clef::{
@@ -9,14 +9,14 @@ use cantus_clef::{
     PasskeyAssertion, PasskeyCredentialRecord, PasswordCredentialRecord, SignedRosterEvent,
     UserRecord,
 };
-use cantus_core::codec::{WireDecoder, WireEncoder};
-use cantus_core::{DeviceId, GroupId, OctaveId, OpusId, UserId};
 use cantus_fermata::{Argon2Params, HybridPublicKey, VerifyingKey};
+use cantus_tonic::codec::{WireDecoder, WireEncoder};
+use cantus_tonic::{DeviceId, GroupId, OctaveId, OpusId, UserId};
 
-use crate::error::BrokerError;
+use crate::error::EchoError;
 
-const BROKER_MAGIC: &[u8; 4] = b"CNBK";
-const BROKER_WIRE_VERSION: u8 = 2;
+const ECHO_MAGIC: &[u8; 4] = b"CNBK";
+const ECHO_WIRE_VERSION: u8 = 2;
 
 const REQ_SERVER_INFO: u8 = 0x01;
 const REQ_SYNC: u8 = 0x02;
@@ -45,7 +45,7 @@ const RESP_BLIND_REGISTRATION_START: u8 = 0x93;
 const RESP_GROUP_ROSTER: u8 = 0xa0;
 const RESP_ERROR: u8 = 0xff;
 
-/// Transport security mode between [`crate::BrokerClient`] and [`crate::BrokerServer`].
+/// Transport security mode between [`crate::EchoClient`] and [`crate::EchoServer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportSecurity {
     /// Default hardened mode: mutually authenticated `cantus-fermata::channel`
@@ -57,18 +57,18 @@ pub enum TransportSecurity {
     PlaintextDev,
 }
 
-/// Public metadata returned by [`BrokerRequest::ServerInfo`].
+/// Public metadata returned by [`EchoRequest::ServerInfo`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BrokerServerInfo {
+pub struct EchoServerInfo {
     /// Four-part build version string (e.g., `"1.0.0.12"`).
     pub four_part_version: String,
-    /// Broker node's `Ed25519` transport identity key.
+    /// Echo node's `Ed25519` transport identity key.
     pub node_verifying_key: VerifyingKey,
     /// `Clef` `Opus` authority verifying key for offline `IdentityToken` verification.
     pub authority_verifying_key: VerifyingKey,
 }
 
-/// Push / long-poll wake-up event returned by [`BrokerRequest::WatchOctave`].
+/// Push / long-poll wake-up event returned by [`EchoRequest::WatchOctave`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OctaveWatchEvent {
     /// Highest server-assigned op sequence observed for this `Octave`.
@@ -83,14 +83,14 @@ pub struct OctaveWatchEvent {
     pub timed_out: bool,
 }
 
-/// Top-level canonical RPC request sent from a client to `cantus-broker`.
+/// Top-level canonical RPC request sent from a client to `cantus-echo`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BrokerRequest {
-    /// Queries broker version and public verifying keys.
+pub enum EchoRequest {
+    /// Queries echo version and public verifying keys.
     ServerInfo,
     /// Authenticates this TCP connection with an already-issued signed [`IdentityToken`].
     ///
-    /// Expiration and future-`iat` checks are enforced strictly against the broker's own clock.
+    /// Expiration and future-`iat` checks are enforced strictly against the echo's own clock.
     AuthenticateSession {
         /// Signed `Clef` identity token whose `(opus_id, octave_id, user_id)` binds this connection.
         token: IdentityToken,
@@ -194,11 +194,11 @@ pub enum BrokerRequest {
     },
 }
 
-/// Top-level canonical RPC response returned by `cantus-broker`.
+/// Top-level canonical RPC response returned by `cantus-echo`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BrokerResponse {
-    /// Broker metadata and public keys.
-    ServerInfo(BrokerServerInfo),
+pub enum EchoResponse {
+    /// Echo metadata and public keys.
+    ServerInfo(EchoServerInfo),
     /// Wrapped blind `Cadence` [`SyncWireResponse`].
     Sync(SyncWireResponse),
     /// Empty acknowledgment.
@@ -222,16 +222,16 @@ pub enum BrokerResponse {
 fn read_fixed<const N: usize>(
     dec: &mut WireDecoder<'_>,
     label: &str,
-) -> Result<[u8; N], BrokerError> {
+) -> Result<[u8; N], EchoError> {
     dec.read_bytes()?
         .try_into()
-        .map_err(|_| BrokerError::Protocol(format!("invalid {label} length")))
+        .map_err(|_| EchoError::Protocol(format!("invalid {label} length")))
 }
 
 fn encode_blind_registration(
     enc: &mut WireEncoder,
     p: &BlindRegistrationPayload,
-) -> Result<(), BrokerError> {
+) -> Result<(), EchoError> {
     enc.write_id16(p.user.user_id.as_bytes());
     enc.write_id16(p.user.opus_id.as_bytes());
     enc.write_id16(p.user.octave_id.as_bytes());
@@ -256,7 +256,7 @@ fn encode_blind_registration(
 
 fn decode_blind_registration(
     dec: &mut WireDecoder<'_>,
-) -> Result<BlindRegistrationPayload, BrokerError> {
+) -> Result<BlindRegistrationPayload, EchoError> {
     let user_id = UserId::from_bytes(dec.read_id16()?);
     let opus_id = OpusId::from_bytes(dec.read_id16()?);
     let octave_id = OctaveId::from_bytes(dec.read_id16()?);
@@ -304,7 +304,7 @@ fn decode_blind_registration(
     })
 }
 
-fn encode_group_record(enc: &mut WireEncoder, g: &GroupRecord) -> Result<(), BrokerError> {
+fn encode_group_record(enc: &mut WireEncoder, g: &GroupRecord) -> Result<(), EchoError> {
     enc.write_id16(g.group_id.as_bytes());
     enc.write_id16(g.opus_id.as_bytes());
     enc.write_id16(g.octave_id.as_bytes());
@@ -315,7 +315,7 @@ fn encode_group_record(enc: &mut WireEncoder, g: &GroupRecord) -> Result<(), Bro
     Ok(())
 }
 
-fn decode_group_record(dec: &mut WireDecoder<'_>) -> Result<GroupRecord, BrokerError> {
+fn decode_group_record(dec: &mut WireDecoder<'_>) -> Result<GroupRecord, EchoError> {
     let group_id = GroupId::from_bytes(dec.read_id16()?);
     let opus_id = OpusId::from_bytes(dec.read_id16()?);
     let octave_id = OctaveId::from_bytes(dec.read_id16()?);
@@ -337,7 +337,7 @@ fn decode_group_record(dec: &mut WireDecoder<'_>) -> Result<GroupRecord, BrokerE
 fn encode_opaque_challenge(
     enc: &mut WireEncoder,
     ch: &OpaqueLoginChallenge,
-) -> Result<(), BrokerError> {
+) -> Result<(), EchoError> {
     enc.write_bytes(&ch.challenge_id)?;
     enc.write_id16(ch.user_id.as_bytes());
     enc.write_id16(ch.opus_id.as_bytes());
@@ -355,7 +355,7 @@ fn encode_opaque_challenge(
     Ok(())
 }
 
-fn decode_opaque_challenge(dec: &mut WireDecoder<'_>) -> Result<OpaqueLoginChallenge, BrokerError> {
+fn decode_opaque_challenge(dec: &mut WireDecoder<'_>) -> Result<OpaqueLoginChallenge, EchoError> {
     let challenge_id = read_fixed::<16>(dec, "challenge_id")?;
     let user_id = UserId::from_bytes(dec.read_id16()?);
     let opus_id = OpusId::from_bytes(dec.read_id16()?);
@@ -390,13 +390,13 @@ fn decode_opaque_challenge(dec: &mut WireDecoder<'_>) -> Result<OpaqueLoginChall
     })
 }
 
-impl BrokerRequest {
+impl EchoRequest {
     /// Encodes this request into canonical binary bytes.
     #[allow(clippy::too_many_lines)]
-    pub fn encode(&self) -> Result<Vec<u8>, BrokerError> {
+    pub fn encode(&self) -> Result<Vec<u8>, EchoError> {
         let mut enc = WireEncoder::new();
-        enc.write_bytes(BROKER_MAGIC)?;
-        enc.write_u8(BROKER_WIRE_VERSION);
+        enc.write_bytes(ECHO_MAGIC)?;
+        enc.write_u8(ECHO_WIRE_VERSION);
         match self {
             Self::ServerInfo => enc.write_u8(REQ_SERVER_INFO),
             Self::AuthenticateSession { token } => {
@@ -543,14 +543,12 @@ impl BrokerRequest {
         Ok(enc.finish())
     }
 
-    /// Decodes a canonical binary [`BrokerRequest`].
+    /// Decodes a canonical binary [`EchoRequest`].
     #[allow(clippy::too_many_lines)]
-    pub fn decode(bytes: &[u8]) -> Result<Self, BrokerError> {
+    pub fn decode(bytes: &[u8]) -> Result<Self, EchoError> {
         let mut dec = WireDecoder::new(bytes);
-        if dec.read_bytes()? != BROKER_MAGIC || dec.read_u8()? != BROKER_WIRE_VERSION {
-            return Err(BrokerError::Protocol(
-                "invalid broker wire header".to_owned(),
-            ));
+        if dec.read_bytes()? != ECHO_MAGIC || dec.read_u8()? != ECHO_WIRE_VERSION {
+            return Err(EchoError::Protocol("invalid echo wire header".to_owned()));
         }
         let req = match dec.read_u8()? {
             REQ_SERVER_INFO => Self::ServerInfo,
@@ -696,8 +694,8 @@ impl BrokerRequest {
                 group_id: GroupId::from_bytes(dec.read_id16()?),
             },
             tag => {
-                return Err(BrokerError::Protocol(format!(
-                    "unknown broker request tag 0x{tag:02x}"
+                return Err(EchoError::Protocol(format!(
+                    "unknown echo request tag 0x{tag:02x}"
                 )));
             }
         };
@@ -706,13 +704,13 @@ impl BrokerRequest {
     }
 }
 
-impl BrokerResponse {
+impl EchoResponse {
     /// Encodes this response into canonical binary bytes.
     #[allow(clippy::too_many_lines)]
-    pub fn encode(&self) -> Result<Vec<u8>, BrokerError> {
+    pub fn encode(&self) -> Result<Vec<u8>, EchoError> {
         let mut enc = WireEncoder::new();
-        enc.write_bytes(BROKER_MAGIC)?;
-        enc.write_u8(BROKER_WIRE_VERSION);
+        enc.write_bytes(ECHO_MAGIC)?;
+        enc.write_u8(ECHO_WIRE_VERSION);
         match self {
             Self::ServerInfo(info) => {
                 enc.write_u8(RESP_SERVER_INFO);
@@ -776,7 +774,7 @@ impl BrokerResponse {
             Self::GroupRoster(events) => {
                 enc.write_u8(RESP_GROUP_ROSTER);
                 let count = u32::try_from(events.len())
-                    .map_err(|_| BrokerError::Protocol("too many roster events".to_owned()))?;
+                    .map_err(|_| EchoError::Protocol("too many roster events".to_owned()))?;
                 enc.write_array_header(count);
                 for ev in events {
                     enc.write_bytes(&ev.to_bytes()?)?;
@@ -790,21 +788,19 @@ impl BrokerResponse {
         Ok(enc.finish())
     }
 
-    /// Decodes a canonical binary [`BrokerResponse`].
+    /// Decodes a canonical binary [`EchoResponse`].
     #[allow(clippy::too_many_lines)]
-    pub fn decode(bytes: &[u8]) -> Result<Self, BrokerError> {
+    pub fn decode(bytes: &[u8]) -> Result<Self, EchoError> {
         let mut dec = WireDecoder::new(bytes);
-        if dec.read_bytes()? != BROKER_MAGIC || dec.read_u8()? != BROKER_WIRE_VERSION {
-            return Err(BrokerError::Protocol(
-                "invalid broker wire header".to_owned(),
-            ));
+        if dec.read_bytes()? != ECHO_MAGIC || dec.read_u8()? != ECHO_WIRE_VERSION {
+            return Err(EchoError::Protocol("invalid echo wire header".to_owned()));
         }
         let resp = match dec.read_u8()? {
             RESP_SERVER_INFO => {
                 let four_part_version = dec.read_str()?.to_owned();
                 let node_vk = read_fixed::<32>(&mut dec, "node key")?;
                 let auth_vk = read_fixed::<32>(&mut dec, "authority key")?;
-                Self::ServerInfo(BrokerServerInfo {
+                Self::ServerInfo(EchoServerInfo {
                     four_part_version,
                     node_verifying_key: VerifyingKey::from_bytes(node_vk),
                     authority_verifying_key: VerifyingKey::from_bytes(auth_vk),
@@ -893,8 +889,8 @@ impl BrokerResponse {
             }
             RESP_ERROR => Self::Error(dec.read_str()?.to_owned()),
             tag => {
-                return Err(BrokerError::Protocol(format!(
-                    "unknown broker response tag 0x{tag:02x}"
+                return Err(EchoError::Protocol(format!(
+                    "unknown echo response tag 0x{tag:02x}"
                 )));
             }
         };

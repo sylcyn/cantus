@@ -3,8 +3,8 @@
 
 use std::collections::BTreeMap;
 
-use cantus_core::secret::ct_eq;
 use cantus_fermata::{SigningKeyPair, VerifyingKey, random_array};
+use cantus_tonic::secret::ct_eq;
 
 use crate::error::ClefError;
 use crate::federation::FederatedIdentity;
@@ -245,7 +245,7 @@ pub fn begin_oidc_login(config: &OidcProviderConfig) -> Result<PendingOidcLogin,
 
 /// Signs an RFC 8037 `EdDSA` compact JWT (`header.payload.signature`) from [`OidcClaims`].
 ///
-/// Useful both when `cantus-broker` acts as an OIDC Provider and in end-to-end tests.
+/// Useful both when `cantus-echo` acts as an OIDC Provider and in end-to-end tests.
 pub fn sign_oidc_eddsa_jwt(
     claims: &OidcClaims,
     signing_key: &SigningKeyPair,

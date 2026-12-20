@@ -1,5 +1,5 @@
 [package]
-name = "cantus-broker"
+name = "cantus-echo"
 description = "Standalone Clef identity node and blind Cadence encrypted sync relay."
 version.workspace = true
 edition.workspace = true
@@ -9,7 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-cantus-core = { workspace = true }
+cantus-tonic = { workspace = true }
 cantus-fermata = { workspace = true }
 cantus-clef = { workspace = true, features = ["sqlite"] }
 cantus-cadence = { workspace = true, features = ["sqlite", "lan-p2p"] }

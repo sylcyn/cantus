@@ -11,9 +11,11 @@ pub mod query;
 pub mod registry;
 pub mod retention;
 pub mod sinks;
+pub mod trace;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use async_sink::{AsyncAuditSink, BackpressurePolicy};
+pub use cantus_tonic::{SpanId, TraceId};
 pub use domain::{
     AuditBundle, AuditChainTip, AuditCheckpoint, AuditEvent, AuditPayloadMode, AuditSeverity,
     PrunedRangeSummary, SignedAuditEntry, verify_audit_chain, verify_no_rollback,
@@ -30,4 +32,8 @@ pub use sinks::sqlite::{MIGRATIONS as SCORE_MIGRATIONS, SharedSqliteConnection, 
 pub use sinks::{
     AuditSink, ColdBundleStore, ConsoleAuditSink, HotAuditStore, MemoryAuditSink,
     MemoryColdBundleStore,
+};
+pub use trace::{
+    AuditTrace, AuditTraceBuilder, TraceContext, TraceStatus, TraceSummary, generate_span_id,
+    generate_trace_id, summarize_trace,
 };

@@ -12,9 +12,9 @@
 //! 4. **`TransportSession`**: directional `XChaCha20-Poly1305` AEAD keys with strict monotonic `u64`
 //!    sequence counters, directional AAD bound to the final handshake hash, and optional `rekey()`.
 
-use cantus_core::SecretBytes;
-use cantus_core::codec::{WireDecoder, WireEncoder};
-use cantus_core::secret::zeroize_slice;
+use cantus_tonic::SecretBytes;
+use cantus_tonic::codec::{WireDecoder, WireEncoder};
+use cantus_tonic::secret::zeroize_slice;
 
 use crate::error::FermataError;
 use crate::keys::{SigningKeyPair, VerifyingKey};
@@ -509,9 +509,9 @@ mod tests {
         let client_vk = client_id.verifying_key();
         let server_vk = server_id.verifying_key();
 
-        let (init, msg1) = ChannelInitiator::start(client_id, b"cantus-broker", Some(server_vk))?;
+        let (init, msg1) = ChannelInitiator::start(client_id, b"cantus-echo", Some(server_vk))?;
         let (resp, msg2) =
-            ChannelResponder::accept(&server_id, b"cantus-broker", &msg1, Some(client_vk))?;
+            ChannelResponder::accept(&server_id, b"cantus-echo", &msg1, Some(client_vk))?;
         let (msg3, mut client_sess) = init.finish(&msg2)?;
         let mut server_sess = resp.finish(&msg3)?;
 

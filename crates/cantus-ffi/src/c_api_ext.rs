@@ -17,10 +17,10 @@ use cantus_clef::{
     ClefError, ClefService, ClefStore, IdentityToken, MemoryClefStore, PendingPasswordLogin,
     RegisterUserRequest, UserProfile, Username,
 };
-use cantus_core::{DeviceId, OctaveId, OpusId, RecordId, UserId};
 #[cfg(feature = "fast-test-kdf")]
 use cantus_fermata::Argon2Params;
 use cantus_fermata::{EpochKey, HybridKeyPair, SigningKeyPair, StreamMember, StreamSession};
+use cantus_tonic::{DeviceId, OctaveId, OpusId, RecordId, UserId};
 
 use crate::arena::{
     self, CadenceHandleState, CantusHandle, ClefBackend, ClefHandleState, ManagedObject,
@@ -259,7 +259,7 @@ pub extern "C" fn cantus_clef_open_sqlite(
         let path = read_str(db_path_ptr, db_path_len)?;
         let store = SqliteClefStore::open_file(path).map_err(map_clef_err)?;
         let key_path = std::path::PathBuf::from(format!("{path}.keys"));
-        let bundle = cantus_broker::BrokerKeyBundle::load_or_create_unsealed(&key_path)
+        let bundle = cantus_echo::EchoKeyBundle::load_or_create_unsealed(&key_path)
             .map_err(|e| (CantusStatus::CryptoError, e.to_string()))?;
         let svc = apply_optional_fast_kdf(
             ClefService::new(store, bundle.authority_keypair, bundle.totp_seal_key)
@@ -294,7 +294,7 @@ fn clef_register_impl<S: ClefStore>(
     };
     let res = svc.register_user(&req, now_ms);
     let mut pw_bytes = req.password.into_bytes();
-    cantus_core::secret::zeroize_slice(&mut pw_bytes);
+    cantus_tonic::secret::zeroize_slice(&mut pw_bytes);
     let reg = res.map_err(map_clef_err)?;
     let kit_str = reg.recovery_kit.to_printable();
     Ok((reg.user_id, reg.master_key, kit_str))

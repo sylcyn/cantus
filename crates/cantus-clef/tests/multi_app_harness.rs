@@ -10,11 +10,11 @@ use cantus_clef::{
     replay_and_verify_roster, unwrap_epoch_key_grant, unwrap_umk_with_passkey_prf,
     wrap_umk_with_passkey_prf,
 };
-use cantus_core::RecordId;
 use cantus_fermata::{
     Argon2Params, EnvelopeContext, EpochKey, FermataError, HybridKeyPair, PaddingProfile,
     RecoveryKit, SigningKeyPair, VaultEnvelope, VaultRecipient, random_array,
 };
+use cantus_tonic::RecordId;
 
 const FAST_ARGON2: Argon2Params = Argon2Params {
     memory_kib: 1_024,
@@ -398,9 +398,9 @@ fn sqlite_persistent_file_migrations_are_idempotent() -> Result<(), ClefError> {
 #[test]
 fn clef_pure_rust_migrations_render_both_sqlite_and_postgres() -> Result<(), ClefError> {
     let sqlite_sql =
-        cantus_clef::adapters::migrations::preview_full_sql(cantus_core::SqlDialect::Sqlite)?;
+        cantus_clef::adapters::migrations::preview_full_sql(cantus_tonic::SqlDialect::Sqlite)?;
     let pg_sql =
-        cantus_clef::adapters::migrations::preview_full_sql(cantus_core::SqlDialect::Postgres)?;
+        cantus_clef::adapters::migrations::preview_full_sql(cantus_tonic::SqlDialect::Postgres)?;
 
     assert!(sqlite_sql.contains("CREATE TABLE IF NOT EXISTS clef_users"));
     assert!(sqlite_sql.contains("disabled INTEGER NOT NULL DEFAULT 0"));
@@ -416,7 +416,7 @@ fn clef_pure_rust_migrations_render_both_sqlite_and_postgres() -> Result<(), Cle
 #[cfg(feature = "sqlite")]
 #[test]
 fn shared_sqlite_db_coexists_with_app_migrations_and_supports_rollback() -> Result<(), ClefError> {
-    use cantus_core::{MigrationBuilder, MigrationSpec};
+    use cantus_tonic::{MigrationBuilder, MigrationSpec};
 
     fn todo_up(m: &mut MigrationBuilder) {
         // Downstream app even uses a generic `users` table name with zero collision against `clef_users`!
@@ -504,7 +504,7 @@ fn clef_schema_snapshot_describes_all_tables_and_indexes() -> Result<(), ClefErr
 #[cfg(feature = "sqlite")]
 #[test]
 fn inspect_migrations_and_shared_connection_work_end_to_end() -> Result<(), ClefError> {
-    use cantus_core::{MigrationBuilder, MigrationSpec, MigrationStatus, RecordFilter};
+    use cantus_tonic::{MigrationBuilder, MigrationSpec, MigrationStatus, RecordFilter};
 
     fn notes_up(m: &mut MigrationBuilder) {
         m.create_table("app_notes", |t| {
@@ -984,7 +984,7 @@ fn clef_round3_sealed_challenges_caps_audience_and_peer_throttling() -> Result<(
     let totp_seal = EpochKey::generate(1)?;
     let svc = ClefService::new(store, auth_kp, totp_seal)
         .with_argon2_params(FAST_ARGON2)
-        .with_token_audience("cantus-broker");
+        .with_token_audience("cantus-echo");
     let t0: u64 = 1_767_200_000_000;
     svc.bootstrap_default_workspace(t0)?;
 
@@ -1114,7 +1114,7 @@ fn clef_round3_sealed_challenges_caps_audience_and_peer_throttling() -> Result<(
     )?;
     let (proof_legit, _) = p_legit.finish_with_floor(&ch_legit, None, FAST_ARGON2)?;
     let sess = svc.finish_password_login_for_client(&proof_legit, Some(legit_ip), t0 + 401_050)?;
-    assert_eq!(sess.token.claims.audience.as_deref(), Some("cantus-broker"));
+    assert_eq!(sess.token.claims.audience.as_deref(), Some("cantus-echo"));
     svc.verify_session_token(&sess.token, t0 + 401_100)?;
     assert_eq!(
         sess.token

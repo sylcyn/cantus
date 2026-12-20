@@ -1,27 +1,27 @@
-//! `cantus-broker` CLI — Standalone blind identity node and encrypted sync relay executable.
+//! `cantus-echo` CLI — Standalone blind identity node and encrypted sync relay executable.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
 
-use cantus_broker::{
-    BROKER_MIGRATION_COMPONENT, BROKER_MIGRATIONS, BrokerConfig, BrokerKeyBundle, BrokerRelayStore,
-    BrokerServer,
-};
 use cantus_clef::adapters::migrations::{MIGRATION_COMPONENT, MIGRATIONS};
 use cantus_clef::adapters::sqlite::migrations::inspect_component_migrations;
+use cantus_echo::{
+    ECHO_MIGRATION_COMPONENT, ECHO_MIGRATIONS, EchoConfig, EchoKeyBundle, EchoRelayStore,
+    EchoServer,
+};
 use cantus_fermata::Argon2Params;
 
 fn print_usage() {
-    let info = cantus_core::version_info();
+    let info = cantus_tonic::version_info();
     println!(
-        "cantus-broker {info}\n\n\
+        "cantus-echo {info}\n\n\
          USAGE:\n  \
-           cantus-broker --version | -V\n  \
-           cantus-broker init-config [--out cantus-broker.toml]\n  \
-           cantus-broker serve [--config <toml>] [--bind 127.0.0.1:7443] [--db <path>] [--keys <path>] [--key-passphrase-env <VAR>] [--allow-plaintext-dev]\n  \
-           cantus-broker migrate-status --db <path>"
+           cantus-echo --version | -V\n  \
+           cantus-echo init-config [--out cantus-echo.toml]\n  \
+           cantus-echo serve [--config <toml>] [--bind 127.0.0.1:7443] [--db <path>] [--keys <path>] [--key-passphrase-env <VAR>] [--allow-plaintext-dev]\n  \
+           cantus-echo migrate-status --db <path>"
     );
 }
 
@@ -32,7 +32,7 @@ fn next_flag_value(args: &[String], idx: usize, flag: &str) -> Result<String, St
 }
 
 fn cmd_init_config(args: &[String]) -> Result<(), String> {
-    let mut out_path = PathBuf::from("cantus-broker.toml");
+    let mut out_path = PathBuf::from("cantus-echo.toml");
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -43,7 +43,7 @@ fn cmd_init_config(args: &[String]) -> Result<(), String> {
             other => return Err(format!("unknown flag for init-config: {other}")),
         }
     }
-    let toml = BrokerConfig::default().to_toml_string();
+    let toml = EchoConfig::default().to_toml_string();
     std::fs::write(&out_path, toml)
         .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
     println!("Wrote starter configuration to {}", out_path.display());
@@ -90,12 +90,12 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     }
 
     let mut cfg = if let Some(ref path) = config_path {
-        BrokerConfig::from_toml_file(path).map_err(|e| e.to_string())?
+        EchoConfig::from_toml_file(path).map_err(|e| e.to_string())?
     } else {
-        BrokerConfig {
+        EchoConfig {
             db_path: None,
             key_file: None,
-            ..BrokerConfig::default()
+            ..EchoConfig::default()
         }
     };
 
@@ -112,12 +112,12 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         cfg.allow_plaintext_dev = plain;
     }
 
-    let mut builder = BrokerServer::builder().with_config(&cfg);
+    let mut builder = EchoServer::builder().with_config(&cfg);
     if let Some(ref key_path) = cfg.key_file {
         let bundle = if let Some(ref env_name) = passphrase_env {
             let pass = std::env::var(env_name)
                 .map_err(|_| format!("passphrase env var '{env_name}' is not set"))?;
-            BrokerKeyBundle::load_or_create_sealed(
+            EchoKeyBundle::load_or_create_sealed(
                 key_path,
                 pass.as_bytes(),
                 Argon2Params::INTERACTIVE,
@@ -125,19 +125,19 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             .map_err(|e| e.to_string())?
         } else {
             eprintln!(
-                "warning: loading unsealed broker key bundle from {} (protected only by OS file permissions); \
+                "warning: loading unsealed echo key bundle from {} (protected only by OS file permissions); \
                  pass --key-passphrase-env <VAR> to encrypt keys at rest with Argon2id + Fermata",
                 key_path.display()
             );
-            BrokerKeyBundle::load_or_create_unsealed(key_path).map_err(|e| e.to_string())?
+            EchoKeyBundle::load_or_create_unsealed(key_path).map_err(|e| e.to_string())?
         };
         builder = builder.with_key_bundle(bundle);
     }
 
     let server = builder.start().map_err(|e| e.to_string())?;
-    let info = cantus_core::version_info();
+    let info = cantus_tonic::version_info();
     println!(
-        "cantus-broker {info} listening on {} (security={:?}, node_key={}, authority_key={})",
+        "cantus-echo {info} listening on {} (security={:?}, node_key={}, authority_key={})",
         server.local_addr(),
         server.security(),
         server.node_verifying_key().key_id(),
@@ -163,7 +163,7 @@ fn cmd_migrate_status(args: &[String]) -> Result<(), String> {
         }
     }
     let path = db_path.ok_or_else(|| "migrate-status requires --db <path>".to_owned())?;
-    let shared = BrokerRelayStore::open_file_connection(&path).map_err(|e| e.to_string())?;
+    let shared = EchoRelayStore::open_file_connection(&path).map_err(|e| e.to_string())?;
     let conn = shared
         .lock()
         .map_err(|_| "sqlite lock poisoned".to_owned())?;
@@ -172,7 +172,7 @@ fn cmd_migrate_status(args: &[String]) -> Result<(), String> {
     {
         println!("{report}");
     }
-    for report in inspect_component_migrations(&conn, BROKER_MIGRATION_COMPONENT, BROKER_MIGRATIONS)
+    for report in inspect_component_migrations(&conn, ECHO_MIGRATION_COMPONENT, ECHO_MIGRATIONS)
         .map_err(|e| e.to_string())?
     {
         println!("{report}");
@@ -188,7 +188,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("cantus-broker {}", cantus_core::version_info());
+        println!("cantus-echo {}", cantus_tonic::version_info());
         return ExitCode::SUCCESS;
     }
 

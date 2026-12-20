@@ -3,8 +3,8 @@
 
 use std::sync::{Arc, Mutex};
 
-use cantus_core::{OctaveId, OpusId};
 use cantus_fermata::{EpochKey, SigningKeyPair, VerifyingKey};
+use cantus_tonic::{OctaveId, OpusId, TraceId};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::async_sink::{AsyncAuditSink, BackpressurePolicy};
@@ -12,6 +12,7 @@ use crate::domain::{AuditEvent, AuditSeverity, SignedAuditEntry};
 use crate::error::ScoreError;
 use crate::retention::{RetentionPolicy, RetentionReport, execute_retention};
 use crate::sinks::{AuditSink, ColdBundleStore, HotAuditStore};
+use crate::trace::{AuditTrace, AuditTraceBuilder, TraceContext};
 
 enum PayloadSecurity {
     Unconfigured,
@@ -217,6 +218,44 @@ impl ScoreLogger {
         now_ms: u64,
     ) -> Result<Option<SignedAuditEntry>, ScoreError> {
         self.log(&AuditEvent::new(AuditSeverity::Critical, action), now_ms)
+    }
+
+    /// Starts a fluent [`AuditTraceBuilder`] for a new root trace with automatic
+    /// `<name>.started` / `<name>.completed` (or `.failed`) bookend events.
+    #[must_use]
+    pub fn trace(&self, name: impl Into<String>) -> AuditTraceBuilder<'_> {
+        AuditTraceBuilder::new_root(self, name)
+    }
+
+    /// Shorthand that immediately starts a new root [`AuditTrace`] and emits `<name>.started`.
+    pub fn start_trace(
+        &self,
+        name: impl Into<String>,
+        now_ms: u64,
+    ) -> Result<AuditTrace<'_>, ScoreError> {
+        self.trace(name).start(now_ms)
+    }
+
+    /// Starts a fluent [`AuditTraceBuilder`] attached to an existing [`TraceId`] (e.g., received
+    /// from another service, worker, or device).
+    #[must_use]
+    pub fn attach_trace(
+        &self,
+        trace_id: TraceId,
+        name: impl Into<String>,
+    ) -> AuditTraceBuilder<'_> {
+        AuditTraceBuilder::attach_trace(self, trace_id, name)
+    }
+
+    /// Starts a fluent [`AuditTraceBuilder`] for a nested child span under a [`TraceContext`]
+    /// passed from another thread, task, or process.
+    #[must_use]
+    pub fn attach_span(
+        &self,
+        parent: TraceContext,
+        name: impl Into<String>,
+    ) -> AuditTraceBuilder<'_> {
+        AuditTraceBuilder::child_of(self, parent, name, None, None)
     }
 
     /// Flushes all background sinks registered via [`ScoreLoggerBuilder::write_to_async`].

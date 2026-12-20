@@ -1,6 +1,6 @@
 //! Persistent SQLite blind relay storage + strictly in-memory ephemeral presence routing.
 //!
-//! Uses pure-Rust `cantus-core::migration::MigrationSpec` with component `"cantus-broker"`
+//! Uses pure-Rust `cantus-tonic::migration::MigrationSpec` with component `"cantus-echo"`
 //! sharing one [`SharedSqliteConnection`] alongside `"cantus-clef"`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,20 +12,20 @@ use cantus_cadence::{
     SyncTransport,
 };
 use cantus_clef::{SharedSqliteConnection, SqliteClefStore};
-use cantus_core::migration::{ColumnType, MigrationBuilder, MigrationReport, MigrationSpec};
-use cantus_core::{DeviceId, Hlc, OctaveId, OpusId, RecordId};
+use cantus_tonic::migration::{ColumnType, MigrationBuilder, MigrationReport, MigrationSpec};
+use cantus_tonic::{DeviceId, Hlc, OctaveId, OpusId, RecordId};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::error::BrokerError;
+use crate::error::EchoError;
 
-/// Migration component namespace for `cantus-broker` blind relay tables.
-pub const BROKER_MIGRATION_COMPONENT: &str = "cantus-broker";
+/// Migration component namespace for `cantus-echo` blind relay tables.
+pub const ECHO_MIGRATION_COMPONENT: &str = "cantus-echo";
 
-/// Ordered pure-Rust migration specifications owned by `cantus-broker`.
-pub const BROKER_MIGRATIONS: &[MigrationSpec] = &[
+/// Ordered pure-Rust migration specifications owned by `cantus-echo`.
+pub const ECHO_MIGRATIONS: &[MigrationSpec] = &[
     MigrationSpec {
         version: 1,
-        name: "m0001_broker_relay_init",
+        name: "m0001_echo_relay_init",
         up: up_m0001,
         down: Some(down_m0001),
     },
@@ -38,24 +38,24 @@ pub const BROKER_MIGRATIONS: &[MigrationSpec] = &[
 ];
 
 fn up_m0002(m: &mut MigrationBuilder) {
-    m.add_column("broker_durable_ops", "is_shred", ColumnType::Bool, |c| {
+    m.add_column("echo_durable_ops", "is_shred", ColumnType::Bool, |c| {
         c.not_null().default_bool(false);
     });
 }
 
 fn down_m0002(m: &mut MigrationBuilder) {
-    m.drop_column("broker_durable_ops", "is_shred");
+    m.drop_column("echo_durable_ops", "is_shred");
 }
 
 fn up_m0001(m: &mut MigrationBuilder) {
-    m.create_table("broker_scope_seq", |t| {
+    m.create_table("echo_scope_seq", |t| {
         t.blob("opus_id").not_null();
         t.blob("octave_id").not_null();
         t.int64("next_seq").not_null().default_int(0);
         t.primary_key(&["opus_id", "octave_id"]);
     });
 
-    m.create_table("broker_durable_ops", |t| {
+    m.create_table("echo_durable_ops", |t| {
         t.blob("opus_id").not_null();
         t.blob("octave_id").not_null();
         t.int64("server_seq").not_null();
@@ -67,12 +67,12 @@ fn up_m0001(m: &mut MigrationBuilder) {
         t.primary_key(&["opus_id", "octave_id", "server_seq"]);
     });
     m.create_unique_index(
-        "idx_broker_ops_dedup",
-        "broker_durable_ops",
+        "idx_echo_ops_dedup",
+        "echo_durable_ops",
         &["opus_id", "octave_id", "op_id"],
     );
 
-    m.create_table("broker_blobs", |t| {
+    m.create_table("echo_blobs", |t| {
         t.blob("opus_id").not_null();
         t.blob("octave_id").not_null();
         t.blob("chunk_hash").not_null();
@@ -82,10 +82,10 @@ fn up_m0001(m: &mut MigrationBuilder) {
 }
 
 fn down_m0001(m: &mut MigrationBuilder) {
-    m.drop_table("broker_blobs");
-    m.drop_index("idx_broker_ops_dedup");
-    m.drop_table("broker_durable_ops");
-    m.drop_table("broker_scope_seq");
+    m.drop_table("echo_blobs");
+    m.drop_index("idx_echo_ops_dedup");
+    m.drop_table("echo_durable_ops");
+    m.drop_table("echo_scope_seq");
 }
 
 const MAX_PRESENCE_ROOMS: usize = 1_024;
@@ -99,26 +99,26 @@ struct EphemeralPresenceRoom {
 }
 
 /// Blind SQLite-backed relay store + strictly in-memory ephemeral live presence hub.
-pub struct BrokerRelayStore {
+pub struct EchoRelayStore {
     conn: SharedSqliteConnection,
     presence: RwLock<BTreeMap<(OpusId, OctaveId), EphemeralPresenceRoom>>,
 }
 
-impl BrokerRelayStore {
-    /// Initializes broker relay tables on `clef_store`'s shared SQLite connection using
+impl EchoRelayStore {
+    /// Initializes echo relay tables on `clef_store`'s shared SQLite connection using
     /// component-namespaced pure-Rust migrations.
-    pub fn attach(clef_store: &SqliteClefStore) -> Result<Self, BrokerError> {
-        clef_store.apply_component_migrations(BROKER_MIGRATION_COMPONENT, BROKER_MIGRATIONS)?;
+    pub fn attach(clef_store: &SqliteClefStore) -> Result<Self, EchoError> {
+        clef_store.apply_component_migrations(ECHO_MIGRATION_COMPONENT, ECHO_MIGRATIONS)?;
         let shared = clef_store.shared_connection();
         {
             let conn = shared
                 .lock()
-                .map_err(|_| BrokerError::Storage("SQLite lock poisoned".to_owned()))?;
+                .map_err(|_| EchoError::Storage("SQLite lock poisoned".to_owned()))?;
             let mode: i64 = conn
                 .query_row("PRAGMA secure_delete = ON;", [], |row| row.get(0))
-                .map_err(|e| BrokerError::Storage(format!("enabling secure_delete failed: {e}")))?;
+                .map_err(|e| EchoError::Storage(format!("enabling secure_delete failed: {e}")))?;
             if mode != 1 {
-                return Err(BrokerError::Storage(format!(
+                return Err(EchoError::Storage(format!(
                     "secure_delete not enabled (sqlite reported mode {mode})"
                 )));
             }
@@ -129,12 +129,11 @@ impl BrokerRelayStore {
         })
     }
 
-    /// Inspects `cantus-broker` migration status without mutating the database.
+    /// Inspects `cantus-echo` migration status without mutating the database.
     pub fn inspect_migrations(
         clef_store: &SqliteClefStore,
-    ) -> Result<Vec<MigrationReport>, BrokerError> {
-        Ok(clef_store
-            .inspect_component_migrations(BROKER_MIGRATION_COMPONENT, BROKER_MIGRATIONS)?)
+    ) -> Result<Vec<MigrationReport>, EchoError> {
+        Ok(clef_store.inspect_component_migrations(ECHO_MIGRATION_COMPONENT, ECHO_MIGRATIONS)?)
     }
 
     /// Subscribes `device_id` to in-memory ephemeral cursor broadcasts for `(opus_id, octave_id)`.
@@ -151,7 +150,7 @@ impl BrokerRelayStore {
         let key = (opus_id, octave_id);
         if !rooms.contains_key(&key) && rooms.len() >= MAX_PRESENCE_ROOMS {
             return Err(CadenceError::Transport(
-                "broker presence room limit reached".to_owned(),
+                "echo presence room limit reached".to_owned(),
             ));
         }
         let room = rooms.entry(key).or_default();
@@ -159,7 +158,7 @@ impl BrokerRelayStore {
             && room.subscribed_devices.len() >= MAX_PRESENCE_DEVICES_PER_ROOM
         {
             return Err(CadenceError::Transport(
-                "broker presence room device limit reached".to_owned(),
+                "echo presence room device limit reached".to_owned(),
             ));
         }
         room.subscribed_devices.insert(device_id);
@@ -172,16 +171,16 @@ impl BrokerRelayStore {
     }
 
     /// Opens an in-memory SQLite connection tuned for WAL/FK semantics.
-    pub fn open_in_memory_connection() -> Result<SharedSqliteConnection, BrokerError> {
+    pub fn open_in_memory_connection() -> Result<SharedSqliteConnection, EchoError> {
         let conn = Connection::open_in_memory()
-            .map_err(|e| BrokerError::Storage(format!("open in-memory sqlite failed: {e}")))?;
+            .map_err(|e| EchoError::Storage(format!("open in-memory sqlite failed: {e}")))?;
         Ok(Arc::new(Mutex::new(conn)))
     }
 
     /// Opens a persistent file-backed SQLite connection.
-    pub fn open_file_connection(path: &Path) -> Result<SharedSqliteConnection, BrokerError> {
+    pub fn open_file_connection(path: &Path) -> Result<SharedSqliteConnection, EchoError> {
         let conn = Connection::open(path)
-            .map_err(|e| BrokerError::Storage(format!("open sqlite file failed: {e}")))?;
+            .map_err(|e| EchoError::Storage(format!("open sqlite file failed: {e}")))?;
         Ok(Arc::new(Mutex::new(conn)))
     }
 }
@@ -192,7 +191,7 @@ fn to_arr<const N: usize>(bytes: &[u8]) -> Result<[u8; N], CadenceError> {
         .map_err(|_| CadenceError::Storage(format!("invalid {N}-byte column length")))
 }
 
-impl SyncTransport for BrokerRelayStore {
+impl SyncTransport for EchoRelayStore {
     fn push_ops(
         &self,
         opus_id: OpusId,
@@ -215,7 +214,7 @@ impl SyncTransport for BrokerRelayStore {
 
             let existing_seq: Option<i64> = tx
                 .query_row(
-                    "SELECT server_seq FROM broker_durable_ops
+                    "SELECT server_seq FROM echo_durable_ops
                      WHERE opus_id = ?1 AND octave_id = ?2 AND op_id = ?3",
                     params![
                         opus_id.as_bytes().as_slice(),
@@ -234,7 +233,7 @@ impl SyncTransport for BrokerRelayStore {
 
             let current_seq: i64 = tx
                 .query_row(
-                    "SELECT next_seq FROM broker_scope_seq WHERE opus_id = ?1 AND octave_id = ?2",
+                    "SELECT next_seq FROM echo_scope_seq WHERE opus_id = ?1 AND octave_id = ?2",
                     params![
                         opus_id.as_bytes().as_slice(),
                         octave_id.as_bytes().as_slice(),
@@ -247,7 +246,7 @@ impl SyncTransport for BrokerRelayStore {
 
             let assigned = current_seq.cast_unsigned().saturating_add(1);
             tx.execute(
-                "INSERT INTO broker_scope_seq (opus_id, octave_id, next_seq)
+                "INSERT INTO echo_scope_seq (opus_id, octave_id, next_seq)
                  VALUES (?1, ?2, ?3)
                  ON CONFLICT(opus_id, octave_id) DO UPDATE SET next_seq = excluded.next_seq",
                 params![
@@ -259,7 +258,7 @@ impl SyncTransport for BrokerRelayStore {
             .map_err(|e| CadenceError::Storage(format!("seq update failed: {e}")))?;
 
             tx.execute(
-                "INSERT INTO broker_durable_ops
+                "INSERT INTO echo_durable_ops
                  (opus_id, octave_id, server_seq, op_id, record_id, device_id, hlc, fermata_envelope, is_shred)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
@@ -298,7 +297,7 @@ impl SyncTransport for BrokerRelayStore {
         let mut stmt = conn
             .prepare(
                 "SELECT server_seq, op_id, record_id, device_id, hlc, fermata_envelope, is_shred
-                 FROM broker_durable_ops
+                 FROM echo_durable_ops
                  WHERE opus_id = ?1 AND octave_id = ?2 AND server_seq > ?3
                  ORDER BY server_seq ASC
                  LIMIT ?4",
@@ -401,7 +400,7 @@ impl SyncTransport for BrokerRelayStore {
             .map_err(|_| CadenceError::Storage("SQLite lock poisoned".to_owned()))?;
         // Content-addressed blob chunks are write-once so an existing hash cannot be overwritten.
         conn.execute(
-            "INSERT OR IGNORE INTO broker_blobs (opus_id, octave_id, chunk_hash, fermata_envelope)
+            "INSERT OR IGNORE INTO echo_blobs (opus_id, octave_id, chunk_hash, fermata_envelope)
              VALUES (?1, ?2, ?3, ?4)",
             params![
                 chunk.opus_id.as_bytes().as_slice(),
@@ -426,7 +425,7 @@ impl SyncTransport for BrokerRelayStore {
             .map_err(|_| CadenceError::Storage("SQLite lock poisoned".to_owned()))?;
         let env: Option<Vec<u8>> = conn
             .query_row(
-                "SELECT fermata_envelope FROM broker_blobs
+                "SELECT fermata_envelope FROM echo_blobs
                  WHERE opus_id = ?1 AND octave_id = ?2 AND chunk_hash = ?3",
                 params![
                     opus_id.as_bytes().as_slice(),
@@ -461,7 +460,7 @@ impl SyncTransport for BrokerRelayStore {
             .map_err(|e| CadenceError::Storage(format!("begin purge tx failed: {e}")))?;
         let anchor: Option<(i64, i64)> = tx
             .query_row(
-                "SELECT server_seq, is_shred FROM broker_durable_ops
+                "SELECT server_seq, is_shred FROM echo_durable_ops
                  WHERE opus_id = ?1 AND octave_id = ?2 AND record_id = ?3 AND op_id = ?4",
                 params![
                     opus_id.as_bytes().as_slice(),
@@ -481,7 +480,7 @@ impl SyncTransport for BrokerRelayStore {
         }
         let deleted = tx
             .execute(
-                "DELETE FROM broker_durable_ops
+                "DELETE FROM echo_durable_ops
                  WHERE opus_id = ?1 AND octave_id = ?2 AND record_id = ?3 AND server_seq < ?4",
                 params![
                     opus_id.as_bytes().as_slice(),

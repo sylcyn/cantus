@@ -7,7 +7,7 @@ import {
   type CantusNativeBridge,
 } from "./native.ts";
 
-/** Global soft-delete filter values aligned with cantus-core::RecordFilter. */
+/** Global soft-delete filter values aligned with cantus-tonic::RecordFilter. */
 export const RecordFilter = {
   Active: "active",
   Trashed: "trashed",

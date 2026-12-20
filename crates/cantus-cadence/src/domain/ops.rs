@@ -1,11 +1,11 @@
 //! Canonical replicated sync operations and `Fermata`-sealed blind relay op envelopes.
 
-use cantus_core::codec::{WireDecoder, WireEncoder};
-use cantus_core::{DeviceId, Hlc, OctaveId, OpusId, RecordId};
 use cantus_fermata::{
     EnvelopeContext, EpochKey, PaddingProfile, VaultEnvelope, VaultRecipient, blake3_hash,
     blake3_keyed_hash, kdf_derive_key,
 };
+use cantus_tonic::codec::{WireDecoder, WireEncoder};
+use cantus_tonic::{DeviceId, Hlc, OctaveId, OpusId, RecordId};
 
 use crate::domain::record::{ConflictPolicy, FieldValue};
 use crate::domain::text_crdt::TextOp;
@@ -55,7 +55,7 @@ impl OpId {
     pub fn from_canonical_op_keyed(epoch_key: &EpochKey, op_bytes: &[u8]) -> Self {
         let mut mac_key = kdf_derive_key(OP_ID_KEY_CTX, epoch_key.as_bytes());
         let digest = blake3_keyed_hash(&mac_key, op_bytes);
-        cantus_core::secret::zeroize_slice(&mut mac_key);
+        cantus_tonic::secret::zeroize_slice(&mut mac_key);
         let mut out = [0u8; 16];
         out.copy_from_slice(&digest[..16]);
         Self(out)
@@ -251,7 +251,7 @@ impl SyncOp {
         };
         let fermata_envelope =
             VaultEnvelope::seal(&ctx, &raw, &[VaultRecipient::Epoch(epoch_key)], padding);
-        cantus_core::secret::zeroize_slice(&mut raw);
+        cantus_tonic::secret::zeroize_slice(&mut raw);
 
         Ok(EncryptedOpEnvelope {
             op_id,
@@ -307,7 +307,7 @@ impl EncryptedOpEnvelope {
         let expected_keyed = OpId::from_canonical_op_keyed(epoch_key, &pt);
         let expected_legacy = OpId::from_canonical_op(&pt);
         let op = SyncOp::from_canonical_bytes(&pt);
-        cantus_core::secret::zeroize_slice(&mut pt);
+        cantus_tonic::secret::zeroize_slice(&mut pt);
         // Accept current keyed v2 OpIds AND read-only legacy v1 unkeyed OpIds (both remain
         // strictly AAD-authenticated via `op_aad_version(&self.op_id, self.is_shred)`).
         if self.op_id != expected_keyed && self.op_id != expected_legacy {

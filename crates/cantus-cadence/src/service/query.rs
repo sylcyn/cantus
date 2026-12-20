@@ -6,8 +6,8 @@ use core::cmp::Ordering;
 use core::marker::PhantomData;
 use std::collections::{BTreeMap, BTreeSet};
 
-use cantus_core::{RecordFilter, RecordId};
 use cantus_fermata::EpochKey;
+use cantus_tonic::{RecordFilter, RecordId};
 
 use crate::domain::entity::{CantusEntity, EntityReader, IntoFieldValue};
 use crate::domain::record::{FieldValue, RecordState};

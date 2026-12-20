@@ -3,9 +3,9 @@
 //! Applications verify identity, `Opus`/`Octave` scope, group memberships, and expiration
 //! locally in microseconds with zero network calls.
 
-use cantus_core::codec::{WireDecoder, WireEncoder};
-use cantus_core::{GroupId, OctaveId, OpusId, UserId};
 use cantus_fermata::{KeyId, SigningKeyPair, VerifyingKey};
+use cantus_tonic::codec::{WireDecoder, WireEncoder};
+use cantus_tonic::{GroupId, OctaveId, OpusId, UserId};
 
 use crate::error::ClefError;
 
@@ -33,7 +33,7 @@ pub struct IdentityClaims {
     pub issued_at_ms: u64,
     /// Token expiration timestamp in Unix milliseconds.
     pub expires_at_ms: u64,
-    /// Optional target service/app audience (e.g., `Some("cantus-broker")` or `Some("app:todo")`)
+    /// Optional target service/app audience (e.g., `Some("cantus-echo")` or `Some("app:todo")`)
     /// bound into the `Ed25519` signature to prevent cross-service token replay.
     pub audience: Option<String>,
 }
@@ -260,7 +260,7 @@ mod tests {
             groups: vec![admins],
             issued_at_ms: 1_000,
             expires_at_ms: 5_000,
-            audience: Some("cantus-broker".to_owned()),
+            audience: Some("cantus-echo".to_owned()),
         };
 
         let token = IdentityToken::sign(claims, &authority)?;
@@ -272,7 +272,7 @@ mod tests {
             &authority.verifying_key(),
             OpusId::DEFAULT,
             OctaveId::DEFAULT,
-            "cantus-broker",
+            "cantus-echo",
             2_500,
         )?;
         assert_eq!(

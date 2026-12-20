@@ -1,10 +1,10 @@
 //! Transport-agnostic dual-channel sync port (`SyncTransport`).
 //!
 //! Decouples `CadenceEngine`'s deterministic CRDT & presence protocol from the underlying wire
-//! transport—allowing Phase 1 Blind Relays (`cantus-broker`), Phase 2 Local LAN P2P (blinded mDNS
+//! transport—allowing Phase 1 Blind Relays (`cantus-echo`), Phase 2 Local LAN P2P (blinded mDNS
 //! + Noise), and air-gapped file exchange to share the exact same sync logic.
 
-use cantus_core::{DeviceId, OctaveId, OpusId, RecordId};
+use cantus_tonic::{DeviceId, OctaveId, OpusId, RecordId};
 
 use crate::domain::blobs::EncryptedBlobChunk;
 use crate::domain::ops::{EncryptedOpEnvelope, OpId};

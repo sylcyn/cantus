@@ -1,6 +1,6 @@
 using System.Text;
 using Cantus;
-using Cantus.Broker;
+using Cantus.Echo;
 using Cantus.Cadence;
 using Cantus.Clef;
 using Cantus.Core;
@@ -159,11 +159,11 @@ Assert(c1.GetRecordStatus(syncAppKey, recordId) == RecordLifecycleStatus.Active,
 c1.Shred(syncAppKey, recordId, "notes", t0 + 290);
 Assert(c1.GetRecordStatus(syncAppKey, recordId) == RecordLifecycleStatus.Shredded, "Expected Shredded");
 
-// 7. Live encrypted TCP BrokerServer + pinned BrokerClient (async) + OPAQUE auth + Cadence sync over TCP
-using BrokerServer brokerServer = BrokerServer.StartInMemory("127.0.0.1:0");
-using BrokerClient brokerClient = await BrokerClient.ConnectAsync(brokerServer.LocalAddr, brokerServer.NodeVerifyingKey);
-using BrokerClient brokerClientB = await BrokerClient.ConnectAsync(brokerServer.LocalAddr, brokerServer.NodeVerifyingKey);
-Assert(await brokerClient.ServerVersionAsync() == fourPart, "Broker server version mismatch over TCP");
+// 7. Live encrypted TCP EchoServer + pinned EchoClient (async) + OPAQUE auth + Cadence sync over TCP
+using EchoServer EchoServer = EchoServer.StartInMemory("127.0.0.1:0");
+using EchoClient EchoClient = await EchoClient.ConnectAsync(EchoServer.LocalAddr, EchoServer.NodeVerifyingKey);
+using EchoClient EchoClientB = await EchoClient.ConnectAsync(EchoServer.LocalAddr, EchoServer.NodeVerifyingKey);
+Assert(await EchoClient.ServerVersionAsync() == fourPart, "Echo server version mismatch over TCP");
 
 byte[] tcpRec = Enumerable.Repeat((byte)0xbc, 16).ToArray();
 using CadenceClient tcpA = CadenceClient.CreateInMemory(ClefClient.DefaultId, ClefClient.DefaultId, dev1, t0);
@@ -172,19 +172,19 @@ tcpA.SetTextField(syncAppKey, tcpRec, "notes", "title", "TCP Encrypted Sync", t0
 
 // Unauthenticated sync must fail closed by default!
 bool unauthRejected = false;
-try { _ = await tcpA.SyncWithAsync(brokerClient, "tcp-a", syncAppKey, t0 + 305); }
+try { _ = await tcpA.SyncWithAsync(EchoClient, "tcp-a", syncAppKey, t0 + 305); }
 catch (CantusException) { unauthRejected = true; }
 Assert(unauthRejected, "Unauthenticated broker sync must fail closed");
 
-using RegisteredAccount brokerReg = await brokerClient.RegisterUserAsync(
+using RegisteredAccount echoReg = await EchoClient.RegisterUserAsync(
     ClefClient.DefaultId, ClefClient.DefaultId, "dotnet_tcp_alice", "Strong!Pass99#Broker", t0);
-using LoginResult brokerLogin = await brokerClient.LoginPasswordAsync(
+using LoginResult echoLogin = await EchoClient.LoginPasswordAsync(
     ClefClient.DefaultId, "dotnet_tcp_alice", "Strong!Pass99#Broker");
-await brokerClientB.AuthenticateAsync(brokerLogin.IdentityTokenBytes);
+await EchoClientB.AuthenticateAsync(echoLogin.IdentityTokenBytes);
 
-SyncStats pushTcp = await tcpA.SyncWithAsync(brokerClient, "tcp-a", syncAppKey, t0 + 310);
+SyncStats pushTcp = await tcpA.SyncWithAsync(EchoClient, "tcp-a", syncAppKey, t0 + 310);
 Assert(pushTcp.PushedOps == 1, "Expected 1 op pushed over TCP");
-SyncStats pullTcp = await tcpB.SyncWithAsync(brokerClientB, "tcp-b", syncAppKey, t0 + 320);
+SyncStats pullTcp = await tcpB.SyncWithAsync(EchoClientB, "tcp-b", syncAppKey, t0 + 320);
 Assert(pullTcp.AppliedRemoteOps == 1, "Expected 1 op applied over TCP");
 Assert(tcpB.GetTextField(syncAppKey, tcpRec, "title") == "TCP Encrypted Sync", "TCP synced field mismatch");
 
@@ -237,4 +237,4 @@ try { using var _ = ipcTodoClient.RequestAppKey("todo", t0 + 200); }
 catch (CantusException ex) when (ex.Status == CantusStatus.DecryptionFailed) { lockedRejected = true; }
 Assert(lockedRejected, "Locked Mode 2 IPC daemon must reject AppKey requests");
 
-Console.WriteLine($"[.NET OK] Cantus {CantusRuntime.VersionInfoString()} verified (Vault, Stream 0x02, Clef, Keysig, Cadence, TCP Broker, Mode 2 IPC).");
+Console.WriteLine($"[.NET OK] Cantus {CantusRuntime.VersionInfoString()} verified (Vault, Stream 0x02, Clef, Keysig, Cadence, TCP Echo, Mode 2 IPC).");

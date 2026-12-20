@@ -11,8 +11,8 @@ pub mod m0004_challenge_client_tag;
 
 use core::fmt::Write;
 
-use cantus_core::CoreError;
-use cantus_core::migration::{MigrationSpec, SchemaSnapshot, SqlDialect};
+use cantus_tonic::TonicError;
+use cantus_tonic::migration::{MigrationSpec, SchemaSnapshot, SqlDialect};
 
 /// Component key recorded in `_cantus_migrations(component, version)`.
 pub const MIGRATION_COMPONENT: &str = "cantus-clef";
@@ -26,12 +26,12 @@ pub const MIGRATIONS: &[MigrationSpec] = &[
 ];
 
 /// Computes the live [`SchemaSnapshot`] for `cantus-clef` by replaying [`MIGRATIONS`].
-pub fn schema_snapshot() -> Result<SchemaSnapshot, CoreError> {
+pub fn schema_snapshot() -> Result<SchemaSnapshot, TonicError> {
     SchemaSnapshot::from_migrations(MIGRATIONS)
 }
 
 /// Renders the complete forward DDL script for `cantus-clef` in `dialect` (dry-run / inspection).
-pub fn preview_full_sql(dialect: SqlDialect) -> Result<String, CoreError> {
+pub fn preview_full_sql(dialect: SqlDialect) -> Result<String, TonicError> {
     let mut out = String::new();
     for spec in MIGRATIONS {
         let _ = writeln!(out, "-- {}: {}", spec.version, spec.name);

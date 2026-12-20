@@ -4,7 +4,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use cantus_core::{OctaveId, OpusId, UserId};
 use cantus_fermata::{EpochKey, SigningKeyPair};
 use cantus_score::{
     AsyncAuditSink, AuditBundle, AuditEvent, AuditPayloadMode, AuditSeverity, AuditSink,
@@ -12,6 +11,7 @@ use cantus_score::{
     MemoryColdBundleStore, RetentionPolicy, ScoreError, ScoreLogger, ScoreRegistry,
     SignedAuditEntry, verify_audit_chain, verify_no_rollback,
 };
+use cantus_tonic::{OctaveId, OpusId, UserId};
 
 const DAY_MS: u64 = 86_400_000;
 
@@ -45,7 +45,7 @@ fn multi_sink_encrypted_and_opt_in_plaintext_with_tamper_and_rollback_checks()
         .encrypted_with(EpochKey::from_bytes(
             audit_key.key_id(),
             audit_key.epoch(),
-            cantus_core::SecretBytes::from_vec(audit_key.as_bytes().to_vec()),
+            cantus_tonic::SecretBytes::from_vec(audit_key.as_bytes().to_vec()),
         )?)
         .write_to(Arc::clone(&hot) as Arc<dyn cantus_score::AuditSink>)
         .write_to(console)
@@ -261,7 +261,7 @@ fn sqlite_audit_sink_persists_resumes_and_compacts_cleanly() -> Result<(), Score
         .encrypted_with(EpochKey::from_bytes(
             audit_key.key_id(),
             audit_key.epoch(),
-            cantus_core::SecretBytes::from_vec(audit_key.as_bytes().to_vec()),
+            cantus_tonic::SecretBytes::from_vec(audit_key.as_bytes().to_vec()),
         )?)
         .write_to(Arc::clone(&sink) as Arc<dyn cantus_score::AuditSink>)
         .with_retention(
@@ -514,7 +514,7 @@ fn file_cold_bundle_store_audit_query_write_to_async_and_level_shorthands() -> R
         .encrypted_with(EpochKey::from_bytes(
             audit_key.key_id(),
             audit_key.epoch(),
-            cantus_core::SecretBytes::from_vec(audit_key.as_bytes().to_vec()),
+            cantus_tonic::SecretBytes::from_vec(audit_key.as_bytes().to_vec()),
         )?)
         .write_to_async(
             Arc::clone(&hot) as Arc<dyn AuditSink>,
@@ -572,9 +572,9 @@ fn file_cold_bundle_store_audit_query_write_to_async_and_level_shorthands() -> R
     assert_eq!(bundle_files.len(), 1);
     #[cfg(windows)]
     {
-        let sid = cantus_core::os_security::windows::current_user_sid_string()
+        let sid = cantus_tonic::os_security::windows::current_user_sid_string()
             .map_err(|e| ScoreError::Storage(e.to_string()))?;
-        let sddl = cantus_core::os_security::windows::read_file_dacl_sddl(&bundle_files[0])
+        let sddl = cantus_tonic::os_security::windows::read_file_dacl_sddl(&bundle_files[0])
             .map_err(|e| ScoreError::Storage(e.to_string()))?;
         assert!(
             sddl.starts_with(&format!("O:{sid}")) && sddl.contains("D:P") && sddl.contains(&sid),
@@ -709,11 +709,11 @@ fn sqlite_audit_sink_shares_cantus_migrations_schema_and_enables_secure_delete()
 -> Result<(), ScoreError> {
     use std::sync::Mutex;
 
-    use cantus_core::SqlDialect;
-    use cantus_core::migration::migration_history_table_sql;
     use cantus_score::SqliteAuditSink;
+    use cantus_tonic::SqlDialect;
+    use cantus_tonic::migration::migration_history_table_sql;
 
-    // 1. Pre-create `_cantus_migrations` using `cantus-core`'s canonical schema (as Clef/Cadence do),
+    // 1. Pre-create `_cantus_migrations` using `cantus-tonic`'s canonical schema (as Clef/Cadence do),
     //    then attach `SqliteAuditSink::from_shared`: MUST succeed and record a 32-byte BLAKE3 checksum.
     let raw_conn =
         rusqlite::Connection::open_in_memory().map_err(|e| ScoreError::Storage(e.to_string()))?;
@@ -802,5 +802,235 @@ fn audit_bundle_binds_timestamps_and_retention_rejects_tampered_bundle() -> Resu
         logger.compact_and_prune(hot.as_ref(), &cold, 6 * DAY_MS),
         Err(ScoreError::ChainIntegrityViolation(_))
     ));
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn encrypted_traces_nested_spans_bookends_and_operator_queries() -> Result<(), ScoreError> {
+    use cantus_fermata::KeyId;
+    use cantus_score::{AuditQuery, TraceStatus};
+    use cantus_tonic::{DeviceId, SecretBytes};
+
+    let opus = OpusId::DEFAULT;
+    let octave = OctaveId::DEFAULT;
+    let signer = SigningKeyPair::generate()?;
+    let key_id = KeyId::from_bytes([0x01u8; 16]);
+    let audit_key_bytes = [0x42u8; 32];
+    let audit_key =
+        EpochKey::from_bytes(key_id, 1, SecretBytes::from_vec(audit_key_bytes.to_vec()))?;
+    let hot = Arc::new(MemoryAuditSink::new());
+    let alice = UserId::from_bytes([0x11; 16]);
+    let laptop = DeviceId::from_bytes([0x22; 16]);
+
+    let logger = ScoreLogger::builder(opus, octave, signer)
+        .encrypted_with(EpochKey::from_bytes(
+            key_id,
+            1,
+            SecretBytes::from_vec(audit_key_bytes.to_vec()),
+        )?)
+        .write_to(Arc::clone(&hot) as Arc<dyn AuditSink>)
+        .build()?;
+
+    // 1. Unrelated untrace'd event (v1 canonical encoding) should coexist cleanly.
+    let _ = logger.info("system.heartbeat", 1_000)?;
+
+    // 2. Start a root trace with automatic `.started` bookend.
+    let root = logger
+        .trace("vault.rotate_key")
+        .with_severity(AuditSeverity::Notice)
+        .with_actor_user(alice)
+        .with_actor_device(laptop)
+        .with_target("vault", "primary")
+        .with_attr("epoch", "2")
+        .start(2_000)?;
+    let trace_id = root.trace_id();
+    let root_span = root.span_id();
+    assert_eq!(root.parent_span_id(), None);
+
+    // While still open, `trace_summary` MUST report `InProgress`.
+    let in_prog = AuditQuery::new(hot.as_ref(), opus, octave)
+        .with_decryption_key(&audit_key)
+        .trace_summary(trace_id)?
+        .ok_or_else(|| ScoreError::Config("expected in-progress summary".to_owned()))?;
+    assert_eq!(in_prog.status, TraceStatus::InProgress);
+    assert_eq!(in_prog.root_action.as_deref(), Some("vault.rotate_key"));
+    assert_eq!(in_prog.ended_at_ms, None);
+    assert_eq!(in_prog.duration_ms, None);
+
+    // 3. Nested child span (level 2) + grandchild span via cross-context `attach_span`.
+    let child = root.start_span("vault.rewrap_members", 2_100)?;
+    let child_span = child.span_id();
+    assert_eq!(child.trace_id(), trace_id);
+    assert_eq!(child.parent_span_id(), Some(root_span));
+    let _ = child.info("vault.member_rewrapped", 2_150)?;
+
+    let remote_grandchild = logger
+        .attach_span(child.context(), "vault.notify_device")
+        .start(2_200)?;
+    let grandchild_span = remote_grandchild.span_id();
+    assert_eq!(remote_grandchild.trace_id(), trace_id);
+    assert_eq!(remote_grandchild.parent_span_id(), Some(child_span));
+    let _ = remote_grandchild.finish(2_250)?;
+    let _ = child.finish(2_300)?;
+
+    // 4. Close the root trace -> emits `vault.rotate_key.completed` with duration_ms=500.
+    let _ = root.finish(2_500)?;
+
+    // 5. A second, failing trace to verify isolation and `.failed` summary.
+    let failing = logger.start_trace("sync.full_pass", 3_000)?;
+    let failing_id = failing.trace_id();
+    let _ = failing.warn("sync.peer_timeout", 3_100)?;
+    let _ = failing.fail("relay unreachable", 3_400)?;
+
+    // 6. Single query for `trace_id` returns the exact 7 chronological entries of trace 1.
+    let timeline = AuditQuery::new(hot.as_ref(), opus, octave)
+        .with_decryption_key(&audit_key)
+        .where_trace(trace_id)
+        .to_vec()?;
+    let actions: Vec<&str> = timeline
+        .iter()
+        .filter_map(|r| r.event.as_ref().map(|e| e.action.as_str()))
+        .collect();
+    assert_eq!(
+        actions,
+        vec![
+            "vault.rotate_key.started",
+            "vault.rewrap_members.started",
+            "vault.member_rewrapped",
+            "vault.notify_device.started",
+            "vault.notify_device.completed",
+            "vault.rewrap_members.completed",
+            "vault.rotate_key.completed",
+        ]
+    );
+    assert_eq!(
+        timeline[2].event.as_ref().and_then(|e| e.actor_user),
+        Some(alice)
+    );
+    assert_eq!(
+        timeline[6]
+            .event
+            .as_ref()
+            .and_then(|e| e.attributes.get("duration_ms"))
+            .map(String::as_str),
+        Some("500")
+    );
+
+    // 7. Verify `.where_span`, `.where_parent_span`, and `TraceSummary` (completed + failed).
+    let only_child = AuditQuery::new(hot.as_ref(), opus, octave)
+        .with_decryption_key(&audit_key)
+        .where_span(child_span)
+        .to_vec()?;
+    assert_eq!(only_child.len(), 3);
+    let direct_children = AuditQuery::new(hot.as_ref(), opus, octave)
+        .with_decryption_key(&audit_key)
+        .where_parent_span(child_span)
+        .to_vec()?;
+    assert_eq!(direct_children.len(), 2);
+    assert_eq!(
+        direct_children[0].event.as_ref().and_then(|e| e.span_id),
+        Some(grandchild_span)
+    );
+
+    let done_summary = AuditQuery::new(hot.as_ref(), opus, octave)
+        .with_decryption_key(&audit_key)
+        .trace_summary(trace_id)?
+        .ok_or_else(|| ScoreError::Config("expected completed summary".to_owned()))?;
+    assert_eq!(done_summary.status, TraceStatus::Completed);
+    assert_eq!(done_summary.duration_ms, Some(500));
+    assert_eq!(done_summary.event_count, 7);
+    assert_eq!(done_summary.span_count, 3);
+    assert_eq!(done_summary.failure_reason, None);
+
+    let fail_summary = AuditQuery::new(hot.as_ref(), opus, octave)
+        .with_decryption_key(&audit_key)
+        .trace_summary(failing_id)?
+        .ok_or_else(|| ScoreError::Config("expected failed summary".to_owned()))?;
+    assert_eq!(fail_summary.status, TraceStatus::Failed);
+    assert_eq!(fail_summary.duration_ms, Some(400));
+    assert_eq!(fail_summary.event_count, 3);
+    assert_eq!(fail_summary.span_count, 1);
+    assert_eq!(
+        fail_summary.failure_reason.as_deref(),
+        Some("relay unreachable")
+    );
+    Ok(())
+}
+
+#[test]
+fn trace_v1_v2_encoding_zero_ciphertext_leakage_and_fail_closed_validation()
+-> Result<(), ScoreError> {
+    use cantus_fermata::KeyId;
+    use cantus_score::{AuditQuery, SpanId, TraceId};
+    use cantus_tonic::SecretBytes;
+
+    let v1_bytes = AuditEvent::new(AuditSeverity::Info, "plain.v1").to_canonical_bytes()?;
+    assert_eq!(v1_bytes[1], 1);
+    assert_eq!(AuditEvent::from_canonical_bytes(&v1_bytes)?.trace_id, None);
+    let v2_bytes = AuditEvent::new(AuditSeverity::Info, "traced.v2")
+        .with_trace(TraceId::from_bytes([0x11; 16]))
+        .to_canonical_bytes()?;
+    assert_eq!(v2_bytes[1], 2);
+    assert_eq!(
+        AuditEvent::from_canonical_bytes(&v2_bytes)?.trace_id,
+        Some(TraceId::from_bytes([0x11; 16]))
+    );
+
+    let mut bad_orphan = AuditEvent::new(AuditSeverity::Info, "bad.orphan");
+    bad_orphan.span_id = Some(SpanId::from_bytes([0x33; 16]));
+    assert!(matches!(
+        bad_orphan.to_canonical_bytes(),
+        Err(ScoreError::InvalidEncoding)
+    ));
+
+    let bad_nil =
+        AuditEvent::new(AuditSeverity::Info, "bad.nil").with_trace(TraceId::from_bytes([0u8; 16]));
+    assert!(matches!(
+        bad_nil.to_canonical_bytes(),
+        Err(ScoreError::InvalidEncoding)
+    ));
+
+    let opus = OpusId::DEFAULT;
+    let octave = OctaveId::DEFAULT;
+    let signer = SigningKeyPair::generate()?;
+    let key_id = KeyId::from_bytes([0x02u8; 16]);
+    let raw_key = [0x55u8; 32];
+    let audit_key = EpochKey::from_bytes(key_id, 1, SecretBytes::from_vec(raw_key.to_vec()))?;
+    let hot = Arc::new(MemoryAuditSink::new());
+    let logger = ScoreLogger::builder(opus, octave, signer)
+        .encrypted_with(EpochKey::from_bytes(
+            key_id,
+            1,
+            SecretBytes::from_vec(raw_key.to_vec()),
+        )?)
+        .write_to(Arc::clone(&hot) as Arc<dyn AuditSink>)
+        .build()?;
+
+    let tr = logger.start_trace("job.secret", 10_000)?;
+    let trace_id = tr.trace_id();
+    let span_id = tr.span_id();
+    let _ = tr.finish(10_050)?;
+
+    assert!(matches!(
+        AuditQuery::new(hot.as_ref(), opus, octave)
+            .where_trace(trace_id)
+            .to_vec(),
+        Err(ScoreError::Config(_))
+    ));
+
+    let records = AuditQuery::new(hot.as_ref(), opus, octave)
+        .with_decryption_key(&audit_key)
+        .where_trace(trace_id)
+        .to_vec()?;
+    assert_eq!(records.len(), 2);
+    for rec in &records {
+        assert!(
+            !rec.entry
+                .payload_bytes
+                .windows(16)
+                .any(|w| w == trace_id.as_bytes() || w == span_id.as_bytes())
+        );
+    }
     Ok(())
 }

@@ -201,38 +201,38 @@ class _Native:
         ]
         self.lib.cantus_cadence_sync_with_relay.restype = ctypes.c_int32
 
-        # Live Encrypted TCP Broker & Mode 2 Local OS IPC
-        self.lib.cantus_broker_start_in_memory.argtypes = [
+        # Live Encrypted TCP Echo & Mode 2 Local OS IPC
+        self.lib.cantus_echo_start_in_memory.argtypes = [
             u8_p, ctypes.c_size_t, u64_p, buf_p, u8_p,
         ]
-        self.lib.cantus_broker_start_in_memory.restype = ctypes.c_int32
-        self.lib.cantus_broker_connect.argtypes = [
+        self.lib.cantus_echo_start_in_memory.restype = ctypes.c_int32
+        self.lib.cantus_echo_connect.argtypes = [
             u8_p, ctypes.c_size_t, u8_p, u64_p,
         ]
-        self.lib.cantus_broker_connect.restype = ctypes.c_int32
-        self.lib.cantus_broker_client_server_version.argtypes = [
+        self.lib.cantus_echo_connect.restype = ctypes.c_int32
+        self.lib.cantus_echo_client_server_version.argtypes = [
             ctypes.c_uint64, buf_p,
         ]
-        self.lib.cantus_broker_client_server_version.restype = ctypes.c_int32
-        self.lib.cantus_broker_client_register_user.argtypes = [
+        self.lib.cantus_echo_client_server_version.restype = ctypes.c_int32
+        self.lib.cantus_echo_client_register_user.argtypes = [
             ctypes.c_uint64, u8_p, u8_p, u8_p, ctypes.c_size_t, u8_p, ctypes.c_size_t,
             ctypes.c_uint64, ctypes.c_char_p, u64_p, buf_p,
         ]
-        self.lib.cantus_broker_client_register_user.restype = ctypes.c_int32
-        self.lib.cantus_broker_client_login_password.argtypes = [
+        self.lib.cantus_echo_client_register_user.restype = ctypes.c_int32
+        self.lib.cantus_echo_client_login_password.argtypes = [
             ctypes.c_uint64, u8_p, u8_p, ctypes.c_size_t, u8_p, ctypes.c_size_t,
             ctypes.c_int64, buf_p, u64_p,
         ]
-        self.lib.cantus_broker_client_login_password.restype = ctypes.c_int32
-        self.lib.cantus_broker_client_authenticate.argtypes = [
+        self.lib.cantus_echo_client_login_password.restype = ctypes.c_int32
+        self.lib.cantus_echo_client_authenticate.argtypes = [
             ctypes.c_uint64, u8_p, ctypes.c_size_t,
         ]
-        self.lib.cantus_broker_client_authenticate.restype = ctypes.c_int32
-        self.lib.cantus_cadence_sync_with_broker.argtypes = [
+        self.lib.cantus_echo_client_authenticate.restype = ctypes.c_int32
+        self.lib.cantus_cadence_sync_with_echo.argtypes = [
             ctypes.c_uint64, ctypes.c_uint64, u8_p, ctypes.c_size_t,
             ctypes.c_uint64, ctypes.c_uint64, u64_p, u64_p,
         ]
-        self.lib.cantus_cadence_sync_with_broker.restype = ctypes.c_int32
+        self.lib.cantus_cadence_sync_with_echo.restype = ctypes.c_int32
         self.lib.cantus_ipc_server_start_unlocked.argtypes = [
             ctypes.c_uint64, u8_p, u8_p, u8_p,
             ctypes.c_uint64, ctypes.c_uint64, u64_p, buf_p,
@@ -739,14 +739,14 @@ class CadenceEngine(_ManagedHandle):
         )
         return int(pushed.value), int(applied.value)
 
-    def sync_with_broker(
-        self, broker_client: "BrokerClient", cursor: str, app_key: AppKey, now_ms: int
+    def sync_with_echo(
+        self, broker_client: "EchoClient", cursor: str, app_key: AppKey, now_ms: int
     ) -> tuple[int, int]:
         n = _native()
         cb = cursor.encode("utf-8")
         pushed, applied = ctypes.c_uint64(0), ctypes.c_uint64(0)
         n.check(
-            n.lib.cantus_cadence_sync_with_broker(
+            n.lib.cantus_cadence_sync_with_echo(
                 self.raw, broker_client.raw, cb, len(cb), app_key.raw, now_ms,
                 ctypes.byref(pushed), ctypes.byref(applied),
             )
@@ -754,8 +754,8 @@ class CadenceEngine(_ManagedHandle):
         return int(pushed.value), int(applied.value)
 
 
-class BrokerServer(_ManagedHandle):
-    """Live encrypted TCP Cantus BrokerServer (Fermata Noise transport)."""
+class EchoServer(_ManagedHandle):
+    """Live encrypted TCP Cantus EchoServer (Fermata Noise transport)."""
 
     def __init__(self, handle: int, local_addr: str, node_verifying_key: bytes) -> None:
         super().__init__(handle)
@@ -763,14 +763,14 @@ class BrokerServer(_ManagedHandle):
         self.node_verifying_key = node_verifying_key
 
     @classmethod
-    def start_in_memory(cls, bind_addr: str = "127.0.0.1:0") -> "BrokerServer":
+    def start_in_memory(cls, bind_addr: str = "127.0.0.1:0") -> "EchoServer":
         n = _native()
         bb = bind_addr.encode("utf-8")
         out_h = ctypes.c_uint64(0)
         addr_buf = _CantusBuffer()
         vk_buf = ctypes.create_string_buffer(32)
         n.check(
-            n.lib.cantus_broker_start_in_memory(
+            n.lib.cantus_echo_start_in_memory(
                 bb, len(bb), ctypes.byref(out_h), ctypes.byref(addr_buf), vk_buf
             )
         )
@@ -778,20 +778,20 @@ class BrokerServer(_ManagedHandle):
         return cls(out_h.value, addr, vk_buf.raw)
 
 
-class BrokerClient(_ManagedHandle):
-    """Live encrypted TCP client connected to a Cantus BrokerServer."""
+class EchoClient(_ManagedHandle):
+    """Live encrypted TCP client connected to a Cantus EchoServer."""
 
     @classmethod
     def connect(
         cls, addr: str, expected_node_verifying_key: bytes
-    ) -> "BrokerClient":
+    ) -> "EchoClient":
         n = _native()
         if not isinstance(expected_node_verifying_key, (bytes, bytearray)) or len(expected_node_verifying_key) != 32:
             raise ValueError("expected_node_verifying_key must be exactly 32 bytes")
         ab = addr.encode("utf-8")
         out_h = ctypes.c_uint64(0)
         n.check(
-            n.lib.cantus_broker_connect(
+            n.lib.cantus_echo_connect(
                 ab, len(ab), bytes(expected_node_verifying_key), ctypes.byref(out_h)
             )
         )
@@ -800,7 +800,7 @@ class BrokerClient(_ManagedHandle):
     def server_version(self) -> str:
         n = _native()
         out = _CantusBuffer()
-        n.check(n.lib.cantus_broker_client_server_version(self.raw, ctypes.byref(out)))
+        n.check(n.lib.cantus_echo_client_server_version(self.raw, ctypes.byref(out)))
         return n.take_and_free(out).decode("utf-8")
 
     def register_user(
@@ -814,7 +814,7 @@ class BrokerClient(_ManagedHandle):
         kit_buf = _CantusBuffer()
         try:
             n.check(
-                n.lib.cantus_broker_client_register_user(
+                n.lib.cantus_echo_client_register_user(
                     self.raw,
                     _check_id16(opus_id, "opus_id"),
                     _check_id16(octave_id, "octave_id"),
@@ -836,7 +836,7 @@ class BrokerClient(_ManagedHandle):
         mk_out = ctypes.c_uint64(0)
         try:
             n.check(
-                n.lib.cantus_broker_client_login_password(
+                n.lib.cantus_echo_client_login_password(
                     self.raw,
                     _check_id16(opus_id, "opus_id"),
                     ub, len(ub), pb_buf, pb_len,
@@ -850,7 +850,7 @@ class BrokerClient(_ManagedHandle):
 
     def authenticate(self, token_bytes: bytes) -> None:
         n = _native()
-        n.check(n.lib.cantus_broker_client_authenticate(self.raw, token_bytes, len(token_bytes)))
+        n.check(n.lib.cantus_echo_client_authenticate(self.raw, token_bytes, len(token_bytes)))
 
 
 class LocalIpcServer(_ManagedHandle):

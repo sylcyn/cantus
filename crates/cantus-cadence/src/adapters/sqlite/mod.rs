@@ -6,8 +6,8 @@ pub mod migrations;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use cantus_core::hlc::HLC_ENCODED_LEN;
-use cantus_core::{DeviceId, Hlc, MigrationReport, OctaveId, OpusId, RecordFilter, RecordId};
+use cantus_tonic::hlc::HLC_ENCODED_LEN;
+use cantus_tonic::{DeviceId, Hlc, MigrationReport, OctaveId, OpusId, RecordFilter, RecordId};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::adapters::migrations::{MIGRATION_COMPONENT, MIGRATIONS};

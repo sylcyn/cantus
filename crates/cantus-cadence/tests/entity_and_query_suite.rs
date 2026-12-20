@@ -444,7 +444,7 @@ fn sqlite_unit_of_work_commits_atomically_and_rolls_back_on_error() -> Result<()
 struct ExpenseRecord {
     id: RecordId,
     project_id: RecordId,
-    owner: cantus_core::UserId,
+    owner: cantus_tonic::UserId,
     label: String,
     amount: f64,
     recorded_ms: u64,
@@ -454,7 +454,7 @@ struct ExpenseRecord {
 cantus_entity! {
     ExpenseRecord, collection = "expenses", id = id {
         project_id: RecordId,
-        owner: cantus_core::UserId,
+        owner: cantus_tonic::UserId,
         label: String,
         amount: f64,
         recorded_ms: u64,
@@ -466,7 +466,7 @@ cantus_entity! {
 #[test]
 fn extended_entity_types_fluent_query_operators_uow_and_empty_trash() -> Result<(), CadenceError> {
     use cantus_cadence::ArchiveExportOptions;
-    use cantus_core::UserId;
+    use cantus_tonic::UserId;
 
     let opus = OpusId::DEFAULT;
     let octave = OctaveId::DEFAULT;

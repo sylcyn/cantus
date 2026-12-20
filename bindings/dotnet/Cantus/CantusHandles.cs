@@ -71,16 +71,16 @@ public sealed class BlindRelayHandle : CantusSafeHandle
     internal BlindRelayHandle(ulong rawHandle) : base(rawHandle) { }
 }
 
-/// <summary>Typed SafeHandle referencing a running encrypted TCP Cantus BrokerServer.</summary>
-public sealed class BrokerServerHandle : CantusSafeHandle
+/// <summary>Typed SafeHandle referencing a running encrypted TCP Cantus EchoServer.</summary>
+public sealed class EchoServerHandle : CantusSafeHandle
 {
-    internal BrokerServerHandle(ulong rawHandle) : base(rawHandle) { }
+    internal EchoServerHandle(ulong rawHandle) : base(rawHandle) { }
 }
 
-/// <summary>Typed SafeHandle referencing a connected encrypted TCP Cantus BrokerClient.</summary>
-public sealed class BrokerClientHandle : CantusSafeHandle
+/// <summary>Typed SafeHandle referencing a connected encrypted TCP Cantus EchoClient.</summary>
+public sealed class EchoClientHandle : CantusSafeHandle
 {
-    internal BrokerClientHandle(ulong rawHandle) : base(rawHandle) { }
+    internal EchoClientHandle(ulong rawHandle) : base(rawHandle) { }
 }
 
 /// <summary>Typed SafeHandle referencing a Mode 2 cross-process LocalIpcServer daemon.</summary>

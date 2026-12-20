@@ -3,8 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use cantus_core::codec::{WireDecoder, WireEncoder};
-use cantus_core::{GroupId, UserId};
+use cantus_tonic::codec::{WireDecoder, WireEncoder};
+use cantus_tonic::{GroupId, UserId};
 
 use crate::error::KeysigError;
 

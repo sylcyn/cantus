@@ -125,11 +125,11 @@ public final class CantusSmokeTest {
             c1.shred(ak, rec, "notes", t0 + 190);
             check(c1.recordStatus(ak, rec) == 3, "shredded status");
 
-            // Live encrypted TCP BrokerServer + pinned BrokerClient + OPAQUE auth + Cadence TCP sync
+            // Live encrypted TCP EchoServer + pinned EchoClient + OPAQUE auth + Cadence TCP sync
             byte[] tcpRec = fill16((byte) 0xbc);
-            try (CantusNative.BrokerServer srv = CantusNative.BrokerServer.startInMemory("127.0.0.1:0");
-                 CantusNative.BrokerClient bcli = CantusNative.BrokerClient.connect(srv.localAddr(), srv.nodeVerifyingKey());
-                 CantusNative.BrokerClient bcliB = CantusNative.BrokerClient.connect(srv.localAddr(), srv.nodeVerifyingKey());
+            try (CantusNative.EchoServer srv = CantusNative.EchoServer.startInMemory("127.0.0.1:0");
+                 CantusNative.EchoClient bcli = CantusNative.EchoClient.connect(srv.localAddr(), srv.nodeVerifyingKey());
+                 CantusNative.EchoClient bcliB = CantusNative.EchoClient.connect(srv.localAddr(), srv.nodeVerifyingKey());
                  CantusNative.CadenceEngine ta = CantusNative.CadenceEngine.createInMemory(
                      CantusNative.DEFAULT_ID, CantusNative.DEFAULT_ID, fill16((byte) 0x01), t0);
                  CantusNative.CadenceEngine tb = CantusNative.CadenceEngine.createInMemory(
@@ -137,7 +137,7 @@ public final class CantusSmokeTest {
                 check(fourPart.equals(bcli.serverVersion()), "broker version over TCP");
                 ta.setTextField(ak, tcpRec, "notes", "title", "Java TCP Sync", t0 + 210);
                 boolean unauthBlocked = false;
-                try { ta.syncWithBroker(bcli, "java-a", ak, t0 + 215); }
+                try { ta.SyncWithEcho(bcli, "java-a", ak, t0 + 215); }
                 catch (CantusNative.CantusException ex) { unauthBlocked = true; }
                 check(unauthBlocked, "unauthenticated broker sync must fail closed");
 
@@ -146,9 +146,9 @@ public final class CantusSmokeTest {
                      CantusNative.LoginSession bLogin = bcli.loginPassword(
                          CantusNative.DEFAULT_ID, "java_tcp_alice", "Strong!Pass99#Broker")) {
                     bcliB.authenticate(bLogin.tokenBytes());
-                    long[] s1 = ta.syncWithBroker(bcli, "java-a", ak, t0 + 220);
+                    long[] s1 = ta.SyncWithEcho(bcli, "java-a", ak, t0 + 220);
                     check(s1[0] == 1L, "expected 1 pushed op over TCP");
-                    long[] s2 = tb.syncWithBroker(bcliB, "java-b", ak, t0 + 230);
+                    long[] s2 = tb.SyncWithEcho(bcliB, "java-b", ak, t0 + 230);
                     check(s2[1] == 1L, "expected 1 applied op over TCP");
                     check("Java TCP Sync".equals(tb.getTextField(ak, tcpRec, "title")), "tcp synced title");
                 }
@@ -207,6 +207,6 @@ public final class CantusSmokeTest {
             }
         }
 
-        System.out.println("[Java " + Runtime.version().feature() + " FFM OK] Cantus " + CantusNative.versionInfoString() + " verified (Vault, Stream 0x02, Clef, Keysig, Cadence, TCP Broker, Mode 2 IPC).");
+        System.out.println("[Java " + Runtime.version().feature() + " FFM OK] Cantus " + CantusNative.versionInfoString() + " verified (Vault, Stream 0x02, Clef, Keysig, Cadence, TCP Echo, Mode 2 IPC).");
     }
 }

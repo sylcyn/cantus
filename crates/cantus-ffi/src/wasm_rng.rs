@@ -58,7 +58,7 @@ fn dealloc_inner(ptr: *mut u8, size: usize) {
     // SAFETY: Caller guarantees `ptr` came from `cantus_wasm_alloc(size)`.
     unsafe {
         let slice = core::slice::from_raw_parts_mut(ptr, alloc_size);
-        cantus_core::secret::zeroize_slice(slice);
+        cantus_tonic::secret::zeroize_slice(slice);
         std::alloc::dealloc(ptr, layout);
     }
 }

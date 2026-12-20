@@ -13,9 +13,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cantus_core::codec::{WireDecoder, WireEncoder};
-use cantus_core::secret::zeroize_slice;
-use cantus_core::{OctaveId, OpusId, SecretBytes};
+use cantus_tonic::codec::{WireDecoder, WireEncoder};
+use cantus_tonic::secret::zeroize_slice;
+use cantus_tonic::{OctaveId, OpusId, SecretBytes};
 
 use crate::error::FermataError;
 use crate::keys::{HybridKeyPair, HybridPublicKey, SigningKeyPair, VerifyingKey};

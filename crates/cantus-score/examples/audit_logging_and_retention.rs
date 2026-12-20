@@ -7,13 +7,13 @@
 
 use std::sync::Arc;
 
-use cantus_core::{OctaveId, OpusId, UserId};
 use cantus_fermata::{EpochKey, SigningKeyPair};
 use cantus_score::{
     AuditEvent, AuditQuery, AuditSeverity, AuditSink, BackpressurePolicy, ColdBundleStore,
     ConsoleAuditSink, HotAuditStore, MemoryAuditSink, MemoryColdBundleStore, RetentionPolicy,
     ScoreError, ScoreLogger, ScoreRegistry, verify_audit_chain,
 };
+use cantus_tonic::{OctaveId, OpusId, UserId};
 
 fn main() -> Result<(), ScoreError> {
     const DAY_MS: u64 = 86_400_000;
@@ -33,7 +33,7 @@ fn main() -> Result<(), ScoreError> {
             .encrypted_with(EpochKey::from_bytes(
                 audit_key.key_id(),
                 audit_key.epoch(),
-                cantus_core::SecretBytes::from_vec(audit_key.as_bytes().to_vec()),
+                cantus_tonic::SecretBytes::from_vec(audit_key.as_bytes().to_vec()),
             )?)
             .write_to_async(
                 Arc::clone(&hot) as Arc<dyn AuditSink>,

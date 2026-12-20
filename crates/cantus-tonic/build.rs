@@ -1,4 +1,4 @@
-//! Build script for `cantus-core`: stamps monotonic 4-part build numbers and short git SHA.
+//! Build script for `cantus-tonic`: stamps monotonic 4-part build numbers and short git SHA.
 
 use std::env;
 use std::fs;

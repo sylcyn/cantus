@@ -9,7 +9,7 @@ pub mod scim;
 
 use std::collections::BTreeMap;
 
-use cantus_core::{OctaveId, OpusId, UserId};
+use cantus_tonic::{OctaveId, OpusId, UserId};
 
 use crate::domain::token::IdentityToken;
 use crate::error::ClefError;

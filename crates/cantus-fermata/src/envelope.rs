@@ -1,8 +1,8 @@
 //! `Fermata` binary Vault envelope standard with AAD context binding and multi-recipient wrapping.
 
-use cantus_core::codec::{WireDecoder, WireEncoder};
-use cantus_core::secret::zeroize_slice;
-use cantus_core::{OctaveId, OpusId, RecordId, SecretBytes};
+use cantus_tonic::codec::{WireDecoder, WireEncoder};
+use cantus_tonic::secret::zeroize_slice;
+use cantus_tonic::{OctaveId, OpusId, RecordId, SecretBytes};
 
 use crate::error::FermataError;
 use crate::keys::{AppKey, EpochKey, HybridKeyPair, HybridPublicKey, KeyId, RecordDek};

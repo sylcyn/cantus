@@ -7,7 +7,7 @@
 use core::fmt::{self, Write};
 use std::collections::BTreeMap;
 
-use crate::error::CoreError;
+use crate::error::TonicError;
 
 const MAX_IDENTIFIER_LEN: usize = 63;
 
@@ -188,7 +188,7 @@ impl ColumnBuilder {
         self
     }
 
-    fn render(&self, dialect: SqlDialect) -> Result<String, CoreError> {
+    fn render(&self, dialect: SqlDialect) -> Result<String, TonicError> {
         validate_identifier(&self.name)?;
         let mut sql = format!("{} {}", self.name, self.col_type.render(dialect));
         if self.primary_key {
@@ -438,7 +438,7 @@ impl MigrationBuilder {
     }
 
     /// Compiles all recorded operations into deterministic SQL for `dialect`.
-    pub fn render(&self, dialect: SqlDialect) -> Result<String, CoreError> {
+    pub fn render(&self, dialect: SqlDialect) -> Result<String, TonicError> {
         let mut script = String::new();
         for op in &self.ops {
             let stmt = render_op(op, dialect)?;
@@ -464,14 +464,14 @@ pub struct MigrationSpec {
 
 impl MigrationSpec {
     /// Renders the canonical forward SQL script for `dialect`.
-    pub fn render_up(&self, dialect: SqlDialect) -> Result<String, CoreError> {
+    pub fn render_up(&self, dialect: SqlDialect) -> Result<String, TonicError> {
         let mut builder = MigrationBuilder::new();
         (self.up)(&mut builder);
         builder.render(dialect)
     }
 
     /// Renders the canonical rollback SQL script for `dialect`, if `down` is defined.
-    pub fn render_down(&self, dialect: SqlDialect) -> Result<Option<String>, CoreError> {
+    pub fn render_down(&self, dialect: SqlDialect) -> Result<Option<String>, TonicError> {
         let Some(down_fn) = self.down else {
             return Ok(None);
         };
@@ -574,7 +574,7 @@ pub struct SchemaSnapshot {
 
 impl SchemaSnapshot {
     /// Replays `specs` in order to produce the exact current table and index schema.
-    pub fn from_migrations(specs: &[MigrationSpec]) -> Result<Self, CoreError> {
+    pub fn from_migrations(specs: &[MigrationSpec]) -> Result<Self, TonicError> {
         let mut snapshot = Self::default();
         for spec in specs {
             let mut builder = MigrationBuilder::new();
@@ -596,7 +596,7 @@ impl SchemaSnapshot {
         &self.indexes
     }
 
-    fn apply_create_table(&mut self, name: String, table: TableBuilder) -> Result<(), CoreError> {
+    fn apply_create_table(&mut self, name: String, table: TableBuilder) -> Result<(), TonicError> {
         validate_identifier(&name)?;
         let mut columns = Vec::with_capacity(table.columns.len());
         for col in table.columns {
@@ -630,7 +630,7 @@ impl SchemaSnapshot {
         Ok(())
     }
 
-    fn apply_op(&mut self, op: MigrationOp) -> Result<(), CoreError> {
+    fn apply_op(&mut self, op: MigrationOp) -> Result<(), TonicError> {
         match op {
             MigrationOp::CreateTable { name, table } => self.apply_create_table(name, table)?,
             MigrationOp::DropTable { name } => {
@@ -760,20 +760,20 @@ impl fmt::Display for SchemaSnapshot {
 
 /// Validates a SQL identifier (`[A-Za-z_][A-Za-z0-9_]*`, max 63 chars) to prevent malformed or
 /// injectable DDL output.
-pub fn validate_identifier(ident: &str) -> Result<(), CoreError> {
+pub fn validate_identifier(ident: &str) -> Result<(), TonicError> {
     if ident.is_empty() || ident.len() > MAX_IDENTIFIER_LEN {
-        return Err(CoreError::InvalidIdentifier(ident.to_owned()));
+        return Err(TonicError::InvalidIdentifier(ident.to_owned()));
     }
     let bytes = ident.as_bytes();
     let first = bytes[0];
     if !(first.is_ascii_alphabetic() || first == b'_') {
-        return Err(CoreError::InvalidIdentifier(ident.to_owned()));
+        return Err(TonicError::InvalidIdentifier(ident.to_owned()));
     }
     if !bytes
         .iter()
         .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
     {
-        return Err(CoreError::InvalidIdentifier(ident.to_owned()));
+        return Err(TonicError::InvalidIdentifier(ident.to_owned()));
     }
     Ok(())
 }
@@ -802,9 +802,9 @@ pub const fn migration_history_table_sql(dialect: SqlDialect) -> &'static str {
     }
 }
 
-fn validate_column_list(cols: &[String]) -> Result<String, CoreError> {
+fn validate_column_list(cols: &[String]) -> Result<String, TonicError> {
     if cols.is_empty() {
-        return Err(CoreError::InvalidIdentifier(String::new()));
+        return Err(TonicError::InvalidIdentifier(String::new()));
     }
     for col in cols {
         validate_identifier(col)?;
@@ -812,7 +812,7 @@ fn validate_column_list(cols: &[String]) -> Result<String, CoreError> {
     Ok(cols.join(", "))
 }
 
-fn render_op(op: &MigrationOp, dialect: SqlDialect) -> Result<String, CoreError> {
+fn render_op(op: &MigrationOp, dialect: SqlDialect) -> Result<String, TonicError> {
     match op {
         MigrationOp::CreateTable { name, table } => {
             validate_identifier(name)?;
@@ -897,7 +897,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_sqlite_and_postgres_dialects() -> Result<(), CoreError> {
+    fn renders_sqlite_and_postgres_dialects() -> Result<(), TonicError> {
         let spec = MigrationSpec {
             version: 1,
             name: "m0001_tasks",
@@ -929,12 +929,12 @@ mod tests {
         m.drop_table("users; DROP TABLE secrets");
         assert!(matches!(
             m.render(SqlDialect::Sqlite),
-            Err(CoreError::InvalidIdentifier(_))
+            Err(TonicError::InvalidIdentifier(_))
         ));
     }
 
     #[test]
-    fn schema_snapshot_replays_multi_step_schema_evolution() -> Result<(), CoreError> {
+    fn schema_snapshot_replays_multi_step_schema_evolution() -> Result<(), TonicError> {
         const SPECS: &[MigrationSpec] = &[
             MigrationSpec {
                 version: 1,
@@ -962,7 +962,7 @@ mod tests {
         let tbl = snap
             .tables()
             .get("todo_tasks")
-            .ok_or_else(|| CoreError::InvalidIdentifier("todo_tasks".to_owned()))?;
+            .ok_or_else(|| TonicError::InvalidIdentifier("todo_tasks".to_owned()))?;
         let col_names: Vec<&str> = tbl.columns.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(
             col_names,
@@ -972,7 +972,7 @@ mod tests {
         let idx = snap
             .indexes()
             .get("idx_app_tasks_updated")
-            .ok_or_else(|| CoreError::InvalidIdentifier("idx_app_tasks_updated".to_owned()))?;
+            .ok_or_else(|| TonicError::InvalidIdentifier("idx_app_tasks_updated".to_owned()))?;
         assert_eq!(idx.table, "todo_tasks");
 
         let rendered = snap.to_string();

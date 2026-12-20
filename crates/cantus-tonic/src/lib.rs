@@ -1,7 +1,7 @@
-//! `cantus-core` — Zero-dependency foundational types for the Cantus toolkit.
+//! `cantus-tonic` — Zero-dependency foundational types for the Cantus toolkit.
 //!
 //! Includes:
-//! * Strongly-typed 128-bit domain identifiers (`OpusId`, `OctaveId`, `GroupId`, `UserId`, `DeviceId`, `RecordId`).
+//! * Strongly-typed 128-bit domain identifiers (`OpusId`, `OctaveId`, `GroupId`, `UserId`, `DeviceId`, `RecordId`, `TraceId`, `SpanId`).
 //! * Hardened zeroize-on-drop byte buffers (`SecretBytes`) with constant-time comparison and redacted formatting.
 //! * Bounded-drift Hybrid Logical Clocks (`Hlc`) for deterministic CRDT ordering.
 //! * Deterministic canonical binary wire encoding/decoding (`codec`) suitable for signing and hashing.
@@ -17,9 +17,9 @@ pub mod query;
 pub mod secret;
 pub mod version;
 
-pub use error::CoreError;
+pub use error::TonicError;
 pub use hlc::Hlc;
-pub use id::{DeviceId, GroupId, OctaveId, OpusId, RecordId, UserId};
+pub use id::{DeviceId, GroupId, OctaveId, OpusId, RecordId, SpanId, TraceId, UserId};
 pub use migration::{
     ColumnBuilder, ColumnSnapshot, ColumnType, DefaultValue, IndexSnapshot, MigrationBuilder,
     MigrationReport, MigrationSpec, MigrationStatus, OnDelete, SchemaSnapshot, SqlDialect,

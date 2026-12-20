@@ -2,16 +2,16 @@
 
 use core::fmt;
 
-use cantus_core::CoreError;
 use cantus_fermata::FermataError;
+use cantus_tonic::TonicError;
 
 use crate::domain::password::PasswordViolation;
 
 /// Errors returned by `cantus-clef` identity, authentication, and storage operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClefError {
-    /// Underlying `cantus-core` codec or primitive error.
-    Core(CoreError),
+    /// Underlying `cantus-tonic` codec or primitive error.
+    Tonic(TonicError),
     /// Underlying `cantus-fermata` encryption or key error.
     Fermata(FermataError),
     /// Username did not meet syntactic requirements.
@@ -52,9 +52,9 @@ pub enum ClefError {
     RateLimited,
 }
 
-impl From<CoreError> for ClefError {
-    fn from(err: CoreError) -> Self {
-        Self::Core(err)
+impl From<TonicError> for ClefError {
+    fn from(err: TonicError) -> Self {
+        Self::Tonic(err)
     }
 }
 
@@ -67,7 +67,7 @@ impl From<FermataError> for ClefError {
 impl fmt::Display for ClefError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Core(e) => write!(f, "core error: {e}"),
+            Self::Tonic(e) => write!(f, "tonic error: {e}"),
             Self::Fermata(e) => write!(f, "fermata error: {e}"),
             Self::InvalidUsername => f.write_str("invalid username"),
             Self::PasswordPolicyViolation(vs) => {

@@ -1,14 +1,14 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/cantus-core",
+    "crates/cantus-tonic",
     "crates/cantus-fermata",
     "crates/cantus-clef",
     "crates/cantus-keysig",
     "crates/cantus-cadence",
     "crates/cantus-score",
     "crates/cantus-ffi",
-    "crates/cantus-broker",
+    "crates/cantus-echo",
 ]
 
 [workspace.package]
@@ -20,12 +20,12 @@ repository = "https://github.com/sylcyn/syl-cantus-rs"
 publish = false
 
 [workspace.dependencies]
-cantus-core = { path = "crates/cantus-core" }
+cantus-tonic = { path = "crates/cantus-tonic" }
 cantus-fermata = { path = "crates/cantus-fermata" }
 cantus-clef = { path = "crates/cantus-clef" }
 cantus-keysig = { path = "crates/cantus-keysig" }
 cantus-cadence = { path = "crates/cantus-cadence" }
-cantus-broker = { path = "crates/cantus-broker" }
+cantus-echo = { path = "crates/cantus-echo" }
 
 # Layer 0 cryptographic primitives (strictly isolated inside cantus-fermata::prim)
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }

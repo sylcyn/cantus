@@ -1,4 +1,4 @@
-//! Native networking & cross-process IPC `extern "C"` ABI boundary (`cantus-broker` TCP +
+//! Native networking & cross-process IPC `extern "C"` ABI boundary (`cantus-echo` TCP +
 //! `cantus-clef` Mode 2 OS IPC).
 //!
 //! Strictly gated to non-`wasm32` targets so `cantus_ffi.wasm` stays dependency-free and compact.
@@ -9,14 +9,14 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cantus_broker::{BrokerClient, BrokerError, BrokerServer};
 use cantus_clef::{
     ClefService, IdentityClaims, IdentityToken, LocalIdentityBroker, LocalIpcClient,
     LocalIpcDescriptor, LocalIpcServer, MemoryClefStore, PasswordPolicy, PendingPasswordLogin,
     RegisterUserRequest, UserProfile, Username,
 };
-use cantus_core::{OctaveId, OpusId, SecretBytes, UserId};
+use cantus_echo::{EchoClient, EchoError, EchoServer};
 use cantus_fermata::{SigningKeyPair, UserMasterKey, VerifyingKey, random_array};
+use cantus_tonic::{OctaveId, OpusId, SecretBytes, UserId};
 
 use crate::arena::{self, CadenceHandleState, CantusHandle, ManagedObject};
 use crate::c_api::{
@@ -26,12 +26,12 @@ use crate::c_api::{
 use crate::c_api_ext::{map_cadence_err, map_clef_err};
 
 #[allow(clippy::needless_pass_by_value)]
-fn map_broker_err(err: BrokerError) -> (CantusStatus, String) {
+fn map_echo_err(err: EchoError) -> (CantusStatus, String) {
     match err {
-        BrokerError::Fermata(e) => map_fermata_err(e),
-        BrokerError::Clef(e) => map_clef_err(e),
-        BrokerError::Cadence(e) => map_cadence_err(e),
-        BrokerError::Config(msg) => (CantusStatus::InvalidArgument, msg),
+        EchoError::Fermata(e) => map_fermata_err(e),
+        EchoError::Clef(e) => map_clef_err(e),
+        EchoError::Cadence(e) => map_cadence_err(e),
+        EchoError::Config(msg) => (CantusStatus::InvalidArgument, msg),
         other => (CantusStatus::CryptoError, other.to_string()),
     }
 }
@@ -65,49 +65,49 @@ fn write_bytes32(out: *mut u8, bytes: &[u8; 32]) -> Result<(), (CantusStatus, St
 }
 
 // =========================================================================
-// Live Encrypted TCP Broker (`cantus-broker`)
+// Live Encrypted TCP Echo (`cantus-echo`)
 // =========================================================================
 
-/// Starts an in-memory encrypted TCP [`BrokerServer`] bound to `bind_ptr` (e.g., `"127.0.0.1:0"`)
+/// Starts an in-memory encrypted TCP [`EchoServer`] bound to `bind_ptr` (e.g., `"127.0.0.1:0"`)
 /// with session authentication enabled by default and `OpusId::DEFAULT` / `OctaveId::DEFAULT`
 /// bootstrapped.
 ///
-/// Writes the opaque server handle into `out_broker_handle`, the bound TCP socket address UTF-8
+/// Writes the opaque server handle into `out_echo_handle`, the bound TCP socket address UTF-8
 /// string into `out_addr_utf8`, and the server's 32-byte `Ed25519` transport key into
 /// `out_node_vk_32` for client MITM pinning.
 #[unsafe(no_mangle)]
-pub extern "C" fn cantus_broker_start_in_memory(
+pub extern "C" fn cantus_echo_start_in_memory(
     bind_ptr: *const u8,
     bind_len: usize,
-    out_broker_handle: *mut CantusHandle,
+    out_echo_handle: *mut CantusHandle,
     out_addr_utf8: *mut CantusBuffer,
     out_node_vk_32: *mut u8,
 ) -> i32 {
     run_ffi(|| {
-        ensure_out_ptr(out_broker_handle)?;
+        ensure_out_ptr(out_echo_handle)?;
         ensure_out_ptr(out_node_vk_32)?;
         write_out(out_addr_utf8, CantusBuffer::empty())?;
         let bind_addr = read_str(bind_ptr, bind_len)?;
-        let server = BrokerServer::builder()
+        let server = EchoServer::builder()
             .bind(bind_addr)
-            .with_registration_policy(cantus_broker::RegistrationPolicy::OpenIsolatedOpus)
+            .with_registration_policy(cantus_echo::RegistrationPolicy::OpenIsolatedOpus)
             .start()
-            .map_err(map_broker_err)?;
+            .map_err(map_echo_err)?;
 
         let addr_str = server.local_addr().to_string();
         let node_vk = *server.node_verifying_key().as_bytes();
-        let handle = arena::insert(ManagedObject::BrokerServer(Arc::new(server)));
+        let handle = arena::insert(ManagedObject::EchoServer(Arc::new(server)));
 
-        write_out(out_broker_handle, handle)?;
+        write_out(out_echo_handle, handle)?;
         write_out(out_addr_utf8, CantusBuffer::from_vec(addr_str.into_bytes()))?;
         write_bytes32(out_node_vk_32, &node_vk)
     })
 }
 
-/// Connects a [`BrokerClient`] over mutually-authenticated `cantus-fermata::channel` TCP to
+/// Connects a [`EchoClient`] over mutually-authenticated `cantus-fermata::channel` TCP to
 /// `addr_ptr` (e.g., `"127.0.0.1:7443"`), optionally pinning `expected_node_vk_32_nullable`.
 #[unsafe(no_mangle)]
-pub extern "C" fn cantus_broker_connect(
+pub extern "C" fn cantus_echo_connect(
     addr_ptr: *const u8,
     addr_len: usize,
     expected_node_vk_32_nullable: *const u8,
@@ -123,7 +123,7 @@ pub extern "C" fn cantus_broker_connect(
             )
         })?;
 
-        let mut builder = BrokerClient::builder().connect_to(addr);
+        let mut builder = EchoClient::builder().connect_to(addr);
         if !expected_node_vk_32_nullable.is_null() {
             let vk_slice = read_bytes(expected_node_vk_32_nullable, 32)?;
             let vk_arr: [u8; 32] = vk_slice.try_into().map_err(|_| {
@@ -135,8 +135,8 @@ pub extern "C" fn cantus_broker_connect(
             builder = builder.expect_server_key(VerifyingKey::from_bytes(vk_arr));
         }
 
-        let client = builder.connect().map_err(map_broker_err)?;
-        let handle = arena::insert(ManagedObject::BrokerClient(Arc::new(client)));
+        let client = builder.connect().map_err(map_echo_err)?;
+        let handle = arena::insert(ManagedObject::EchoClient(Arc::new(client)));
         write_out(out_client_handle, handle)
     })
 }
@@ -144,15 +144,15 @@ pub extern "C" fn cantus_broker_connect(
 /// Queries the connected broker over encrypted TCP and writes its four-part version UTF-8 string
 /// into `out_version_utf8`.
 #[unsafe(no_mangle)]
-pub extern "C" fn cantus_broker_client_server_version(
+pub extern "C" fn cantus_echo_client_server_version(
     client_handle: CantusHandle,
     out_version_utf8: *mut CantusBuffer,
 ) -> i32 {
     run_ffi(|| {
         write_out(out_version_utf8, CantusBuffer::empty())?;
-        let info = arena::with_broker_client(client_handle, BrokerClient::server_info)
+        let info = arena::with_echo_client(client_handle, EchoClient::server_info)
             .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))?
-            .map_err(map_broker_err)?;
+            .map_err(map_echo_err)?;
         write_out(
             out_version_utf8,
             CantusBuffer::from_vec(info.four_part_version.into_bytes()),
@@ -164,7 +164,7 @@ pub extern "C" fn cantus_broker_client_server_version(
 /// enforcing `Argon2Params::MIN_PRODUCTION`, returning `out_user_id_16`, a trapped `MasterKey`
 /// handle, and the printable Personal Recovery Kit UTF-8 string.
 #[unsafe(no_mangle)]
-pub extern "C" fn cantus_broker_client_register_user(
+pub extern "C" fn cantus_echo_client_register_user(
     client_handle: CantusHandle,
     opus_id_16: *const u8,
     octave_id_16: *const u8,
@@ -196,14 +196,14 @@ pub extern "C" fn cantus_broker_client_register_user(
         };
         let policy = PasswordPolicy::standard();
 
-        let registered = arena::with_broker_client(client_handle, |client| {
+        let registered = arena::with_echo_client(client_handle, |client| {
             client.register_blind_user_opaque(&req, &policy, now_ms)
         });
         let mut pw_bytes = req.password.into_bytes();
-        cantus_core::secret::zeroize_slice(&mut pw_bytes);
+        cantus_tonic::secret::zeroize_slice(&mut pw_bytes);
         let registered = registered
             .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))?
-            .map_err(map_broker_err)?;
+            .map_err(map_echo_err)?;
 
         let kit_str = registered.recovery_kit.to_printable();
         let mk_handle = arena::insert(ManagedObject::MasterKey(Arc::new(registered.master_key)));
@@ -220,7 +220,7 @@ pub extern "C" fn cantus_broker_client_register_user(
 /// `totp_code_i64 >= 0`), enforcing `Argon2Params::MIN_PRODUCTION`, binding this TCP session on
 /// the broker, and returning the signed `IdentityToken` bytes + unlocked `MasterKey` handle.
 #[unsafe(no_mangle)]
-pub extern "C" fn cantus_broker_client_login_password(
+pub extern "C" fn cantus_echo_client_login_password(
     client_handle: CantusHandle,
     opus_id_16: *const u8,
     username_ptr: *const u8,
@@ -249,18 +249,16 @@ pub extern "C" fn cantus_broker_client_login_password(
             })?)
         };
 
-        let (token_bytes, umk) = arena::with_broker_client(client_handle, |client| {
+        let (token_bytes, umk) = arena::with_echo_client(client_handle, |client| {
             let (pending, ke1) =
                 PendingPasswordLogin::start(secret_text.as_bytes()).map_err(map_clef_err)?;
             let challenge = client
                 .begin_password_login(opus_id, &username, &ke1)
-                .map_err(map_broker_err)?;
+                .map_err(map_echo_err)?;
             let (proof, vault_kek) = pending
                 .finish(&challenge, totp_code)
                 .map_err(map_clef_err)?;
-            let session = client
-                .finish_password_login(&proof)
-                .map_err(map_broker_err)?;
+            let session = client.finish_password_login(&proof).map_err(map_echo_err)?;
             let umk =
                 ClefService::<MemoryClefStore>::unwrap_session_master_key(&session, &vault_kek)
                     .map_err(map_clef_err)?;
@@ -275,9 +273,9 @@ pub extern "C" fn cantus_broker_client_login_password(
     })
 }
 
-/// Authenticates an existing connected [`BrokerClient`] handle using signed `IdentityToken` bytes.
+/// Authenticates an existing connected [`EchoClient`] handle using signed `IdentityToken` bytes.
 #[unsafe(no_mangle)]
-pub extern "C" fn cantus_broker_client_authenticate(
+pub extern "C" fn cantus_echo_client_authenticate(
     client_handle: CantusHandle,
     token_ptr: *const u8,
     token_len: usize,
@@ -285,18 +283,18 @@ pub extern "C" fn cantus_broker_client_authenticate(
     run_ffi(|| {
         let raw = read_bytes(token_ptr, token_len)?;
         let token = IdentityToken::from_bytes(raw).map_err(map_clef_err)?;
-        arena::with_broker_client(client_handle, |client| client.authenticate_session(&token))
+        arena::with_echo_client(client_handle, |client| client.authenticate_session(&token))
             .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))?
-            .map_err(map_broker_err)
+            .map_err(map_echo_err)
     })
 }
 
 /// Synchronizes a `CadenceEngine` (`Memory` or `SQLite`) directly with a live encrypted TCP
-/// [`BrokerClient`], writing pushed and applied op counts into `out_pushed` and `out_applied`.
+/// [`EchoClient`], writing pushed and applied op counts into `out_pushed` and `out_applied`.
 #[unsafe(no_mangle)]
-pub extern "C" fn cantus_cadence_sync_with_broker(
+pub extern "C" fn cantus_cadence_sync_with_echo(
     cadence_handle: CantusHandle,
-    broker_client_handle: CantusHandle,
+    echo_client_handle: CantusHandle,
     cursor_ptr: *const u8,
     cursor_len: usize,
     app_key_handle: CantusHandle,
@@ -310,9 +308,9 @@ pub extern "C" fn cantus_cadence_sync_with_broker(
         ensure_out_ptr(out_pushed)?;
         ensure_out_ptr(out_applied)?;
         let cursor = read_str(cursor_ptr, cursor_len)?;
-        let summary = arena::with_cadence_broker_and_app_key(
+        let summary = arena::with_cadence_echo_and_app_key(
             cadence_handle,
-            broker_client_handle,
+            echo_client_handle,
             app_key_handle,
             |state, client, ak| {
                 let epoch = ak.as_epoch_key().map_err(map_fermata_err)?;
@@ -522,7 +520,7 @@ mod tests {
     }
 
     #[test]
-    fn c_abi_live_tcp_broker_sync_works_end_to_end() {
+    fn c_abi_live_tcp_echo_sync_works_end_to_end() {
         let opus = *OpusId::DEFAULT.as_bytes();
         let octave = *OctaveId::DEFAULT.as_bytes();
         let rec = [0x44u8; 16];
@@ -531,14 +529,14 @@ mod tests {
         let t0: u64 = 1_766_300_000_000;
 
         let bind = b"127.0.0.1:0";
-        let mut broker_h: CantusHandle = 0;
+        let mut echo_h: CantusHandle = 0;
         let mut addr_buf = CantusBuffer::empty();
         let mut node_vk = [0u8; 32];
         assert_eq!(
-            cantus_broker_start_in_memory(
+            cantus_echo_start_in_memory(
                 bind.as_ptr(),
                 bind.len(),
-                &raw mut broker_h,
+                &raw mut echo_h,
                 &raw mut addr_buf,
                 node_vk.as_mut_ptr(),
             ),
@@ -548,7 +546,7 @@ mod tests {
 
         let mut client_a: CantusHandle = 0;
         assert_eq!(
-            cantus_broker_connect(
+            cantus_echo_connect(
                 addr_bytes.as_ptr(),
                 addr_bytes.len(),
                 node_vk.as_ptr(),
@@ -558,7 +556,7 @@ mod tests {
         );
         let mut client_b: CantusHandle = 0;
         assert_eq!(
-            cantus_broker_connect(
+            cantus_echo_connect(
                 addr_bytes.as_ptr(),
                 addr_bytes.len(),
                 node_vk.as_ptr(),
@@ -569,12 +567,12 @@ mod tests {
 
         let mut ver_buf = CantusBuffer::empty();
         assert_eq!(
-            cantus_broker_client_server_version(client_a, &raw mut ver_buf),
+            cantus_echo_client_server_version(client_a, &raw mut ver_buf),
             0
         );
         assert_eq!(
             String::from_utf8(take_buf(ver_buf)).ok().as_deref(),
-            Some(cantus_core::version_info().four_part)
+            Some(cantus_tonic::version_info().four_part)
         );
 
         let mut unauth_master: CantusHandle = 0;
@@ -616,7 +614,7 @@ mod tests {
         // Unauthenticated broker sync MUST fail closed by default!
         let (mut pushed_unauth, mut applied_unauth) = (0u64, 0u64);
         assert_ne!(
-            cantus_cadence_sync_with_broker(
+            cantus_cadence_sync_with_echo(
                 cad_a,
                 client_a,
                 b"broker".as_ptr(),
@@ -634,11 +632,11 @@ mod tests {
         let mut reg_mk: CantusHandle = 0;
         let mut kit_buf = CantusBuffer::empty();
         assert_eq!(
-            cantus_broker_client_register_user(
+            cantus_echo_client_register_user(
                 client_a,
                 opus.as_ptr(),
                 octave.as_ptr(),
-                b"ffi_broker_alice".as_ptr(),
+                b"ffi_echo_alice".as_ptr(),
                 16,
                 b"Strong!Pass99#Broker".as_ptr(),
                 20,
@@ -654,10 +652,10 @@ mod tests {
         let mut tok_buf = CantusBuffer::empty();
         let mut login_mk: CantusHandle = 0;
         assert_eq!(
-            cantus_broker_client_login_password(
+            cantus_echo_client_login_password(
                 client_a,
                 opus.as_ptr(),
-                b"ffi_broker_alice".as_ptr(),
+                b"ffi_echo_alice".as_ptr(),
                 16,
                 b"Strong!Pass99#Broker".as_ptr(),
                 20,
@@ -672,7 +670,7 @@ mod tests {
 
         // Authenticate sibling connection `client_b` using the issued IdentityToken!
         assert_eq!(
-            cantus_broker_client_authenticate(client_b, tok_bytes.as_ptr(), tok_bytes.len()),
+            cantus_echo_client_authenticate(client_b, tok_bytes.as_ptr(), tok_bytes.len()),
             0
         );
 
@@ -708,7 +706,7 @@ mod tests {
 
         let (mut pushed_a, mut applied_a) = (0u64, 0u64);
         assert_eq!(
-            cantus_cadence_sync_with_broker(
+            cantus_cadence_sync_with_echo(
                 cad_a,
                 client_a,
                 b"broker".as_ptr(),
@@ -724,7 +722,7 @@ mod tests {
 
         let (mut pushed_b, mut applied_b) = (0u64, 0u64);
         assert_eq!(
-            cantus_cadence_sync_with_broker(
+            cantus_cadence_sync_with_echo(
                 cad_b,
                 client_b,
                 b"broker".as_ptr(),
@@ -762,7 +760,7 @@ mod tests {
             unauth_master,
             client_b,
             client_a,
-            broker_h,
+            echo_h,
         ] {
             assert_eq!(cantus_handle_free(h), 0);
         }
@@ -1029,13 +1027,13 @@ mod tests {
     }
 
     #[test]
-    fn sync_with_broker_validates_out_pointers_before_touching_handles() {
+    fn sync_with_echo_validates_out_pointers_before_touching_handles() {
         // Handles are deliberately invalid: an `InvalidArgument` (not `InvalidHandle`) status
         // proves the null out-pointers are rejected before any handle lookup or network sync.
         let cursor = b"broker";
         let mut count = 0u64;
         assert_eq!(
-            cantus_cadence_sync_with_broker(
+            cantus_cadence_sync_with_echo(
                 0,
                 0,
                 cursor.as_ptr(),
@@ -1048,7 +1046,7 @@ mod tests {
             CantusStatus::InvalidArgument as i32
         );
         assert_eq!(
-            cantus_cadence_sync_with_broker(
+            cantus_cadence_sync_with_echo(
                 0,
                 0,
                 cursor.as_ptr(),
@@ -1061,7 +1059,7 @@ mod tests {
             CantusStatus::InvalidArgument as i32
         );
         assert_eq!(
-            cantus_cadence_sync_with_broker(
+            cantus_cadence_sync_with_echo(
                 0,
                 0,
                 cursor.as_ptr(),

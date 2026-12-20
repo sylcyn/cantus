@@ -444,69 +444,69 @@ func (e *CadenceEngine) SyncWith(relay *BlindRelay, cursor string, ak *AppKey, n
 	return uint64(pushed), uint64(applied), err
 }
 
-func (e *CadenceEngine) SyncWithBroker(client *BrokerClient, cursor string, ak *AppKey, nowMs uint64) (uint64, uint64, error) {
+func (e *CadenceEngine) SyncWithEcho(client *EchoClient, cursor string, ak *AppKey, nowMs uint64) (uint64, uint64, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	cb := []byte(cursor)
 	var pushed, applied C.uint64_t
-	err := checkStatus(C.cantus_cadence_sync_with_broker(
+	err := checkStatus(C.cantus_cadence_sync_with_echo(
 		C.uint64_t(e.handle), C.uint64_t(client.handle), cBytes(cb), C.size_t(len(cb)),
 		C.uint64_t(ak.handle), C.uint64_t(nowMs), &pushed, &applied,
 	))
 	return uint64(pushed), uint64(applied), err
 }
 
-type BrokerServer struct {
+type EchoServer struct {
 	handle           uint64
 	LocalAddr        string
 	NodeVerifyingKey [32]byte
 }
 
-func StartBrokerInMemory(bindAddr string) (*BrokerServer, error) {
+func StartEchoInMemory(bindAddr string) (*EchoServer, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	bb := []byte(bindAddr)
 	var h C.uint64_t
 	var addrBuf C.CantusBuffer
 	var vk [32]byte
-	if err := checkStatus(C.cantus_broker_start_in_memory(
+	if err := checkStatus(C.cantus_echo_start_in_memory(
 		cBytes(bb), C.size_t(len(bb)), &h, &addrBuf, cBytes(vk[:]),
 	)); err != nil {
 		return nil, err
 	}
-	return &BrokerServer{
+	return &EchoServer{
 		handle:           uint64(h),
 		LocalAddr:        string(takeAndFree(&addrBuf)),
 		NodeVerifyingKey: vk,
 	}, nil
 }
 
-func (s *BrokerServer) Close() error { return freeHandle(&s.handle) }
+func (s *EchoServer) Close() error { return freeHandle(&s.handle) }
 
-type BrokerClient struct{ handle uint64 }
+type EchoClient struct{ handle uint64 }
 
-func ConnectBroker(addr string, expectedNodeVK [32]byte) (*BrokerClient, error) {
+func ConnectEcho(addr string, expectedNodeVK [32]byte) (*EchoClient, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	ab := []byte(addr)
 	var h C.uint64_t
-	if err := checkStatus(C.cantus_broker_connect(cBytes(ab), C.size_t(len(ab)), cBytes(expectedNodeVK[:]), &h)); err != nil {
+	if err := checkStatus(C.cantus_echo_connect(cBytes(ab), C.size_t(len(ab)), cBytes(expectedNodeVK[:]), &h)); err != nil {
 		return nil, err
 	}
-	return &BrokerClient{handle: uint64(h)}, nil
+	return &EchoClient{handle: uint64(h)}, nil
 }
 
-func (c *BrokerClient) ServerVersion() (string, error) {
+func (c *EchoClient) ServerVersion() (string, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	var out C.CantusBuffer
-	if err := checkStatus(C.cantus_broker_client_server_version(C.uint64_t(c.handle), &out)); err != nil {
+	if err := checkStatus(C.cantus_echo_client_server_version(C.uint64_t(c.handle), &out)); err != nil {
 		return "", err
 	}
 	return string(takeAndFree(&out)), nil
 }
 
-func (c *BrokerClient) RegisterUser(opusID, octaveID [16]byte, username, password string, nowMs uint64) ([16]byte, *MasterKey, string, error) {
+func (c *EchoClient) RegisterUser(opusID, octaveID [16]byte, username, password string, nowMs uint64) ([16]byte, *MasterKey, string, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	ub, pb := []byte(username), []byte(password)
@@ -514,7 +514,7 @@ func (c *BrokerClient) RegisterUser(opusID, octaveID [16]byte, username, passwor
 	var uid [16]byte
 	var mk C.uint64_t
 	var kitBuf C.CantusBuffer
-	if err := checkStatus(C.cantus_broker_client_register_user(
+	if err := checkStatus(C.cantus_echo_client_register_user(
 		C.uint64_t(c.handle), cBytes(opusID[:]), cBytes(octaveID[:]),
 		cBytes(ub), C.size_t(len(ub)), cBytes(pb), C.size_t(len(pb)),
 		C.uint64_t(nowMs), cBytes(uid[:]), &mk, &kitBuf,
@@ -524,14 +524,14 @@ func (c *BrokerClient) RegisterUser(opusID, octaveID [16]byte, username, passwor
 	return uid, &MasterKey{handle: uint64(mk)}, string(takeAndFree(&kitBuf)), nil
 }
 
-func (c *BrokerClient) LoginPassword(opusID [16]byte, username, password string) ([]byte, *MasterKey, error) {
+func (c *EchoClient) LoginPassword(opusID [16]byte, username, password string) ([]byte, *MasterKey, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	ub, pb := []byte(username), []byte(password)
 	defer clear(pb)
 	var tokBuf C.CantusBuffer
 	var mk C.uint64_t
-	if err := checkStatus(C.cantus_broker_client_login_password(
+	if err := checkStatus(C.cantus_echo_client_login_password(
 		C.uint64_t(c.handle), cBytes(opusID[:]),
 		cBytes(ub), C.size_t(len(ub)), cBytes(pb), C.size_t(len(pb)),
 		C.int64_t(-1), &tokBuf, &mk,
@@ -541,15 +541,15 @@ func (c *BrokerClient) LoginPassword(opusID [16]byte, username, password string)
 	return takeAndFree(&tokBuf), &MasterKey{handle: uint64(mk)}, nil
 }
 
-func (c *BrokerClient) Authenticate(token []byte) error {
+func (c *EchoClient) Authenticate(token []byte) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	return checkStatus(C.cantus_broker_client_authenticate(
+	return checkStatus(C.cantus_echo_client_authenticate(
 		C.uint64_t(c.handle), cBytes(token), C.size_t(len(token)),
 	))
 }
 
-func (c *BrokerClient) Close() error { return freeHandle(&c.handle) }
+func (c *EchoClient) Close() error { return freeHandle(&c.handle) }
 
 type LocalIpcServer struct {
 	handle         uint64

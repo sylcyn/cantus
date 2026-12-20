@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use cantus_core::{GroupId, OctaveId, OpusId, UserId};
+use cantus_tonic::{GroupId, OctaveId, OpusId, UserId};
 
 /// Authorization decision returned by local policy evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
