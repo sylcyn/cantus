@@ -30,12 +30,25 @@ internal static class NativeMethods
         }
 
         string? overridePath = Environment.GetEnvironmentVariable("CANTUS_NATIVE_LIB");
-        if (!string.IsNullOrWhiteSpace(overridePath) && NativeLibrary.TryLoad(overridePath, out nint handle))
+        if (!string.IsNullOrWhiteSpace(overridePath))
         {
-            return handle;
+            return NativeLibrary.Load(Path.GetFullPath(overridePath));
         }
 
-        return NativeLibrary.Load(libraryName, assembly, searchPath);
+        // Load strictly from the application's own base directory via an absolute path so Windows
+        // never falls back to current-working-directory DLL search order (prevents DLL planting).
+        string fileName = OperatingSystem.IsWindows()
+            ? $"{LibName}.dll"
+            : OperatingSystem.IsMacOS()
+                ? $"lib{LibName}.dylib"
+                : $"lib{LibName}.so";
+        string localPath = Path.Combine(AppContext.BaseDirectory, fileName);
+        if (File.Exists(localPath))
+        {
+            return NativeLibrary.Load(localPath);
+        }
+
+        return NativeLibrary.Load(libraryName, assembly, DllImportSearchPath.AssemblyDirectory);
     }
 
     internal static void EnsureAbiCompatible()

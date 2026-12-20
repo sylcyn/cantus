@@ -450,9 +450,28 @@ public final class CantusNative {
     private static SymbolLookup loadLibrary() {
         String envPath = System.getenv("CANTUS_NATIVE_LIB");
         if (envPath != null && !envPath.isBlank()) {
-            return SymbolLookup.libraryLookup(Path.of(envPath), Arena.global());
+            return SymbolLookup.libraryLookup(Path.of(envPath).toAbsolutePath().normalize(), Arena.global());
         }
-        return SymbolLookup.libraryLookup(System.mapLibraryName("cantus_ffi"), Arena.global());
+        // Load strictly from the code-source directory via an absolute path so the OS never
+        // searches the current working directory (prevents DLL planting).
+        try {
+            Path codeLoc = Path.of(
+                CantusNative.class.getProtectionDomain().getCodeSource().getLocation().toURI()
+            ).toAbsolutePath().normalize();
+            Path baseDir = java.nio.file.Files.isDirectory(codeLoc) ? codeLoc : codeLoc.getParent();
+            if (baseDir != null) {
+                Path candidate = baseDir.resolve(System.mapLibraryName("cantus_ffi")).toAbsolutePath().normalize();
+                if (java.nio.file.Files.exists(candidate)) {
+                    return SymbolLookup.libraryLookup(candidate, Arena.global());
+                }
+            }
+        } catch (Exception ignored) {
+            // Fall through to explicit error below.
+        }
+        throw new UnsatisfiedLinkError(
+            "Unable to locate " + System.mapLibraryName("cantus_ffi")
+                + " next to CantusNative; set CANTUS_NATIVE_LIB to an absolute path."
+        );
     }
 
     private static MethodHandle downcall(String name, FunctionDescriptor desc) {

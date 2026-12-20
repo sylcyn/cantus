@@ -12,7 +12,7 @@ pub mod server;
 pub mod storage;
 
 pub use client::{BrokerClient, BrokerClientBuilder, BrokerWatcher};
-pub use config::{BrokerConfig, BrokerKeyBundle, PasswordPolicyPreset};
+pub use config::{BrokerConfig, BrokerKeyBundle, PasswordPolicyPreset, RegistrationPolicy};
 pub use error::BrokerError;
 pub use protocol::{
     BrokerRequest, BrokerResponse, BrokerServerInfo, OctaveWatchEvent, TransportSecurity,

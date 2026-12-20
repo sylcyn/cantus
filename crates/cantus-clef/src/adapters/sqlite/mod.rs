@@ -17,7 +17,9 @@ use crate::domain::auth::{
 use crate::domain::entities::{GroupRecord, OctaveRecord, OpusRecord, UserRecord};
 use crate::domain::roster::SignedRosterEvent;
 use crate::error::ClefError;
-use crate::ports::store::{ClefStore, MAX_CHALLENGES_PER_USER_CLIENT, MAX_CHALLENGES_TOTAL};
+use crate::ports::store::{
+    ClefStore, MAX_CHALLENGES_PER_CLIENT, MAX_CHALLENGES_PER_USER_CLIENT, MAX_CHALLENGES_TOTAL,
+};
 
 /// Shared handle to a SQLite [`Connection`] reusable across `cantus-clef`, `cantus-cadence`,
 /// and downstream application repositories inside a single database file.
@@ -218,6 +220,32 @@ fn make_challenge_room(
             params![user_id.as_bytes().as_slice(), client, excess],
         )
         .map_err(map_sql_err)?;
+    }
+
+    if let Some(tag_slice) = client {
+        let max_per_client = i64::try_from(MAX_CHALLENGES_PER_CLIENT).unwrap_or(i64::MAX);
+        let client_count: i64 = tx
+            .query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE client_tag_hash = ?1"),
+                params![tag_slice],
+                |row| row.get(0),
+            )
+            .map_err(map_sql_err)?;
+        if client_count >= max_per_client {
+            let excess = client_count - max_per_client + 1;
+            tx.execute(
+                &format!(
+                    "DELETE FROM {table}
+                     WHERE rowid IN (
+                         SELECT rowid FROM {table}
+                         WHERE client_tag_hash = ?1
+                         ORDER BY expires_at_ms ASC LIMIT ?2
+                     )"
+                ),
+                params![tag_slice, excess],
+            )
+            .map_err(map_sql_err)?;
+        }
     }
 
     let total_count: i64 = tx

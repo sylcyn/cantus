@@ -158,12 +158,18 @@ pub fn dispatch_sync_request<T: SyncTransport>(
             octave_id,
             since_seq,
             limit,
-        } => match transport.pull_ops(*opus_id, *octave_id, *since_seq, *limit as usize) {
-            Ok(ops) => SyncWireResponse::PullOpsData { ops },
-            Err(err) => SyncWireResponse::Error {
-                message: err.to_string(),
-            },
-        },
+        } => {
+            const MAX_PULL_BATCH_LIMIT: usize = 1_024;
+            let clamped = usize::try_from(*limit)
+                .unwrap_or(MAX_PULL_BATCH_LIMIT)
+                .min(MAX_PULL_BATCH_LIMIT);
+            match transport.pull_ops(*opus_id, *octave_id, *since_seq, clamped) {
+                Ok(ops) => SyncWireResponse::PullOpsData { ops },
+                Err(err) => SyncWireResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
         SyncWireRequest::BroadcastPresence { frame } => match transport.broadcast_presence(frame) {
             Ok(()) => SyncWireResponse::OkEmpty,
             Err(err) => SyncWireResponse::Error {
@@ -227,6 +233,7 @@ fn encode_op_envelope(enc: &mut WireEncoder, op: &EncryptedOpEnvelope) -> Result
         }
         None => enc.write_bool(false),
     }
+    enc.write_bool(op.is_shred);
     Ok(())
 }
 
@@ -243,6 +250,7 @@ fn decode_op_envelope(dec: &mut WireDecoder<'_>) -> Result<EncryptedOpEnvelope, 
     } else {
         None
     };
+    let is_shred = dec.read_bool()?;
     Ok(EncryptedOpEnvelope {
         op_id,
         opus_id,
@@ -252,6 +260,7 @@ fn decode_op_envelope(dec: &mut WireDecoder<'_>) -> Result<EncryptedOpEnvelope, 
         hlc,
         fermata_envelope,
         server_seq,
+        is_shred,
     })
 }
 

@@ -533,6 +533,7 @@ pub extern "C" fn cantus_keysig_evaluate(
     out_allowed: *mut u8,
 ) -> i32 {
     run_ffi(|| {
+        ensure_out_ptr(out_allowed)?;
         let user_id = UserId::from_bytes(read_id16(user_id_16)?);
         let opus_id = OpusId::from_bytes(read_id16(opus_id_16)?);
         let principal_octave = OctaveId::from_bytes(read_id16(principal_octave_16)?);

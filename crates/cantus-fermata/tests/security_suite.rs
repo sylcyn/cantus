@@ -305,8 +305,17 @@ fn recovery_kit_and_password_wrap_restore_identical_master_keys() -> Result<(), 
         iterations: 1,
         lanes: 1,
     };
-    let wrapped_by_pw =
-        wrap_master_key_with_password(&umk, b"correct horse battery staple", fast_params)?;
+    // Default wrap_master_key_with_password enforces Argon2Params::MIN_PRODUCTION.
+    assert!(
+        wrap_master_key_with_password(&umk, b"correct horse battery staple", fast_params).is_err()
+    );
+
+    let wrapped_by_pw = cantus_fermata::wrap_master_key_with_password_with_floor(
+        &umk,
+        b"correct horse battery staple",
+        fast_params,
+        fast_params,
+    )?;
     let pw_umk = unwrap_master_key_with_password(&wrapped_by_pw, b"correct horse battery staple")?;
     let pw_app_key = pw_umk.derive_app_key(OpusId::DEFAULT, OctaveId::DEFAULT, "contacts")?;
     assert_eq!(original_app_key.key_id(), pw_app_key.key_id());

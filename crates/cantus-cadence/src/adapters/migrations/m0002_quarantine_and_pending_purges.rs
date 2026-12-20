@@ -2,7 +2,7 @@
 //! ops (allowing automatic retry once rotated keys or clock catch-up arrive) and a durable queue
 //! for blind-relay `ShredRecord` op purges.
 
-use cantus_core::migration::{MigrationBuilder, MigrationSpec};
+use cantus_core::migration::{ColumnType, MigrationBuilder, MigrationSpec};
 
 /// Migration specification `v2` (`m0002_quarantine_and_pending_purges`).
 pub const SPEC: MigrationSpec = MigrationSpec {
@@ -13,6 +13,10 @@ pub const SPEC: MigrationSpec = MigrationSpec {
 };
 
 fn up(m: &mut MigrationBuilder) {
+    m.add_column("cadence_ops", "is_shred", ColumnType::Bool, |c| {
+        c.not_null().default_bool(false);
+    });
+
     m.create_table("cadence_quarantined_ops", |t| {
         t.blob("opus_id").not_null();
         t.blob("octave_id").not_null();
@@ -22,6 +26,7 @@ fn up(m: &mut MigrationBuilder) {
         t.blob("hlc").not_null();
         t.int64("server_seq").nullable();
         t.blob("fermata_envelope").not_null();
+        t.bool("is_shred").not_null().default_bool(false);
         t.text("reason").not_null();
         t.int64("quarantined_at_ms").not_null();
         t.primary_key(&["opus_id", "octave_id", "op_id"]);
@@ -39,4 +44,5 @@ fn up(m: &mut MigrationBuilder) {
 fn down(m: &mut MigrationBuilder) {
     m.drop_table("cadence_pending_purges");
     m.drop_table("cadence_quarantined_ops");
+    m.drop_column("cadence_ops", "is_shred");
 }

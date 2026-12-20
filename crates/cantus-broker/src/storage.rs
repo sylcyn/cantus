@@ -12,7 +12,7 @@ use cantus_cadence::{
     SyncTransport,
 };
 use cantus_clef::{SharedSqliteConnection, SqliteClefStore};
-use cantus_core::migration::{MigrationBuilder, MigrationReport, MigrationSpec};
+use cantus_core::migration::{ColumnType, MigrationBuilder, MigrationReport, MigrationSpec};
 use cantus_core::{DeviceId, Hlc, OctaveId, OpusId, RecordId};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -22,12 +22,30 @@ use crate::error::BrokerError;
 pub const BROKER_MIGRATION_COMPONENT: &str = "cantus-broker";
 
 /// Ordered pure-Rust migration specifications owned by `cantus-broker`.
-pub const BROKER_MIGRATIONS: &[MigrationSpec] = &[MigrationSpec {
-    version: 1,
-    name: "m0001_broker_relay_init",
-    up: up_m0001,
-    down: Some(down_m0001),
-}];
+pub const BROKER_MIGRATIONS: &[MigrationSpec] = &[
+    MigrationSpec {
+        version: 1,
+        name: "m0001_broker_relay_init",
+        up: up_m0001,
+        down: Some(down_m0001),
+    },
+    MigrationSpec {
+        version: 2,
+        name: "m0002_op_is_shred",
+        up: up_m0002,
+        down: Some(down_m0002),
+    },
+];
+
+fn up_m0002(m: &mut MigrationBuilder) {
+    m.add_column("broker_durable_ops", "is_shred", ColumnType::Bool, |c| {
+        c.not_null().default_bool(false);
+    });
+}
+
+fn down_m0002(m: &mut MigrationBuilder) {
+    m.drop_column("broker_durable_ops", "is_shred");
+}
 
 fn up_m0001(m: &mut MigrationBuilder) {
     m.create_table("broker_scope_seq", |t| {
@@ -69,6 +87,10 @@ fn down_m0001(m: &mut MigrationBuilder) {
     m.drop_table("broker_durable_ops");
     m.drop_table("broker_scope_seq");
 }
+
+const MAX_PRESENCE_ROOMS: usize = 1_024;
+const MAX_PRESENCE_DEVICES_PER_ROOM: usize = 128;
+const MAX_PRESENCE_FRAMES_PER_DEVICE: usize = 64;
 
 #[derive(Default)]
 struct EphemeralPresenceRoom {
@@ -126,11 +148,21 @@ impl BrokerRelayStore {
             .presence
             .write()
             .map_err(|_| CadenceError::Transport("presence lock poisoned".to_owned()))?;
-        rooms
-            .entry((opus_id, octave_id))
-            .or_default()
-            .subscribed_devices
-            .insert(device_id);
+        let key = (opus_id, octave_id);
+        if !rooms.contains_key(&key) && rooms.len() >= MAX_PRESENCE_ROOMS {
+            return Err(CadenceError::Transport(
+                "broker presence room limit reached".to_owned(),
+            ));
+        }
+        let room = rooms.entry(key).or_default();
+        if !room.subscribed_devices.contains(&device_id)
+            && room.subscribed_devices.len() >= MAX_PRESENCE_DEVICES_PER_ROOM
+        {
+            return Err(CadenceError::Transport(
+                "broker presence room device limit reached".to_owned(),
+            ));
+        }
+        room.subscribed_devices.insert(device_id);
         Ok(())
     }
 
@@ -228,8 +260,8 @@ impl SyncTransport for BrokerRelayStore {
 
             tx.execute(
                 "INSERT INTO broker_durable_ops
-                 (opus_id, octave_id, server_seq, op_id, record_id, device_id, hlc, fermata_envelope)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 (opus_id, octave_id, server_seq, op_id, record_id, device_id, hlc, fermata_envelope, is_shred)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     opus_id.as_bytes().as_slice(),
                     octave_id.as_bytes().as_slice(),
@@ -239,6 +271,7 @@ impl SyncTransport for BrokerRelayStore {
                     op.device_id.as_bytes().as_slice(),
                     op.hlc.to_bytes().as_slice(),
                     op.fermata_envelope.as_slice(),
+                    i64::from(op.is_shred),
                 ],
             )
             .map_err(|e| CadenceError::Storage(format!("insert op failed: {e}")))?;
@@ -264,7 +297,7 @@ impl SyncTransport for BrokerRelayStore {
             .map_err(|_| CadenceError::Storage("SQLite lock poisoned".to_owned()))?;
         let mut stmt = conn
             .prepare(
-                "SELECT server_seq, op_id, record_id, device_id, hlc, fermata_envelope
+                "SELECT server_seq, op_id, record_id, device_id, hlc, fermata_envelope, is_shred
                  FROM broker_durable_ops
                  WHERE opus_id = ?1 AND octave_id = ?2 AND server_seq > ?3
                  ORDER BY server_seq ASC
@@ -288,6 +321,7 @@ impl SyncTransport for BrokerRelayStore {
                         r.get::<_, Vec<u8>>(3)?,
                         r.get::<_, Vec<u8>>(4)?,
                         r.get::<_, Vec<u8>>(5)?,
+                        r.get::<_, i64>(6)?,
                     ))
                 },
             )
@@ -295,7 +329,7 @@ impl SyncTransport for BrokerRelayStore {
 
         let mut ops = Vec::new();
         for row in rows {
-            let (seq_i64, op_id_b, rec_b, dev_b, hlc_b, env) =
+            let (seq_i64, op_id_b, rec_b, dev_b, hlc_b, env, is_shred) =
                 row.map_err(|e| CadenceError::Storage(format!("decode op row failed: {e}")))?;
             ops.push(EncryptedOpEnvelope {
                 op_id: OpId::from_bytes(to_arr::<16>(&op_id_b)?),
@@ -306,6 +340,7 @@ impl SyncTransport for BrokerRelayStore {
                 hlc: Hlc::from_bytes(&to_arr::<28>(&hlc_b)?),
                 fermata_envelope: env,
                 server_seq: Some(seq_i64.cast_unsigned()),
+                is_shred: is_shred != 0,
             });
         }
         Ok(ops)
@@ -316,8 +351,14 @@ impl SyncTransport for BrokerRelayStore {
             .presence
             .write()
             .map_err(|_| CadenceError::Transport("presence lock poisoned".to_owned()))?;
-        let room = rooms.entry((frame.opus_id, frame.octave_id)).or_default();
-        room.subscribed_devices.insert(frame.sender_device_id);
+        let key = (frame.opus_id, frame.octave_id);
+        if !rooms.contains_key(&key) && rooms.len() >= MAX_PRESENCE_ROOMS {
+            return Ok(());
+        }
+        let room = rooms.entry(key).or_default();
+        if room.subscribed_devices.len() < MAX_PRESENCE_DEVICES_PER_ROOM {
+            room.subscribed_devices.insert(frame.sender_device_id);
+        }
         let targets: Vec<DeviceId> = room
             .subscribed_devices
             .iter()
@@ -325,10 +366,11 @@ impl SyncTransport for BrokerRelayStore {
             .filter(|&d| d != frame.sender_device_id)
             .collect();
         for target in targets {
-            room.queued_frames
-                .entry(target)
-                .or_default()
-                .push(frame.clone());
+            let queue = room.queued_frames.entry(target).or_default();
+            if queue.len() >= MAX_PRESENCE_FRAMES_PER_DEVICE {
+                queue.remove(0);
+            }
+            queue.push(frame.clone());
         }
         Ok(())
     }
@@ -357,8 +399,9 @@ impl SyncTransport for BrokerRelayStore {
             .conn
             .lock()
             .map_err(|_| CadenceError::Storage("SQLite lock poisoned".to_owned()))?;
+        // Content-addressed blob chunks are write-once so an existing hash cannot be overwritten.
         conn.execute(
-            "INSERT OR REPLACE INTO broker_blobs (opus_id, octave_id, chunk_hash, fermata_envelope)
+            "INSERT OR IGNORE INTO broker_blobs (opus_id, octave_id, chunk_hash, fermata_envelope)
              VALUES (?1, ?2, ?3, ?4)",
             params![
                 chunk.opus_id.as_bytes().as_slice(),
@@ -416,9 +459,9 @@ impl SyncTransport for BrokerRelayStore {
         let tx = conn
             .transaction()
             .map_err(|e| CadenceError::Storage(format!("begin purge tx failed: {e}")))?;
-        let keep_seq: Option<i64> = tx
+        let anchor: Option<(i64, i64)> = tx
             .query_row(
-                "SELECT server_seq FROM broker_durable_ops
+                "SELECT server_seq, is_shred FROM broker_durable_ops
                  WHERE opus_id = ?1 AND octave_id = ?2 AND record_id = ?3 AND op_id = ?4",
                 params![
                     opus_id.as_bytes().as_slice(),
@@ -426,13 +469,16 @@ impl SyncTransport for BrokerRelayStore {
                     record_id.as_bytes().as_slice(),
                     keep_op_id.as_bytes().as_slice(),
                 ],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .map_err(|e| CadenceError::Storage(format!("verify keep_op_id failed: {e}")))?;
-        let Some(keep_seq) = keep_seq else {
+        let Some((keep_seq, is_shred)) = anchor else {
             return Err(CadenceError::NotFound);
         };
+        if is_shred == 0 {
+            return Err(CadenceError::InvalidOperation);
+        }
         let deleted = tx
             .execute(
                 "DELETE FROM broker_durable_ops

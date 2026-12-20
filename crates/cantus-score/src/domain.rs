@@ -604,18 +604,17 @@ impl AuditBundle {
         let prev_hash = first.prev_hash;
         let end_hash = last.entry_hash;
 
-        let mut enc = WireEncoder::new();
-        enc.write_bytes(BUNDLE_DOMAIN)?;
-        enc.write_id16(opus_id.as_bytes());
-        enc.write_id16(octave_id.as_bytes());
-        enc.write_u64(from_seq);
-        enc.write_u64(to_seq);
-        enc.write_bytes(&prev_hash)?;
-        enc.write_bytes(&end_hash)?;
-        for e in &entries {
-            enc.write_bytes(&e.entry_hash)?;
-        }
-        let bundle_hash = blake3_hash(&enc.finish());
+        let bundle_hash = compute_bundle_hash(
+            opus_id,
+            octave_id,
+            from_seq,
+            to_seq,
+            first_timestamp_ms,
+            last_timestamp_ms,
+            &prev_hash,
+            &end_hash,
+            &entries,
+        )?;
         let signer_key_id = signer.verifying_key().key_id();
         let signature = signer.sign(&bundle_hash)?;
 
@@ -680,7 +679,7 @@ impl AuditBundle {
             .try_into()
             .map_err(|_| ScoreError::InvalidEncoding)?;
         let count = dec.enter_array()? as usize;
-        let mut entries = Vec::with_capacity(count);
+        let mut entries = Vec::with_capacity(count.min(1_024));
         for _ in 0..count {
             entries.push(SignedAuditEntry::from_canonical_bytes(dec.read_bytes()?)?);
         }
@@ -711,6 +710,98 @@ impl AuditBundle {
             signature,
         })
     }
+
+    /// Verifies this cold bundle's header fields, internal entry hash chain, `BLAKE3` bundle
+    /// digest (including `first_timestamp_ms` and `last_timestamp_ms`), and `Ed25519` signature.
+    pub fn verify(&self, vk: &VerifyingKey) -> Result<(), ScoreError> {
+        if vk.key_id() != self.signer_key_id {
+            return Err(ScoreError::ChainIntegrityViolation(
+                "audit bundle signer key_id mismatch".to_owned(),
+            ));
+        }
+        let first = self.entries.first().ok_or_else(|| {
+            ScoreError::ChainIntegrityViolation("audit bundle has no entries".to_owned())
+        })?;
+        let last = self.entries.last().ok_or_else(|| {
+            ScoreError::ChainIntegrityViolation("audit bundle has no entries".to_owned())
+        })?;
+        if first.opus_id != self.opus_id
+            || first.octave_id != self.octave_id
+            || first.seq != self.from_seq
+            || last.seq != self.to_seq
+            || first.timestamp_ms != self.first_timestamp_ms
+            || last.timestamp_ms != self.last_timestamp_ms
+            || first.prev_hash != self.prev_hash
+            || last.entry_hash != self.end_hash
+        {
+            return Err(ScoreError::ChainIntegrityViolation(
+                "audit bundle header does not match contained entries".to_owned(),
+            ));
+        }
+        let mut expected_seq = self.from_seq;
+        let mut expected_prev = self.prev_hash;
+        for entry in &self.entries {
+            if entry.opus_id != self.opus_id
+                || entry.octave_id != self.octave_id
+                || entry.seq != expected_seq
+                || entry.prev_hash != expected_prev
+            {
+                return Err(ScoreError::ChainIntegrityViolation(
+                    "audit bundle internal chain broken".to_owned(),
+                ));
+            }
+            entry.verify(vk)?;
+            expected_seq = expected_seq.saturating_add(1);
+            expected_prev = entry.entry_hash;
+        }
+        let expected_hash = compute_bundle_hash(
+            self.opus_id,
+            self.octave_id,
+            self.from_seq,
+            self.to_seq,
+            self.first_timestamp_ms,
+            self.last_timestamp_ms,
+            &self.prev_hash,
+            &self.end_hash,
+            &self.entries,
+        )?;
+        if expected_hash != self.bundle_hash {
+            return Err(ScoreError::ChainIntegrityViolation(
+                "audit bundle digest mismatch".to_owned(),
+            ));
+        }
+        vk.verify(&self.bundle_hash, &self.signature).map_err(|_| {
+            ScoreError::ChainIntegrityViolation("audit bundle signature invalid".to_owned())
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_bundle_hash(
+    opus_id: OpusId,
+    octave_id: OctaveId,
+    from_seq: u64,
+    to_seq: u64,
+    first_timestamp_ms: u64,
+    last_timestamp_ms: u64,
+    prev_hash: &[u8; 32],
+    end_hash: &[u8; 32],
+    entries: &[SignedAuditEntry],
+) -> Result<[u8; 32], ScoreError> {
+    let mut enc = WireEncoder::new();
+    enc.write_bytes(BUNDLE_DOMAIN)?;
+    enc.write_id16(opus_id.as_bytes());
+    enc.write_id16(octave_id.as_bytes());
+    enc.write_u64(from_seq);
+    enc.write_u64(to_seq);
+    enc.write_u64(first_timestamp_ms);
+    enc.write_u64(last_timestamp_ms);
+    enc.write_bytes(prev_hash)?;
+    enc.write_bytes(end_hash)?;
+    for e in entries {
+        enc.write_bytes(&e.entry_hash)?;
+    }
+    Ok(blake3_hash(&enc.finish()))
 }
 
 /// Verified tip summary returned by [`verify_audit_chain`].

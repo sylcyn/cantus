@@ -162,8 +162,17 @@ impl RateBucketMap {
             window_start_ms: now_ms,
             locked_until_ms: 0,
         });
+        // Reset failure counts once a full quiet window has elapsed. For exponential-backoff maps
+        // (`max_lockout_ms > base_lockout_ms`), require a quiet window *after* the previous
+        // lockout expired so consecutive failures immediately after expiry actually double the
+        // lockout duration instead of resetting back to 0.
+        let reset_reference_ms = if self.max_lockout_ms > self.base_lockout_ms {
+            entry.window_start_ms.max(entry.locked_until_ms)
+        } else {
+            entry.window_start_ms
+        };
         if now_ms >= entry.locked_until_ms
-            && now_ms.saturating_sub(entry.window_start_ms) >= self.window_ms
+            && now_ms.saturating_sub(reset_reference_ms) >= self.window_ms
         {
             entry.failures = 0;
             entry.window_start_ms = now_ms;
@@ -1168,8 +1177,15 @@ impl<S: ClefStore> ClefService<S> {
     /// Begins TOTP enrollment for `user_id`, returning the secret for QR/authenticator provisioning.
     ///
     /// TOTP is not enforced on login until [`Self::confirm_totp`] succeeds with a valid code.
+    /// Fails with [`ClefError::AlreadyExists`] if TOTP is already enabled for `user_id` (disable
+    /// the active factor first before re-enrolling).
     pub fn enroll_totp(&self, user_id: UserId) -> Result<TotpSecret, ClefError> {
         let user = self.store.get_user(user_id)?.ok_or(ClefError::NotFound)?;
+        if let Some(existing) = self.store.get_totp_credential(user_id)?
+            && existing.enabled
+        {
+            return Err(ClefError::AlreadyExists);
+        }
         let secret = TotpSecret::generate()?;
         let encrypted_secret = self.seal_totp_secret(&user, &secret)?;
 
@@ -2108,6 +2124,40 @@ mod rate_limiter_tests {
         assert!(
             limiter
                 .check_user_or_pair_allowed(user(3, 0x02), None, later_ms + 10)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn exponential_lockout_doubles_on_consecutive_failures_after_expiry() {
+        let limiter = AuthRateLimiter::new(3, 60_000);
+        let t0: u64 = 1_769_000_000_000;
+        let uid = UserId::from_bytes([0xEE; 16]);
+        let ip = b"203.0.113.55";
+
+        // 3 failures -> locked for 60s (t0..t0+60_000).
+        for _ in 0..3 {
+            limiter.record_user_and_client_failure(uid, Some(ip), t0);
+        }
+        assert!(matches!(
+            limiter.check_user_or_pair_allowed(uid, Some(ip), t0 + 59_999),
+            Err(ClefError::RateLimited)
+        ));
+        assert!(
+            limiter
+                .check_user_or_pair_allowed(uid, Some(ip), t0 + 60_000)
+                .is_ok()
+        );
+
+        // Immediately failing again after expiry doubles the lockout to 120s!
+        limiter.record_user_and_client_failure(uid, Some(ip), t0 + 60_001);
+        assert!(matches!(
+            limiter.check_user_or_pair_allowed(uid, Some(ip), t0 + 179_000),
+            Err(ClefError::RateLimited)
+        ));
+        assert!(
+            limiter
+                .check_user_or_pair_allowed(uid, Some(ip), t0 + 180_002)
                 .is_ok()
         );
     }

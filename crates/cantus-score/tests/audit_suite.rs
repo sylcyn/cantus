@@ -762,3 +762,45 @@ fn sqlite_audit_sink_shares_cantus_migrations_schema_and_enables_secure_delete()
     ));
     Ok(())
 }
+
+#[test]
+fn audit_bundle_binds_timestamps_and_retention_rejects_tampered_bundle() -> Result<(), ScoreError> {
+    let opus = OpusId::DEFAULT;
+    let octave = OctaveId::DEFAULT;
+    let signer = SigningKeyPair::generate()?;
+    let vk = signer.verifying_key();
+    let hot = Arc::new(MemoryAuditSink::new());
+    let cold = MemoryColdBundleStore::new();
+    let logger = ScoreLogger::builder(opus, octave, signer)
+        .allow_plaintext_opt_in()
+        .write_to(Arc::clone(&hot) as Arc<dyn AuditSink>)
+        .with_retention(
+            RetentionPolicy::builder()
+                .min_hot_age_days(1)
+                .bundle_window_days(1)
+                .max_retention_days(30)
+                .build(),
+        )
+        .build()?;
+
+    let _ = logger.info("audit.e1", DAY_MS)?;
+    let _ = logger.info("audit.e2", DAY_MS + 100)?;
+    let rep = logger.compact_and_prune(hot.as_ref(), &cold, 5 * DAY_MS)?;
+    assert_eq!(rep.created_bundles, 1);
+
+    let mut bundle = cold.list_bundles(opus, octave)?[0].clone();
+    bundle.verify(&vk)?;
+
+    // Tampering with `last_timestamp_ms` MUST fail verification and abort retention compaction!
+    bundle.last_timestamp_ms = 0;
+    assert!(matches!(
+        bundle.verify(&vk),
+        Err(ScoreError::ChainIntegrityViolation(_))
+    ));
+    cold.put_bundle(&bundle)?;
+    assert!(matches!(
+        logger.compact_and_prune(hot.as_ref(), &cold, 6 * DAY_MS),
+        Err(ScoreError::ChainIntegrityViolation(_))
+    ));
+    Ok(())
+}

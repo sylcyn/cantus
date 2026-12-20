@@ -4,7 +4,9 @@
 use cantus_core::{OctaveId, OpusId};
 use cantus_fermata::SigningKeyPair;
 
-use crate::domain::{AuditBundle, AuditCheckpoint, PrunedRangeSummary, SignedAuditEntry};
+use crate::domain::{
+    AuditBundle, AuditCheckpoint, PrunedRangeSummary, SignedAuditEntry, verify_audit_chain,
+};
 use crate::error::ScoreError;
 use crate::sinks::{ColdBundleStore, HotAuditStore};
 
@@ -124,11 +126,21 @@ pub fn execute_retention<H: HotAuditStore, C: ColdBundleStore>(
     now_ms: u64,
 ) -> Result<RetentionReport, ScoreError> {
     let mut report = RetentionReport::default();
+    let vk = signer.verifying_key();
     let hot_cutoff = now_ms.saturating_sub(u64::from(policy.min_hot_age_days) * MS_PER_DAY);
     let window_ms = u64::from(policy.bundle_window_days).max(1) * MS_PER_DAY;
 
     // 1. Collect contiguous prefix of hot entries strictly older than `min_hot_age_days`.
+    //    Verify the hot chain against the existing checkpoint BEFORE bundling or signing a new
+    //    checkpoint so tampered or gapped hot logs are never sealed as valid.
     let hot_entries = hot.list_entries(opus_id, octave_id)?;
+    if !hot_entries.is_empty() {
+        let existing_cp = hot.latest_checkpoint(opus_id, octave_id)?;
+        let pruned_ranges = hot.list_pruned_summaries(opus_id, octave_id)?;
+        verify_audit_chain(&hot_entries, existing_cp.as_ref(), &pruned_ranges, |kid| {
+            (kid == vk.key_id()).then_some(vk)
+        })?;
+    }
     let prefix_len = hot_entries
         .iter()
         .take_while(|e| e.timestamp_ms <= hot_cutoff)
@@ -170,11 +182,13 @@ pub fn execute_retention<H: HotAuditStore, C: ColdBundleStore>(
         }
     }
 
-    // 2. Hard expiry: delete cold bundles whose newest entry is older than `max_retention_days`.
+    // 2. Hard expiry: verify every loaded cold bundle before trusting its timestamp or deleting
+    //    bundles whose newest entry is older than `max_retention_days`.
     let expiry_cutoff = now_ms.saturating_sub(u64::from(policy.max_retention_days) * MS_PER_DAY);
     let bundles = cold.list_bundles(opus_id, octave_id)?;
     let mut surviving = Vec::new();
     for b in bundles {
+        b.verify(&vk)?;
         if b.last_timestamp_ms < expiry_cutoff {
             cold.delete_bundle(b.bundle_hash)?;
             report.expired_bundles += 1;

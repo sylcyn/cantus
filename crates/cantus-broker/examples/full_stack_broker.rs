@@ -127,6 +127,7 @@ fn main() -> Result<(), BrokerError> {
         io_timeout_secs: 5,
         allow_plaintext_dev: false,
         password_policy: PasswordPolicyPreset::Standard,
+        registration_policy: cantus_broker::RegistrationPolicy::InviteOnly,
     };
     std::fs::write(&toml_path, cfg.to_toml_string()).map_err(|e| BrokerError::Io(e.to_string()))?;
     let loaded_cfg = BrokerConfig::from_toml_file(&toml_path)?;

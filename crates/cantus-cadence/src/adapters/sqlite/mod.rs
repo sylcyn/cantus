@@ -122,6 +122,7 @@ fn decode_op_row(row: &rusqlite::Row<'_>) -> Result<EncryptedOpEnvelope, Cadence
     let hlc_b: Vec<u8> = row.get(5).map_err(map_sql_err)?;
     let fermata_envelope: Vec<u8> = row.get(6).map_err(map_sql_err)?;
     let server_seq: Option<i64> = row.get(7).map_err(map_sql_err)?;
+    let is_shred: i64 = row.get(8).map_err(map_sql_err)?;
 
     Ok(EncryptedOpEnvelope {
         op_id: OpId::from_bytes(to_arr::<16>(&op_id_b)?),
@@ -132,6 +133,7 @@ fn decode_op_row(row: &rusqlite::Row<'_>) -> Result<EncryptedOpEnvelope, Cadence
         hlc: Hlc::from_bytes(&to_arr::<HLC_ENCODED_LEN>(&hlc_b)?),
         fermata_envelope,
         server_seq: server_seq.map(i64::cast_unsigned),
+        is_shred: is_shred != 0,
     })
 }
 
@@ -167,8 +169,8 @@ fn exec_save_op(conn: &Connection, op: &EncryptedOpEnvelope) -> Result<bool, Cad
     let inserted = conn
         .execute(
             "INSERT OR IGNORE INTO cadence_ops (
-                op_id, opus_id, octave_id, record_id, device_id, hlc_bytes, fermata_envelope, server_seq
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                op_id, opus_id, octave_id, record_id, device_id, hlc_bytes, fermata_envelope, server_seq, is_shred
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 op.op_id.as_bytes().as_slice(),
                 op.opus_id.as_bytes().as_slice(),
@@ -178,6 +180,7 @@ fn exec_save_op(conn: &Connection, op: &EncryptedOpEnvelope) -> Result<bool, Cad
                 hlc_bytes.as_slice(),
                 op.fermata_envelope.as_slice(),
                 op.server_seq.map(u64::cast_signed),
+                i64::from(op.is_shred),
             ],
         )
         .map_err(map_sql_err)?;
@@ -238,7 +241,7 @@ impl CadenceStore for SqliteCadenceStore {
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
-                "SELECT op_id, opus_id, octave_id, record_id, device_id, hlc_bytes, fermata_envelope, server_seq
+                "SELECT op_id, opus_id, octave_id, record_id, device_id, hlc_bytes, fermata_envelope, server_seq, is_shred
                  FROM cadence_ops
                  WHERE opus_id = ?1 AND octave_id = ?2 AND server_seq IS NULL
                  ORDER BY hlc_bytes ASC",
@@ -274,7 +277,7 @@ impl CadenceStore for SqliteCadenceStore {
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
-                "SELECT op_id, opus_id, octave_id, record_id, device_id, hlc_bytes, fermata_envelope, server_seq
+                "SELECT op_id, opus_id, octave_id, record_id, device_id, hlc_bytes, fermata_envelope, server_seq, is_shred
                  FROM cadence_ops
                  WHERE record_id = ?1
                  ORDER BY hlc_bytes ASC",
@@ -602,8 +605,8 @@ impl CadenceStore for SqliteCadenceStore {
         }
         tx.execute(
             "INSERT INTO cadence_quarantined_ops
-             (opus_id, octave_id, op_id, record_id, device_id, hlc, server_seq, fermata_envelope, reason, quarantined_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             (opus_id, octave_id, op_id, record_id, device_id, hlc, server_seq, fermata_envelope, is_shred, reason, quarantined_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(opus_id, octave_id, op_id) DO UPDATE SET
                reason = excluded.reason,
                quarantined_at_ms = excluded.quarantined_at_ms",
@@ -616,6 +619,7 @@ impl CadenceStore for SqliteCadenceStore {
                 item.envelope.hlc.to_bytes().as_slice(),
                 item.envelope.server_seq.map(u64::cast_signed),
                 item.envelope.fermata_envelope.as_slice(),
+                i64::from(item.envelope.is_shred),
                 item.reason.as_str(),
                 item.quarantined_at_ms.cast_signed(),
             ],
@@ -633,7 +637,7 @@ impl CadenceStore for SqliteCadenceStore {
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
-                "SELECT op_id, record_id, device_id, hlc, server_seq, fermata_envelope, reason, quarantined_at_ms
+                "SELECT op_id, record_id, device_id, hlc, server_seq, fermata_envelope, is_shred, reason, quarantined_at_ms
                  FROM cadence_quarantined_ops
                  WHERE opus_id = ?1 AND octave_id = ?2
                  ORDER BY hlc ASC",
@@ -653,8 +657,9 @@ impl CadenceStore for SqliteCadenceStore {
                         row.get::<_, Vec<u8>>(3)?,
                         row.get::<_, Option<i64>>(4)?,
                         row.get::<_, Vec<u8>>(5)?,
-                        row.get::<_, String>(6)?,
-                        row.get::<_, i64>(7)?,
+                        row.get::<_, i64>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, i64>(8)?,
                     ))
                 },
             )
@@ -662,7 +667,7 @@ impl CadenceStore for SqliteCadenceStore {
 
         let mut out = Vec::new();
         for item in rows {
-            let (op_id_b, rec_b, dev_b, hlc_b, seq_opt, env, reason, q_ms) =
+            let (op_id_b, rec_b, dev_b, hlc_b, seq_opt, env, is_shred, reason, q_ms) =
                 item.map_err(map_sql_err)?;
             out.push(QuarantinedOpEnvelope {
                 envelope: EncryptedOpEnvelope {
@@ -674,6 +679,7 @@ impl CadenceStore for SqliteCadenceStore {
                     hlc: Hlc::from_bytes(&to_arr::<HLC_ENCODED_LEN>(&hlc_b)?),
                     fermata_envelope: env,
                     server_seq: seq_opt.map(i64::cast_unsigned),
+                    is_shred: is_shred != 0,
                 },
                 reason,
                 quarantined_at_ms: q_ms.cast_unsigned(),

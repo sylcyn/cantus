@@ -232,6 +232,17 @@ pub enum PasswordPolicyPreset {
     Enterprise,
 }
 
+/// Registration admission policy for Mode 3 network blind registration RPCs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistrationPolicy {
+    /// Default hardened policy: registration requires either a single-use admin-issued invite
+    /// token bound to `(opus_id, octave_id)` or an authenticated broker session in that scope.
+    InviteOnly,
+    /// Explicit opt-in for public self-signup (`registration_policy = "open"`): rate-limited per
+    /// peer and restricted to brand-new `OpusId`s (never lets strangers join an existing `Opus`).
+    OpenIsolatedOpus,
+}
+
 impl PasswordPolicyPreset {
     /// Converts this preset into a concrete `cantus-clef` [`PasswordPolicy`].
     pub fn into_policy(self) -> PasswordPolicy {
@@ -257,6 +268,8 @@ pub struct BrokerConfig {
     pub allow_plaintext_dev: bool,
     /// Password complexity preset (`"standard"` or `"enterprise"`).
     pub password_policy: PasswordPolicyPreset,
+    /// Blind registration admission policy (`"invite_only"` default, or `"open"` for isolated new Opuses).
+    pub registration_policy: RegistrationPolicy,
 }
 
 impl Default for BrokerConfig {
@@ -268,6 +281,7 @@ impl Default for BrokerConfig {
             io_timeout_secs: 10,
             allow_plaintext_dev: false,
             password_policy: PasswordPolicyPreset::Standard,
+            registration_policy: RegistrationPolicy::InviteOnly,
         }
     }
 }
@@ -287,6 +301,10 @@ impl BrokerConfig {
             PasswordPolicyPreset::Standard => "standard",
             PasswordPolicyPreset::Enterprise => "enterprise",
         };
+        let reg_str = match self.registration_policy {
+            RegistrationPolicy::InviteOnly => "invite_only",
+            RegistrationPolicy::OpenIsolatedOpus => "open",
+        };
         format!(
             "# Cantus Broker Configuration\n\
              [broker]\n\
@@ -295,7 +313,8 @@ impl BrokerConfig {
              {key_line}\n\
              io_timeout_secs = {}\n\
              allow_plaintext_dev = {}\n\
-             password_policy = \"{policy_str}\"\n",
+             password_policy = \"{policy_str}\"\n\
+             registration_policy = \"{reg_str}\"\n",
             escape_toml_str(&self.bind),
             self.io_timeout_secs,
             self.allow_plaintext_dev
@@ -390,6 +409,18 @@ impl BrokerConfig {
                         }
                     };
                 }
+                "registration_policy" => {
+                    cfg.registration_policy = match parse_toml_string(val, line_idx + 1)?.as_str() {
+                        "invite_only" => RegistrationPolicy::InviteOnly,
+                        "open" => RegistrationPolicy::OpenIsolatedOpus,
+                        other => {
+                            return Err(BrokerError::Config(format!(
+                                "line {}: unknown registration_policy '{other}'",
+                                line_idx + 1
+                            )));
+                        }
+                    };
+                }
                 other => {
                     return Err(BrokerError::Config(format!(
                         "line {}: unknown config key '{other}'",
@@ -467,6 +498,7 @@ mod tests {
             io_timeout_secs: 15,
             allow_plaintext_dev: false,
             password_policy: PasswordPolicyPreset::Enterprise,
+            registration_policy: RegistrationPolicy::InviteOnly,
         };
         let toml = cfg.to_toml_string();
         assert_eq!(BrokerConfig::from_toml_str(&toml)?, cfg);

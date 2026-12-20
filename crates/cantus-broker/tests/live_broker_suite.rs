@@ -67,8 +67,9 @@ fn live_tcp_broker_blind_auth_sync_presence_blobs_and_zero_plaintext_on_disk()
     assert_eq!(clef_migs[0].status, MigrationStatus::Applied);
     assert_eq!(clef_migs[1].status, MigrationStatus::Applied);
     assert_eq!(clef_migs[2].status, MigrationStatus::Applied);
-    assert_eq!(broker_migs.len(), 1);
+    assert_eq!(broker_migs.len(), 2);
     assert_eq!(broker_migs[0].status, MigrationStatus::Applied);
+    assert_eq!(broker_migs[1].status, MigrationStatus::Applied);
 
     // Bootstrap Opus/Octave & register Alice on the broker's Clef service.
     let opus = OpusId::DEFAULT;
@@ -319,6 +320,7 @@ fn broker_restart_with_toml_config_and_sealed_keys_preserves_identities_and_toke
         io_timeout_secs: 5,
         allow_plaintext_dev: false,
         password_policy: PasswordPolicyPreset::Standard,
+        registration_policy: cantus_broker::RegistrationPolicy::InviteOnly,
     };
     std::fs::write(&toml_path, cfg.to_toml_string()).map_err(|e| BrokerError::Io(e.to_string()))?;
 
@@ -427,14 +429,15 @@ fn live_mode3_remote_blind_registration_passkey_and_signed_roster_rpcs() -> Resu
         .connect()?;
     let info = client.server_info()?;
 
-    // 1. Client executes 2-step OPAQUE blind registration strictly client-side!
+    // 1. Client executes 2-step OPAQUE blind registration strictly client-side using a single-use
+    //    admin invite token (default InviteOnly rejects uninvited registration)!
     let username = Username::parse("remote_bob")?;
     let mut profile = UserProfile::new(&username);
     profile.set_attribute("email", AttributeValue::Text("bob@remote.local".to_owned()));
-    // Default MIN_PRODUCTION floor rejects FAST_ARGON2 server params!
+    // Uninvited registration MUST be rejected under default InviteOnly!
     assert!(
         client
-            .register_blind_user_opaque(
+            .register_blind_user_opaque_with_floor(
                 &RegisterUserRequest {
                     opus_id: opus,
                     octave_id: octave,
@@ -443,11 +446,30 @@ fn live_mode3_remote_blind_registration_passkey_and_signed_roster_rpcs() -> Resu
                     profile: profile.clone(),
                 },
                 &PasswordPolicy::standard(),
+                FAST_ARGON2,
                 t0,
             )
             .is_err()
     );
-    let registered = client.register_blind_user_opaque_with_floor(
+    let invite = broker.issue_registration_invite(opus, octave, 60_000)?;
+    // Default MIN_PRODUCTION floor rejects FAST_ARGON2 server params even with a valid invite!
+    assert!(
+        client
+            .register_blind_user_opaque_with_invite(
+                &RegisterUserRequest {
+                    opus_id: opus,
+                    octave_id: octave,
+                    username: username.clone(),
+                    password: "Remote!Password99#Valid".to_owned(),
+                    profile: profile.clone(),
+                },
+                &PasswordPolicy::standard(),
+                invite,
+                t0,
+            )
+            .is_err()
+    );
+    let registered = client.register_blind_user_opaque_with_options(
         &RegisterUserRequest {
             opus_id: opus,
             octave_id: octave,
@@ -457,8 +479,27 @@ fn live_mode3_remote_blind_registration_passkey_and_signed_roster_rpcs() -> Resu
         },
         &PasswordPolicy::standard(),
         FAST_ARGON2,
+        Some(invite),
         t0,
     )?;
+    // Replaying the single-use invite token MUST fail!
+    assert!(
+        client
+            .register_blind_user_opaque_with_options(
+                &RegisterUserRequest {
+                    opus_id: opus,
+                    octave_id: octave,
+                    username: Username::parse("replay_bob")?,
+                    password: "Remote!Password99#Valid".to_owned(),
+                    profile: UserProfile::new(&Username::parse("replay_bob")?),
+                },
+                &PasswordPolicy::standard(),
+                FAST_ARGON2,
+                Some(invite),
+                t0 + 1,
+            )
+            .is_err()
+    );
 
     // 2. Authenticate Bob first via OPAQUE, then register a Passkey with WebAuthn PRF vault unlock
     //    over TCP and perform passwordless login!
@@ -832,16 +873,20 @@ fn broker_client_requires_pinned_key_by_default_and_passkey_rpc_enforces_auth_an
 
     let alice_name = Username::parse("pin_alice")?;
     let bob_name = Username::parse("pin_bob")?;
-    let reg_a = client.register_blind_user_opaque_with_floor(
+    let invite_a = broker.issue_registration_invite(opus, OctaveId::DEFAULT, 60_000)?;
+    let invite_b = broker.issue_registration_invite(opus, OctaveId::DEFAULT, 60_000)?;
+    let reg_a = client.register_blind_user_opaque_with_options(
         &RegisterUserRequest::new(alice_name.clone(), "Pinned!Alice99#Ok"),
         &PasswordPolicy::standard(),
         FAST_ARGON2,
+        Some(invite_a),
         t0,
     )?;
-    let reg_b = client.register_blind_user_opaque_with_floor(
+    let reg_b = client.register_blind_user_opaque_with_options(
         &RegisterUserRequest::new(bob_name.clone(), "Pinned!Bob88#Ok"),
         &PasswordPolicy::standard(),
         FAST_ARGON2,
+        Some(invite_b),
         t0 + 1,
     )?;
 
@@ -1222,6 +1267,120 @@ fn broker_budgets_unauthenticated_login_begins_per_peer_for_password_and_passkey
 
     drop(victim);
     drop(flooder);
+    broker.shutdown();
+    Ok(())
+}
+
+#[test]
+fn broker_enforces_open_isolated_opus_shred_anchor_purge_and_write_once_blobs()
+-> Result<(), BrokerError> {
+    use cantus_cadence::SyncTransport;
+    use cantus_clef::PasswordPolicy;
+
+    let mut broker = BrokerServer::builder()
+        .bind("127.0.0.1:0")
+        .with_sqlite_in_memory()
+        .with_argon2_params(FAST_ARGON2)
+        .with_registration_policy(cantus_broker::RegistrationPolicy::OpenIsolatedOpus)
+        .start()?;
+
+    let client = BrokerClient::builder()
+        .connect_to(broker.local_addr())
+        .expect_server_key(broker.node_verifying_key())
+        .connect()?;
+
+    let opus_a = OpusId::from_bytes([0x91; 16]);
+    let oct_a = OctaveId::from_bytes([0x92; 16]);
+    let t0: u64 = 1_769_000_000_000;
+    let alice_name = Username::parse("iso_alice")?;
+    let alice_pw = "Isolated!Opus99#Ok";
+
+    // 1. OpenIsolatedOpus allows creating a brand-new Opus + founding user.
+    let _reg = client.register_blind_user_opaque_with_floor(
+        &RegisterUserRequest {
+            opus_id: opus_a,
+            octave_id: oct_a,
+            username: alice_name.clone(),
+            password: alice_pw.to_owned(),
+            profile: UserProfile::new(&alice_name),
+        },
+        &PasswordPolicy::standard(),
+        FAST_ARGON2,
+        t0,
+    )?;
+
+    // 2. A stranger CANNOT join `opus_a` without an invite or authenticated session!
+    let stranger_name = Username::parse("stranger_bob")?;
+    assert!(
+        client
+            .register_blind_user_opaque_with_floor(
+                &RegisterUserRequest {
+                    opus_id: opus_a,
+                    octave_id: oct_a,
+                    username: stranger_name.clone(),
+                    password: "Stranger!Pass99#Ok".to_owned(),
+                    profile: UserProfile::new(&stranger_name),
+                },
+                &PasswordPolicy::standard(),
+                FAST_ARGON2,
+                t0 + 10,
+            )
+            .is_err()
+    );
+
+    // 3. Authenticate Alice, push a normal op, and verify PurgeRecordOps REJECTS a non-shred anchor!
+    let (pending, ke1) = PendingPasswordLogin::start(alice_pw.as_bytes())?;
+    let ch = client.begin_password_login(opus_a, &alice_name, &ke1)?;
+    let (proof, _) = pending.finish_with_floor(&ch, None, FAST_ARGON2)?;
+    let _sess = client.finish_password_login(&proof)?;
+
+    let key = EpochKey::generate(1)?;
+    let mut eng = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        opus_a,
+        oct_a,
+        DeviceId::from_bytes([0x93; 16]),
+        t0 + 20,
+    );
+    let rec = RecordId::from_bytes([0x94; 16]);
+    let normal_env = eng.set_field(
+        rec,
+        "notes",
+        "title",
+        FieldValue::Text("keep me".to_owned()),
+        ConflictPolicy::LastWriteWins,
+        &key,
+        t0 + 30,
+    )?;
+    eng.sync_with(&client, "broker", &key, t0 + 40)?;
+    assert!(
+        client
+            .purge_record_ops(opus_a, oct_a, rec, normal_env.op_id)
+            .is_err()
+    );
+
+    // 4. Write-once blob chunks: overwriting an existing chunk_hash is ignored!
+    let chunk_hash = [0xABu8; 32];
+    let first_chunk = cantus_cadence::EncryptedBlobChunk {
+        chunk_hash,
+        opus_id: opus_a,
+        octave_id: oct_a,
+        fermata_envelope: b"original-ciphertext".to_vec(),
+    };
+    let overwrite_chunk = cantus_cadence::EncryptedBlobChunk {
+        chunk_hash,
+        opus_id: opus_a,
+        octave_id: oct_a,
+        fermata_envelope: b"forged-overwrite".to_vec(),
+    };
+    client.put_blob_chunk(&first_chunk)?;
+    client.put_blob_chunk(&overwrite_chunk)?;
+    let fetched = client
+        .fetch_blob_chunk(opus_a, oct_a, &chunk_hash)?
+        .ok_or_else(|| BrokerError::Protocol("missing blob chunk".to_owned()))?;
+    assert_eq!(fetched.fermata_envelope, b"original-ciphertext");
+
+    drop(client);
     broker.shutdown();
     Ok(())
 }

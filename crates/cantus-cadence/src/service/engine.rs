@@ -30,9 +30,24 @@ use crate::service::unit_of_work::{SaveSummary, UnitOfWork};
 
 const SNAPSHOT_AAD_VERSION: u64 = 0x534e_4150; // "SNAP"
 const DEFAULT_PULL_BATCH_LIMIT: usize = 512;
+const MAX_PUSH_BATCH_OPS: usize = 512;
+/// Maximum approximate encoded payload bytes per `push_ops` batch (8 MiB, well below the 16 MiB
+/// wire frame limit so large offline backlogs or archive imports sync cleanly in chunks).
+const MAX_PUSH_BATCH_BYTES: usize = 8 * 1024 * 1024;
 const MAX_QUARANTINED_OPS: usize = 1_024;
+/// Default TTL (7 days) after which still-unrecoverable persisted quarantine entries expire on
+/// sync so a hostile relay cannot wedge an Octave permanently with unknown-key filler.
+pub const DEFAULT_QUARANTINE_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 /// Consecutive failed blind-relay purge attempts retried on every sync before backing off.
 const PURGE_IMMEDIATE_ATTEMPTS: u32 = 8;
+
+struct HistoricalEpochKey {
+    key: EpochKey,
+    /// When `Some(max_hlc_ms)`, remote ops sealed under this historical key are accepted ONLY if
+    /// `op.hlc.physical_ms <= max_hlc_ms`. When `None`, the key is strictly local-only (decrypts
+    /// pre-rotation local snapshots and archives, never authorizes new remote writes).
+    remote_cutoff_ms: Option<u64>,
+}
 /// First backoff delay once [`PURGE_IMMEDIATE_ATTEMPTS`] is exhausted (doubles per failure).
 const PURGE_BACKOFF_BASE_MS: u64 = 60_000;
 /// Upper bound on the delay between two blind-relay purge attempts for one record.
@@ -106,7 +121,8 @@ pub struct CadenceEngine<S: CadenceStore> {
     device_id: DeviceId,
     clock: Hlc,
     max_clock_drift_ms: u64,
-    historical_keys: BTreeMap<KeyId, EpochKey>,
+    quarantine_ttl_ms: u64,
+    historical_keys: BTreeMap<KeyId, HistoricalEpochKey>,
     presence: PresenceTracker,
     index: LocalFieldIndex,
     search_index: LocalSearchIndex,
@@ -135,6 +151,7 @@ impl<S: CadenceStore> CadenceEngine<S> {
             device_id,
             clock: Hlc::new(initial_time_ms, device_id),
             max_clock_drift_ms: DEFAULT_MAX_DRIFT_MS,
+            quarantine_ttl_ms: DEFAULT_QUARANTINE_TTL_MS,
             historical_keys: BTreeMap::new(),
             presence: PresenceTracker::default(),
             index: LocalFieldIndex::default(),
@@ -149,22 +166,61 @@ impl<S: CadenceStore> CadenceEngine<S> {
         }
     }
 
-    /// Fluent helper registering a historical (prior-epoch) [`EpochKey`] in this engine's keyring
-    /// so snapshots and ops sealed before an epoch rotation continue to decrypt seamlessly after
-    /// rotating to a newer active [`EpochKey`].
+    /// Configures the TTL (in milliseconds) after which still-unrecoverable persisted quarantine
+    /// entries expire automatically on [`Self::sync_with`] / [`Self::retry_quarantined_ops`].
+    /// Pass `0` to disable automatic expiry. Defaults to [`DEFAULT_QUARANTINE_TTL_MS`] (7 days).
+    #[must_use]
+    pub const fn with_quarantine_ttl_ms(mut self, ttl_ms: u64) -> Self {
+        self.quarantine_ttl_ms = ttl_ms;
+        self
+    }
+
+    /// Fluent helper registering a local-only historical (prior-epoch) [`EpochKey`] in this
+    /// engine's keyring so pre-rotation local snapshots and archives continue to decrypt seamlessly
+    /// after rotating to a newer active [`EpochKey`] without authorizing new remote writes under
+    /// the retired key.
     #[must_use]
     pub fn with_historical_key(mut self, key: EpochKey) -> Self {
         self.add_historical_key(key);
         self
     }
 
-    /// Registers a historical (prior-epoch) [`EpochKey`] in this engine's keyring.
+    /// Registers a local-only historical (prior-epoch) [`EpochKey`] in this engine's keyring.
     ///
-    /// When the caller rotates to a newer active `EpochKey`, previously sealed local snapshots
-    /// and late-arriving historical ops decrypt automatically using the keyring, and updated
-    /// snapshots are re-sealed under the new active `EpochKey`.
+    /// Local snapshots and archives sealed under `key` continue to decrypt cleanly and are
+    /// re-sealed under the new active `EpochKey` on update. Remote ops sealed under `key` are
+    /// rejected so a removed member who retained an old key cannot forge new writes or shreds.
+    /// Use [`Self::add_historical_key_with_cutoff`] to allow pre-rotation in-flight remote ops up
+    /// to an explicit HLC timestamp cutoff.
     pub fn add_historical_key(&mut self, key: EpochKey) {
-        self.historical_keys.insert(key.key_id(), key);
+        self.historical_keys.insert(
+            key.key_id(),
+            HistoricalEpochKey {
+                key,
+                remote_cutoff_ms: None,
+            },
+        );
+    }
+
+    /// Fluent helper registering a historical [`EpochKey`] that decrypts local snapshots and
+    /// accepts in-flight remote ops timestamped at or before `max_hlc_ms` (`op.hlc.physical_ms <=
+    /// max_hlc_ms`), rejecting any remote op stamped after the cutoff.
+    #[must_use]
+    pub fn with_historical_key_with_cutoff(mut self, key: EpochKey, max_hlc_ms: u64) -> Self {
+        self.add_historical_key_with_cutoff(key, max_hlc_ms);
+        self
+    }
+
+    /// Registers a historical [`EpochKey`] that decrypts local snapshots and accepts in-flight
+    /// remote ops strictly with `op.hlc.physical_ms <= max_hlc_ms`.
+    pub fn add_historical_key_with_cutoff(&mut self, key: EpochKey, max_hlc_ms: u64) {
+        self.historical_keys.insert(
+            key.key_id(),
+            HistoricalEpochKey {
+                key,
+                remote_cutoff_ms: Some(max_hlc_ms),
+            },
+        );
     }
 
     /// Returns the `KeyId`s of all registered historical epoch keys in this engine's keyring.
@@ -243,8 +299,8 @@ impl<S: CadenceStore> CadenceEngine<S> {
                 // A failure under a key that DOES match the envelope slot (corruption) must not
                 // be reported as a merely missing key.
                 let mut held_key_failure = None;
-                for key in self.historical_keys.values() {
-                    match decode_snapshot_row(row, key) {
+                for entry in self.historical_keys.values() {
+                    match decode_snapshot_row(row, &entry.key) {
                         Ok(state) => return Ok(state),
                         Err(CadenceError::Fermata(FermataError::RecipientNotFound)) => {}
                         Err(err) => {
@@ -269,11 +325,15 @@ impl<S: CadenceStore> CadenceEngine<S> {
             Err(CadenceError::Fermata(FermataError::RecipientNotFound)) => {
                 // `RecipientNotFound` means "epoch key not held" (retryable); any other failure
                 // under a held key that matches the envelope slot is reported as-is so callers
-                // can tell tampered ciphertext from a missing key.
+                // can tell tampered ciphertext from a missing key. Historical keys reject remote
+                // ops unless explicitly registered with a cutoff and `op.hlc.physical_ms <= cutoff`.
                 let mut held_key_failure = None;
-                for key in self.historical_keys.values() {
-                    match env.open(key) {
-                        Ok(op) => return Ok(op),
+                for entry in self.historical_keys.values() {
+                    match env.open(&entry.key) {
+                        Ok(op) => match entry.remote_cutoff_ms {
+                            Some(cutoff_ms) if op.hlc.physical_ms <= cutoff_ms => return Ok(op),
+                            _ => return Err(CadenceError::InvalidOperation),
+                        },
                         Err(CadenceError::Fermata(FermataError::RecipientNotFound)) => {}
                         Err(err) => {
                             let _ = held_key_failure.get_or_insert(err);
@@ -363,6 +423,20 @@ impl<S: CadenceStore> CadenceEngine<S> {
                 }
                 Err(err) if is_quarantinable_remote_error(&err) => {
                     // Still undecryptable or clock-skewed under current keyring / now_ms.
+                    // Expire entries older than `quarantine_ttl_ms` so stale unknown-key filler
+                    // cannot permanently wedge sync with `QuarantineFull`.
+                    if self.quarantine_ttl_ms > 0
+                        && now_ms.saturating_sub(item.quarantined_at_ms) >= self.quarantine_ttl_ms
+                    {
+                        let _ = self.store.delete_quarantined_op(
+                            self.opus_id,
+                            self.octave_id,
+                            item.envelope.op_id,
+                        )?;
+                        self.quarantined_ops
+                            .retain(|q| q.op_id != item.envelope.op_id);
+                        self.record_rejected_op(&item.envelope, &err);
+                    }
                 }
                 Err(err) => {
                     // Record per-entry failure and keep going so one bad entry never blocks sync.
@@ -932,21 +1006,32 @@ impl<S: CadenceStore> CadenceEngine<S> {
         epoch_key: &EpochKey,
         now_ms: u64,
     ) -> Result<SyncSummary, CadenceError> {
-        // 1. Push local unsynced encrypted ops.
+        // 1. Push local unsynced encrypted ops in size-bounded chunks so large offline backlogs
+        //    or archive imports never exceed the 16 MiB wire frame limit.
         let unsynced = self.store.list_unsynced_ops(self.opus_id, self.octave_id)?;
         let mut pushed_ops = 0usize;
-        if !unsynced.is_empty() {
-            let acks = transport.push_ops(self.opus_id, self.octave_id, &unsynced)?;
+        let mut idx = 0usize;
+        while idx < unsynced.len() {
+            let start = idx;
+            let mut batch_bytes = 0usize;
+            while idx < unsynced.len() && (idx - start) < MAX_PUSH_BATCH_OPS {
+                let op_bytes = unsynced[idx].fermata_envelope.len().saturating_add(128);
+                if idx > start && batch_bytes.saturating_add(op_bytes) > MAX_PUSH_BATCH_BYTES {
+                    break;
+                }
+                batch_bytes = batch_bytes.saturating_add(op_bytes);
+                idx += 1;
+            }
+            let chunk = &unsynced[start..idx];
+            let acks = transport.push_ops(self.opus_id, self.octave_id, chunk)?;
             for (op_id, seq) in acks {
                 self.store.mark_op_synced(op_id, seq)?;
                 pushed_ops += 1;
             }
             // Queue blind-relay op purges durably before calling the relay so transient transport
             // failures never drop remote ciphertext purging or abort the pull phase.
-            for env in &unsynced {
-                if let Some(row) = self.store.get_record_snapshot(env.record_id)?
-                    && row.shredded
-                {
+            for env in chunk {
+                if env.is_shred {
                     self.store.queue_pending_purge(&PendingRecordPurge {
                         opus_id: self.opus_id,
                         octave_id: self.octave_id,
@@ -984,6 +1069,7 @@ impl<S: CadenceStore> CadenceEngine<S> {
                 break;
             }
             let batch_len = batch.len();
+            let prev_cursor = cursor;
             for env in batch {
                 match self.ingest_remote_op(&env, epoch_key, now_ms) {
                     Ok(true) => applied_remote_ops += 1,
@@ -1023,7 +1109,8 @@ impl<S: CadenceStore> CadenceEngine<S> {
             }
             self.store
                 .set_sync_cursor(cursor_key, self.opus_id, self.octave_id, cursor)?;
-            if batch_len < DEFAULT_PULL_BATCH_LIMIT {
+            // Guard against a misbehaving relay returning full batches with `server_seq <= cursor`.
+            if batch_len < DEFAULT_PULL_BATCH_LIMIT || cursor == prev_cursor {
                 break;
             }
         }
@@ -1377,7 +1464,17 @@ impl<S: CadenceStore> CadenceEngine<S> {
             }
         };
 
-        let row = encode_snapshot_row(&state, epoch_key)?;
+        let row = match encode_snapshot_row(&state, epoch_key) {
+            Ok(r) => r,
+            Err(err) if local_decrypt_is_storage_err => {
+                // Never misclassify a local snapshot re-seal error (e.g., record exceeding the
+                // 16 MiB field limit) as a rejected remote op that silently drops valid data.
+                return Err(CadenceError::Storage(format!(
+                    "local snapshot re-encryption failed: {err}"
+                )));
+            }
+            Err(err) => return Err(err),
+        };
         let purges = if matches!(op.kind, SyncOpKind::ShredRecord) {
             vec![op.record_id]
         } else {
@@ -1422,16 +1519,32 @@ const fn is_quarantinable_remote_error(err: &CadenceError) -> bool {
 /// - `InvalidEnvelope` / `Codec(_)`: structurally malformed or truncated envelope framing/padding
 ///   that can never become valid under any future epoch key (keeps a hostile relay from filling
 ///   quarantine with garbage bytes to force `QuarantineFull`).
+/// - `InvalidOperation`: structurally invalid op, mismatched metadata/shred flag, or remote write
+///   sealed under a retired historical epoch key past its cutoff.
+/// - Non-drift `CoreError` (`TrailingBytes`, `UnexpectedEof`, `ClockOverflow`, etc.): bad wire
+///   encoding or abusive remote HLC counter that would otherwise stall the Octave cursor forever.
 ///
-/// Unknown-key (`RecipientNotFound`) and newer-protocol (`UnsupportedVersion` /
-/// `UnsupportedCipherSuite`) errors remain quarantinable, and local snapshot decryption failures
-/// are never surfaced as `Fermata` errors on the remote-ingest path.
+/// Unknown-key (`RecipientNotFound`), newer-protocol (`UnsupportedVersion` /
+/// `UnsupportedCipherSuite`), clock drift (`ClockDriftExceeded`), and `LocalSnapshotKeyMissing`
+/// errors remain quarantinable. Local snapshot decrypt/re-seal errors are wrapped as
+/// `CadenceError::Storage` before reaching this classifier.
 const fn is_rejected_remote_error(err: &CadenceError) -> bool {
     matches!(
         err,
         CadenceError::Fermata(
             FermataError::DecryptionFailed | FermataError::InvalidEnvelope | FermataError::Codec(_)
-        )
+        ) | CadenceError::InvalidOperation
+            | CadenceError::Core(
+                cantus_core::CoreError::InvalidHex
+                    | cantus_core::CoreError::UnexpectedEof
+                    | cantus_core::CoreError::PayloadTooLarge { .. }
+                    | cantus_core::CoreError::MaxDepthExceeded { .. }
+                    | cantus_core::CoreError::UnexpectedTag { .. }
+                    | cantus_core::CoreError::InvalidBool(_)
+                    | cantus_core::CoreError::TrailingBytes(_)
+                    | cantus_core::CoreError::InvalidIdentifier(_)
+                    | cantus_core::CoreError::ClockOverflow
+            )
     )
 }
 

@@ -200,11 +200,13 @@ impl SyncTransport for BlindRelayHub {
             .scopes
             .write()
             .map_err(|_| CadenceError::Transport("relay lock poisoned".to_owned()))?;
+        // Content-addressed blob chunks are write-once so an existing hash cannot be overwritten.
         scopes
             .entry((chunk.opus_id, chunk.octave_id))
             .or_default()
             .blobs
-            .insert(chunk.chunk_hash, chunk.clone());
+            .entry(chunk.chunk_hash)
+            .or_insert_with(|| chunk.clone());
         Ok(())
     }
 
@@ -237,12 +239,17 @@ impl SyncTransport for BlindRelayHub {
         let Some(log) = scopes.get_mut(&(opus_id, octave_id)) else {
             return Err(CadenceError::NotFound);
         };
-        let Some(keep_seq) = log
+        let Some(anchor) = log
             .ops
             .iter()
             .find(|op| op.record_id == record_id && op.op_id == keep_op_id)
-            .and_then(|op| op.server_seq)
         else {
+            return Err(CadenceError::NotFound);
+        };
+        if !anchor.is_shred {
+            return Err(CadenceError::InvalidOperation);
+        }
+        let Some(keep_seq) = anchor.server_seq else {
             return Err(CadenceError::NotFound);
         };
         let mut removed_ids = Vec::new();

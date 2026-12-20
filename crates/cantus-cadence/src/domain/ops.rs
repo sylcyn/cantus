@@ -21,6 +21,7 @@ const KIND_TEXT_DELTA: u8 = 0x02;
 const KIND_SOFT_DELETE: u8 = 0x03;
 const KIND_RESTORE: u8 = 0x04;
 const KIND_SHRED: u8 = 0x05;
+const MAX_TEXT_OPS_PER_DELTA: usize = 65_536;
 
 /// Deterministic 16-byte unique identifier for one replicated CRDT operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -205,7 +206,10 @@ impl SyncOp {
             KIND_TEXT_DELTA => {
                 let field = dec.read_str()?.to_owned();
                 let count = dec.enter_array()? as usize;
-                let mut ops = Vec::with_capacity(count);
+                if count > MAX_TEXT_OPS_PER_DELTA {
+                    return Err(CadenceError::InvalidOperation);
+                }
+                let mut ops = Vec::with_capacity(count.min(1_024));
                 for _ in 0..count {
                     ops.push(TextOp::decode(&mut dec)?);
                 }
@@ -237,7 +241,8 @@ impl SyncOp {
     ) -> Result<EncryptedOpEnvelope, CadenceError> {
         let mut raw = self.to_canonical_bytes()?;
         let op_id = OpId::from_canonical_op_keyed(epoch_key, &raw);
-        let aad_version = op_aad_version(&op_id);
+        let is_shred = matches!(self.kind, SyncOpKind::ShredRecord);
+        let aad_version = op_aad_version(&op_id, is_shred);
         let ctx = EnvelopeContext {
             opus_id: self.opus_id,
             octave_id: self.octave_id,
@@ -257,6 +262,7 @@ impl SyncOp {
             hlc: self.hlc,
             fermata_envelope: fermata_envelope?,
             server_seq: None,
+            is_shred,
         })
     }
 }
@@ -283,6 +289,9 @@ pub struct EncryptedOpEnvelope {
     pub fermata_envelope: Vec<u8>,
     /// Monotonic relay sequence number assigned by a blind relay upon ingestion (`None` locally).
     pub server_seq: Option<u64>,
+    /// AAD-bound flag indicating this envelope carries a [`SyncOpKind::ShredRecord`] tombstone,
+    /// allowing blind relays to verify `PurgeRecordOps` anchors without decrypting op bodies.
+    pub is_shred: bool,
 }
 
 impl EncryptedOpEnvelope {
@@ -292,7 +301,7 @@ impl EncryptedOpEnvelope {
             opus_id: self.opus_id,
             octave_id: self.octave_id,
             record_id: self.record_id,
-            version: op_aad_version(&self.op_id),
+            version: op_aad_version(&self.op_id, self.is_shred),
         };
         let mut pt = VaultEnvelope::open_with_epoch(&ctx, &self.fermata_envelope, epoch_key)?;
         let expected_keyed = OpId::from_canonical_op_keyed(epoch_key, &pt);
@@ -300,15 +309,20 @@ impl EncryptedOpEnvelope {
         let op = SyncOp::from_canonical_bytes(&pt);
         cantus_core::secret::zeroize_slice(&mut pt);
         // Accept current keyed v2 OpIds AND read-only legacy v1 unkeyed OpIds (both remain
-        // strictly AAD-authenticated via `op_aad_version(&self.op_id)`).
+        // strictly AAD-authenticated via `op_aad_version(&self.op_id, self.is_shred)`).
         if self.op_id != expected_keyed && self.op_id != expected_legacy {
             return Err(CadenceError::InvalidOperation);
         }
-        op
+        let op = op?;
+        if matches!(op.kind, SyncOpKind::ShredRecord) != self.is_shred {
+            return Err(CadenceError::InvalidOperation);
+        }
+        Ok(op)
     }
 }
 
-fn op_aad_version(op_id: &OpId) -> u64 {
+fn op_aad_version(op_id: &OpId, is_shred: bool) -> u64 {
     let b = op_id.as_bytes();
-    u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+    let base = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    base ^ u64::from(is_shred)
 }

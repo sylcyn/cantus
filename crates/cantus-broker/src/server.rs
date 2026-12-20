@@ -16,16 +16,17 @@ use cantus_cadence::{
     write_length_prefixed,
 };
 use cantus_clef::{
-    ClefService, ClefStore, IdentityClaims, MAX_TOKEN_CLOCK_SKEW_MS, PasswordPolicy,
-    SharedSqliteConnection, SqliteClefStore,
+    ClefService, ClefStore, IdentityClaims, MAX_TOKEN_CLOCK_SKEW_MS, OctaveRecord, OpusRecord,
+    PasswordPolicy, SharedSqliteConnection, SqliteClefStore,
 };
 use cantus_core::migration::MigrationReport;
 use cantus_core::{OctaveId, OpusId};
 use cantus_fermata::{
     Argon2Params, ChannelResponder, EpochKey, OpaqueServerSetup, SigningKeyPair, VerifyingKey,
+    kdf_derive_key, random_array,
 };
 
-use crate::config::{BrokerConfig, BrokerKeyBundle};
+use crate::config::{BrokerConfig, BrokerKeyBundle, RegistrationPolicy};
 use crate::error::BrokerError;
 use crate::protocol::{
     BrokerRequest, BrokerResponse, BrokerServerInfo, OctaveWatchEvent, TransportSecurity,
@@ -38,6 +39,115 @@ pub const BROKER_CHANNEL_PROLOGUE: &[u8] = b"cantus.broker.v1";
 pub const BROKER_TOKEN_AUDIENCE: &str = "cantus-broker";
 const MAX_WATCH_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_MAX_BROKER_CONNECTIONS: usize = 256;
+const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 16;
+const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 5 * 60;
+const MAX_ACTIVE_INVITES: usize = 4_096;
+const MAX_REG_REQUESTS_PER_PEER_WINDOW: u32 = 20;
+const REG_RATE_WINDOW_MS: u64 = 60_000;
+const MAX_REG_RATE_BUCKETS: usize = 4_096;
+
+#[derive(Debug, Clone, Copy)]
+struct RegistrationInvite {
+    opus_id: OpusId,
+    octave_id: OctaveId,
+    expires_at_ms: u64,
+}
+
+#[derive(Default)]
+struct RegistrationGate {
+    invites: Mutex<BTreeMap<[u8; 32], RegistrationInvite>>,
+    peer_rates: Mutex<BTreeMap<Vec<u8>, (u32, u64)>>,
+    /// Tracks brand-new Opuses provisionally created in `BeginBlindRegistration` under
+    /// `OpenIsolatedOpus` so `FinishBlindRegistration` can commit the founding user exactly once.
+    pending_open_opuses: Mutex<BTreeMap<OpusId, (OctaveId, u64)>>,
+}
+
+impl RegistrationGate {
+    fn hash_invite(token: &[u8; 32]) -> [u8; 32] {
+        kdf_derive_key("cantus.broker.v1.registration-invite", token)
+    }
+
+    fn issue_invite(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        now_ms: u64,
+        ttl_ms: u64,
+    ) -> Result<[u8; 32], BrokerError> {
+        let raw = random_array::<32>()?;
+        let hash = Self::hash_invite(&raw);
+        let mut map = self
+            .invites
+            .lock()
+            .map_err(|_| BrokerError::Storage("registration invite lock poisoned".to_owned()))?;
+        map.retain(|_, inv| inv.expires_at_ms > now_ms);
+        if map.len() >= MAX_ACTIVE_INVITES {
+            return Err(BrokerError::Protocol(
+                "registration invite capacity reached".to_owned(),
+            ));
+        }
+        map.insert(
+            hash,
+            RegistrationInvite {
+                opus_id,
+                octave_id,
+                expires_at_ms: now_ms.saturating_add(ttl_ms),
+            },
+        );
+        Ok(raw)
+    }
+
+    fn check_peer_rate(&self, peer_tag: &[u8], now_ms: u64) -> Result<(), String> {
+        let mut map = self
+            .peer_rates
+            .lock()
+            .map_err(|_| "registration rate limiter lock poisoned".to_owned())?;
+        if !map.contains_key(peer_tag) && map.len() >= MAX_REG_RATE_BUCKETS {
+            map.retain(|_, (_, win_start)| now_ms.saturating_sub(*win_start) < REG_RATE_WINDOW_MS);
+            if map.len() >= MAX_REG_RATE_BUCKETS {
+                return Err("too many registration requests".to_owned());
+            }
+        }
+        let entry = map.entry(peer_tag.to_vec()).or_insert((0, now_ms));
+        if now_ms.saturating_sub(entry.1) >= REG_RATE_WINDOW_MS {
+            *entry = (0, now_ms);
+        }
+        if entry.0 >= MAX_REG_REQUESTS_PER_PEER_WINDOW {
+            return Err("too many registration requests".to_owned());
+        }
+        entry.0 = entry.0.saturating_add(1);
+        Ok(())
+    }
+
+    fn verify_invite(
+        &self,
+        token: &[u8; 32],
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        now_ms: u64,
+        consume: bool,
+    ) -> Result<bool, String> {
+        let hash = Self::hash_invite(token);
+        let mut map = self
+            .invites
+            .lock()
+            .map_err(|_| "registration invite lock poisoned".to_owned())?;
+        let Some(inv) = map.get(&hash).copied() else {
+            return Ok(false);
+        };
+        if now_ms >= inv.expires_at_ms {
+            map.remove(&hash);
+            return Ok(false);
+        }
+        if inv.opus_id != opus_id || inv.octave_id != octave_id {
+            return Ok(false);
+        }
+        if consume {
+            map.remove(&hash);
+        }
+        Ok(true)
+    }
+}
 
 #[derive(Default)]
 struct WatchHubInner {
@@ -183,6 +293,9 @@ pub struct BrokerServerBuilder {
     clock: BrokerClockFn,
     io_timeout: Duration,
     max_connections: usize,
+    max_connections_per_ip: usize,
+    idle_timeout: Duration,
+    registration_policy: RegistrationPolicy,
 }
 
 impl BrokerServerBuilder {
@@ -267,6 +380,7 @@ impl BrokerServerBuilder {
         } else {
             TransportSecurity::FermataChannel
         };
+        self.registration_policy = config.registration_policy;
         self
     }
 
@@ -336,8 +450,33 @@ impl BrokerServerBuilder {
         self
     }
 
+    /// Configures maximum concurrent TCP connections per normalized peer IP / IPv6 `/64`
+    /// (defaults to `16`).
+    #[must_use]
+    pub const fn with_max_connections_per_ip(mut self, max_per_ip: usize) -> Self {
+        self.max_connections_per_ip = if max_per_ip == 0 { 1 } else { max_per_ip };
+        self
+    }
+
+    /// Configures maximum idle duration before an inactive TCP connection is closed (defaults to
+    /// 5 minutes).
+    #[must_use]
+    pub const fn with_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.idle_timeout = timeout;
+        self
+    }
+
+    /// Configures the Mode 3 blind registration admission policy (defaults to
+    /// [`RegistrationPolicy::InviteOnly`]).
+    #[must_use]
+    pub const fn with_registration_policy(mut self, policy: RegistrationPolicy) -> Self {
+        self.registration_policy = policy;
+        self
+    }
+
     /// Applies pure-Rust migrations, binds the TCP socket, spawns the accept loop, and returns
     /// the running [`BrokerServer`].
+    #[allow(clippy::too_many_lines)]
     pub fn start(self) -> Result<BrokerServer, BrokerError> {
         let shared_conn = match self.sqlite_target {
             SqliteTarget::InMemory => BrokerRelayStore::open_in_memory_connection()?,
@@ -379,22 +518,29 @@ impl BrokerServerBuilder {
         let node_verifying_key = node_identity.verifying_key();
         let authority_verifying_key = clef.authority_verifying_key();
         let watch_hub = Arc::new(OctaveWatchHub::default());
+        let reg_gate = Arc::new(RegistrationGate::default());
         let state = Arc::new(BrokerSharedState {
             node_identity,
             clef: Arc::clone(&clef),
             relay: Arc::clone(&relay),
             watch_hub: Arc::clone(&watch_hub),
+            reg_gate: Arc::clone(&reg_gate),
             security: self.security,
             require_session_auth: self.require_session_auth,
+            registration_policy: self.registration_policy,
             clock: self.clock,
             io_timeout: self.io_timeout,
+            idle_timeout: self.idle_timeout,
         });
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let loop_shutdown = Arc::clone(&shutdown);
         let loop_state = Arc::clone(&state);
         let active_conns = Arc::new(AtomicUsize::new(0));
+        let per_ip_conns: Arc<Mutex<BTreeMap<Vec<u8>, usize>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
         let max_conns = self.max_connections;
+        let max_per_ip = self.max_connections_per_ip;
 
         let accept_thread = thread::spawn(move || {
             for incoming in listener.incoming() {
@@ -409,17 +555,52 @@ impl BrokerServerBuilder {
                     drop(stream);
                     continue;
                 }
+                let peer_key = stream.peer_addr().ok().map_or_else(
+                    || b"<unknown-peer>".to_vec(),
+                    |addr| rate_limit_client_tag(addr.ip()),
+                );
+                let per_ip_ok = per_ip_conns.lock().is_ok_and(|mut map| {
+                    let count = map.entry(peer_key.clone()).or_insert(0);
+                    if *count >= max_per_ip {
+                        false
+                    } else {
+                        *count += 1;
+                        true
+                    }
+                });
+                if !per_ip_ok {
+                    active_conns.fetch_sub(1, Ordering::AcqRel);
+                    drop(stream);
+                    continue;
+                }
                 let conn_state = Arc::clone(&loop_state);
                 let conn_counter = Arc::clone(&active_conns);
+                let conn_per_ip = Arc::clone(&per_ip_conns);
                 thread::spawn(move || {
-                    struct ConnGuard(Arc<AtomicUsize>);
+                    struct ConnGuard {
+                        total: Arc<AtomicUsize>,
+                        per_ip: Arc<Mutex<BTreeMap<Vec<u8>, usize>>>,
+                        peer_key: Vec<u8>,
+                    }
                     impl Drop for ConnGuard {
                         fn drop(&mut self) {
-                            self.0.fetch_sub(1, Ordering::AcqRel);
+                            self.total.fetch_sub(1, Ordering::AcqRel);
+                            if let Ok(mut map) = self.per_ip.lock()
+                                && let Some(c) = map.get_mut(&self.peer_key)
+                            {
+                                *c = c.saturating_sub(1);
+                                if *c == 0 {
+                                    map.remove(&self.peer_key);
+                                }
+                            }
                         }
                     }
-                    let _guard = ConnGuard(conn_counter);
-                    let _ = handle_connection(stream, &conn_state);
+                    let _guard = ConnGuard {
+                        total: conn_counter,
+                        per_ip: conn_per_ip,
+                        peer_key: peer_key.clone(),
+                    };
+                    let _ = handle_connection(stream, &conn_state, &peer_key);
                 });
             }
         });
@@ -432,6 +613,8 @@ impl BrokerServerBuilder {
             clef,
             relay,
             watch_hub,
+            reg_gate,
+            clock: Arc::clone(&state.clock),
             shutdown,
             accept_thread: Some(accept_thread),
         })
@@ -443,10 +626,13 @@ struct BrokerSharedState {
     clef: Arc<ClefService<SqliteClefStore>>,
     relay: Arc<BrokerRelayStore>,
     watch_hub: Arc<OctaveWatchHub>,
+    reg_gate: Arc<RegistrationGate>,
     security: TransportSecurity,
     require_session_auth: bool,
+    registration_policy: RegistrationPolicy,
     clock: BrokerClockFn,
     io_timeout: Duration,
+    idle_timeout: Duration,
 }
 
 /// Derives the per-connection client tag that `ClefService` rate limits on from the TCP peer IP.
@@ -501,14 +687,15 @@ mod client_tag_tests {
     }
 }
 
-fn handle_connection(mut stream: TcpStream, state: &BrokerSharedState) -> Result<(), BrokerError> {
+fn handle_connection(
+    mut stream: TcpStream,
+    state: &BrokerSharedState,
+    peer_tag: &[u8],
+) -> Result<(), BrokerError> {
     let _ = stream.set_read_timeout(Some(state.io_timeout));
     let _ = stream.set_write_timeout(Some(state.io_timeout));
-    let peer_tag = stream
-        .peer_addr()
-        .ok()
-        .map(|addr| rate_limit_client_tag(addr.ip()));
     let mut session_claims: Option<IdentityClaims> = None;
+    let mut last_activity = Instant::now();
 
     match state.security {
         TransportSecurity::FermataChannel => {
@@ -526,30 +713,31 @@ fn handle_connection(mut stream: TcpStream, state: &BrokerSharedState) -> Result
                 return Ok(());
             };
             let mut session = responder.finish(&msg3)?;
+            last_activity = Instant::now();
 
             while let Some(enc_req) = read_length_prefixed(&mut stream)? {
+                if last_activity.elapsed() > state.idle_timeout {
+                    return Ok(());
+                }
                 let plain_req = session.open_frame(&enc_req)?;
-                let resp = dispatch_broker_bytes(
-                    state,
-                    &mut session_claims,
-                    peer_tag.as_deref(),
-                    &plain_req,
-                );
+                let resp =
+                    dispatch_broker_bytes(state, &mut session_claims, Some(peer_tag), &plain_req);
                 let plain_resp = resp.encode()?;
                 let enc_resp = session.seal_frame(&plain_resp)?;
                 write_length_prefixed(&mut stream, &enc_resp)?;
+                last_activity = Instant::now();
             }
         }
         TransportSecurity::PlaintextDev => {
             while let Some(plain_req) = read_length_prefixed(&mut stream)? {
-                let resp = dispatch_broker_bytes(
-                    state,
-                    &mut session_claims,
-                    peer_tag.as_deref(),
-                    &plain_req,
-                );
+                if last_activity.elapsed() > state.idle_timeout {
+                    return Ok(());
+                }
+                let resp =
+                    dispatch_broker_bytes(state, &mut session_claims, Some(peer_tag), &plain_req);
                 let plain_resp = resp.encode()?;
                 write_length_prefixed(&mut stream, &plain_resp)?;
+                last_activity = Instant::now();
             }
         }
     }
@@ -591,6 +779,93 @@ fn authorize_octave(
         return Err("unauthorized: session scope does not match target opus/octave".to_owned());
     }
     Ok(Some(claims.clone()))
+}
+
+/// Authorizes a blind registration request according to `state.registration_policy`.
+///
+/// Returns `Ok(true)` when `OpenIsolatedOpus` authorizes creating a brand-new `Opus` + `Octave`,
+/// or `Ok(false)` when authorized via a valid invite token or authenticated session in the target
+/// `(opus_id, octave_id)`.
+fn authorize_registration(
+    state: &BrokerSharedState,
+    session_claims: Option<&IdentityClaims>,
+    invite_token: Option<&[u8; 32]>,
+    opus_id: OpusId,
+    octave_id: OctaveId,
+    now_ms: u64,
+    consume_invite: bool,
+) -> Result<bool, String> {
+    if !state.require_session_auth {
+        return Ok(false);
+    }
+    if let Some(tok) = invite_token {
+        if state
+            .reg_gate
+            .verify_invite(tok, opus_id, octave_id, now_ms, consume_invite)?
+        {
+            return Ok(false);
+        }
+        return Err(
+            "unauthorized: invalid, expired, or wrong-scope registration invite".to_owned(),
+        );
+    }
+    if authorize_octave(state, session_claims, opus_id, octave_id).is_ok() {
+        return Ok(false);
+    }
+    match state.registration_policy {
+        RegistrationPolicy::InviteOnly => Err(
+            "unauthorized: registration requires an invite token or authenticated session"
+                .to_owned(),
+        ),
+        RegistrationPolicy::OpenIsolatedOpus => {
+            if consume_invite {
+                let pending_ok = state
+                    .reg_gate
+                    .pending_open_opuses
+                    .lock()
+                    .map_err(|_| "pending open opus lock poisoned".to_owned())
+                    .map(|mut map| {
+                        map.retain(|_, (_, exp)| *exp > now_ms);
+                        match map.get(&opus_id).copied() {
+                            Some((oct, exp)) if oct == octave_id && exp > now_ms => {
+                                map.remove(&opus_id);
+                                true
+                            }
+                            _ => false,
+                        }
+                    })?;
+                if pending_ok {
+                    return Ok(false);
+                }
+            }
+            let exists = state
+                .clef
+                .store()
+                .get_opus(opus_id)
+                .map_err(|e| e.to_string())?
+                .is_some();
+            if exists {
+                Err(
+                    "unauthorized: open registration cannot join an existing Opus without an invite"
+                        .to_owned(),
+                )
+            } else {
+                if !consume_invite {
+                    let mut map = state
+                        .reg_gate
+                        .pending_open_opuses
+                        .lock()
+                        .map_err(|_| "pending open opus lock poisoned".to_owned())?;
+                    map.retain(|_, (_, exp)| *exp > now_ms);
+                    if map.len() >= MAX_ACTIVE_INVITES {
+                        return Err("too many pending open registrations".to_owned());
+                    }
+                    map.insert(opus_id, (octave_id, now_ms.saturating_add(120_000)));
+                }
+                Ok(true)
+            }
+        }
+    }
 }
 
 fn extract_sync_scope(req: &SyncWireRequest) -> (OpusId, OctaveId) {
@@ -772,13 +1047,83 @@ fn dispatch_broker_bytes(
                 Err(e) => BrokerResponse::Error(e.to_string()),
             }
         }
-        BrokerRequest::BeginBlindRegistration(start_req) => {
+        BrokerRequest::BeginBlindRegistration {
+            request: start_req,
+            invite_token,
+        } => {
+            if let Some(tag) = peer_tag
+                && let Err(msg) = state.reg_gate.check_peer_rate(tag, server_now_ms)
+            {
+                return BrokerResponse::Error(msg);
+            }
+            let auto_create_opus = match authorize_registration(
+                state,
+                session_claims.as_ref(),
+                invite_token.as_ref(),
+                start_req.opus_id,
+                start_req.octave_id,
+                server_now_ms,
+                false,
+            ) {
+                Ok(create_new) => create_new,
+                Err(msg) => return BrokerResponse::Error(msg),
+            };
+            if auto_create_opus {
+                let _ = state.clef.store().save_opus(&OpusRecord {
+                    opus_id: start_req.opus_id,
+                    authority_verifying_key: state.clef.authority_verifying_key(),
+                    encrypted_metadata: Vec::new(),
+                    created_at_ms: server_now_ms,
+                });
+                let _ = state.clef.store().save_octave(&OctaveRecord {
+                    octave_id: start_req.octave_id,
+                    opus_id: start_req.opus_id,
+                    escrow_public_key: None,
+                    encrypted_metadata: Vec::new(),
+                    created_at_ms: server_now_ms,
+                });
+            }
             match state.clef.begin_blind_registration(&start_req) {
                 Ok(resp) => BrokerResponse::BlindRegistrationStart(resp),
                 Err(e) => BrokerResponse::Error(e.to_string()),
             }
         }
-        BrokerRequest::FinishBlindRegistration(payload) => {
+        BrokerRequest::FinishBlindRegistration {
+            payload,
+            invite_token,
+        } => {
+            if let Some(tag) = peer_tag
+                && let Err(msg) = state.reg_gate.check_peer_rate(tag, server_now_ms)
+            {
+                return BrokerResponse::Error(msg);
+            }
+            let auto_create_opus = match authorize_registration(
+                state,
+                session_claims.as_ref(),
+                invite_token.as_ref(),
+                payload.user.opus_id,
+                payload.user.octave_id,
+                server_now_ms,
+                true,
+            ) {
+                Ok(create_new) => create_new,
+                Err(msg) => return BrokerResponse::Error(msg),
+            };
+            if auto_create_opus {
+                let _ = state.clef.store().save_opus(&OpusRecord {
+                    opus_id: payload.user.opus_id,
+                    authority_verifying_key: state.clef.authority_verifying_key(),
+                    encrypted_metadata: Vec::new(),
+                    created_at_ms: server_now_ms,
+                });
+                let _ = state.clef.store().save_octave(&OctaveRecord {
+                    octave_id: payload.user.octave_id,
+                    opus_id: payload.user.opus_id,
+                    escrow_public_key: None,
+                    encrypted_metadata: Vec::new(),
+                    created_at_ms: server_now_ms,
+                });
+            }
             match state.clef.commit_blind_registration(&payload) {
                 Ok(()) => BrokerResponse::OkEmpty,
                 Err(e) => BrokerResponse::Error(e.to_string()),
@@ -936,12 +1281,15 @@ pub struct BrokerServer {
     clef: Arc<ClefService<SqliteClefStore>>,
     relay: Arc<BrokerRelayStore>,
     watch_hub: Arc<OctaveWatchHub>,
+    reg_gate: Arc<RegistrationGate>,
+    clock: BrokerClockFn,
     shutdown: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
 }
 
 impl BrokerServer {
-    /// Starts a fluent [`BrokerServerBuilder`] with secure defaults (encrypted `FermataChannel`).
+    /// Starts a fluent [`BrokerServerBuilder`] with secure defaults (encrypted `FermataChannel`,
+    /// invite-only registration).
     pub fn builder() -> BrokerServerBuilder {
         BrokerServerBuilder {
             bind_addr: "127.0.0.1:0".to_owned(),
@@ -957,7 +1305,23 @@ impl BrokerServer {
             clock: Arc::new(system_wall_clock_ms),
             io_timeout: Duration::from_secs(10),
             max_connections: DEFAULT_MAX_BROKER_CONNECTIONS,
+            max_connections_per_ip: DEFAULT_MAX_CONNECTIONS_PER_IP,
+            idle_timeout: Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
+            registration_policy: RegistrationPolicy::InviteOnly,
         }
+    }
+
+    /// Mints a single-use 256-bit blind-registration invite token bound strictly to
+    /// `(opus_id, octave_id)` with lifetime `ttl_ms`.
+    pub fn issue_registration_invite(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        ttl_ms: u64,
+    ) -> Result<[u8; 32], BrokerError> {
+        let now_ms = (self.clock)();
+        self.reg_gate
+            .issue_invite(opus_id, octave_id, now_ms, ttl_ms)
     }
 
     /// Returns the actual bound TCP [`SocketAddr`].

@@ -12,7 +12,9 @@ use crate::domain::auth::{
 use crate::domain::entities::{GroupRecord, OctaveRecord, OpusRecord, UserRecord};
 use crate::domain::roster::SignedRosterEvent;
 use crate::error::ClefError;
-use crate::ports::store::{ClefStore, MAX_CHALLENGES_PER_USER_CLIENT, MAX_CHALLENGES_TOTAL};
+use crate::ports::store::{
+    ClefStore, MAX_CHALLENGES_PER_CLIENT, MAX_CHALLENGES_PER_USER_CLIENT, MAX_CHALLENGES_TOTAL,
+};
 
 /// Hashed client tag recorded with each login challenge (`None` when issued without one).
 type ClientTagHash = Option<[u8; 32]>;
@@ -40,6 +42,22 @@ fn make_room<V>(
         let excess = own.len() - MAX_CHALLENGES_PER_USER_CLIENT + 1;
         for (id, _) in own.iter().take(excess) {
             table.remove(id);
+        }
+    }
+    if let Some(tag_hash) = client {
+        let mut by_client: Vec<([u8; 16], u64)> = table
+            .iter()
+            .filter_map(|(id, v)| {
+                let (_, tag, expires_at_ms) = describe(v);
+                (tag == Some(tag_hash)).then_some((*id, expires_at_ms))
+            })
+            .collect();
+        if by_client.len() >= MAX_CHALLENGES_PER_CLIENT {
+            by_client.sort_by_key(|(_, expires_at_ms)| *expires_at_ms);
+            let excess = by_client.len() - MAX_CHALLENGES_PER_CLIENT + 1;
+            for (id, _) in by_client.iter().take(excess) {
+                table.remove(id);
+            }
         }
     }
     if table.len() >= MAX_CHALLENGES_TOTAL {

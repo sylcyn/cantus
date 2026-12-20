@@ -371,12 +371,24 @@ impl BrokerClient {
     }
 
     /// Blind Mode 3 `OPAQUE` registration Step 1: sends the blinded password element for server
-    /// OPRF evaluation.
+    /// OPRF evaluation (optionally presenting a single-use invite token).
     pub fn begin_blind_registration(
         &self,
         req: &BlindRegistrationStartRequest,
     ) -> Result<BlindRegistrationStartResponse, BrokerError> {
-        match self.rpc(&BrokerRequest::BeginBlindRegistration(req.clone()))? {
+        self.begin_blind_registration_with_invite(req, None)
+    }
+
+    /// Blind Mode 3 `OPAQUE` registration Step 1 with an explicit single-use invite token.
+    pub fn begin_blind_registration_with_invite(
+        &self,
+        req: &BlindRegistrationStartRequest,
+        invite_token: Option<[u8; 32]>,
+    ) -> Result<BlindRegistrationStartResponse, BrokerError> {
+        match self.rpc(&BrokerRequest::BeginBlindRegistration {
+            request: req.clone(),
+            invite_token,
+        })? {
             BrokerResponse::BlindRegistrationStart(resp) => Ok(resp),
             _ => Err(BrokerError::Protocol(
                 "unexpected BeginBlindRegistration response".to_owned(),
@@ -390,9 +402,19 @@ impl BrokerClient {
         &self,
         payload: &BlindRegistrationPayload,
     ) -> Result<(), BrokerError> {
-        match self.rpc(&BrokerRequest::FinishBlindRegistration(Box::new(
-            payload.clone(),
-        )))? {
+        self.finish_blind_registration_with_invite(payload, None)
+    }
+
+    /// Blind Mode 3 `OPAQUE` registration Step 2 with an explicit single-use invite token.
+    pub fn finish_blind_registration_with_invite(
+        &self,
+        payload: &BlindRegistrationPayload,
+        invite_token: Option<[u8; 32]>,
+    ) -> Result<(), BrokerError> {
+        match self.rpc(&BrokerRequest::FinishBlindRegistration {
+            payload: Box::new(payload.clone()),
+            invite_token,
+        })? {
             BrokerResponse::OkEmpty => Ok(()),
             _ => Err(BrokerError::Protocol(
                 "unexpected FinishBlindRegistration response".to_owned(),
@@ -408,10 +430,11 @@ impl BrokerClient {
         password_policy: &PasswordPolicy,
         now_ms: u64,
     ) -> Result<RegisteredUser, BrokerError> {
-        self.register_blind_user_opaque_with_floor(
+        self.register_blind_user_opaque_with_options(
             req,
             password_policy,
             Argon2Params::MIN_PRODUCTION,
+            None,
             now_ms,
         )
     }
@@ -425,11 +448,46 @@ impl BrokerClient {
         min_argon2_floor: Argon2Params,
         now_ms: u64,
     ) -> Result<RegisteredUser, BrokerError> {
+        self.register_blind_user_opaque_with_options(
+            req,
+            password_policy,
+            min_argon2_floor,
+            None,
+            now_ms,
+        )
+    }
+
+    /// Two-step `OPAQUE` blind registration presenting a single-use admin-issued invite token.
+    pub fn register_blind_user_opaque_with_invite(
+        &self,
+        req: &RegisterUserRequest,
+        password_policy: &PasswordPolicy,
+        invite_token: [u8; 32],
+        now_ms: u64,
+    ) -> Result<RegisteredUser, BrokerError> {
+        self.register_blind_user_opaque_with_options(
+            req,
+            password_policy,
+            Argon2Params::MIN_PRODUCTION,
+            Some(invite_token),
+            now_ms,
+        )
+    }
+
+    /// Two-step `OPAQUE` blind registration with explicit Argon2 floor and optional invite token.
+    pub fn register_blind_user_opaque_with_options(
+        &self,
+        req: &RegisterUserRequest,
+        password_policy: &PasswordPolicy,
+        min_argon2_floor: Argon2Params,
+        invite_token: Option<[u8; 32]>,
+        now_ms: u64,
+    ) -> Result<RegisteredUser, BrokerError> {
         let (client_state, start_req) = OpaqueRegistrationClient::start(req, password_policy)?;
-        let start_resp = self.begin_blind_registration(&start_req)?;
+        let start_resp = self.begin_blind_registration_with_invite(&start_req, invite_token)?;
         let (payload, registered) =
             client_state.finish_with_floor(&start_resp, min_argon2_floor, now_ms)?;
-        self.finish_blind_registration(&payload)?;
+        self.finish_blind_registration_with_invite(&payload, invite_token)?;
         Ok(registered)
     }
 

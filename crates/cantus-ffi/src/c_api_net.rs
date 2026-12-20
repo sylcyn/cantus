@@ -90,12 +90,9 @@ pub extern "C" fn cantus_broker_start_in_memory(
         let bind_addr = read_str(bind_ptr, bind_len)?;
         let server = BrokerServer::builder()
             .bind(bind_addr)
+            .with_registration_policy(cantus_broker::RegistrationPolicy::OpenIsolatedOpus)
             .start()
             .map_err(map_broker_err)?;
-        server
-            .clef()
-            .bootstrap_default_workspace(0)
-            .map_err(map_clef_err)?;
 
         let addr_str = server.local_addr().to_string();
         let node_vk = *server.node_verifying_key().as_bytes();
@@ -201,9 +198,12 @@ pub extern "C" fn cantus_broker_client_register_user(
 
         let registered = arena::with_broker_client(client_handle, |client| {
             client.register_blind_user_opaque(&req, &policy, now_ms)
-        })
-        .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))?
-        .map_err(map_broker_err)?;
+        });
+        let mut pw_bytes = req.password.into_bytes();
+        cantus_core::secret::zeroize_slice(&mut pw_bytes);
+        let registered = registered
+            .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))?
+            .map_err(map_broker_err)?;
 
         let kit_str = registered.recovery_kit.to_printable();
         let mk_handle = arena::insert(ManagedObject::MasterKey(Arc::new(registered.master_key)));

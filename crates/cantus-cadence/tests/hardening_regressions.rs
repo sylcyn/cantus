@@ -1049,6 +1049,7 @@ fn legacy_v1_record_snapshot_and_unkeyed_op_id_decode_and_open_cleanly() -> Resu
         hlc,
         server_seq: Some(1),
         fermata_envelope: legacy_fermata,
+        is_shred: false,
     };
     assert_eq!(legacy_env.open(&key)?, legacy_op);
 
@@ -1279,6 +1280,7 @@ fn quarantine_cap_is_per_octave_and_broken_retry_never_blocks_sync_pulls()
             hlc: dummy_hlc,
             fermata_envelope: vec![1, 2, 3],
             server_seq: Some(1),
+            is_shred: false,
         },
         reason: "pending key".to_owned(),
         quarantined_at_ms: t0,
@@ -1295,6 +1297,7 @@ fn quarantine_cap_is_per_octave_and_broken_retry_never_blocks_sync_pulls()
             hlc: dummy_hlc,
             fermata_envelope: vec![4, 5, 6],
             server_seq: Some(2),
+            is_shred: false,
         },
         reason: "pending key b".to_owned(),
         quarantined_at_ms: t0 + 1,
@@ -1726,6 +1729,7 @@ fn quarantine_overflow_holds_cursor_and_returns_quarantine_full() -> Result<(), 
                         hlc: Hlc::new(t0, filler_device),
                         fermata_envelope: filler_template.clone(),
                         server_seq: None,
+                        is_shred: false,
                     },
                     reason: "pending key".to_owned(),
                     quarantined_at_ms: t0,
@@ -1812,7 +1816,7 @@ fn quarantine_overflow_holds_cursor_and_returns_quarantine_full() -> Result<(), 
             let _ = receiver.discard_quarantined_op(filler.envelope.op_id)?;
         }
     }
-    receiver.add_historical_key(unknown_key);
+    receiver.add_historical_key_with_cutoff(unknown_key, t0 + 20);
     let recovered = receiver.sync_with(&relay, "relay", &key, t0 + 70)?;
     assert_eq!(recovered.applied_remote_ops, 1);
     assert_eq!(receiver.persisted_quarantined_ops()?.len(), 0);
@@ -2288,6 +2292,7 @@ fn malformed_envelope_flood_is_rejected_without_filling_quarantine() -> Result<(
             hlc: Hlc::new(t0 + u64::from(i), DeviceId::from_bytes([0x61; 16])),
             fermata_envelope: vec![0xDE, 0xAD, 0xBE],
             server_seq: None,
+            is_shred: false,
         });
     }
     let good_rec = RecordId::from_bytes([0xEE; 16]);
@@ -2318,5 +2323,152 @@ fn malformed_envelope_flood_is_rejected_without_filling_quarantine() -> Result<(
         rec.fields.get("title").map(|f| &f.value),
         Some(&FieldValue::Text("Survived malformed flood".to_owned()))
     );
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn round5_historical_key_cutoff_clock_overflow_and_quarantine_ttl() -> Result<(), CadenceError> {
+    let opus = cantus_cadence::OpusId::DEFAULT;
+    let octave = OctaveId::DEFAULT;
+    let key_v1 = EpochKey::generate(1)?;
+    let key_v1_clone_local = EpochKey::from_bytes(
+        key_v1.key_id(),
+        key_v1.epoch(),
+        cantus_core::SecretBytes::from_vec(key_v1.as_bytes().to_vec()),
+    )?;
+    let key_v1_clone_cutoff = EpochKey::from_bytes(
+        key_v1.key_id(),
+        key_v1.epoch(),
+        cantus_core::SecretBytes::from_vec(key_v1.as_bytes().to_vec()),
+    )?;
+    let key_v2 = EpochKey::generate(2)?;
+    let unknown_key = EpochKey::generate(99)?;
+    let relay = BlindRelayHub::new();
+    let t0: u64 = 1_769_100_000_000;
+
+    let mut revoked_member = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        opus,
+        octave,
+        DeviceId::from_bytes([0x71; 16]),
+        t0,
+    );
+    let mut victim = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        opus,
+        octave,
+        DeviceId::from_bytes([0x72; 16]),
+        t0,
+    )
+    .with_quarantine_ttl_ms(10_000);
+
+    // 1. H5: `add_historical_key` is local-only by default and rejects forged remote writes/shreds.
+    let rec = RecordId::from_bytes([0x73; 16]);
+    victim.set_field(
+        rec,
+        "notes",
+        "title",
+        text_field("Protected in v2"),
+        ConflictPolicy::LastWriteWins,
+        &key_v2,
+        t0 + 10,
+    )?;
+    victim.add_historical_key(key_v1_clone_local);
+    let forged_shred = revoked_member.shred_record(rec, "notes", &key_v1, t0 + 50)?;
+    let _ = relay.push_ops(opus, octave, &[forged_shred])?;
+    let s1 = victim.sync_with(&relay, "relay", &key_v2, t0 + 60)?;
+    assert_eq!(s1.applied_remote_ops, 0);
+    assert_eq!(s1.rejected_ops, 1);
+    assert!(victim.get_record(rec, &key_v2)?.is_some());
+
+    // 2. H5 cutoff: `add_historical_key_with_cutoff` accepts ops <= cutoff and rejects ops > cutoff.
+    victim.add_historical_key_with_cutoff(key_v1_clone_cutoff, t0 + 100);
+    let rec_pre = RecordId::from_bytes([0x74; 16]);
+    let rec_post = RecordId::from_bytes([0x75; 16]);
+    let pre_op = revoked_member.set_field(
+        rec_pre,
+        "notes",
+        "title",
+        text_field("Pre-cutoff"),
+        ConflictPolicy::LastWriteWins,
+        &key_v1,
+        t0 + 90,
+    )?;
+    let post_op = revoked_member.set_field(
+        rec_post,
+        "notes",
+        "title",
+        text_field("Post-cutoff forged"),
+        ConflictPolicy::LastWriteWins,
+        &key_v1,
+        t0 + 110,
+    )?;
+    let _ = relay.push_ops(opus, octave, &[pre_op, post_op])?;
+    let s2 = victim.sync_with(&relay, "relay", &key_v2, t0 + 120)?;
+    assert_eq!(s2.applied_remote_ops, 1);
+    assert_eq!(s2.rejected_ops, 1);
+    assert!(victim.get_record(rec_pre, &key_v2)?.is_some());
+    assert!(victim.get_record(rec_post, &key_v2)?.is_none());
+
+    // 3. H3: Remote op with abusive HLC logical = u32::MAX - 1 is rejected cleanly without wedging sync.
+    let bad_hlc_op = SyncOp {
+        opus_id: opus,
+        octave_id: octave,
+        record_id: RecordId::from_bytes([0x76; 16]),
+        collection: "notes".to_owned(),
+        hlc: Hlc {
+            physical_ms: t0 + 130,
+            logical: u32::MAX - 1,
+            device_id: DeviceId::from_bytes([0x71; 16]),
+        },
+        kind: SyncOpKind::SetField {
+            field: "title".to_owned(),
+            value: text_field("clock attack"),
+            policy: ConflictPolicy::LastWriteWins,
+            resolve_conflicts: false,
+            base_hlc: None,
+        },
+    }
+    .seal(&key_v2, PaddingProfile::Exact)?;
+    let _ = relay.push_ops(opus, octave, &[bad_hlc_op])?;
+    let s3 = victim.sync_with(&relay, "relay", &key_v2, t0 + 140)?;
+    assert_eq!(s3.rejected_ops, 1);
+    // Local writes still succeed immediately (clock was NOT exhausted!).
+    victim.set_field(
+        rec,
+        "notes",
+        "title",
+        text_field("Local write still works"),
+        ConflictPolicy::LastWriteWins,
+        &key_v2,
+        t0 + 150,
+    )?;
+
+    // 4. H6: Quarantined unknown-key op expires automatically once `quarantine_ttl_ms` (10s) elapses.
+    let unknown_op = SyncOp {
+        opus_id: opus,
+        octave_id: octave,
+        record_id: RecordId::from_bytes([0x77; 16]),
+        collection: "notes".to_owned(),
+        hlc: Hlc::new(t0 + 160, DeviceId::from_bytes([0x71; 16])),
+        kind: SyncOpKind::SetField {
+            field: "title".to_owned(),
+            value: text_field("unknown key"),
+            policy: ConflictPolicy::LastWriteWins,
+            resolve_conflicts: false,
+            base_hlc: None,
+        },
+    }
+    .seal(&unknown_key, PaddingProfile::Exact)?;
+    let _ = relay.push_ops(opus, octave, &[unknown_op])?;
+    let s4 = victim.sync_with(&relay, "relay", &key_v2, t0 + 170)?;
+    assert_eq!(s4.quarantined_ops, 1);
+    assert_eq!(victim.persisted_quarantined_ops()?.len(), 1);
+
+    // After 10_000 ms TTL, next sync expires it automatically!
+    let s5 = victim.sync_with(&relay, "relay", &key_v2, t0 + 10_200)?;
+    assert_eq!(s5.rejected_ops, 1);
+    assert_eq!(victim.persisted_quarantined_ops()?.len(), 0);
     Ok(())
 }

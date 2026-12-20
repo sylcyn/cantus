@@ -136,9 +136,19 @@ pub enum BrokerRequest {
         proof: LoginProof,
     },
     /// Blind Mode 3 `OPAQUE` registration Step 1 (OPRF blind evaluation).
-    BeginBlindRegistration(BlindRegistrationStartRequest),
+    BeginBlindRegistration {
+        /// Blind registration start request.
+        request: BlindRegistrationStartRequest,
+        /// Optional single-use admin-issued registration invite token bound to `(opus_id, octave_id)`.
+        invite_token: Option<[u8; 32]>,
+    },
     /// Blind Mode 3 `OPAQUE` registration Step 2 (commits blind user + `OpaqueRegistrationRecord`).
-    FinishBlindRegistration(Box<BlindRegistrationPayload>),
+    FinishBlindRegistration {
+        /// Blind registration payload.
+        payload: Box<BlindRegistrationPayload>,
+        /// Optional single-use admin-issued registration invite token (consumed atomically on commit).
+        invite_token: Option<[u8; 32]>,
+    },
     /// Registers a WebAuthn / Passkey public credential (and optional PRF-wrapped UMK), requiring
     /// a valid, non-revoked [`IdentityToken`] proving ownership of `passkey.user_id`.
     RegisterPasskey {
@@ -438,16 +448,36 @@ impl BrokerRequest {
                     None => enc.write_bool(false),
                 }
             }
-            Self::BeginBlindRegistration(req) => {
+            Self::BeginBlindRegistration {
+                request: req,
+                invite_token,
+            } => {
                 enc.write_u8(REQ_BEGIN_BLIND_REGISTRATION);
                 enc.write_id16(req.opus_id.as_bytes());
                 enc.write_id16(req.octave_id.as_bytes());
                 enc.write_bytes(&req.username_lookup_hash)?;
                 enc.write_bytes(&req.opaque_request.blinded_element)?;
+                match invite_token {
+                    Some(tok) => {
+                        enc.write_bool(true);
+                        enc.write_bytes(tok)?;
+                    }
+                    None => enc.write_bool(false),
+                }
             }
-            Self::FinishBlindRegistration(payload) => {
+            Self::FinishBlindRegistration {
+                payload,
+                invite_token,
+            } => {
                 enc.write_u8(REQ_FINISH_BLIND_REGISTRATION);
                 encode_blind_registration(&mut enc, payload)?;
+                match invite_token {
+                    Some(tok) => {
+                        enc.write_bool(true);
+                        enc.write_bytes(tok)?;
+                    }
+                    None => enc.write_bool(false),
+                }
             }
             Self::RegisterPasskey {
                 session_token,
@@ -579,17 +609,35 @@ impl BrokerRequest {
                 }
             }
             REQ_BEGIN_BLIND_REGISTRATION => {
-                Self::BeginBlindRegistration(BlindRegistrationStartRequest {
+                let request = BlindRegistrationStartRequest {
                     opus_id: OpusId::from_bytes(dec.read_id16()?),
                     octave_id: OctaveId::from_bytes(dec.read_id16()?),
                     username_lookup_hash: read_fixed::<32>(&mut dec, "lookup hash")?,
                     opaque_request: OpaqueRegistrationRequest {
                         blinded_element: read_fixed::<32>(&mut dec, "blinded_element")?,
                     },
-                })
+                };
+                let invite_token = if dec.read_bool()? {
+                    Some(read_fixed::<32>(&mut dec, "invite_token")?)
+                } else {
+                    None
+                };
+                Self::BeginBlindRegistration {
+                    request,
+                    invite_token,
+                }
             }
             REQ_FINISH_BLIND_REGISTRATION => {
-                Self::FinishBlindRegistration(Box::new(decode_blind_registration(&mut dec)?))
+                let payload = Box::new(decode_blind_registration(&mut dec)?);
+                let invite_token = if dec.read_bool()? {
+                    Some(read_fixed::<32>(&mut dec, "invite_token")?)
+                } else {
+                    None
+                };
+                Self::FinishBlindRegistration {
+                    payload,
+                    invite_token,
+                }
             }
             REQ_REGISTER_PASSKEY => {
                 let session_token = IdentityToken::from_bytes(dec.read_bytes()?)?;

@@ -236,6 +236,8 @@ func ABIVersion() (uint32, error) {
 }
 
 func FourPartVersion() (string, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if err := ensureLoaded(); err != nil {
 		return "", err
 	}
@@ -249,6 +251,8 @@ func FourPartVersion() (string, error) {
 }
 
 func VersionInfoString() (string, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if err := ensureLoaded(); err != nil {
 		return "", err
 	}
@@ -266,6 +270,8 @@ type AppKey struct{ handle uint64 }
 type PolicyEngine struct{ handle uint64 }
 
 func GenerateMasterKey() (*MasterKey, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if err := ensureLoaded(); err != nil {
 		return nil, err
 	}
@@ -279,6 +285,8 @@ func GenerateMasterKey() (*MasterKey, error) {
 }
 
 func RecoverMasterKey(printableKit string, wrapped []byte) (*MasterKey, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if err := ensureLoaded(); err != nil {
 		return nil, err
 	}
@@ -300,6 +308,8 @@ func RecoverMasterKey(printableKit string, wrapped []byte) (*MasterKey, error) {
 }
 
 func (m *MasterKey) Close() error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if m == nil || m.handle == 0 {
 		return nil
 	}
@@ -310,6 +320,8 @@ func (m *MasterKey) Close() error {
 }
 
 func (m *MasterKey) DeriveAppKey(opusID, octaveID [16]byte, appID string) (*AppKey, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	appBytes := []byte(appID)
 	var h uint64
 	r, _, _ := procDeriveAppKey.Call(
@@ -330,6 +342,8 @@ func (m *MasterKey) DeriveAppKey(opusID, octaveID [16]byte, appID string) (*AppK
 }
 
 func (m *MasterKey) CreateRecoveryKit() (string, []byte, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	var kitBuf, wrapBuf cantusBuffer
 	r, _, _ := procRecoveryCreate.Call(
 		uintptr(m.handle),
@@ -345,6 +359,8 @@ func (m *MasterKey) CreateRecoveryKit() (string, []byte, error) {
 }
 
 func (a *AppKey) Close() error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if a == nil || a.handle == 0 {
 		return nil
 	}
@@ -355,6 +371,8 @@ func (a *AppKey) Close() error {
 }
 
 func (a *AppKey) Seal(opusID, octaveID, recordID [16]byte, version uint64, plaintext []byte, padding PaddingProfile) ([]byte, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	var out cantusBuffer
 	r, _, _ := procVaultSealApp.Call(
 		uintptr(a.handle),
@@ -378,6 +396,8 @@ func (a *AppKey) Seal(opusID, octaveID, recordID [16]byte, version uint64, plain
 }
 
 func (a *AppKey) Open(opusID, octaveID, recordID [16]byte, version uint64, envelope []byte) ([]byte, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	var out cantusBuffer
 	r, _, _ := procVaultOpenApp.Call(
 		uintptr(a.handle),
@@ -400,6 +420,8 @@ func (a *AppKey) Open(opusID, octaveID, recordID [16]byte, version uint64, envel
 }
 
 func NewPolicyEngine() (*PolicyEngine, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if err := ensureLoaded(); err != nil {
 		return nil, err
 	}
@@ -413,6 +435,8 @@ func NewPolicyEngine() (*PolicyEngine, error) {
 }
 
 func (p *PolicyEngine) Close() error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if p == nil || p.handle == 0 {
 		return nil
 	}
@@ -423,6 +447,8 @@ func (p *PolicyEngine) Close() error {
 }
 
 func (p *PolicyEngine) AssignUserRole(userID [16]byte, role string) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	rb := []byte(role)
 	r, _, _ := procKeysigAssignRole.Call(
 		uintptr(p.handle),
@@ -435,6 +461,8 @@ func (p *PolicyEngine) AssignUserRole(userID [16]byte, role string) error {
 }
 
 func (p *PolicyEngine) RevokeUserRole(userID [16]byte, role string) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	rb := []byte(role)
 	r, _, _ := procKeysigRevokeRole.Call(
 		uintptr(p.handle),
@@ -447,6 +475,8 @@ func (p *PolicyEngine) RevokeUserRole(userID [16]byte, role string) error {
 }
 
 func (p *PolicyEngine) AddRolePolicy(policyID string, allow bool, role, action, resourceType string, requireSameOctave bool) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	pid, rb, ab, rtb := []byte(policyID), []byte(role), []byte(action), []byte(resourceType)
 	var allowU, sameOctU uintptr
 	if allow {
@@ -472,6 +502,8 @@ func (p *PolicyEngine) AddRolePolicy(policyID string, allow bool, role, action, 
 }
 
 func (p *PolicyEngine) Evaluate(userID, opusID, principalOctave [16]byte, action, resourceType, resourceID string, resourceOctave [16]byte) (bool, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	ab, rtb, ridb := []byte(action), []byte(resourceType), []byte(resourceID)
 	var out byte
 	r, _, _ := procKeysigEvaluate.Call(
@@ -505,6 +537,8 @@ var DefaultID = [16]byte{0, 0, 0, 0, 0, 0, 0x40, 0, 0x80, 0, 0, 0, 0, 0, 0, 1}
 type StreamSession struct{ handle uint64 }
 
 func CreateStreamPair(opusID, octaveID, groupID [16]byte) (*StreamSession, *StreamSession, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if err := ensureLoaded(); err != nil {
 		return nil, nil, err
 	}
@@ -528,6 +562,8 @@ func CreateStreamPair(opusID, octaveID, groupID [16]byte) (*StreamSession, *Stre
 }
 
 func (s *StreamSession) Close() error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if s == nil || s.handle == 0 {
 		return nil
 	}
@@ -538,6 +574,8 @@ func (s *StreamSession) Close() error {
 }
 
 func (s *StreamSession) Seal(plaintext []byte, padding PaddingProfile) ([]byte, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	var out cantusBuffer
 	r, _, _ := procStreamSeal.Call(
 		uintptr(s.handle),
@@ -554,6 +592,8 @@ func (s *StreamSession) Seal(plaintext []byte, padding PaddingProfile) ([]byte, 
 }
 
 func (s *StreamSession) Open(envelope []byte) ([]byte, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	var out cantusBuffer
 	r, _, _ := procStreamOpen.Call(
 		uintptr(s.handle),
@@ -571,6 +611,8 @@ func (s *StreamSession) Open(envelope []byte) ([]byte, error) {
 type ClefService struct{ handle uint64 }
 
 func NewClefMemory(fastTestKdf bool) (*ClefService, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if err := ensureLoaded(); err != nil {
 		return nil, err
 	}
@@ -588,6 +630,8 @@ func NewClefMemory(fastTestKdf bool) (*ClefService, error) {
 }
 
 func (c *ClefService) Close() error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if c == nil || c.handle == 0 {
 		return nil
 	}
@@ -598,6 +642,8 @@ func (c *ClefService) Close() error {
 }
 
 func (c *ClefService) RegisterUser(opusID, octaveID [16]byte, username, password string, nowMs uint64) ([16]byte, *MasterKey, string, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	ub, pb := []byte(username), []byte(password)
 	defer clear(pb)
 	var uid [16]byte
@@ -628,6 +674,8 @@ func (c *ClefService) RegisterUser(opusID, octaveID [16]byte, username, password
 }
 
 func (c *ClefService) LoginPassword(opusID [16]byte, username, password string, nowMs uint64) ([]byte, *MasterKey, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	ub, pb := []byte(username), []byte(password)
 	defer clear(pb)
 	var tokBuf cantusBuffer
@@ -655,6 +703,8 @@ func (c *ClefService) LoginPassword(opusID [16]byte, username, password string, 
 }
 
 func (c *ClefService) VerifyToken(token []byte, nowMs uint64) ([16]byte, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	var uid [16]byte
 	r, _, _ := procClefVerifyToken.Call(
 		uintptr(c.handle),
@@ -670,6 +720,8 @@ func (c *ClefService) VerifyToken(token []byte, nowMs uint64) ([16]byte, error) 
 type BlindRelay struct{ handle uint64 }
 
 func NewBlindRelay() (*BlindRelay, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if err := ensureLoaded(); err != nil {
 		return nil, err
 	}
@@ -683,6 +735,8 @@ func NewBlindRelay() (*BlindRelay, error) {
 }
 
 func (b *BlindRelay) Close() error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if b == nil || b.handle == 0 {
 		return nil
 	}
@@ -695,6 +749,8 @@ func (b *BlindRelay) Close() error {
 type CadenceEngine struct{ handle uint64 }
 
 func NewCadenceMemory(opusID, octaveID, deviceID [16]byte, nowMs uint64) (*CadenceEngine, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if err := ensureLoaded(); err != nil {
 		return nil, err
 	}
@@ -717,6 +773,8 @@ func NewCadenceMemory(opusID, octaveID, deviceID [16]byte, nowMs uint64) (*Caden
 }
 
 func (e *CadenceEngine) Close() error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if e == nil || e.handle == 0 {
 		return nil
 	}
@@ -727,6 +785,8 @@ func (e *CadenceEngine) Close() error {
 }
 
 func (e *CadenceEngine) SetTextField(ak *AppKey, recID [16]byte, col, field, val string, nowMs uint64) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	cb, fb, vb := []byte(col), []byte(field), []byte(val)
 	r, _, _ := procCadenceSetText.Call(
 		uintptr(e.handle), uintptr(ak.handle), uintptr(unsafe.Pointer(&recID[0])),
@@ -743,6 +803,8 @@ func (e *CadenceEngine) SetTextField(ak *AppKey, recID [16]byte, col, field, val
 }
 
 func (e *CadenceEngine) GetTextField(ak *AppKey, recID [16]byte, field string) (string, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	fb := []byte(field)
 	var out cantusBuffer
 	r, _, _ := procCadenceGetText.Call(
@@ -759,6 +821,8 @@ func (e *CadenceEngine) GetTextField(ak *AppKey, recID [16]byte, field string) (
 }
 
 func (e *CadenceEngine) InsertCollabText(ak *AppKey, recID [16]byte, col, field string, pos uint, text string, nowMs uint64) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	cb, fb, tb := []byte(col), []byte(field), []byte(text)
 	r, _, _ := procCadenceInsertText.Call(
 		uintptr(e.handle), uintptr(ak.handle), uintptr(unsafe.Pointer(&recID[0])),
@@ -776,6 +840,8 @@ func (e *CadenceEngine) InsertCollabText(ak *AppKey, recID [16]byte, col, field 
 }
 
 func (e *CadenceEngine) SoftDelete(ak *AppKey, recID [16]byte, col string, nowMs uint64) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	cb := []byte(col)
 	r, _, _ := procCadenceSoftDelete.Call(
 		uintptr(e.handle), uintptr(ak.handle), uintptr(unsafe.Pointer(&recID[0])),
@@ -787,6 +853,8 @@ func (e *CadenceEngine) SoftDelete(ak *AppKey, recID [16]byte, col string, nowMs
 }
 
 func (e *CadenceEngine) Restore(ak *AppKey, recID [16]byte, col string, nowMs uint64) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	cb := []byte(col)
 	r, _, _ := procCadenceRestore.Call(
 		uintptr(e.handle), uintptr(ak.handle), uintptr(unsafe.Pointer(&recID[0])),
@@ -798,6 +866,8 @@ func (e *CadenceEngine) Restore(ak *AppKey, recID [16]byte, col string, nowMs ui
 }
 
 func (e *CadenceEngine) Shred(ak *AppKey, recID [16]byte, col string, nowMs uint64) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	cb := []byte(col)
 	r, _, _ := procCadenceShred.Call(
 		uintptr(e.handle), uintptr(ak.handle), uintptr(unsafe.Pointer(&recID[0])),
@@ -809,6 +879,8 @@ func (e *CadenceEngine) Shred(ak *AppKey, recID [16]byte, col string, nowMs uint
 }
 
 func (e *CadenceEngine) RecordStatus(ak *AppKey, recID [16]byte) (uint8, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	var st byte
 	r, _, _ := procCadenceStatus.Call(
 		uintptr(e.handle), uintptr(ak.handle), uintptr(unsafe.Pointer(&recID[0])),
@@ -820,6 +892,8 @@ func (e *CadenceEngine) RecordStatus(ak *AppKey, recID [16]byte) (uint8, error) 
 }
 
 func (e *CadenceEngine) SyncWith(relay *BlindRelay, cursor string, ak *AppKey, nowMs uint64) (uint64, uint64, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	cb := []byte(cursor)
 	var pushed, applied uint64
 	r, _, _ := procCadenceSync.Call(
@@ -835,6 +909,8 @@ func (e *CadenceEngine) SyncWith(relay *BlindRelay, cursor string, ak *AppKey, n
 }
 
 func (e *CadenceEngine) SyncWithBroker(client *BrokerClient, cursor string, ak *AppKey, nowMs uint64) (uint64, uint64, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	cb := []byte(cursor)
 	var pushed, applied uint64
 	r, _, _ := procCadenceSyncBroker.Call(
@@ -856,6 +932,8 @@ type BrokerServer struct {
 }
 
 func StartBrokerInMemory(bindAddr string) (*BrokerServer, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if err := ensureLoaded(); err != nil {
 		return nil, err
 	}
@@ -884,6 +962,8 @@ func StartBrokerInMemory(bindAddr string) (*BrokerServer, error) {
 }
 
 func (s *BrokerServer) Close() error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if s == nil || s.handle == 0 {
 		return nil
 	}
@@ -896,6 +976,8 @@ func (s *BrokerServer) Close() error {
 type BrokerClient struct{ handle uint64 }
 
 func ConnectBroker(addr string, expectedNodeVK [32]byte) (*BrokerClient, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if err := ensureLoaded(); err != nil {
 		return nil, err
 	}
@@ -916,6 +998,8 @@ func ConnectBroker(addr string, expectedNodeVK [32]byte) (*BrokerClient, error) 
 }
 
 func (c *BrokerClient) ServerVersion() (string, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	var out cantusBuffer
 	r, _, _ := procBrokerServerVer.Call(uintptr(c.handle), uintptr(unsafe.Pointer(&out)))
 	runtime.KeepAlive(&out)
@@ -926,6 +1010,8 @@ func (c *BrokerClient) ServerVersion() (string, error) {
 }
 
 func (c *BrokerClient) RegisterUser(opusID, octaveID [16]byte, username, password string, nowMs uint64) ([16]byte, *MasterKey, string, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	ub, pb := []byte(username), []byte(password)
 	defer clear(pb)
 	var uid [16]byte
@@ -956,6 +1042,8 @@ func (c *BrokerClient) RegisterUser(opusID, octaveID [16]byte, username, passwor
 }
 
 func (c *BrokerClient) LoginPassword(opusID [16]byte, username, password string) ([]byte, *MasterKey, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	ub, pb := []byte(username), []byte(password)
 	defer clear(pb)
 	var tokBuf cantusBuffer
@@ -982,6 +1070,8 @@ func (c *BrokerClient) LoginPassword(opusID [16]byte, username, password string)
 }
 
 func (c *BrokerClient) Authenticate(token []byte) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	r, _, _ := procBrokerAuth.Call(
 		uintptr(c.handle),
 		uintptr(sliceDataPtr(token)), uintptr(len(token)),
@@ -991,6 +1081,8 @@ func (c *BrokerClient) Authenticate(token []byte) error {
 }
 
 func (c *BrokerClient) Close() error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if c == nil || c.handle == 0 {
 		return nil
 	}
@@ -1006,6 +1098,8 @@ type LocalIpcServer struct {
 }
 
 func StartLocalIpcUnlocked(mk *MasterKey, opusID, octaveID, userID [16]byte, nowMs, ttlMs uint64) (*LocalIpcServer, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if err := ensureLoaded(); err != nil {
 		return nil, err
 	}
@@ -1052,6 +1146,8 @@ func (s *LocalIpcServer) TakeControllerDescriptor() ([]byte, error) {
 }
 
 func (s *LocalIpcServer) IssueAppDescriptor(appID string) ([]byte, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	ab := []byte(appID)
 	var descBuf cantusBuffer
 	r, _, _ := procIpcIssueAppDesc.Call(
@@ -1068,6 +1164,8 @@ func (s *LocalIpcServer) IssueAppDescriptor(appID string) ([]byte, error) {
 }
 
 func (s *LocalIpcServer) RevokeAppToken(appID string) (bool, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	ab := []byte(appID)
 	var revoked byte
 	r, _, _ := procIpcRevokeAppToken.Call(
@@ -1084,6 +1182,8 @@ func (s *LocalIpcServer) RevokeAppToken(appID string) (bool, error) {
 }
 
 func (s *LocalIpcServer) Close() error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if s == nil {
 		return nil
 	}
@@ -1103,6 +1203,8 @@ func (s *LocalIpcServer) Close() error {
 type LocalIpcClient struct{ handle uint64 }
 
 func ConnectLocalIpc(descriptor []byte) (*LocalIpcClient, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if err := ensureLoaded(); err != nil {
 		return nil, err
 	}
@@ -1120,6 +1222,8 @@ func ConnectLocalIpc(descriptor []byte) (*LocalIpcClient, error) {
 }
 
 func (c *LocalIpcClient) RequestAppKey(appID string, nowMs uint64) (*AppKey, []byte, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	ab := []byte(appID)
 	var akH uint64
 	var tokBuf cantusBuffer
@@ -1140,11 +1244,15 @@ func (c *LocalIpcClient) RequestAppKey(appID string, nowMs uint64) (*AppKey, []b
 }
 
 func (c *LocalIpcClient) Lock() error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	r, _, _ := procIpcClientLock.Call(uintptr(c.handle))
 	return checkStatus(r)
 }
 
 func (c *LocalIpcClient) Close() error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if c == nil || c.handle == 0 {
 		return nil
 	}

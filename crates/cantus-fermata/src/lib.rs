@@ -41,6 +41,7 @@ pub use padding::PaddingProfile;
 pub use prim::Argon2Params;
 pub use recovery::{
     RecoveryCode, RecoveryKit, unwrap_master_key_with_password, wrap_master_key_with_password,
+    wrap_master_key_with_password_with_floor,
 };
 pub use stream::{
     DEFAULT_MAX_SKIP, StreamCommit, StreamCommitKind, StreamEnvelopeHeader, StreamMember,

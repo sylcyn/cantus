@@ -264,12 +264,29 @@ impl fmt::Debug for RecoveryCode {
     }
 }
 
-/// Wraps a [`UserMasterKey`] with a password-derived `Argon2id` key (stored alongside salt/params).
+/// Wraps a [`UserMasterKey`] with a password-derived `Argon2id` key (stored alongside salt/params),
+/// enforcing [`Argon2Params::MIN_PRODUCTION`] by default.
 pub fn wrap_master_key_with_password(
     master_key: &UserMasterKey,
     password: &[u8],
     params: Argon2Params,
 ) -> Result<Vec<u8>, FermataError> {
+    wrap_master_key_with_password_with_floor(
+        master_key,
+        password,
+        params,
+        Argon2Params::MIN_PRODUCTION,
+    )
+}
+
+/// Wraps a [`UserMasterKey`] with a password-derived `Argon2id` key while enforcing `min_floor`.
+pub fn wrap_master_key_with_password_with_floor(
+    master_key: &UserMasterKey,
+    password: &[u8],
+    params: Argon2Params,
+    min_floor: Argon2Params,
+) -> Result<Vec<u8>, FermataError> {
+    params.meets_floor(min_floor)?;
     let salt = prim::random_array::<16>()?;
     let derived = prim::pwhash_argon2id(password, &salt, params)?;
     let mut wrap_key: [u8; SYMMETRIC_KEY_LEN] = derived

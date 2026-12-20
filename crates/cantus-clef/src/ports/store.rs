@@ -12,6 +12,8 @@ use crate::error::ClefError;
 
 /// Maximum live login challenges one `(user, client tag)` pair may hold per challenge table.
 pub const MAX_CHALLENGES_PER_USER_CLIENT: usize = 16;
+/// Maximum live login challenges one client tag may hold across all users per challenge table.
+pub const MAX_CHALLENGES_PER_CLIENT: usize = 64;
 /// Maximum live login challenges per challenge table across all users.
 pub const MAX_CHALLENGES_TOTAL: usize = 16_384;
 

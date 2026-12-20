@@ -1,9 +1,9 @@
 /*
  * Cantus Unified Native C-ABI Header (`cantus-ffi`)
  *
- * All cryptographic secrets remain trapped inside Rust locked/zeroizing memory
- * behind opaque uint64_t handles. Every CantusBuffer returned by this library
- * must be released via cantus_buffer_free().
+ * All cryptographic secrets remain trapped inside Rust zeroizing memory
+ * (with opt-in os-mlock page locking) behind opaque uint64_t handles. Every
+ * CantusBuffer returned by this library must be released via cantus_buffer_free().
  */
 
 #ifndef CANTUS_H

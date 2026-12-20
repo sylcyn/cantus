@@ -6,6 +6,12 @@ use crate::id::DeviceId;
 /// Default maximum permitted forward clock skew (5 minutes in milliseconds).
 pub const DEFAULT_MAX_DRIFT_MS: u64 = 5 * 60 * 1000;
 
+/// Maximum logical counter value accepted from a remote peer in [`Hlc::receive`].
+///
+/// Prevents a malicious peer from sending `logical = u32::MAX - 1` at `now_ms + max_drift_ms`
+/// to exhaust the local logical counter and block local writes until wall time catches up.
+pub const MAX_REMOTE_LOGICAL_COUNTER: u32 = 1 << 20;
+
 /// Canonical encoded length of an `Hlc` in bytes (`8 + 4 + 16 = 28`).
 pub const HLC_ENCODED_LEN: usize = 28;
 
@@ -57,6 +63,9 @@ impl Hlc {
                 local_ms: now_ms,
                 max_drift_ms,
             });
+        }
+        if remote.logical > MAX_REMOTE_LOGICAL_COUNTER {
+            return Err(CoreError::ClockOverflow);
         }
 
         let max_phys = self.physical_ms.max(remote.physical_ms).max(now_ms);
@@ -171,5 +180,19 @@ mod tests {
             Err(CoreError::ClockOverflow)
         );
         assert_eq!(local, before);
+
+        // Sending `u32::MAX - 1` (or anything above `MAX_REMOTE_LOGICAL_COUNTER`) must also fail
+        // closed so a peer cannot pin our local clock near overflow for `max_drift_ms`.
+        let near_max = Hlc {
+            physical_ms: 15_000,
+            logical: u32::MAX - 1,
+            device_id: remote_dev,
+        };
+        assert_eq!(
+            local.receive(near_max, 10_000, DEFAULT_MAX_DRIFT_MS),
+            Err(CoreError::ClockOverflow)
+        );
+        assert_eq!(local, before);
+        assert!(local.tick(10_001).is_ok());
     }
 }

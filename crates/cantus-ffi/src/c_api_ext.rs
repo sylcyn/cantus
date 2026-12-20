@@ -285,18 +285,17 @@ fn clef_register_impl<S: ClefStore>(
 ) -> Result<(UserId, cantus_fermata::UserMasterKey, String), (CantusStatus, String)> {
     let username = Username::parse(username_str).map_err(map_clef_err)?;
     let profile = UserProfile::new(&username);
-    let reg = svc
-        .register_user(
-            &RegisterUserRequest {
-                opus_id: opus,
-                octave_id: octave,
-                username,
-                password: password_str.to_owned(),
-                profile,
-            },
-            now_ms,
-        )
-        .map_err(map_clef_err)?;
+    let req = RegisterUserRequest {
+        opus_id: opus,
+        octave_id: octave,
+        username,
+        password: password_str.to_owned(),
+        profile,
+    };
+    let res = svc.register_user(&req, now_ms);
+    let mut pw_bytes = req.password.into_bytes();
+    cantus_core::secret::zeroize_slice(&mut pw_bytes);
+    let reg = res.map_err(map_clef_err)?;
     let kit_str = reg.recovery_kit.to_printable();
     Ok((reg.user_id, reg.master_key, kit_str))
 }
@@ -451,8 +450,9 @@ pub extern "C" fn cantus_clef_login_password(
     })
 }
 
-/// Verifies a signed `IdentityToken` offline against `clef_handle`'s authority verifying key
-/// and writes the authenticated `UserId` into `out_user_id_16`.
+/// Verifies a signed `IdentityToken` against `clef_handle` (signature, expiry, future-`iat`,
+/// disabled user, and `min_token_issued_at_ms` revocation) and writes the authenticated `UserId`
+/// into `out_user_id_16`.
 #[unsafe(no_mangle)]
 pub extern "C" fn cantus_clef_verify_token(
     clef_handle: CantusHandle,
@@ -462,15 +462,16 @@ pub extern "C" fn cantus_clef_verify_token(
     out_user_id_16: *mut u8,
 ) -> i32 {
     run_ffi(|| {
+        ensure_out_ptr(out_user_id_16)?;
         let token_raw = read_bytes(token_ptr, token_len)?;
         let token = IdentityToken::from_bytes(token_raw).map_err(map_clef_err)?;
-        let vk = arena::with_clef(clef_handle, |state| match &state.backend {
-            ClefBackend::Memory(svc) => svc.authority_verifying_key(),
+        arena::with_clef(clef_handle, |state| match &state.backend {
+            ClefBackend::Memory(svc) => svc.verify_session_token(&token, now_ms),
             #[cfg(not(target_arch = "wasm32"))]
-            ClefBackend::Sqlite(svc) => svc.authority_verifying_key(),
+            ClefBackend::Sqlite(svc) => svc.verify_session_token(&token, now_ms),
         })
-        .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))?;
-        token.verify(&vk, now_ms).map_err(map_clef_err)?;
+        .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))?
+        .map_err(map_clef_err)?;
         write_id16(out_user_id_16, token.claims.user_id.as_bytes())
     })
 }
@@ -759,6 +760,7 @@ pub extern "C" fn cantus_cadence_record_status(
     out_status: *mut u8,
 ) -> i32 {
     run_ffi(|| {
+        ensure_out_ptr(out_status)?;
         let rec_id = RecordId::from_bytes(read_id16(record_id_16)?);
         let code = arena::with_cadence_and_app_key(cadence_handle, app_key_handle, |state, ak| {
             let epoch = ak.as_epoch_key().map_err(map_fermata_err)?;
