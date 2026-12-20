@@ -187,6 +187,7 @@ fn tiered_compaction_cold_bundles_hard_expiry_and_opt_in_signed_thinning() -> Re
     assert!(report.created_bundles >= 10);
     assert!(report.expired_bundles >= 1);
     assert!(report.thinned_bundles >= 1);
+    assert_eq!(report.cold_continuity_error, None);
     let checkpoint = report
         .updated_checkpoint
         .ok_or(ScoreError::InvalidEncoding)?;
@@ -791,17 +792,18 @@ fn audit_bundle_binds_timestamps_and_retention_rejects_tampered_bundle() -> Resu
     let mut bundle = cold.list_bundles(opus, octave)?[0].clone();
     bundle.verify(&vk)?;
 
-    // Tampering with `last_timestamp_ms` MUST fail verification and abort retention compaction!
+    // Tampering with `last_timestamp_ms` MUST fail verification; retention reports the bundle
+    // and leaves it alone instead of expiring it on the strength of the forged timestamp.
     bundle.last_timestamp_ms = 0;
     assert!(matches!(
         bundle.verify(&vk),
         Err(ScoreError::ChainIntegrityViolation(_))
     ));
     cold.put_bundle(&bundle)?;
-    assert!(matches!(
-        logger.compact_and_prune(hot.as_ref(), &cold, 6 * DAY_MS),
-        Err(ScoreError::ChainIntegrityViolation(_))
-    ));
+    let rep = logger.compact_and_prune(hot.as_ref(), &cold, 6 * DAY_MS)?;
+    assert_eq!(rep.rejected_bundles, vec![bundle.bundle_hash]);
+    assert_eq!(rep.expired_bundles, 0);
+    assert_eq!(cold.list_bundles(opus, octave)?.len(), 1);
     Ok(())
 }
 
@@ -1032,5 +1034,951 @@ fn trace_v1_v2_encoding_zero_ciphertext_leakage_and_fail_closed_validation()
                 .any(|w| w == trace_id.as_bytes() || w == span_id.as_bytes())
         );
     }
+    Ok(())
+}
+
+fn seeded_signer(seed: u8) -> Result<SigningKeyPair, ScoreError> {
+    Ok(SigningKeyPair::from_seed(
+        cantus_tonic::SecretBytes::from_vec(vec![seed; 32]),
+    )?)
+}
+
+/// Builds a plaintext hash-chained run of entries signed by `signer`, one per timestamp.
+fn plain_chain(
+    signer: &SigningKeyPair,
+    timestamps: &[u64],
+) -> Result<Vec<SignedAuditEntry>, ScoreError> {
+    let mut out: Vec<SignedAuditEntry> = Vec::new();
+    for (idx, ts) in timestamps.iter().enumerate() {
+        let prev_hash = out.last().map_or([0u8; 32], |e| e.entry_hash);
+        out.push(SignedAuditEntry::create(
+            idx as u64 + 1,
+            OpusId::DEFAULT,
+            OctaveId::DEFAULT,
+            *ts,
+            prev_hash,
+            &AuditEvent::new(AuditSeverity::Info, format!("chain.event.{idx}")),
+            None,
+            signer,
+        )?);
+    }
+    Ok(out)
+}
+
+fn daily_policy(max_retention_days: u32) -> RetentionPolicy {
+    RetentionPolicy::builder()
+        .min_hot_age_days(1)
+        .bundle_window_days(1)
+        .max_retention_days(max_retention_days)
+        .build()
+}
+
+#[test]
+fn retention_accepts_entries_signed_by_other_trusted_keys() -> Result<(), ScoreError> {
+    let opus = OpusId::DEFAULT;
+    let octave = OctaveId::DEFAULT;
+    let admin = SigningKeyPair::generate()?;
+    let admin_vk = admin.verifying_key();
+    let hot = Arc::new(MemoryAuditSink::new());
+    let cold = MemoryColdBundleStore::new();
+    let logger = ScoreLogger::builder(opus, octave, seeded_signer(1)?)
+        .allow_plaintext_opt_in()
+        .write_to(Arc::clone(&hot) as Arc<dyn AuditSink>)
+        .with_retention(daily_policy(365))
+        .build()?;
+    let _ = logger.info("authority.event", DAY_MS)?;
+    let _ = logger.log_signed_by(
+        &AuditEvent::new(AuditSeverity::Critical, "admin.escrow.unwrapped"),
+        &admin,
+        DAY_MS + 10,
+    )?;
+
+    // The single-key entry point still only knows the authority key.
+    assert!(matches!(
+        cantus_score::execute_retention(
+            daily_policy(365),
+            opus,
+            octave,
+            hot.as_ref(),
+            &cold,
+            &seeded_signer(1)?,
+            5 * DAY_MS,
+        ),
+        Err(ScoreError::ChainIntegrityViolation(_))
+    ));
+
+    let resolve = move |kid| (kid == admin_vk.key_id()).then_some(admin_vk);
+    let report = logger.compact_and_prune_with_keys(hot.as_ref(), &cold, resolve, 5 * DAY_MS)?;
+    assert_eq!(report.bundled_entries, 2);
+    assert_eq!(report.created_bundles, 1);
+    assert_eq!(report.rejected_bundles.len(), 0);
+
+    let bundle = cold.list_bundles(opus, octave)?[0].clone();
+    assert_eq!(bundle.signer_key_id, logger.verifying_key().key_id());
+    let auth_vk = logger.verifying_key();
+    bundle.verify_with(|kid| {
+        if kid == auth_vk.key_id() {
+            Some(auth_vk)
+        } else {
+            resolve(kid)
+        }
+    })?;
+    // A later run verifies the mixed-signer bundle again instead of rejecting it.
+    let again = logger.compact_and_prune_with_keys(hot.as_ref(), &cold, resolve, 6 * DAY_MS)?;
+    assert_eq!(again.rejected_bundles.len(), 0);
+    assert_eq!(again.cold_continuity_error, None);
+
+    // The same keys registered on the builder make the plain entry point work.
+    let hot2 = Arc::new(MemoryAuditSink::new());
+    let logger2 = ScoreLogger::builder(opus, octave, seeded_signer(1)?)
+        .allow_plaintext_opt_in()
+        .with_trusted_signer(admin_vk)
+        .write_to(Arc::clone(&hot2) as Arc<dyn AuditSink>)
+        .with_retention(daily_policy(365))
+        .build()?;
+    let _ = logger2.log_signed_by(
+        &AuditEvent::new(AuditSeverity::Critical, "admin.escrow.unwrapped"),
+        &admin,
+        DAY_MS,
+    )?;
+    let report2 =
+        logger2.compact_and_prune(hot2.as_ref(), &MemoryColdBundleStore::new(), 5 * DAY_MS)?;
+    assert_eq!(report2.bundled_entries, 1);
+    Ok(())
+}
+
+#[test]
+fn retention_recovers_from_interrupted_run_and_commits_checkpoint_atomically()
+-> Result<(), ScoreError> {
+    let opus = OpusId::DEFAULT;
+    let octave = OctaveId::DEFAULT;
+    let signer = seeded_signer(2)?;
+    let chain = plain_chain(&signer, &[DAY_MS, DAY_MS + 1, 9 * DAY_MS])?;
+
+    // Interrupted after the checkpoint was saved but before the hot rows were pruned.
+    let hot = MemoryAuditSink::new();
+    let cold = MemoryColdBundleStore::new();
+    for e in &chain {
+        hot.write_entry(e)?;
+    }
+    let bundle = AuditBundle::seal_window(chain[..2].to_vec(), &signer)?;
+    cold.put_bundle(&bundle)?;
+    hot.save_checkpoint(&cantus_score::AuditCheckpoint::sign(
+        opus,
+        octave,
+        2,
+        chain[1].entry_hash,
+        5 * DAY_MS,
+        Some(bundle.bundle_hash),
+        &signer,
+    )?)?;
+    assert_eq!(hot.list_entries(opus, octave)?.len(), 3);
+    let report = cantus_score::execute_retention(
+        daily_policy(365),
+        opus,
+        octave,
+        &hot,
+        &cold,
+        &signer,
+        6 * DAY_MS,
+    )?;
+    assert_eq!(report.recovered_hot_entries, 2);
+    assert_eq!(report.created_bundles, 0);
+    assert_eq!(hot.list_entries(opus, octave)?.len(), 1);
+    assert_eq!(report.cold_continuity_error, None);
+
+    // Interrupted after the bundle was written but before the checkpoint: the re-run reuses it.
+    let hot2 = MemoryAuditSink::new();
+    let cold2 = MemoryColdBundleStore::new();
+    for e in &chain {
+        hot2.write_entry(e)?;
+    }
+    cold2.put_bundle(&bundle)?;
+    let rerun = cantus_score::execute_retention(
+        daily_policy(365),
+        opus,
+        octave,
+        &hot2,
+        &cold2,
+        &signer,
+        6 * DAY_MS,
+    )?;
+    assert_eq!(rerun.created_bundles, 0);
+    assert_eq!(rerun.bundled_entries, 2);
+    assert_eq!(cold2.list_bundles(opus, octave)?.len(), 1);
+    assert_eq!(hot2.list_entries(opus, octave)?.len(), 1);
+    assert_eq!(
+        hot2.latest_checkpoint(opus, octave)?.map(|cp| cp.end_seq),
+        Some(2)
+    );
+
+    // The single store operation writes the checkpoint and prunes together.
+    let hot3 = MemoryAuditSink::new();
+    for e in &chain {
+        hot3.write_entry(e)?;
+    }
+    let cp = cantus_score::AuditCheckpoint::sign(
+        opus,
+        octave,
+        2,
+        chain[1].entry_hash,
+        1,
+        None,
+        &signer,
+    )?;
+    assert_eq!(hot3.commit_checkpoint(&cp)?, 2);
+    assert_eq!(hot3.latest_checkpoint(opus, octave)?, Some(cp.clone()));
+    assert_eq!(hot3.list_entries(opus, octave)?.len(), 1);
+    #[cfg(feature = "sqlite")]
+    {
+        let sql = cantus_score::SqliteAuditSink::open_in_memory()?;
+        for e in &chain {
+            sql.write_entry(e)?;
+        }
+        assert_eq!(sql.commit_checkpoint(&cp)?, 2);
+        assert_eq!(sql.latest_checkpoint(opus, octave)?, Some(cp));
+        assert_eq!(sql.list_entries(opus, octave)?.len(), 1);
+        assert_eq!(
+            sql.list_entries_range(opus, octave, 0, u64::MAX, true, 5)?
+                .iter()
+                .map(|e| e.seq)
+                .collect::<Vec<_>>(),
+            vec![3]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_format_bundle_verifies_and_expires_by_entry_timestamps() -> Result<(), ScoreError> {
+    use cantus_tonic::codec::WireEncoder;
+
+    let opus = OpusId::DEFAULT;
+    let octave = OctaveId::DEFAULT;
+    let signer = seeded_signer(3)?;
+    let vk = signer.verifying_key();
+    let chain = plain_chain(&signer, &[40 * DAY_MS, 40 * DAY_MS + 5])?;
+
+    // Rebuild the bundle exactly as the first release sealed it: format version 1, digest
+    // without the header timestamps.
+    let mut legacy = AuditBundle::seal_window(chain, &signer)?;
+    assert_eq!(legacy.format_version, 2);
+    legacy.format_version = 1;
+    let mut enc = WireEncoder::new();
+    enc.write_bytes(b"cantus.score.v1.bundle\0")?;
+    enc.write_id16(opus.as_bytes());
+    enc.write_id16(octave.as_bytes());
+    enc.write_u64(legacy.from_seq);
+    enc.write_u64(legacy.to_seq);
+    enc.write_bytes(&legacy.prev_hash)?;
+    enc.write_bytes(&legacy.end_hash)?;
+    for e in &legacy.entries {
+        enc.write_bytes(&e.entry_hash)?;
+    }
+    legacy.bundle_hash = cantus_fermata::blake3_hash(&enc.finish());
+    legacy.signature = signer.sign(&legacy.bundle_hash)?;
+
+    legacy.verify(&vk)?;
+    let decoded = AuditBundle::from_canonical_bytes(&legacy.to_canonical_bytes()?)?;
+    assert_eq!(decoded, legacy);
+
+    // The legacy digest does not cover the header timestamps, so they are not relied on.
+    legacy.last_timestamp_ms = 0;
+    legacy.verify(&vk)?;
+    assert_eq!(legacy.newest_timestamp_ms(), 40 * DAY_MS + 5);
+
+    let hot = MemoryAuditSink::new();
+    let cold = MemoryColdBundleStore::new();
+    cold.put_bundle(&legacy)?;
+    // 30-day ceiling at day 60: the entries are 20 days old, so a header claiming time 0 must
+    // not get the bundle expired.
+    let kept = cantus_score::execute_retention(
+        daily_policy(30),
+        opus,
+        octave,
+        &hot,
+        &cold,
+        &signer,
+        60 * DAY_MS,
+    )?;
+    assert_eq!(kept.rejected_bundles.len(), 0);
+    assert_eq!(kept.expired_bundles, 0);
+    let expired = cantus_score::execute_retention(
+        daily_policy(30),
+        opus,
+        octave,
+        &hot,
+        &cold,
+        &signer,
+        80 * DAY_MS,
+    )?;
+    assert_eq!(expired.expired_bundles, 1);
+
+    // A current-format bundle does bind its header timestamps.
+    let mut current = AuditBundle::seal_window(plain_chain(&signer, &[DAY_MS])?, &signer)?;
+    current.verify(&vk)?;
+    current.format_version = 1;
+    assert!(current.verify(&vk).is_err());
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn unverifiable_cold_bundles_are_reported_and_a_missing_bundle_is_detected()
+-> Result<(), ScoreError> {
+    use cantus_score::{FileColdBundleStore, PrunedRangeSummary, verify_bundle_continuity};
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let opus = OpusId::DEFAULT;
+    let octave = OctaveId::DEFAULT;
+    let signer = seeded_signer(4)?;
+    let vk = signer.verifying_key();
+    let resolve = move |kid| (kid == vk.key_id()).then_some(vk);
+    let chain = plain_chain(&signer, &[DAY_MS, 2 * DAY_MS, 3 * DAY_MS, 4 * DAY_MS])?;
+
+    let suffix = u64::from_be_bytes(cantus_fermata::random_array::<8>()?);
+    let dir = std::env::temp_dir().join(format!("cantus_score_corrupt_{suffix:016x}"));
+    let _guard = TempDirGuard(dir.clone());
+    let cold = FileColdBundleStore::open_dir(&dir)?;
+    let hot = MemoryAuditSink::new();
+    for e in &chain {
+        hot.write_entry(e)?;
+    }
+    let first = cantus_score::execute_retention(
+        daily_policy(365),
+        opus,
+        octave,
+        &hot,
+        &cold,
+        &signer,
+        10 * DAY_MS,
+    )?;
+    assert_eq!(first.created_bundles, 4);
+    assert_eq!(first.cold_continuity_error, None);
+
+    // One undecodable archive file no longer aborts the run for every Opus.
+    std::fs::write(dir.join("bundle_garbage.scbd"), b"not a bundle")
+        .map_err(|e| ScoreError::Storage(e.to_string()))?;
+    assert!(cold.list_bundles(opus, octave).is_err());
+    let second = cantus_score::execute_retention(
+        daily_policy(365),
+        opus,
+        octave,
+        &hot,
+        &cold,
+        &signer,
+        11 * DAY_MS,
+    )?;
+    assert_eq!(second.unreadable_bundles, 1);
+    assert_eq!(second.rejected_bundles.len(), 0);
+
+    // A bundle that decodes but does not verify is reported and left in place, even when its
+    // (forged) header says it is long past the retention ceiling.
+    let (bundles, _) = cold.list_readable_bundles(opus, octave)?;
+    assert_eq!(bundles.len(), 4);
+    let mut forged = bundles[1].clone();
+    forged.last_timestamp_ms = 0;
+    forged.first_timestamp_ms = 0;
+    cold.put_bundle(&forged)?;
+    assert!(PrunedRangeSummary::from_bundle(&forged, 12 * DAY_MS, &signer).is_err());
+    let third = cantus_score::execute_retention(
+        daily_policy(365),
+        opus,
+        octave,
+        &hot,
+        &cold,
+        &signer,
+        12 * DAY_MS,
+    )?;
+    assert_eq!(third.rejected_bundles, vec![forged.bundle_hash]);
+    assert_eq!(third.expired_bundles, 0);
+    assert!(third.cold_continuity_error.is_some());
+    let fourth = cantus_score::execute_retention(
+        daily_policy(5),
+        opus,
+        octave,
+        &hot,
+        &cold,
+        &signer,
+        12 * DAY_MS,
+    )?;
+    assert_eq!(fourth.expired_bundles, 3);
+    assert_eq!(fourth.rejected_bundles, vec![forged.bundle_hash]);
+    let (left, unreadable) = cold.list_readable_bundles(opus, octave)?;
+    assert_eq!(unreadable, 1);
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].bundle_hash, forged.bundle_hash);
+
+    // Continuity: all four in order pass; dropping a whole bundle from the middle or the end
+    // is detected.
+    let checkpoint = hot
+        .latest_checkpoint(opus, octave)?
+        .ok_or(ScoreError::InvalidEncoding)?;
+    verify_bundle_continuity(&bundles, &[], Some(&checkpoint), resolve)?;
+    let without_middle = [bundles[0].clone(), bundles[2].clone(), bundles[3].clone()];
+    assert!(verify_bundle_continuity(&without_middle, &[], Some(&checkpoint), resolve).is_err());
+    assert!(verify_bundle_continuity(&bundles[..3], &[], Some(&checkpoint), resolve).is_err());
+    // A signed summary of the removed bundle restores continuity.
+    let summary = PrunedRangeSummary::from_bundle(&bundles[1], 12 * DAY_MS, &signer)?;
+    verify_bundle_continuity(&without_middle, &[summary], Some(&checkpoint), resolve)?;
+    Ok(())
+}
+
+#[test]
+fn resume_verifies_stored_head_and_anchor_detects_truncation() -> Result<(), ScoreError> {
+    use cantus_score::ChainAnchor;
+
+    let opus = OpusId::DEFAULT;
+    let octave = OctaveId::DEFAULT;
+    let signer = seeded_signer(5)?;
+    let chain = plain_chain(&signer, &[10, 20, 30])?;
+    let builder = || -> Result<_, ScoreError> {
+        Ok(ScoreLogger::builder(opus, octave, seeded_signer(5)?).allow_plaintext_opt_in())
+    };
+    let store_with = |entries: &[SignedAuditEntry]| -> Result<MemoryAuditSink, ScoreError> {
+        let store = MemoryAuditSink::new();
+        for e in entries {
+            store.write_entry(e)?;
+        }
+        Ok(store)
+    };
+
+    // An intact store resumes, and the head anchor round-trips through its byte encoding.
+    let intact = store_with(&chain)?;
+    let logger = builder()?.resume_from(&intact)?.build()?;
+    let anchor = logger.head_anchor()?;
+    assert_eq!(anchor.seq, 3);
+    assert_eq!(anchor.hash, chain[2].entry_hash);
+    assert_eq!(ChainAnchor::from_bytes(&anchor.to_bytes())?, anchor);
+    assert!(ChainAnchor::from_bytes(&anchor.to_bytes()[..39]).is_err());
+    let _ = builder()?.resume_with_anchor(&intact, anchor)?.build()?;
+
+    // A tail entry with a broken signature is refused.
+    let mut bad_sig = chain.clone();
+    bad_sig[2].signature[0] ^= 0xff;
+    assert!(matches!(
+        builder()?.resume_from(&store_with(&bad_sig)?),
+        Err(ScoreError::ChainIntegrityViolation(_))
+    ));
+
+    // A validly signed tail entry that does not link to its predecessor is refused.
+    let unlinked = SignedAuditEntry::create(
+        3,
+        opus,
+        octave,
+        30,
+        [0x77; 32],
+        &AuditEvent::new(AuditSeverity::Info, "rewritten"),
+        None,
+        &signer,
+    )?;
+    let forked = [chain[0].clone(), chain[1].clone(), unlinked];
+    assert!(matches!(
+        builder()?.resume_from(&store_with(&forked)?),
+        Err(ScoreError::ChainIntegrityViolation(_))
+    ));
+
+    // A tail signed by an unregistered key is refused until the key is trusted.
+    let other = seeded_signer(6)?;
+    let foreign = SignedAuditEntry::create(
+        4,
+        opus,
+        octave,
+        40,
+        chain[2].entry_hash,
+        &AuditEvent::new(AuditSeverity::Info, "actor.signed"),
+        None,
+        &other,
+    )?;
+    let mut mixed = chain.clone();
+    mixed.push(foreign);
+    let mixed_store = store_with(&mixed)?;
+    assert!(builder()?.resume_from(&mixed_store).is_err());
+    let _ = builder()?
+        .with_trusted_signer(other.verifying_key())
+        .resume_with_anchor(&mixed_store, anchor)?;
+
+    // Truncation leaves a valid shorter chain: only the external anchor reveals it.
+    let truncated = store_with(&chain[..2])?;
+    let _ = builder()?.resume_from(&truncated)?;
+    assert!(matches!(
+        builder()?.resume_with_anchor(&truncated, anchor),
+        Err(ScoreError::RollbackDetected {
+            expected_min_seq: 3,
+            observed_seq: 2
+        })
+    ));
+
+    // A rewritten tail of the same length is caught by the anchor's hash.
+    let relinked = SignedAuditEntry::create(
+        3,
+        opus,
+        octave,
+        30,
+        chain[1].entry_hash,
+        &AuditEvent::new(AuditSeverity::Info, "rewritten"),
+        None,
+        &signer,
+    )?;
+    let rewritten = store_with(&[chain[0].clone(), chain[1].clone(), relinked])?;
+    let _ = builder()?.resume_from(&rewritten)?;
+    assert!(matches!(
+        builder()?.resume_with_anchor(&rewritten, anchor),
+        Err(ScoreError::ChainIntegrityViolation(_))
+    ));
+    Ok(())
+}
+
+fn plaintext_trace_logger(
+    min: AuditSeverity,
+) -> Result<(Arc<MemoryAuditSink>, ScoreLogger), ScoreError> {
+    let hot = Arc::new(MemoryAuditSink::new());
+    let logger = ScoreLogger::builder(
+        OpusId::DEFAULT,
+        OctaveId::DEFAULT,
+        SigningKeyPair::generate()?,
+    )
+    .minimum_severity(min)
+    .allow_plaintext_opt_in()
+    .write_to(Arc::clone(&hot) as Arc<dyn AuditSink>)
+    .build()?;
+    Ok((hot, logger))
+}
+
+fn summary_of(
+    hot: &MemoryAuditSink,
+    trace_id: cantus_score::TraceId,
+) -> Result<cantus_score::TraceSummary, ScoreError> {
+    cantus_score::AuditQuery::new(hot, OpusId::DEFAULT, OctaveId::DEFAULT)
+        .trace_summary(trace_id)?
+        .ok_or_else(|| ScoreError::Config("expected a trace summary".to_owned()))
+}
+
+#[test]
+fn trace_status_is_taken_only_from_root_span_bookends() -> Result<(), ScoreError> {
+    use cantus_score::{SpanBookend, TraceStatus, root_span_id};
+
+    let (hot, logger) = plaintext_trace_logger(AuditSeverity::Info)?;
+    let root = logger.start_trace("upload", 1_000)?;
+    let trace_id = root.trace_id();
+    assert_eq!(root.span_id(), root_span_id(trace_id));
+
+    // An ordinary event whose name merely ends in `.failed` is not a bookend.
+    let plain = root
+        .warn("upload.failed", 1_100)?
+        .ok_or(ScoreError::InvalidEncoding)?;
+    assert_eq!(plain.open_event(None)?.bookend(), None);
+    assert_eq!(summary_of(&hot, trace_id)?.status, TraceStatus::InProgress);
+
+    // A span attached by trace id is a child of the root, and finishing it does not complete
+    // the trace.
+    let attached = logger.attach_trace(trace_id, "worker").start(1_200)?;
+    assert_eq!(attached.parent_span_id(), Some(root.span_id()));
+    let done = attached.finish(1_300)?.ok_or(ScoreError::InvalidEncoding)?;
+    assert_eq!(
+        done.open_event(None)?.bookend(),
+        Some(SpanBookend::Completed)
+    );
+    let in_progress = summary_of(&hot, trace_id)?;
+    assert_eq!(in_progress.status, TraceStatus::InProgress);
+    assert_eq!(in_progress.root_action.as_deref(), Some("upload"));
+    assert_eq!(in_progress.failure_reason, None);
+    assert!(!in_progress.possibly_incomplete);
+
+    let _ = root.finish(1_500)?;
+    let finished = summary_of(&hot, trace_id)?;
+    assert_eq!(finished.status, TraceStatus::Completed);
+    assert_eq!(finished.duration_ms, Some(500));
+    assert_eq!(finished.span_count, 2);
+
+    // Untraced events keep the original version-1 encoding; bookends use version 3.
+    assert_eq!(
+        AuditEvent::new(AuditSeverity::Info, "plain.v1").to_canonical_bytes()?[1],
+        1
+    );
+    assert_eq!(done.payload_bytes[1], 3);
+    assert_eq!(plain.payload_bytes[1], 2);
+    Ok(())
+}
+
+#[test]
+fn dropped_trace_is_recorded_as_abandoned_and_try_finish_can_be_retried() -> Result<(), ScoreError>
+{
+    use cantus_score::TraceStatus;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FlakySink {
+        fail: AtomicBool,
+        inner: MemoryAuditSink,
+    }
+    impl AuditSink for FlakySink {
+        fn write_entry(&self, entry: &SignedAuditEntry) -> Result<(), ScoreError> {
+            if self.fail.load(Ordering::Acquire) {
+                Err(ScoreError::Storage("simulated outage".to_owned()))
+            } else {
+                self.inner.write_entry(entry)
+            }
+        }
+    }
+
+    fn early_return(logger: &ScoreLogger) -> Result<cantus_score::TraceId, ScoreError> {
+        let trace = logger.start_trace("job.interrupted", 1_000)?;
+        let id = trace.trace_id();
+        let _ = trace.info("job.step", 1_250)?;
+        Ok(id)
+    }
+
+    let (hot, logger) = plaintext_trace_logger(AuditSeverity::Info)?;
+    let abandoned_id = early_return(&logger)?;
+    let abandoned = summary_of(&hot, abandoned_id)?;
+    assert_eq!(abandoned.status, TraceStatus::Abandoned);
+    assert_eq!(abandoned.ended_at_ms, Some(1_250));
+    assert_eq!(abandoned.event_count, 3);
+
+    // A finished handle writes nothing more when dropped.
+    let done = logger.start_trace("job.ok", 2_000)?;
+    let done_id = done.trace_id();
+    let _ = done.finish(2_100)?;
+    assert_eq!(summary_of(&hot, done_id)?.event_count, 2);
+
+    // A sink failure on the terminal bookend can be retried on the same handle.
+    let flaky = Arc::new(FlakySink {
+        fail: AtomicBool::new(false),
+        inner: MemoryAuditSink::new(),
+    });
+    let flaky_logger = ScoreLogger::builder(
+        OpusId::DEFAULT,
+        OctaveId::DEFAULT,
+        SigningKeyPair::generate()?,
+    )
+    .allow_plaintext_opt_in()
+    .write_to(Arc::clone(&flaky) as Arc<dyn AuditSink>)
+    .build()?;
+    let mut retry = flaky_logger.start_trace("job.retry", 3_000)?;
+    let retry_id = retry.trace_id();
+    flaky.fail.store(true, Ordering::Release);
+    assert!(matches!(
+        retry.try_finish(3_100),
+        Err(ScoreError::Storage(_))
+    ));
+    flaky.fail.store(false, Ordering::Release);
+    assert!(retry.try_finish(3_200)?.is_some());
+    assert!(retry.try_finish(3_300)?.is_none());
+    drop(retry);
+    let retried = summary_of(&flaky.inner, retry_id)?;
+    assert_eq!(retried.status, TraceStatus::Completed);
+    assert_eq!(retried.event_count, 2);
+    Ok(())
+}
+
+#[test]
+fn span_below_minimum_severity_is_recorded_entirely_or_not_at_all() -> Result<(), ScoreError> {
+    let (hot, logger) = plaintext_trace_logger(AuditSeverity::Notice)?;
+    let entries = || hot.list_entries(OpusId::DEFAULT, OctaveId::DEFAULT);
+
+    // Suppressed span: no start, so no orphan terminal event either, on failure or on drop.
+    let quiet = logger.start_trace("quiet.job", 1_000)?;
+    assert!(!quiet.is_recorded());
+    assert!(quiet.fail("boom", 1_100)?.is_none());
+    drop(logger.start_trace("quiet.dropped", 1_200)?);
+    assert_eq!(entries()?.len(), 0);
+
+    // Recorded span: both bookends are written.
+    let root = logger
+        .trace("loud.job")
+        .with_severity(AuditSeverity::Notice)
+        .start(2_000)?;
+    assert!(root.is_recorded());
+    // A suppressed child is transparent: its own children hang off the recorded ancestor.
+    let hidden = root.start_span("loud.detail", 2_100)?;
+    assert!(!hidden.is_recorded());
+    assert_eq!(hidden.span_id(), root.span_id());
+    let visible = hidden
+        .span("loud.important")
+        .with_severity(AuditSeverity::Warning)
+        .start(2_200)?;
+    assert_eq!(visible.parent_span_id(), Some(root.span_id()));
+    let _ = visible.finish(2_300)?;
+    assert!(hidden.finish(2_400)?.is_none());
+    let _ = root.finish(2_500)?;
+
+    let actions: Vec<String> = entries()?
+        .iter()
+        .filter_map(|e| e.open_event(None).ok())
+        .map(|ev| ev.action)
+        .collect();
+    assert_eq!(
+        actions,
+        vec![
+            "loud.job.started",
+            "loud.important.started",
+            "loud.important.completed",
+            "loud.job.completed",
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn trace_query_skips_unreadable_entries_caps_the_scan_and_searches_cold_bundles()
+-> Result<(), ScoreError> {
+    use cantus_score::{AuditQuery, TraceStatus};
+
+    let opus = OpusId::DEFAULT;
+    let octave = OctaveId::DEFAULT;
+    let key_bytes = [0x21u8; 32];
+    let key_id = cantus_fermata::KeyId::from_bytes([0x09; 16]);
+    let audit_key = || {
+        EpochKey::from_bytes(
+            key_id,
+            1,
+            cantus_tonic::SecretBytes::from_vec(key_bytes.to_vec()),
+        )
+    };
+    let hot = Arc::new(MemoryAuditSink::new());
+    let cold = MemoryColdBundleStore::new();
+    let logger = ScoreLogger::builder(opus, octave, seeded_signer(7)?)
+        .encrypted_with(audit_key()?)
+        .write_to(Arc::clone(&hot) as Arc<dyn AuditSink>)
+        .with_retention(daily_policy(365))
+        .build()?;
+    let vk = logger.verifying_key();
+    let resolve = move |kid| (kid == vk.key_id()).then_some(vk);
+
+    let trace = logger.start_trace("sync.pass", DAY_MS)?;
+    let trace_id = trace.trace_id();
+    let _ = trace.info("sync.step", DAY_MS + 1)?;
+    let tail = logger
+        .attach_span(trace.context(), "sync.tail")
+        .start(9 * DAY_MS)?;
+    let _ = tail.finish(9 * DAY_MS + 1)?;
+    let _ = trace.finish(9 * DAY_MS + 2)?;
+    let key = audit_key()?;
+
+    // Compaction moves the first two entries (including the root start) to cold storage.
+    let report = logger.compact_and_prune(hot.as_ref(), &cold, 9 * DAY_MS + 3)?;
+    assert_eq!(report.bundled_entries, 2);
+    let hot_only = AuditQuery::new(hot.as_ref(), opus, octave)
+        .with_decryption_key(&key)
+        .trace_summary(trace_id)?
+        .ok_or(ScoreError::InvalidEncoding)?;
+    assert!(hot_only.possibly_incomplete);
+    assert_eq!(hot_only.event_count, 3);
+    let full = AuditQuery::new(hot.as_ref(), opus, octave)
+        .with_decryption_key(&key)
+        .with_cold_bundles(&cold, resolve)
+        .trace_summary(trace_id)?
+        .ok_or(ScoreError::InvalidEncoding)?;
+    assert!(!full.possibly_incomplete);
+    assert_eq!(full.status, TraceStatus::Completed);
+    assert_eq!(full.event_count, 5);
+    assert_eq!(full.started_at_ms, DAY_MS);
+
+    // An entry sealed under a different key lands in the log.
+    let head = logger.head_anchor()?;
+    let foreign = SignedAuditEntry::create(
+        head.seq + 1,
+        opus,
+        octave,
+        9 * DAY_MS + 4,
+        head.hash,
+        &AuditEvent::new(AuditSeverity::Info, "other.key"),
+        Some(&EpochKey::generate(1)?),
+        &seeded_signer(7)?,
+    )?;
+    hot.write_entry(&foreign)?;
+
+    // It is skipped and counted instead of failing the query, in either direction.
+    let result = AuditQuery::new(hot.as_ref(), opus, octave)
+        .with_decryption_key(&key)
+        .with_cold_bundles(&cold, resolve)
+        .where_trace(trace_id)
+        .run()?;
+    assert!(result.cold_searched);
+    assert_eq!(result.rejected_cold_bundles, 0);
+    assert_eq!(result.skipped_unreadable, 1);
+    assert_eq!(result.scanned_entries, 6);
+    assert!(!result.truncated);
+    let seqs: Vec<u64> = result.records.iter().map(|r| r.entry.seq).collect();
+    assert_eq!(seqs, vec![1, 2, 3, 4, 5]);
+    let newest_first = AuditQuery::new(hot.as_ref(), opus, octave)
+        .with_decryption_key(&key)
+        .with_cold_bundles(&cold, resolve)
+        .where_trace(trace_id)
+        .order_desc()
+        .run()?;
+    let seqs: Vec<u64> = newest_first.records.iter().map(|r| r.entry.seq).collect();
+    assert_eq!(seqs, vec![5, 4, 3, 2, 1]);
+    let flagged = AuditQuery::new(hot.as_ref(), opus, octave)
+        .with_decryption_key(&key)
+        .with_cold_bundles(&cold, resolve)
+        .trace_summary(trace_id)?
+        .ok_or(ScoreError::InvalidEncoding)?;
+    assert!(flagged.possibly_incomplete);
+
+    // The scan cap stops the query and says so; `take` stops it early without truncation.
+    let capped = AuditQuery::new(hot.as_ref(), opus, octave)
+        .with_decryption_key(&key)
+        .where_trace(trace_id)
+        .max_scan(2)
+        .run()?;
+    assert_eq!(capped.records.len(), 2);
+    assert!(capped.truncated);
+    let paged = AuditQuery::new(hot.as_ref(), opus, octave)
+        .with_decryption_key(&key)
+        .where_trace(trace_id)
+        .skip(1)
+        .take(1)
+        .run()?;
+    assert_eq!(paged.records.len(), 1);
+    assert_eq!(paged.records[0].entry.seq, 4);
+    assert_eq!(paged.scanned_entries, 2);
+    assert!(!paged.truncated);
+    Ok(())
+}
+
+#[test]
+fn trace_inputs_are_bounded_failure_text_is_redacted_and_actor_crosses_attach()
+-> Result<(), ScoreError> {
+    use cantus_score::{
+        MAX_TRACE_ATTR_VALUE_BYTES, MAX_TRACE_FAILURE_REASON_BYTES, MAX_TRACE_NAME_BYTES,
+        TraceStatus,
+    };
+
+    let (hot, logger) = plaintext_trace_logger(AuditSeverity::Info)?;
+    let alice = UserId::from_bytes([0x31; 16]);
+
+    assert!(matches!(
+        logger.start_trace("n".repeat(MAX_TRACE_NAME_BYTES + 1), 1),
+        Err(ScoreError::Config(_))
+    ));
+    assert!(matches!(
+        logger.trace("job").with_attr("k".repeat(65), "v").start(1),
+        Err(ScoreError::Config(_))
+    ));
+    let mut crowded = logger.trace("job");
+    for idx in 0..33 {
+        crowded = crowded.with_attr(format!("k{idx}"), "v");
+    }
+    assert!(matches!(crowded.start(1), Err(ScoreError::Config(_))));
+    assert_eq!(
+        hot.list_entries(OpusId::DEFAULT, OctaveId::DEFAULT)?.len(),
+        0
+    );
+
+    let root = logger
+        .trace("n".repeat(MAX_TRACE_NAME_BYTES))
+        .with_actor_user(alice)
+        .with_attr("blob", "é".repeat(2_000))
+        .start(10)?;
+    let trace_id = root.trace_id();
+    let started = hot.list_entries(OpusId::DEFAULT, OctaveId::DEFAULT)?[0].open_event(None)?;
+    let blob = &started.attributes["blob"];
+    assert!(blob.len() <= MAX_TRACE_ATTR_VALUE_BYTES);
+    assert!(blob.ends_with("...[truncated]"));
+    assert!(matches!(
+        root.log(
+            &AuditEvent::new(AuditSeverity::Info, "a".repeat(MAX_TRACE_NAME_BYTES + 1)),
+            11
+        ),
+        Err(ScoreError::Config(_))
+    ));
+
+    // A span attached from a bare context (another thread or process) keeps the actor.
+    let remote = logger
+        .attach_span(root.context(), "remote.step")
+        .start(20)?;
+    assert_eq!(remote.context().actor_user, Some(alice));
+    let remote_done = remote.finish(21)?.ok_or(ScoreError::InvalidEncoding)?;
+    assert_eq!(remote_done.open_event(None)?.actor_user, Some(alice));
+
+    let secret = format!("token=hunter2 {}", "x".repeat(4_000));
+    let _ = root.fail(secret, 30)?;
+    let summary = summary_of(&hot, trace_id)?;
+    assert_eq!(summary.status, TraceStatus::Failed);
+    let reason = summary.failure_reason.clone().unwrap_or_default();
+    assert!(reason.starts_with("token=hunter2"));
+    assert!(reason.len() <= MAX_TRACE_FAILURE_REASON_BYTES);
+    assert!(reason.ends_with("...[truncated]"));
+    let debug = format!("{summary:?}");
+    assert!(!debug.contains("hunter2"));
+    assert!(debug.contains("<redacted>"));
+
+    // A code records the failure without any free-form text.
+    let coded = logger.start_trace("coded", 40)?;
+    let coded_id = coded.trace_id();
+    let _ = coded.fail_with_code("relay_unreachable", 41)?;
+    let coded_summary = summary_of(&hot, coded_id)?;
+    assert_eq!(
+        coded_summary.failure_code.as_deref(),
+        Some("relay_unreachable")
+    );
+    assert_eq!(coded_summary.failure_reason, None);
+    assert!(matches!(
+        logger
+            .start_trace("coded.bad", 50)?
+            .fail_with_code("has spaces and text", 51),
+        Err(ScoreError::Config(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn trace_context_has_a_fixed_validated_byte_encoding() -> Result<(), ScoreError> {
+    use cantus_score::{SpanId, TraceContext, TraceId};
+    use cantus_tonic::DeviceId;
+
+    let root = TraceContext::new_root()?;
+    let mut child = root.child()?;
+    child.actor_user = Some(UserId::from_bytes([0x41; 16]));
+    child.actor_device = Some(DeviceId::from_bytes([0x42; 16]));
+
+    for ctx in [root, child] {
+        let bytes = ctx.to_bytes()?;
+        assert_eq!(bytes.len(), TraceContext::ENCODED_LEN);
+        assert_eq!(TraceContext::from_bytes(&bytes)?, ctx);
+    }
+    assert_eq!(
+        TraceContext::for_trace(root.trace_id)?.parent_span_id,
+        Some(root.span_id)
+    );
+
+    let good = child.to_bytes()?;
+    // Wrong length, unknown version, bad presence flag, non-zero padding, nil identifiers.
+    assert!(TraceContext::from_bytes(&good[..83]).is_err());
+    let mut longer = good.to_vec();
+    longer.push(0);
+    assert!(TraceContext::from_bytes(&longer).is_err());
+    let mut bad_version = good;
+    bad_version[0] = 9;
+    assert!(TraceContext::from_bytes(&bad_version).is_err());
+    let mut bad_flag = good;
+    bad_flag[33] = 2;
+    assert!(TraceContext::from_bytes(&bad_flag).is_err());
+    let mut padded = root.to_bytes()?;
+    padded[40] = 1;
+    assert!(TraceContext::from_bytes(&padded).is_err());
+    let mut nil_trace = good;
+    nil_trace[1..17].fill(0);
+    assert!(TraceContext::from_bytes(&nil_trace).is_err());
+    let mut nil_parent = good;
+    nil_parent[34..50].fill(0);
+    assert!(TraceContext::from_bytes(&nil_parent).is_err());
+
+    let nil = TraceContext {
+        trace_id: TraceId::from_bytes([0u8; 16]),
+        span_id: SpanId::from_bytes([1u8; 16]),
+        parent_span_id: None,
+        actor_user: None,
+        actor_device: None,
+    };
+    assert!(nil.to_bytes().is_err());
     Ok(())
 }

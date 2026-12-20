@@ -54,6 +54,41 @@ pub trait HotAuditStore: AuditSink {
         opus_id: OpusId,
         octave_id: OctaveId,
     ) -> Result<Vec<PrunedRangeSummary>, ScoreError>;
+
+    /// Persists `checkpoint` and deletes every hot entry with `seq <= checkpoint.end_seq` as one
+    /// atomic step, returning the number of entries deleted.
+    ///
+    /// The provided implementation performs the two writes one after the other and is therefore
+    /// not crash-atomic; stores backed by a transactional engine should override it.
+    fn commit_checkpoint(&self, checkpoint: &AuditCheckpoint) -> Result<usize, ScoreError> {
+        self.save_checkpoint(checkpoint)?;
+        self.delete_entries_up_to(checkpoint.opus_id, checkpoint.octave_id, checkpoint.end_seq)
+    }
+
+    /// Lists at most `limit` hot entries with `from_seq <= seq <= to_seq`, ordered by `seq`
+    /// ascending, or descending when `descending` is set.
+    ///
+    /// The provided implementation filters [`Self::list_entries`]; stores that can range over
+    /// `seq` directly should override it.
+    fn list_entries_range(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        from_seq: u64,
+        to_seq: u64,
+        descending: bool,
+        limit: usize,
+    ) -> Result<Vec<SignedAuditEntry>, ScoreError> {
+        let in_range = self
+            .list_entries(opus_id, octave_id)?
+            .into_iter()
+            .filter(|e| e.seq >= from_seq && e.seq <= to_seq);
+        Ok(if descending {
+            in_range.rev().take(limit).collect()
+        } else {
+            in_range.take(limit).collect()
+        })
+    }
 }
 
 /// Pluggable cold-archive store holding compacted weekly/monthly [`AuditBundle`]s.
@@ -61,11 +96,26 @@ pub trait ColdBundleStore: Send + Sync {
     /// Stores an immutable cold [`AuditBundle`].
     fn put_bundle(&self, bundle: &AuditBundle) -> Result<(), ScoreError>;
     /// Lists all cold [`AuditBundle`]s for `(opus_id, octave_id)` ordered by `from_seq ASC`.
+    ///
+    /// The returned bundles are **unverified**: they are whatever the archive currently holds.
+    /// Call [`AuditBundle::verify_with`] on each one, or use
+    /// [`crate::retention::load_verified_bundles`], before trusting any field.
     fn list_bundles(
         &self,
         opus_id: OpusId,
         octave_id: OctaveId,
     ) -> Result<Vec<AuditBundle>, ScoreError>;
+    /// Like [`Self::list_bundles`], but skips archive items that cannot be decoded instead of
+    /// failing, returning the (still unverified) decodable bundles together with the number of
+    /// items skipped. An undecodable item cannot be attributed to an Opus, so it is counted for
+    /// every `(opus_id, octave_id)`.
+    fn list_readable_bundles(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+    ) -> Result<(Vec<AuditBundle>, usize), ScoreError> {
+        Ok((self.list_bundles(opus_id, octave_id)?, 0))
+    }
     /// Permanently deletes a cold [`AuditBundle`] by its `bundle_hash`.
     fn delete_bundle(&self, bundle_hash: [u8; 32]) -> Result<bool, ScoreError>;
 }
@@ -215,6 +265,48 @@ impl HotAuditStore for MemoryAuditSink {
             .cloned()
             .unwrap_or_default())
     }
+
+    fn commit_checkpoint(&self, checkpoint: &AuditCheckpoint) -> Result<usize, ScoreError> {
+        let mut s = self
+            .state
+            .write()
+            .map_err(|_| ScoreError::Storage("audit memory lock poisoned".to_owned()))?;
+        let (opus_id, octave_id, end_seq) =
+            (checkpoint.opus_id, checkpoint.octave_id, checkpoint.end_seq);
+        s.checkpoints
+            .insert((opus_id, octave_id), checkpoint.clone());
+        let before = s.entries.len();
+        s.entries
+            .retain(|(op, oc, seq), _| !(*op == opus_id && *oc == octave_id && *seq <= end_seq));
+        Ok(before - s.entries.len())
+    }
+
+    fn list_entries_range(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        from_seq: u64,
+        to_seq: u64,
+        descending: bool,
+        limit: usize,
+    ) -> Result<Vec<SignedAuditEntry>, ScoreError> {
+        if from_seq > to_seq {
+            return Ok(Vec::new());
+        }
+        let s = self
+            .state
+            .read()
+            .map_err(|_| ScoreError::Storage("audit memory lock poisoned".to_owned()))?;
+        let range = s
+            .entries
+            .range((opus_id, octave_id, from_seq)..=(opus_id, octave_id, to_seq))
+            .map(|(_, e)| e.clone());
+        Ok(if descending {
+            range.rev().take(limit).collect()
+        } else {
+            range.take(limit).collect()
+        })
+    }
 }
 
 /// Thread-safe in-memory [`ColdBundleStore`] holding compacted archival [`AuditBundle`]s.
@@ -300,6 +392,44 @@ impl FileColdBundleStore {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+impl FileColdBundleStore {
+    fn scan_bundles(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        skip_undecodable: bool,
+    ) -> Result<(Vec<AuditBundle>, usize), ScoreError> {
+        let entries = std::fs::read_dir(&self.dir)
+            .map_err(|e| ScoreError::Storage(format!("read cold bundle dir failed: {e}")))?;
+        let mut out = Vec::new();
+        let mut skipped = 0usize;
+        for entry in entries {
+            let entry = entry
+                .map_err(|e| ScoreError::Storage(format!("iterate cold bundle dir failed: {e}")))?;
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("scbd") {
+                continue;
+            }
+            let bytes = std::fs::read(&path)
+                .map_err(|e| ScoreError::Storage(format!("read cold bundle file failed: {e}")))?;
+            let bundle = match AuditBundle::from_canonical_bytes(&bytes) {
+                Ok(bundle) => bundle,
+                Err(_) if skip_undecodable => {
+                    skipped += 1;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            if bundle.opus_id == opus_id && bundle.octave_id == octave_id {
+                out.push(bundle);
+            }
+        }
+        out.sort_by_key(|b| b.from_seq);
+        Ok((out, skipped))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl ColdBundleStore for FileColdBundleStore {
     fn put_bundle(&self, bundle: &AuditBundle) -> Result<(), ScoreError> {
         let bytes = bundle.to_canonical_bytes()?;
@@ -314,25 +444,15 @@ impl ColdBundleStore for FileColdBundleStore {
         opus_id: OpusId,
         octave_id: OctaveId,
     ) -> Result<Vec<AuditBundle>, ScoreError> {
-        let entries = std::fs::read_dir(&self.dir)
-            .map_err(|e| ScoreError::Storage(format!("read cold bundle dir failed: {e}")))?;
-        let mut out = Vec::new();
-        for entry in entries {
-            let entry = entry
-                .map_err(|e| ScoreError::Storage(format!("iterate cold bundle dir failed: {e}")))?;
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("scbd") {
-                continue;
-            }
-            let bytes = std::fs::read(&path)
-                .map_err(|e| ScoreError::Storage(format!("read cold bundle file failed: {e}")))?;
-            let bundle = AuditBundle::from_canonical_bytes(&bytes)?;
-            if bundle.opus_id == opus_id && bundle.octave_id == octave_id {
-                out.push(bundle);
-            }
-        }
-        out.sort_by_key(|b| b.from_seq);
-        Ok(out)
+        Ok(self.scan_bundles(opus_id, octave_id, false)?.0)
+    }
+
+    fn list_readable_bundles(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+    ) -> Result<(Vec<AuditBundle>, usize), ScoreError> {
+        self.scan_bundles(opus_id, octave_id, true)
     }
 
     fn delete_bundle(&self, bundle_hash: [u8; 32]) -> Result<bool, ScoreError> {
@@ -533,6 +653,34 @@ pub mod sqlite {
             .map_err(|_| ScoreError::Storage(format!("expected {N} bytes, got {}", bytes.len())))
     }
 
+    fn upsert_checkpoint(conn: &Connection, cp: &AuditCheckpoint) -> Result<(), ScoreError> {
+        let bh_ref = cp.bundle_hash.as_ref().map(<[u8; 32]>::as_slice);
+        conn.execute(
+            "INSERT INTO score_audit_checkpoints (
+                opus_id, octave_id, end_seq, end_hash, created_at_ms, bundle_hash, signer_key_id, signature
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(opus_id, octave_id) DO UPDATE SET
+                end_seq = excluded.end_seq,
+                end_hash = excluded.end_hash,
+                created_at_ms = excluded.created_at_ms,
+                bundle_hash = excluded.bundle_hash,
+                signer_key_id = excluded.signer_key_id,
+                signature = excluded.signature",
+            params![
+                cp.opus_id.as_bytes().as_slice(),
+                cp.octave_id.as_bytes().as_slice(),
+                cp.end_seq.cast_signed(),
+                cp.end_hash.as_slice(),
+                cp.created_at_ms.cast_signed(),
+                bh_ref,
+                cp.signer_key_id.as_bytes().as_slice(),
+                cp.signature.as_slice(),
+            ],
+        )
+        .map_err(map_err)?;
+        Ok(())
+    }
+
     /// SQLite-backed [`HotAuditStore`] & [`AuditSink`].
     pub struct SqliteAuditSink {
         conn: SharedSqliteConnection,
@@ -679,31 +827,7 @@ pub mod sqlite {
 
         fn save_checkpoint(&self, cp: &AuditCheckpoint) -> Result<(), ScoreError> {
             let conn = self.lock()?;
-            let bh_ref = cp.bundle_hash.as_ref().map(<[u8; 32]>::as_slice);
-            conn.execute(
-                "INSERT INTO score_audit_checkpoints (
-                    opus_id, octave_id, end_seq, end_hash, created_at_ms, bundle_hash, signer_key_id, signature
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                 ON CONFLICT(opus_id, octave_id) DO UPDATE SET
-                    end_seq = excluded.end_seq,
-                    end_hash = excluded.end_hash,
-                    created_at_ms = excluded.created_at_ms,
-                    bundle_hash = excluded.bundle_hash,
-                    signer_key_id = excluded.signer_key_id,
-                    signature = excluded.signature",
-                params![
-                    cp.opus_id.as_bytes().as_slice(),
-                    cp.octave_id.as_bytes().as_slice(),
-                    cp.end_seq.cast_signed(),
-                    cp.end_hash.as_slice(),
-                    cp.created_at_ms.cast_signed(),
-                    bh_ref,
-                    cp.signer_key_id.as_bytes().as_slice(),
-                    cp.signature.as_slice(),
-                ],
-            )
-            .map_err(map_err)?;
-            Ok(())
+            upsert_checkpoint(&conn, cp)
         }
 
         fn latest_checkpoint(
@@ -813,6 +937,63 @@ pub mod sqlite {
                     )?),
                     signature: to_arr::<64>(&r.get::<_, Vec<u8>>(8).map_err(map_err)?)?,
                 });
+            }
+            Ok(out)
+        }
+
+        fn commit_checkpoint(&self, cp: &AuditCheckpoint) -> Result<usize, ScoreError> {
+            let mut conn = self.lock()?;
+            let tx = conn.transaction().map_err(map_err)?;
+            upsert_checkpoint(&tx, cp)?;
+            let deleted = tx
+                .execute(
+                    "DELETE FROM score_audit_entries
+                     WHERE opus_id = ?1 AND octave_id = ?2 AND seq <= ?3",
+                    params![
+                        cp.opus_id.as_bytes().as_slice(),
+                        cp.octave_id.as_bytes().as_slice(),
+                        cp.end_seq.cast_signed(),
+                    ],
+                )
+                .map_err(map_err)?;
+            tx.commit().map_err(map_err)?;
+            Ok(deleted)
+        }
+
+        fn list_entries_range(
+            &self,
+            opus_id: OpusId,
+            octave_id: OctaveId,
+            from_seq: u64,
+            to_seq: u64,
+            descending: bool,
+            limit: usize,
+        ) -> Result<Vec<SignedAuditEntry>, ScoreError> {
+            let conn = self.lock()?;
+            let mut stmt = conn
+                .prepare(if descending {
+                    "SELECT entry_blob FROM score_audit_entries
+                     WHERE opus_id = ?1 AND octave_id = ?2 AND seq >= ?3 AND seq <= ?4
+                     ORDER BY seq DESC LIMIT ?5"
+                } else {
+                    "SELECT entry_blob FROM score_audit_entries
+                     WHERE opus_id = ?1 AND octave_id = ?2 AND seq >= ?3 AND seq <= ?4
+                     ORDER BY seq ASC LIMIT ?5"
+                })
+                .map_err(map_err)?;
+            let mut rows = stmt
+                .query(params![
+                    opus_id.as_bytes().as_slice(),
+                    octave_id.as_bytes().as_slice(),
+                    i64::try_from(from_seq).unwrap_or(i64::MAX),
+                    i64::try_from(to_seq).unwrap_or(i64::MAX),
+                    i64::try_from(limit).unwrap_or(i64::MAX),
+                ])
+                .map_err(map_err)?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next().map_err(map_err)? {
+                let blob: Vec<u8> = row.get(0).map_err(map_err)?;
+                out.push(SignedAuditEntry::from_canonical_bytes(&blob)?);
             }
             Ok(out)
         }

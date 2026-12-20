@@ -16,13 +16,17 @@ use crate::trace::TraceContext;
 
 const ENTRY_HASH_DOMAIN: &[u8] = b"cantus.score.v1.entry-hash\0";
 const CHECKPOINT_DOMAIN: &[u8] = b"cantus.score.v1.checkpoint\0";
-const BUNDLE_DOMAIN: &[u8] = b"cantus.score.v1.bundle\0";
+const BUNDLE_DOMAIN_V1: &[u8] = b"cantus.score.v1.bundle\0";
+const BUNDLE_DOMAIN_V2: &[u8] = b"cantus.score.v2.bundle\0";
 const PRUNED_DOMAIN: &[u8] = b"cantus.score.v1.pruned-range\0";
 const ENTRY_MAGIC: &[u8; 4] = b"SCOR";
 const ENTRY_VERSION: u8 = 1;
 const EVENT_VERSION_V1: u8 = 1;
 const EVENT_VERSION_V2: u8 = 2;
+const EVENT_VERSION_V3: u8 = 3;
 const BUNDLE_MAGIC: &[u8; 4] = b"SCBD";
+const BUNDLE_VERSION_V1: u8 = 1;
+const BUNDLE_VERSION_V2: u8 = 2;
 
 /// Severity tier for configurable sink filtering.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -74,6 +78,46 @@ impl AuditPayloadMode {
     }
 }
 
+/// Lifecycle marker carried only by the automatic bookend events of a trace span.
+///
+/// Set exclusively by [`crate::AuditTraceBuilder::start`] and the [`crate::AuditTrace`] closing
+/// methods; ordinary events never carry one, whatever their action name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum SpanBookend {
+    /// The span started.
+    Started = 1,
+    /// The span finished successfully.
+    Completed = 2,
+    /// The span finished with a failure.
+    Failed = 3,
+    /// The span handle was dropped without being finished or failed.
+    Abandoned = 4,
+}
+
+impl SpanBookend {
+    const fn from_u8(b: u8) -> Result<Self, ScoreError> {
+        match b {
+            1 => Ok(Self::Started),
+            2 => Ok(Self::Completed),
+            3 => Ok(Self::Failed),
+            4 => Ok(Self::Abandoned),
+            _ => Err(ScoreError::InvalidEncoding),
+        }
+    }
+
+    /// Dotted action suffix used by this bookend (`"started"`, `"completed"`, ...).
+    #[must_use]
+    pub const fn suffix(self) -> &'static str {
+        match self {
+            Self::Started => "started",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Abandoned => "abandoned",
+        }
+    }
+}
+
 /// Extensible structured audit event usable by `Clef`, `Echo`, or any downstream application.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditEvent {
@@ -97,6 +141,8 @@ pub struct AuditEvent {
     pub span_id: Option<SpanId>,
     /// Optional parent span identifier for nested sub-tasks within a trace.
     pub parent_span_id: Option<SpanId>,
+    /// Span lifecycle marker, present only on automatic span bookend events.
+    pub(crate) bookend: Option<SpanBookend>,
 }
 
 impl AuditEvent {
@@ -113,7 +159,19 @@ impl AuditEvent {
             trace_id: None,
             span_id: None,
             parent_span_id: None,
+            bookend: None,
         }
+    }
+
+    /// Returns the span lifecycle marker when this is an automatic span bookend event.
+    #[must_use]
+    pub const fn bookend(&self) -> Option<SpanBookend> {
+        self.bookend
+    }
+
+    pub(crate) const fn with_bookend(mut self, bookend: SpanBookend) -> Self {
+        self.bookend = Some(bookend);
+        self
     }
 
     /// Attaches the acting [`UserId`].
@@ -178,11 +236,17 @@ impl AuditEvent {
     /// Encodes this event into canonical binary bytes.
     ///
     /// Events without trace/span correlation use `v1` encoding for full backward compatibility;
-    /// events carrying trace or span metadata use `v2` encoding.
+    /// events carrying trace or span metadata use `v2` encoding, and span bookend events use
+    /// `v3` (`v2` plus a trailing [`SpanBookend`] byte).
     pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, ScoreError> {
-        let has_trace =
-            self.trace_id.is_some() || self.span_id.is_some() || self.parent_span_id.is_some();
+        let has_trace = self.trace_id.is_some()
+            || self.span_id.is_some()
+            || self.parent_span_id.is_some()
+            || self.bookend.is_some();
         if has_trace && self.trace_id.is_none() {
+            return Err(ScoreError::InvalidEncoding);
+        }
+        if self.bookend.is_some() && self.span_id.is_none() {
             return Err(ScoreError::InvalidEncoding);
         }
         if self.trace_id.is_some_and(|t| t.is_nil())
@@ -192,7 +256,9 @@ impl AuditEvent {
             return Err(ScoreError::InvalidEncoding);
         }
         let mut enc = WireEncoder::new();
-        enc.write_u8(if has_trace {
+        enc.write_u8(if self.bookend.is_some() {
+            EVENT_VERSION_V3
+        } else if has_trace {
             EVENT_VERSION_V2
         } else {
             EVENT_VERSION_V1
@@ -215,14 +281,20 @@ impl AuditEvent {
             write_opt_id16(&mut enc, self.span_id.map(|s| *s.as_bytes()));
             write_opt_id16(&mut enc, self.parent_span_id.map(|p| *p.as_bytes()));
         }
+        if let Some(bookend) = self.bookend {
+            enc.write_u8(bookend as u8);
+        }
         Ok(enc.finish())
     }
 
-    /// Decodes a canonical binary [`AuditEvent`] (`v1` or `v2`).
+    /// Decodes a canonical binary [`AuditEvent`] (`v1`, `v2` or `v3`).
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, ScoreError> {
         let mut dec = WireDecoder::new(bytes);
         let version = dec.read_u8()?;
-        if version != EVENT_VERSION_V1 && version != EVENT_VERSION_V2 {
+        if !matches!(
+            version,
+            EVENT_VERSION_V1 | EVENT_VERSION_V2 | EVENT_VERSION_V3
+        ) {
             return Err(ScoreError::InvalidEncoding);
         }
         let severity = AuditSeverity::from_u8(dec.read_u8()?)?;
@@ -239,7 +311,9 @@ impl AuditEvent {
             attributes.insert(k, v);
         }
         dec.exit_array();
-        let (trace_id, span_id, parent_span_id) = if version == EVENT_VERSION_V2 {
+        let (trace_id, span_id, parent_span_id) = if version == EVENT_VERSION_V1 {
+            (None, None, None)
+        } else {
             let trace_id = read_opt_id16(&mut dec)?.map(TraceId::from_bytes);
             let span_id = read_opt_id16(&mut dec)?.map(SpanId::from_bytes);
             let parent_span_id = read_opt_id16(&mut dec)?.map(SpanId::from_bytes);
@@ -250,8 +324,14 @@ impl AuditEvent {
                 return Err(ScoreError::InvalidEncoding);
             }
             (trace_id, span_id, parent_span_id)
+        };
+        let bookend = if version == EVENT_VERSION_V3 {
+            if span_id.is_none() {
+                return Err(ScoreError::InvalidEncoding);
+            }
+            Some(SpanBookend::from_u8(dec.read_u8()?)?)
         } else {
-            (None, None, None)
+            None
         };
         dec.finish()?;
         Ok(Self {
@@ -265,6 +345,7 @@ impl AuditEvent {
             trace_id,
             span_id,
             parent_span_id,
+            bookend,
         })
     }
 }
@@ -576,11 +657,30 @@ pub struct PrunedRangeSummary {
 
 impl PrunedRangeSummary {
     /// Signs a [`PrunedRangeSummary`] attesting the legitimate thinning of `bundle`.
+    ///
+    /// `bundle` is fully verified first; this variant accepts only bundles whose entries and
+    /// bundle signature were all produced by `signer`. Use [`Self::from_bundle_with`] when other
+    /// keys signed entries in the bundle.
     pub fn from_bundle(
         bundle: &AuditBundle,
         pruned_at_ms: u64,
         signer: &SigningKeyPair,
     ) -> Result<Self, ScoreError> {
+        let vk = signer.verifying_key();
+        Self::from_bundle_with(bundle, pruned_at_ms, signer, |kid| {
+            (kid == vk.key_id()).then_some(vk)
+        })
+    }
+
+    /// Verifies `bundle` against `resolve_vk` and only then signs a [`PrunedRangeSummary`]
+    /// attesting its legitimate thinning.
+    pub fn from_bundle_with(
+        bundle: &AuditBundle,
+        pruned_at_ms: u64,
+        signer: &SigningKeyPair,
+        resolve_vk: impl Fn(KeyId) -> Option<VerifyingKey>,
+    ) -> Result<Self, ScoreError> {
+        bundle.verify_with(resolve_vk)?;
         let signer_key_id = signer.verifying_key().key_id();
         let entry_count = bundle.entries.len() as u64;
         let digest = compute_pruned_digest(
@@ -639,6 +739,9 @@ impl PrunedRangeSummary {
 /// Immutable cold-storage archive window bundling a contiguous range of [`SignedAuditEntry`]s.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditBundle {
+    /// Bundle format version (`2` for newly sealed bundles; `1` for archives written by earlier
+    /// releases, whose header timestamps may not be covered by `bundle_hash`).
+    pub format_version: u8,
     /// Owning `OpusId`.
     pub opus_id: OpusId,
     /// Owning `OctaveId`.
@@ -687,21 +790,9 @@ impl AuditBundle {
         let prev_hash = first.prev_hash;
         let end_hash = last.entry_hash;
 
-        let bundle_hash = compute_bundle_hash(
-            opus_id,
-            octave_id,
-            from_seq,
-            to_seq,
-            first_timestamp_ms,
-            last_timestamp_ms,
-            &prev_hash,
-            &end_hash,
-            &entries,
-        )?;
         let signer_key_id = signer.verifying_key().key_id();
-        let signature = signer.sign(&bundle_hash)?;
-
-        Ok(Self {
+        let mut bundle = Self {
+            format_version: BUNDLE_VERSION_V2,
             opus_id,
             octave_id,
             from_seq,
@@ -711,17 +802,56 @@ impl AuditBundle {
             prev_hash,
             end_hash,
             entries,
-            bundle_hash,
+            bundle_hash: [0u8; 32],
             signer_key_id,
-            signature,
-        })
+            signature: [0u8; 64],
+        };
+        bundle.bundle_hash = bundle.compute_hash(BundleHashForm::V2)?;
+        bundle.signature = signer.sign(&bundle.bundle_hash)?;
+        Ok(bundle)
+    }
+
+    /// Newest entry timestamp in this bundle, derived from the signed entries rather than the
+    /// header so it is trustworthy for every format version once the bundle has been verified.
+    #[must_use]
+    pub fn newest_timestamp_ms(&self) -> u64 {
+        self.entries
+            .iter()
+            .map(|e| e.timestamp_ms)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn compute_hash(&self, form: BundleHashForm) -> Result<[u8; 32], ScoreError> {
+        let mut enc = WireEncoder::new();
+        enc.write_bytes(match form {
+            BundleHashForm::V2 => BUNDLE_DOMAIN_V2,
+            BundleHashForm::V1Timestamped | BundleHashForm::V1Legacy => BUNDLE_DOMAIN_V1,
+        })?;
+        enc.write_id16(self.opus_id.as_bytes());
+        enc.write_id16(self.octave_id.as_bytes());
+        enc.write_u64(self.from_seq);
+        enc.write_u64(self.to_seq);
+        if form != BundleHashForm::V1Legacy {
+            enc.write_u64(self.first_timestamp_ms);
+            enc.write_u64(self.last_timestamp_ms);
+        }
+        enc.write_bytes(&self.prev_hash)?;
+        enc.write_bytes(&self.end_hash)?;
+        if form == BundleHashForm::V2 {
+            enc.write_id16(self.signer_key_id.as_bytes());
+        }
+        for e in &self.entries {
+            enc.write_bytes(&e.entry_hash)?;
+        }
+        Ok(blake3_hash(&enc.finish()))
     }
 
     /// Serializes this cold bundle into canonical binary bytes for archival storage.
     pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, ScoreError> {
         let mut enc = WireEncoder::new();
         enc.write_bytes(BUNDLE_MAGIC)?;
-        enc.write_u8(ENTRY_VERSION);
+        enc.write_u8(self.format_version);
         enc.write_id16(self.opus_id.as_bytes());
         enc.write_id16(self.octave_id.as_bytes());
         enc.write_u64(self.from_seq);
@@ -744,7 +874,11 @@ impl AuditBundle {
     /// Decodes a canonical binary [`AuditBundle`].
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, ScoreError> {
         let mut dec = WireDecoder::new(bytes);
-        if dec.read_bytes()? != BUNDLE_MAGIC || dec.read_u8()? != ENTRY_VERSION {
+        if dec.read_bytes()? != BUNDLE_MAGIC {
+            return Err(ScoreError::InvalidEncoding);
+        }
+        let format_version = dec.read_u8()?;
+        if format_version != BUNDLE_VERSION_V1 && format_version != BUNDLE_VERSION_V2 {
             return Err(ScoreError::InvalidEncoding);
         }
         let opus_id = OpusId::from_bytes(dec.read_id16()?);
@@ -779,6 +913,7 @@ impl AuditBundle {
         dec.finish()?;
 
         Ok(Self {
+            format_version,
             opus_id,
             octave_id,
             from_seq,
@@ -794,14 +929,32 @@ impl AuditBundle {
         })
     }
 
-    /// Verifies this cold bundle's header fields, internal entry hash chain, `BLAKE3` bundle
-    /// digest (including `first_timestamp_ms` and `last_timestamp_ms`), and `Ed25519` signature.
+    /// Verifies this cold bundle against a single key that signed both the bundle and every
+    /// contained entry. Use [`Self::verify_with`] when entries were signed by other keys.
     pub fn verify(&self, vk: &VerifyingKey) -> Result<(), ScoreError> {
         if vk.key_id() != self.signer_key_id {
             return Err(ScoreError::ChainIntegrityViolation(
                 "audit bundle signer key_id mismatch".to_owned(),
             ));
         }
+        self.verify_with(|kid| (kid == vk.key_id()).then_some(*vk))
+    }
+
+    /// Verifies this cold bundle's header fields, internal entry hash chain, every entry
+    /// signature, the `BLAKE3` bundle digest, and the bundle's `Ed25519` signature, resolving the
+    /// bundle signer and each entry signer through `resolve_vk`.
+    ///
+    /// Format version `2` binds both header timestamps and the signer key id into the digest.
+    /// Format version `1` archives are accepted with either digest construction used by earlier
+    /// releases; the older construction does not cover the header timestamps, so they are not
+    /// relied on — use [`Self::newest_timestamp_ms`], which reads the signed entries.
+    pub fn verify_with(
+        &self,
+        resolve_vk: impl Fn(KeyId) -> Option<VerifyingKey>,
+    ) -> Result<(), ScoreError> {
+        let bundle_vk = resolve_vk(self.signer_key_id).ok_or_else(|| {
+            ScoreError::ChainIntegrityViolation("unknown audit bundle signing key".to_owned())
+        })?;
         let first = self.entries.first().ok_or_else(|| {
             ScoreError::ChainIntegrityViolation("audit bundle has no entries".to_owned())
         })?;
@@ -812,8 +965,6 @@ impl AuditBundle {
             || first.octave_id != self.octave_id
             || first.seq != self.from_seq
             || last.seq != self.to_seq
-            || first.timestamp_ms != self.first_timestamp_ms
-            || last.timestamp_ms != self.last_timestamp_ms
             || first.prev_hash != self.prev_hash
             || last.entry_hash != self.end_hash
         {
@@ -833,58 +984,182 @@ impl AuditBundle {
                     "audit bundle internal chain broken".to_owned(),
                 ));
             }
-            entry.verify(vk)?;
+            let vk = resolve_vk(entry.signer_key_id).ok_or_else(|| {
+                ScoreError::ChainIntegrityViolation(format!(
+                    "unknown signer key for entry {}",
+                    entry.seq
+                ))
+            })?;
+            entry.verify(&vk)?;
             expected_seq = expected_seq.saturating_add(1);
             expected_prev = entry.entry_hash;
         }
-        let expected_hash = compute_bundle_hash(
-            self.opus_id,
-            self.octave_id,
-            self.from_seq,
-            self.to_seq,
-            self.first_timestamp_ms,
-            self.last_timestamp_ms,
-            &self.prev_hash,
-            &self.end_hash,
-            &self.entries,
-        )?;
-        if expected_hash != self.bundle_hash {
+        let timestamps_match = first.timestamp_ms == self.first_timestamp_ms
+            && last.timestamp_ms == self.last_timestamp_ms;
+        let digest_ok = match self.format_version {
+            BUNDLE_VERSION_V2 => {
+                if !timestamps_match {
+                    return Err(ScoreError::ChainIntegrityViolation(
+                        "audit bundle header does not match contained entries".to_owned(),
+                    ));
+                }
+                ct_eq(&self.compute_hash(BundleHashForm::V2)?, &self.bundle_hash)
+            }
+            BUNDLE_VERSION_V1 => {
+                (timestamps_match
+                    && ct_eq(
+                        &self.compute_hash(BundleHashForm::V1Timestamped)?,
+                        &self.bundle_hash,
+                    ))
+                    || ct_eq(
+                        &self.compute_hash(BundleHashForm::V1Legacy)?,
+                        &self.bundle_hash,
+                    )
+            }
+            _ => false,
+        };
+        if !digest_ok {
             return Err(ScoreError::ChainIntegrityViolation(
                 "audit bundle digest mismatch".to_owned(),
             ));
         }
-        vk.verify(&self.bundle_hash, &self.signature).map_err(|_| {
-            ScoreError::ChainIntegrityViolation("audit bundle signature invalid".to_owned())
-        })
+        bundle_vk
+            .verify(&self.bundle_hash, &self.signature)
+            .map_err(|_| {
+                ScoreError::ChainIntegrityViolation("audit bundle signature invalid".to_owned())
+            })
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compute_bundle_hash(
-    opus_id: OpusId,
-    octave_id: OctaveId,
-    from_seq: u64,
-    to_seq: u64,
-    first_timestamp_ms: u64,
-    last_timestamp_ms: u64,
-    prev_hash: &[u8; 32],
-    end_hash: &[u8; 32],
-    entries: &[SignedAuditEntry],
-) -> Result<[u8; 32], ScoreError> {
-    let mut enc = WireEncoder::new();
-    enc.write_bytes(BUNDLE_DOMAIN)?;
-    enc.write_id16(opus_id.as_bytes());
-    enc.write_id16(octave_id.as_bytes());
-    enc.write_u64(from_seq);
-    enc.write_u64(to_seq);
-    enc.write_u64(first_timestamp_ms);
-    enc.write_u64(last_timestamp_ms);
-    enc.write_bytes(prev_hash)?;
-    enc.write_bytes(end_hash)?;
-    for e in entries {
-        enc.write_bytes(&e.entry_hash)?;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BundleHashForm {
+    /// Format version 1 as first released: header timestamps not covered.
+    V1Legacy,
+    /// Format version 1 with header timestamps covered.
+    V1Timestamped,
+    /// Format version 2: timestamps and signer key id covered under a new domain string.
+    V2,
+}
+
+fn bridge_pruned(
+    expected_seq: &mut u64,
+    expected_prev: &mut [u8; 32],
+    target_seq: u64,
+    pruned_ranges: &[PrunedRangeSummary],
+) {
+    while *expected_seq < target_seq {
+        let Some(bridge) = pruned_ranges
+            .iter()
+            .find(|p| p.from_seq == *expected_seq && ct_eq(&p.prev_hash, expected_prev))
+        else {
+            return;
+        };
+        *expected_seq = bridge.to_seq.saturating_add(1);
+        *expected_prev = bridge.end_hash;
     }
-    Ok(blake3_hash(&enc.finish()))
+}
+
+/// Verifies that already verified cold `bundles` (ordered by `from_seq`) form one unbroken
+/// chain: every bundle must start exactly where the previous one ended, or be joined to it by
+/// signed [`PrunedRangeSummary`] attestations. When `tail` is given, the chain must also reach
+/// that hot [`AuditCheckpoint`], so a deleted trailing bundle is detected as well.
+///
+/// The oldest bundle may start at any sequence number because hard expiry legitimately removes
+/// the head of the archive.
+pub fn verify_bundle_continuity(
+    bundles: &[AuditBundle],
+    pruned_ranges: &[PrunedRangeSummary],
+    tail: Option<&AuditCheckpoint>,
+    resolve_vk: impl Fn(KeyId) -> Option<VerifyingKey>,
+) -> Result<(), ScoreError> {
+    let Some(first) = bundles.first() else {
+        return Ok(());
+    };
+    for summary in pruned_ranges {
+        let vk = resolve_vk(summary.signer_key_id).ok_or_else(|| {
+            ScoreError::ChainIntegrityViolation("unknown pruned summary signing key".to_owned())
+        })?;
+        summary.verify(&vk)?;
+    }
+    let mut expected_seq = first.from_seq;
+    let mut expected_prev = first.prev_hash;
+    for bundle in bundles {
+        bridge_pruned(
+            &mut expected_seq,
+            &mut expected_prev,
+            bundle.from_seq,
+            pruned_ranges,
+        );
+        if bundle.from_seq != expected_seq || !ct_eq(&bundle.prev_hash, &expected_prev) {
+            return Err(ScoreError::ChainIntegrityViolation(format!(
+                "cold bundle chain broken at seq {expected_seq} (next bundle starts at {})",
+                bundle.from_seq
+            )));
+        }
+        expected_seq = bundle.to_seq.saturating_add(1);
+        expected_prev = bundle.end_hash;
+    }
+    if let Some(cp) = tail {
+        let vk = resolve_vk(cp.signer_key_id).ok_or_else(|| {
+            ScoreError::ChainIntegrityViolation("unknown checkpoint signing key".to_owned())
+        })?;
+        cp.verify(&vk)?;
+        let after_checkpoint = cp.end_seq.saturating_add(1);
+        bridge_pruned(
+            &mut expected_seq,
+            &mut expected_prev,
+            after_checkpoint,
+            pruned_ranges,
+        );
+        if expected_seq < after_checkpoint
+            || (expected_seq == after_checkpoint && !ct_eq(&expected_prev, &cp.end_hash))
+        {
+            return Err(ScoreError::ChainIntegrityViolation(format!(
+                "cold bundle chain does not reach checkpoint seq {} (ends before seq {expected_seq})",
+                cp.end_seq
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Small serialisable `(seq, entry_hash)` record of a chain head.
+///
+/// A database alone cannot prove that its newest rows were not removed: a truncated chain is
+/// still a valid, shorter chain. To detect tail truncation an application must keep the latest
+/// anchor (see [`crate::ScoreLogger::head_anchor`]) somewhere outside the audit database and
+/// present it on restart through [`crate::ScoreLoggerBuilder::resume_with_anchor`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ChainAnchor {
+    /// Sequence number of the chain head (`0` for an empty chain).
+    pub seq: u64,
+    /// `entry_hash` of the chain head (`[0u8; 32]` for an empty chain).
+    pub hash: [u8; 32],
+}
+
+impl ChainAnchor {
+    /// Length in bytes of the fixed encoding produced by [`Self::to_bytes`].
+    pub const ENCODED_LEN: usize = 40;
+
+    /// Encodes this anchor as `seq` (big-endian `u64`) followed by the 32-byte hash.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; Self::ENCODED_LEN] {
+        let mut out = [0u8; Self::ENCODED_LEN];
+        out[..8].copy_from_slice(&self.seq.to_be_bytes());
+        out[8..].copy_from_slice(&self.hash);
+        out
+    }
+
+    /// Decodes an anchor previously produced by [`Self::to_bytes`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ScoreError> {
+        let (seq, hash) = bytes
+            .split_first_chunk::<8>()
+            .ok_or(ScoreError::InvalidEncoding)?;
+        Ok(Self {
+            seq: u64::from_be_bytes(*seq),
+            hash: hash.try_into().map_err(|_| ScoreError::InvalidEncoding)?,
+        })
+    }
 }
 
 /// Verified tip summary returned by [`verify_audit_chain`].

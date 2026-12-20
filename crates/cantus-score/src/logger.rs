@@ -3,16 +3,96 @@
 
 use std::sync::{Arc, Mutex};
 
-use cantus_fermata::{EpochKey, SigningKeyPair, VerifyingKey};
+use cantus_fermata::{EpochKey, KeyId, SigningKeyPair, VerifyingKey};
+use cantus_tonic::secret::ct_eq;
 use cantus_tonic::{OctaveId, OpusId, TraceId};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::async_sink::{AsyncAuditSink, BackpressurePolicy};
-use crate::domain::{AuditEvent, AuditSeverity, SignedAuditEntry};
+use crate::domain::{AuditEvent, AuditSeverity, ChainAnchor, SignedAuditEntry};
 use crate::error::ScoreError;
-use crate::retention::{RetentionPolicy, RetentionReport, execute_retention};
+use crate::retention::{RetentionPolicy, RetentionReport, execute_retention_with_keys};
 use crate::sinks::{AuditSink, ColdBundleStore, HotAuditStore};
-use crate::trace::{AuditTrace, AuditTraceBuilder, TraceContext};
+use crate::trace::{AuditTrace, AuditTraceBuilder, TraceContext, bound_trace_event};
+
+/// Verified head of a stored chain plus the `(seq, hash)` its checkpoint covers.
+struct StoredHead {
+    tip: (u64, [u8; 32]),
+    checkpoint_tip: (u64, [u8; 32]),
+}
+
+/// Reads the head of `store` and verifies it before a logger continues the chain from it: the
+/// latest checkpoint's signature, the newest entry's hash and signature, and that entry's link
+/// to its predecessor (the previous entry, or the checkpoint when it is the first hot entry).
+fn verified_stored_head<H: HotAuditStore>(
+    store: &H,
+    opus_id: OpusId,
+    octave_id: OctaveId,
+    resolve_vk: impl Fn(KeyId) -> Option<VerifyingKey>,
+) -> Result<StoredHead, ScoreError> {
+    let mut checkpoint_tip = (0u64, [0u8; 32]);
+    if let Some(cp) = store.latest_checkpoint(opus_id, octave_id)? {
+        let vk = resolve_vk(cp.signer_key_id).ok_or_else(|| {
+            ScoreError::ChainIntegrityViolation("unknown checkpoint signing key".to_owned())
+        })?;
+        cp.verify(&vk)?;
+        checkpoint_tip = (cp.end_seq, cp.end_hash);
+    }
+    let verify_entry = |entry: &SignedAuditEntry| {
+        if entry.opus_id != opus_id || entry.octave_id != octave_id {
+            return Err(ScoreError::ChainIntegrityViolation(format!(
+                "stored entry {} belongs to another log",
+                entry.seq
+            )));
+        }
+        let vk = resolve_vk(entry.signer_key_id).ok_or_else(|| {
+            ScoreError::ChainIntegrityViolation(format!(
+                "unknown signer key for entry {}",
+                entry.seq
+            ))
+        })?;
+        entry.verify(&vk)
+    };
+
+    let newest = store.list_entries_range(opus_id, octave_id, 0, u64::MAX, true, 2)?;
+    let Some(last) = newest.first() else {
+        return Ok(StoredHead {
+            tip: checkpoint_tip,
+            checkpoint_tip,
+        });
+    };
+    verify_entry(last)?;
+    if last.seq <= checkpoint_tip.0 {
+        // Rows an interrupted compaction left behind; the checkpoint already covers them.
+        if last.seq == checkpoint_tip.0 && !ct_eq(&last.entry_hash, &checkpoint_tip.1) {
+            return Err(ScoreError::ChainIntegrityViolation(format!(
+                "stored entry {} conflicts with the signed checkpoint",
+                last.seq
+            )));
+        }
+        return Ok(StoredHead {
+            tip: checkpoint_tip,
+            checkpoint_tip,
+        });
+    }
+    let predecessor = match newest.get(1) {
+        Some(prev) if prev.seq > checkpoint_tip.0 => {
+            verify_entry(prev)?;
+            (prev.seq, prev.entry_hash)
+        }
+        _ => checkpoint_tip,
+    };
+    if last.seq != predecessor.0.saturating_add(1) || !ct_eq(&last.prev_hash, &predecessor.1) {
+        return Err(ScoreError::ChainIntegrityViolation(format!(
+            "stored entry {} is not linked to its predecessor",
+            last.seq
+        )));
+    }
+    Ok(StoredHead {
+        tip: (last.seq, last.entry_hash),
+        checkpoint_tip,
+    })
+}
 
 enum PayloadSecurity {
     Unconfigured,
@@ -32,9 +112,30 @@ pub struct ScoreLoggerBuilder {
     async_sinks: Vec<Arc<AsyncAuditSink>>,
     retention: RetentionPolicy,
     initial_tip: (u64, [u8; 32]),
+    trusted_signers: Vec<VerifyingKey>,
 }
 
 impl ScoreLoggerBuilder {
+    /// Registers an additional key whose signatures this logger accepts when it verifies stored
+    /// entries (on resume and during [`ScoreLogger::compact_and_prune`]): a per-actor key used
+    /// with [`ScoreLogger::log_signed_by`], or a previous authority key after a rotation.
+    #[must_use]
+    pub fn with_trusted_signer(mut self, verifying_key: VerifyingKey) -> Self {
+        self.trusted_signers.push(verifying_key);
+        self
+    }
+
+    fn resolve_key(&self, key_id: KeyId) -> Option<VerifyingKey> {
+        let own = self.signer.verifying_key();
+        if own.key_id() == key_id {
+            return Some(own);
+        }
+        self.trusted_signers
+            .iter()
+            .copied()
+            .find(|vk| vk.key_id() == key_id)
+    }
+
     /// Sets the minimum [`AuditSeverity`] recorded (events below this threshold are skipped).
     #[must_use]
     pub const fn minimum_severity(mut self, level: AuditSeverity) -> Self {
@@ -79,9 +180,79 @@ impl ScoreLoggerBuilder {
         self
     }
 
-    /// Resumes the chain from an existing [`HotAuditStore`]'s persisted tip `(seq, hash)`.
+    /// Resumes the chain from an existing [`HotAuditStore`]'s persisted head.
+    ///
+    /// The head is verified first: the latest checkpoint's signature, and the newest entry's
+    /// hash, signature, and link to its predecessor, using this logger's own key plus any
+    /// [`Self::with_trusted_signer`] keys (register those before calling this). Resuming fails
+    /// rather than extending a head that does not verify.
+    ///
+    /// This cannot notice that the newest entries were removed: a truncated chain still ends in
+    /// a validly signed entry. Detecting truncation requires an anchor kept outside the
+    /// database; see [`Self::resume_with_anchor`].
     pub fn resume_from<H: HotAuditStore>(mut self, store: &H) -> Result<Self, ScoreError> {
-        self.initial_tip = store.latest_tip(self.opus_id, self.octave_id)?;
+        let head = verified_stored_head(store, self.opus_id, self.octave_id, |kid| {
+            self.resolve_key(kid)
+        })?;
+        self.initial_tip = head.tip;
+        Ok(self)
+    }
+
+    /// Resumes like [`Self::resume_from`], and additionally requires the stored chain to contain
+    /// the head recorded in `expected` (from [`ScoreLogger::head_anchor`]).
+    ///
+    /// Fails with [`ScoreError::RollbackDetected`] when the stored head is behind the anchor, and
+    /// with [`ScoreError::ChainIntegrityViolation`] when the entry at the anchored sequence
+    /// number has a different hash or is missing. A stored head ahead of the anchor is accepted
+    /// when the anchored entry is still part of the chain.
+    ///
+    /// The anchor only protects against truncation if the application stores it somewhere an
+    /// attacker with write access to the audit database cannot also rewrite (for example the OS
+    /// keystore or a remote service), and refreshes it after logging.
+    pub fn resume_with_anchor<H: HotAuditStore>(
+        mut self,
+        store: &H,
+        expected: ChainAnchor,
+    ) -> Result<Self, ScoreError> {
+        let head = verified_stored_head(store, self.opus_id, self.octave_id, |kid| {
+            self.resolve_key(kid)
+        })?;
+        if head.tip.0 < expected.seq {
+            return Err(ScoreError::RollbackDetected {
+                expected_min_seq: expected.seq,
+                observed_seq: head.tip.0,
+            });
+        }
+        let stored_hash = if head.tip.0 == expected.seq {
+            Some(head.tip.1)
+        } else if head.checkpoint_tip.0 == expected.seq {
+            Some(head.checkpoint_tip.1)
+        } else if expected.seq > head.checkpoint_tip.0 {
+            let found = store.list_entries_range(
+                self.opus_id,
+                self.octave_id,
+                expected.seq,
+                expected.seq,
+                false,
+                1,
+            )?;
+            Some(found.first().map(|e| e.entry_hash).ok_or_else(|| {
+                ScoreError::ChainIntegrityViolation(format!(
+                    "anchored entry {} is missing from the stored chain",
+                    expected.seq
+                ))
+            })?)
+        } else {
+            // Already compacted behind the signed checkpoint; nothing left to compare.
+            None
+        };
+        if stored_hash.is_some_and(|h| !ct_eq(&h, &expected.hash)) {
+            return Err(ScoreError::ChainIntegrityViolation(format!(
+                "stored chain differs from the anchor at seq {}",
+                expected.seq
+            )));
+        }
+        self.initial_tip = head.tip;
         Ok(self)
     }
 
@@ -115,6 +286,7 @@ impl ScoreLoggerBuilder {
             async_sinks: self.async_sinks,
             retention: self.retention,
             tip: Mutex::new(self.initial_tip),
+            trusted_signers: self.trusted_signers,
         })
     }
 }
@@ -131,6 +303,7 @@ pub struct ScoreLogger {
     async_sinks: Vec<Arc<AsyncAuditSink>>,
     retention: RetentionPolicy,
     tip: Mutex<(u64, [u8; 32])>,
+    trusted_signers: Vec<VerifyingKey>,
 }
 
 impl ScoreLogger {
@@ -151,7 +324,36 @@ impl ScoreLogger {
             async_sinks: Vec::new(),
             retention: RetentionPolicy::default(),
             initial_tip: (0, [0u8; 32]),
+            trusted_signers: Vec::new(),
         }
+    }
+
+    /// Returns the current chain head as a small serialisable [`ChainAnchor`].
+    ///
+    /// Persist it outside the audit database and pass it to
+    /// [`ScoreLoggerBuilder::resume_with_anchor`] on the next start to detect tail truncation.
+    pub fn head_anchor(&self) -> Result<ChainAnchor, ScoreError> {
+        let tip = self
+            .tip
+            .lock()
+            .map_err(|_| ScoreError::Storage("logger tip lock poisoned".to_owned()))?;
+        Ok(ChainAnchor {
+            seq: tip.0,
+            hash: tip.1,
+        })
+    }
+
+    pub(crate) const fn minimum_severity(&self) -> AuditSeverity {
+        self.min_severity
+    }
+
+    /// Writes a span bookend event with the default signer, bypassing the severity filter.
+    pub(crate) fn write_bookend(
+        &self,
+        event: &AuditEvent,
+        now_ms: u64,
+    ) -> Result<SignedAuditEntry, ScoreError> {
+        self.write_event(event, &self.default_signer, now_ms)
     }
 
     /// Returns the default signer's public `Ed25519` [`VerifyingKey`].
@@ -222,7 +424,6 @@ impl ScoreLogger {
 
     /// Starts a fluent [`AuditTraceBuilder`] for a new root trace with automatic
     /// `<name>.started` / `<name>.completed` (or `.failed`) bookend events.
-    #[must_use]
     pub fn trace(&self, name: impl Into<String>) -> AuditTraceBuilder<'_> {
         AuditTraceBuilder::new_root(self, name)
     }
@@ -237,8 +438,8 @@ impl ScoreLogger {
     }
 
     /// Starts a fluent [`AuditTraceBuilder`] attached to an existing [`TraceId`] (e.g., received
-    /// from another service, worker, or device).
-    #[must_use]
+    /// from another service, worker, or device). The new span is a child of that trace's root
+    /// span, never a second root.
     pub fn attach_trace(
         &self,
         trace_id: TraceId,
@@ -248,14 +449,14 @@ impl ScoreLogger {
     }
 
     /// Starts a fluent [`AuditTraceBuilder`] for a nested child span under a [`TraceContext`]
-    /// passed from another thread, task, or process.
-    #[must_use]
+    /// passed from another thread, task, or process. The acting user and device carried by
+    /// `parent` are inherited.
     pub fn attach_span(
         &self,
         parent: TraceContext,
         name: impl Into<String>,
     ) -> AuditTraceBuilder<'_> {
-        AuditTraceBuilder::child_of(self, parent, name, None, None)
+        AuditTraceBuilder::child_of(self, parent, name)
     }
 
     /// Flushes all background sinks registered via [`ScoreLoggerBuilder::write_to_async`].
@@ -288,6 +489,22 @@ impl ScoreLogger {
         if event.severity < self.min_severity {
             return Ok(None);
         }
+        self.write_event(event, actor_signer, now_ms).map(Some)
+    }
+
+    fn write_event(
+        &self,
+        event: &AuditEvent,
+        actor_signer: &SigningKeyPair,
+        now_ms: u64,
+    ) -> Result<SignedAuditEntry, ScoreError> {
+        let bounded;
+        let event = if event.trace_id.is_some() {
+            bounded = bound_trace_event(event)?;
+            &bounded
+        } else {
+            event
+        };
 
         let mut tip_guard = self
             .tip
@@ -341,24 +558,46 @@ impl ScoreLogger {
             }
             return Err(err);
         }
-        Ok(Some(entry))
+        Ok(entry)
     }
 
     /// Executes tiered retention (`Hot -> Cold Bundles -> Hard Expiry` + optional signed thinning)
     /// signed by this logger's authority key.
+    ///
+    /// Stored entries, checkpoints, and bundles are accepted when signed by this logger's key or
+    /// a key registered with [`ScoreLoggerBuilder::with_trusted_signer`].
     pub fn compact_and_prune<H: HotAuditStore, C: ColdBundleStore>(
         &self,
         hot: &H,
         cold: &C,
         now_ms: u64,
     ) -> Result<RetentionReport, ScoreError> {
-        execute_retention(
+        self.compact_and_prune_with_keys(hot, cold, |_| None, now_ms)
+    }
+
+    /// Like [`Self::compact_and_prune`], additionally resolving signer keys through `resolve_vk`
+    /// (for example a directory of per-user verifying keys).
+    pub fn compact_and_prune_with_keys<H: HotAuditStore, C: ColdBundleStore>(
+        &self,
+        hot: &H,
+        cold: &C,
+        resolve_vk: impl Fn(KeyId) -> Option<VerifyingKey>,
+        now_ms: u64,
+    ) -> Result<RetentionReport, ScoreError> {
+        execute_retention_with_keys(
             self.retention,
             self.opus_id,
             self.octave_id,
             hot,
             cold,
             &self.default_signer,
+            |kid| {
+                self.trusted_signers
+                    .iter()
+                    .copied()
+                    .find(|vk| vk.key_id() == kid)
+                    .or_else(|| resolve_vk(kid))
+            },
             now_ms,
         )
     }

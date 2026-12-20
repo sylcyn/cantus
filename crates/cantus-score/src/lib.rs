@@ -18,13 +18,17 @@ pub use async_sink::{AsyncAuditSink, BackpressurePolicy};
 pub use cantus_tonic::{SpanId, TraceId};
 pub use domain::{
     AuditBundle, AuditChainTip, AuditCheckpoint, AuditEvent, AuditPayloadMode, AuditSeverity,
-    PrunedRangeSummary, SignedAuditEntry, verify_audit_chain, verify_no_rollback,
+    ChainAnchor, PrunedRangeSummary, SignedAuditEntry, SpanBookend, verify_audit_chain,
+    verify_bundle_continuity, verify_no_rollback,
 };
 pub use error::ScoreError;
 pub use logger::{ScoreLogger, ScoreLoggerBuilder};
-pub use query::{AuditQuery, AuditRecord};
+pub use query::{AuditQuery, AuditQueryResult, AuditRecord, DEFAULT_MAX_SCANNED_ENTRIES};
 pub use registry::ScoreRegistry;
-pub use retention::{RetentionPolicy, RetentionPolicyBuilder, RetentionReport, execute_retention};
+pub use retention::{
+    RetentionPolicy, RetentionPolicyBuilder, RetentionReport, VerifiedBundles, execute_retention,
+    execute_retention_with_keys, load_verified_bundles,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use sinks::FileColdBundleStore;
 #[cfg(feature = "sqlite")]
@@ -34,6 +38,8 @@ pub use sinks::{
     MemoryColdBundleStore,
 };
 pub use trace::{
-    AuditTrace, AuditTraceBuilder, TraceContext, TraceStatus, TraceSummary, generate_span_id,
-    generate_trace_id, summarize_trace,
+    AuditTrace, AuditTraceBuilder, MAX_TRACE_ATTR_KEY_BYTES, MAX_TRACE_ATTR_VALUE_BYTES,
+    MAX_TRACE_ATTRS_PER_EVENT, MAX_TRACE_FAILURE_CODE_BYTES, MAX_TRACE_FAILURE_REASON_BYTES,
+    MAX_TRACE_NAME_BYTES, TraceContext, TraceStatus, TraceSummary, generate_span_id,
+    generate_trace_id, root_span_id, summarize_trace,
 };
