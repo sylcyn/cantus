@@ -15,7 +15,7 @@ use cantus_clef::{
     RegisterUserRequest, UserProfile, Username,
 };
 use cantus_echo::{EchoClient, EchoError, EchoServer};
-use cantus_fermata::{SigningKeyPair, UserMasterKey, VerifyingKey, random_array};
+use cantus_fermata::{Argon2Params, SigningKeyPair, UserMasterKey, VerifyingKey, random_array};
 use cantus_tonic::{OctaveId, OpusId, SecretBytes, UserId};
 
 use crate::arena::{self, CadenceHandleState, CantusHandle, ManagedObject};
@@ -23,7 +23,7 @@ use crate::c_api::{
     CantusBuffer, CantusStatus, ensure_out_ptr, map_fermata_err, read_bytes, read_id16, read_str,
     run_ffi, write_out,
 };
-use crate::c_api_ext::{map_cadence_err, map_clef_err};
+use crate::c_api_ext::{WipedRegisterRequest, map_cadence_err, map_clef_err, sync_until_drained};
 
 #[allow(clippy::needless_pass_by_value)]
 fn map_echo_err(err: EchoError) -> (CantusStatus, String) {
@@ -69,8 +69,9 @@ fn write_bytes32(out: *mut u8, bytes: &[u8; 32]) -> Result<(), (CantusStatus, St
 // =========================================================================
 
 /// Starts an in-memory encrypted TCP [`EchoServer`] bound to `bind_ptr` (e.g., `"127.0.0.1:0"`)
-/// with session authentication enabled by default and `OpusId::DEFAULT` / `OctaveId::DEFAULT`
-/// bootstrapped.
+/// with session authentication enabled by default and open self-registration into an `Opus`
+/// that does not exist yet. Registering a further user into an existing `Octave` needs an invite
+/// from [`cantus_echo_issue_registration_invite`].
 ///
 /// Writes the opaque server handle into `out_echo_handle`, the bound TCP socket address UTF-8
 /// string into `out_addr_utf8`, and the server's 32-byte `Ed25519` transport key into
@@ -119,7 +120,7 @@ pub extern "C" fn cantus_echo_connect(
         let addr: SocketAddr = target_text.parse().map_err(|_| {
             (
                 CantusStatus::InvalidArgument,
-                format!("invalid broker socket address: {target_text}"),
+                format!("invalid echo relay socket address: {target_text}"),
             )
         })?;
 
@@ -141,7 +142,7 @@ pub extern "C" fn cantus_echo_connect(
     })
 }
 
-/// Queries the connected broker over encrypted TCP and writes its four-part version UTF-8 string
+/// Queries the connected Echo relay over encrypted TCP and writes its four-part version UTF-8 string
 /// into `out_version_utf8`.
 #[unsafe(no_mangle)]
 pub extern "C" fn cantus_echo_client_server_version(
@@ -160,9 +161,37 @@ pub extern "C" fn cantus_echo_client_server_version(
     })
 }
 
+/// Mints a single-use registration invite on the in-process [`EchoServer`] behind `echo_handle`,
+/// bound to `(opus_id, octave_id)` and valid for `ttl_ms`, writing the 32-byte token to
+/// `out_invite_32`. Pass it to [`cantus_echo_client_register_user_with_invite`].
+#[unsafe(no_mangle)]
+pub extern "C" fn cantus_echo_issue_registration_invite(
+    echo_handle: CantusHandle,
+    opus_id_16: *const u8,
+    octave_id_16: *const u8,
+    ttl_ms: u64,
+    out_invite_32: *mut u8,
+) -> i32 {
+    run_ffi(|| {
+        ensure_out_ptr(out_invite_32)?;
+        let opus_id = OpusId::from_bytes(read_id16(opus_id_16)?);
+        let octave_id = OctaveId::from_bytes(read_id16(octave_id_16)?);
+        let invite = arena::with_echo_server(echo_handle, |server| {
+            server.issue_registration_invite(opus_id, octave_id, ttl_ms)
+        })
+        .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))?
+        .map_err(map_echo_err)?;
+        write_bytes32(out_invite_32, &invite)
+    })
+}
+
 /// Registers a user blindly over encrypted TCP using two-step `OPAQUE` registration while
 /// enforcing `Argon2Params::MIN_PRODUCTION`, returning `out_user_id_16`, a trapped `MasterKey`
 /// handle, and the printable Personal Recovery Kit UTF-8 string.
+///
+/// Presents no invite, so it succeeds only where the relay admits the registration without one
+/// (open self-registration into a new `Opus`, or member registration when the relay allows it).
+/// Use [`cantus_echo_client_register_user_with_invite`] for an invite-only relay.
 #[unsafe(no_mangle)]
 pub extern "C" fn cantus_echo_client_register_user(
     client_handle: CantusHandle,
@@ -177,48 +206,102 @@ pub extern "C" fn cantus_echo_client_register_user(
     out_master_handle: *mut CantusHandle,
     out_recovery_kit_utf8: *mut CantusBuffer,
 ) -> i32 {
+    cantus_echo_client_register_user_with_invite(
+        client_handle,
+        opus_id_16,
+        octave_id_16,
+        username_ptr,
+        username_len,
+        password_ptr,
+        password_len,
+        core::ptr::null(),
+        now_ms,
+        out_user_id_16,
+        out_master_handle,
+        out_recovery_kit_utf8,
+    )
+}
+
+/// Same as [`cantus_echo_client_register_user`], presenting the single-use 32-byte registration
+/// invite at `invite_32_nullable` (null presents none). An invite is how a user joins an
+/// existing `Octave`, and how any user registers on an invite-only relay.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn cantus_echo_client_register_user_with_invite(
+    client_handle: CantusHandle,
+    opus_id_16: *const u8,
+    octave_id_16: *const u8,
+    username_ptr: *const u8,
+    username_len: usize,
+    password_ptr: *const u8,
+    password_len: usize,
+    invite_32_nullable: *const u8,
+    now_ms: u64,
+    out_user_id_16: *mut u8,
+    out_master_handle: *mut CantusHandle,
+    out_recovery_kit_utf8: *mut CantusBuffer,
+) -> i32 {
     run_ffi(|| {
         ensure_out_ptr(out_user_id_16)?;
         ensure_out_ptr(out_master_handle)?;
         write_out(out_recovery_kit_utf8, CantusBuffer::empty())?;
+        let invite: Option<[u8; 32]> = if invite_32_nullable.is_null() {
+            None
+        } else {
+            Some(
+                read_bytes(invite_32_nullable, 32)?
+                    .try_into()
+                    .map_err(|_| {
+                        (
+                            CantusStatus::InvalidArgument,
+                            "expected 32-byte registration invite".to_owned(),
+                        )
+                    })?,
+            )
+        };
         let opus_id = OpusId::from_bytes(read_id16(opus_id_16)?);
         let octave_id = OctaveId::from_bytes(read_id16(octave_id_16)?);
         let user_text = read_str(username_ptr, username_len)?;
         let secret_text = read_str(password_ptr, password_len)?;
         let username = Username::parse(user_text).map_err(map_clef_err)?;
         let profile = UserProfile::new(&username);
-        let req = RegisterUserRequest {
+        let req = WipedRegisterRequest(RegisterUserRequest {
             opus_id,
             octave_id,
             username,
             password: secret_text.to_owned(),
             profile,
-        };
+        });
         let policy = PasswordPolicy::standard();
 
         let registered = arena::with_echo_client(client_handle, |client| {
-            client.register_blind_user_opaque(&req, &policy, now_ms)
+            client.register_blind_user_opaque_with_options(
+                &req.0,
+                &policy,
+                Argon2Params::MIN_PRODUCTION,
+                invite,
+                now_ms,
+            )
         });
-        let mut pw_bytes = req.password.into_bytes();
-        cantus_tonic::secret::zeroize_slice(&mut pw_bytes);
+        drop(req);
         let registered = registered
             .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))?
             .map_err(map_echo_err)?;
 
-        let kit_str = registered.recovery_kit.to_printable();
+        let kit = registered.recovery_kit.to_printable_secret();
         let mk_handle = arena::insert(ManagedObject::MasterKey(Arc::new(registered.master_key)));
         write_id16(out_user_id_16, registered.user_id.as_bytes())?;
         write_out(out_master_handle, mk_handle)?;
         write_out(
             out_recovery_kit_utf8,
-            CantusBuffer::from_vec(kit_str.into_bytes()),
+            CantusBuffer::from_vec(kit.as_slice().to_vec()),
         )
     })
 }
 
 /// Runs full two-step blind `OPAQUE` password login over encrypted TCP (plus optional TOTP when
 /// `totp_code_i64 >= 0`), enforcing `Argon2Params::MIN_PRODUCTION`, binding this TCP session on
-/// the broker, and returning the signed `IdentityToken` bytes + unlocked `MasterKey` handle.
+/// the Echo relay, and returning the signed `IdentityToken` bytes + unlocked `MasterKey` handle.
 #[unsafe(no_mangle)]
 pub extern "C" fn cantus_echo_client_login_password(
     client_handle: CantusHandle,
@@ -291,6 +374,9 @@ pub extern "C" fn cantus_echo_client_authenticate(
 
 /// Synchronizes a `CadenceEngine` (`Memory` or `SQLite`) directly with a live encrypted TCP
 /// [`EchoClient`], writing pushed and applied op counts into `out_pushed` and `out_applied`.
+///
+/// Repeats the sync while the engine reports more remote ops pending (at most 64 rounds) and
+/// reports the summed counts.
 #[unsafe(no_mangle)]
 pub extern "C" fn cantus_cadence_sync_with_echo(
     cadence_handle: CantusHandle,
@@ -308,25 +394,25 @@ pub extern "C" fn cantus_cadence_sync_with_echo(
         ensure_out_ptr(out_pushed)?;
         ensure_out_ptr(out_applied)?;
         let cursor = read_str(cursor_ptr, cursor_len)?;
-        let summary = arena::with_cadence_echo_and_app_key(
+        let (pushed, applied) = arena::with_cadence_echo_and_app_key(
             cadence_handle,
             echo_client_handle,
             app_key_handle,
             |state, client, ak| {
                 let epoch = ak.as_epoch_key().map_err(map_fermata_err)?;
-                match state {
+                sync_until_drained(|| match &mut *state {
                     CadenceHandleState::Memory(eng) => eng
                         .sync_with(client, cursor, &epoch, now_ms)
                         .map_err(map_cadence_err),
                     CadenceHandleState::Sqlite(eng) => eng
                         .sync_with(client, cursor, &epoch, now_ms)
                         .map_err(map_cadence_err),
-                }
+                })
             },
         )
         .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))??;
-        write_out(out_pushed, summary.pushed_ops as u64)?;
-        write_out(out_applied, summary.applied_remote_ops as u64)
+        write_out(out_pushed, pushed)?;
+        write_out(out_applied, applied)
     })
 }
 
@@ -611,7 +697,7 @@ mod tests {
             0
         );
 
-        // Unauthenticated broker sync MUST fail closed by default!
+        // Unauthenticated relay sync MUST fail closed by default!
         let (mut pushed_unauth, mut applied_unauth) = (0u64, 0u64);
         assert_ne!(
             cantus_cadence_sync_with_echo(
@@ -750,7 +836,48 @@ mod tests {
         );
         assert_eq!(take_buf(got_buf), val);
 
+        // A second user joins the now-existing Octave only with a single-use invite.
+        let register_bob = |invite: *const u8| {
+            let mut bob_id = [0u8; 16];
+            let mut bob_mk: CantusHandle = 0;
+            let mut bob_kit = CantusBuffer::empty();
+            let status = cantus_echo_client_register_user_with_invite(
+                client_b,
+                opus.as_ptr(),
+                octave.as_ptr(),
+                b"ffi_echo_bob".as_ptr(),
+                12,
+                b"Strong!Pass99#Bob".as_ptr(),
+                17,
+                invite,
+                t0 + 30,
+                bob_id.as_mut_ptr(),
+                &raw mut bob_mk,
+                &raw mut bob_kit,
+            );
+            take_buf(bob_kit);
+            (status, bob_mk)
+        };
+        assert_ne!(register_bob(core::ptr::null()).0, 0);
+        let mut invite = [0u8; 32];
+        assert_eq!(
+            cantus_echo_issue_registration_invite(
+                echo_h,
+                opus.as_ptr(),
+                octave.as_ptr(),
+                60_000,
+                invite.as_mut_ptr()
+            ),
+            0
+        );
+        let wrong_invite = [0x5au8; 32];
+        assert_ne!(register_bob(wrong_invite.as_ptr()).0, 0);
+        let (status, bob_mk) = register_bob(invite.as_ptr());
+        assert_eq!(status, 0);
+        assert_ne!(register_bob(invite.as_ptr()).0, 0);
+
         for h in [
+            bob_mk,
             cad_b,
             cad_a,
             ak_h,

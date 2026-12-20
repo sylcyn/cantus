@@ -5,9 +5,10 @@
 //! and drop the global arena lock **before** executing Argon2id, network I/O, IPC, or CRDT work.
 //! The global map lock recovers from poisoning so a caught panic in one FFI call never wedges or
 //! loses unrelated handles, and [`remove`] always works. The per-object locks of stateful
-//! handles (`StreamSession`, `CadenceEngine`) instead fail closed: once a panic has unwound
-//! through a call on such a handle, its ratchet or store may be half-advanced, so every later
-//! call on it returns an error until the handle is freed and recreated.
+//! handles (`StreamSession`, `CadenceEngine`, `PolicyEngine`) instead fail closed: once a panic
+//! has unwound through a call on such a handle, its ratchet, store or policy set may be
+//! half-updated, so every later call on it returns an error until the handle is freed and
+//! recreated.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -202,6 +203,9 @@ pub fn with_stream_mut<R>(
 
 /// Borrows an immutable reference to a [`PolicyEngine`] behind `handle` without holding the global
 /// arena lock during `f`.
+///
+/// Fails closed if an earlier call panicked while mutating this engine: its policy set may be
+/// half-updated, so the handle must be freed and recreated.
 pub fn with_policy_engine<R>(
     handle: CantusHandle,
     f: impl FnOnce(&PolicyEngine) -> R,
@@ -213,12 +217,16 @@ pub fn with_policy_engine<R>(
             _ => return Err("invalid or wrong-type PolicyEngine handle"),
         }
     };
-    let guard = eng.read().unwrap_or_else(PoisonError::into_inner);
+    let Ok(guard) = eng.read() else {
+        return Err(POISONED_HANDLE);
+    };
     Ok(f(&guard))
 }
 
 /// Borrows a mutable reference to a [`PolicyEngine`] behind `handle` without holding the global
 /// arena lock during `f`.
+///
+/// Fails closed on a poisoned engine, like [`with_policy_engine`].
 pub fn with_policy_engine_mut<R>(
     handle: CantusHandle,
     f: impl FnOnce(&mut PolicyEngine) -> R,
@@ -230,7 +238,9 @@ pub fn with_policy_engine_mut<R>(
             _ => return Err("invalid or wrong-type PolicyEngine handle"),
         }
     };
-    let mut guard = eng.write().unwrap_or_else(PoisonError::into_inner);
+    let Ok(mut guard) = eng.write() else {
+        return Err(POISONED_HANDLE);
+    };
     Ok(f(&mut guard))
 }
 
@@ -326,7 +336,24 @@ pub fn with_echo_client<R>(
     Ok(f(&client))
 }
 
-/// Runs a `CadenceEngine::sync_with` call borrowing `cadence`, `broker_client`, and `app_key`
+/// Borrows an immutable reference to the [`EchoServer`] behind `handle` without holding the
+/// global arena lock.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn with_echo_server<R>(
+    handle: CantusHandle,
+    f: impl FnOnce(&EchoServer) -> R,
+) -> Result<R, &'static str> {
+    let server = {
+        let map = read_map();
+        match map.get(&handle) {
+            Some(ManagedObject::EchoServer(server)) => Arc::clone(server),
+            _ => return Err("invalid or wrong-type EchoServer handle"),
+        }
+    };
+    Ok(f(&server))
+}
+
+/// Runs a `CadenceEngine::sync_with` call borrowing `cadence`, `echo_client`, and `app_key`
 /// completely outside the global arena lock (never removing handles from the map).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn with_cadence_echo_and_app_key<R>(
@@ -442,6 +469,13 @@ mod tests {
         let poisoned_stream = new_stream_handle()?;
         let healthy_stream = new_stream_handle()?;
         let poisoned_cadence = new_cadence_handle();
+        let new_policy_handle = || {
+            insert(ManagedObject::PolicyEngine(Arc::new(RwLock::new(
+                PolicyEngine::new(),
+            ))))
+        };
+        let poisoned_policy = new_policy_handle();
+        let healthy_policy = new_policy_handle();
         let app_key = insert(ManagedObject::AppKey(Arc::new(
             UserMasterKey::generate()?.derive_app_key(
                 OpusId::DEFAULT,
@@ -463,8 +497,24 @@ mod tests {
             })
         }));
         assert!(unwound.is_err());
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            with_policy_engine_mut(poisoned_policy, |_| {
+                resume_unwind(Box::new("simulated panic mid-policy-update"));
+            })
+        }));
+        assert!(unwound.is_err());
 
         // Later calls on the poisoned handles fail closed instead of reusing the state.
+        assert_eq!(
+            with_policy_engine(poisoned_policy, |_| ()),
+            Err(POISONED_HANDLE)
+        );
+        assert_eq!(
+            with_policy_engine_mut(poisoned_policy, |_| ()),
+            Err(POISONED_HANDLE)
+        );
+        assert_eq!(with_policy_engine(healthy_policy, |_| ()), Ok(()));
+        assert_eq!(with_policy_engine_mut(healthy_policy, |_| ()), Ok(()));
         assert_eq!(
             with_stream_mut(poisoned_stream, |s| s.epoch()),
             Err(POISONED_HANDLE)
@@ -488,6 +538,8 @@ mod tests {
         assert!(remove(poisoned_stream));
         assert!(!remove(poisoned_stream));
         assert!(remove(poisoned_cadence));
+        assert!(remove(poisoned_policy));
+        assert!(remove(healthy_policy));
         assert_eq!(
             with_stream_mut(poisoned_stream, |s| s.epoch()),
             Err("invalid or wrong-type StreamSession handle")

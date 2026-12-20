@@ -22,6 +22,16 @@ internal static class NativeMethods
         NativeLibrary.SetDllImportResolver(typeof(NativeMethods).Assembly, ResolveLibrary);
     }
 
+    // The native library is only ever loaded from an absolute path, never by bare name, so the
+    // OS library search order (current directory, PATH, LD_LIBRARY_PATH) is never consulted:
+    //   1. <AppContext.BaseDirectory>/<file>
+    //   2. <AppContext.BaseDirectory>/runtimes/<rid>/native/<file>
+    // If neither exists the load fails with DllNotFoundException listing the paths tried.
+    //
+    // CANTUS_NATIVE_LIB is a development override: when set it must be an absolute path to the
+    // library file and replaces the list above. A relative value is rejected, not resolved.
+    // Anything able to set this variable for the process chooses the code that gets loaded, so do
+    // not set it in production environments.
     private static nint ResolveLibrary(string libraryName, Assembly assembly, DllImportSearchPath? searchPath)
     {
         if (libraryName != LibName)
@@ -32,23 +42,48 @@ internal static class NativeMethods
         string? overridePath = Environment.GetEnvironmentVariable("CANTUS_NATIVE_LIB");
         if (!string.IsNullOrWhiteSpace(overridePath))
         {
-            return NativeLibrary.Load(Path.GetFullPath(overridePath));
+            if (!Path.IsPathFullyQualified(overridePath))
+            {
+                throw new DllNotFoundException(
+                    $"CANTUS_NATIVE_LIB must be an absolute path to the {LibName} library; refusing relative value '{overridePath}'.");
+            }
+
+            return NativeLibrary.Load(overridePath);
         }
 
-        // Load strictly from the application's own base directory via an absolute path so Windows
-        // never falls back to current-working-directory DLL search order (prevents DLL planting).
         string fileName = OperatingSystem.IsWindows()
             ? $"{LibName}.dll"
             : OperatingSystem.IsMacOS()
                 ? $"lib{LibName}.dylib"
                 : $"lib{LibName}.so";
-        string localPath = Path.Combine(AppContext.BaseDirectory, fileName);
-        if (File.Exists(localPath))
+        string baseDir = Path.GetFullPath(AppContext.BaseDirectory);
+        string[] candidates =
+        [
+            Path.Combine(baseDir, fileName),
+            Path.Combine(baseDir, "runtimes", RuntimeInformation.RuntimeIdentifier, "native", fileName),
+        ];
+        foreach (string candidate in candidates)
         {
-            return NativeLibrary.Load(localPath);
+            if (File.Exists(candidate))
+            {
+                return NativeLibrary.Load(candidate);
+            }
         }
 
-        return NativeLibrary.Load(libraryName, assembly, DllImportSearchPath.AssemblyDirectory);
+        throw new DllNotFoundException(
+            $"Cantus native library '{fileName}' was not found. Paths tried: {string.Join("; ", candidates)}");
+    }
+
+    /// <summary>
+    /// Encodes a secret string as UTF-8 into an array on the pinned object heap, so the GC never
+    /// relocates it (which would leave an uncleared copy behind) while native code reads it.
+    /// Callers must clear the returned array in a <c>finally</c> block.
+    /// </summary>
+    internal static byte[] SecretUtf8(string secret)
+    {
+        byte[] pinned = GC.AllocateArray<byte>(Encoding.UTF8.GetByteCount(secret), pinned: true);
+        Encoding.UTF8.GetBytes(secret, pinned);
+        return pinned;
     }
 
     internal static void EnsureAbiCompatible()
@@ -249,6 +284,15 @@ internal static class NativeMethods
         out ulong outClefHandle);
 
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_clef_open_sqlite_sealed(
+        byte[] dbPathUtf8,
+        nuint dbPathLen,
+        byte[] passphraseUtf8,
+        nuint passphraseLen,
+        byte fastTestKdf,
+        out ulong outClefHandle);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int cantus_clef_register_user(
         ulong clefHandle,
         byte[] opusId16,
@@ -408,7 +452,15 @@ internal static class NativeMethods
         ref CantusBuffer outVersionUtf8);
 
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern int cantus_echo_client_register_user(
+    internal static extern int cantus_echo_issue_registration_invite(
+        ulong echoHandle,
+        byte[] opusId16,
+        byte[] octaveId16,
+        ulong ttlMs,
+        byte[] outInvite32);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int cantus_echo_client_register_user_with_invite(
         ulong clientHandle,
         byte[] opusId16,
         byte[] octaveId16,
@@ -416,6 +468,7 @@ internal static class NativeMethods
         nuint usernameLen,
         byte[] passwordUtf8,
         nuint passwordLen,
+        byte[]? invite32Nullable,
         ulong nowMs,
         byte[] outUserId16,
         out ulong outMasterHandle,

@@ -3,6 +3,8 @@ import {
   assertId16,
   CantusError,
   CantusStatus,
+  trackHandle,
+  untrackHandle,
   type CantusNativeBridge,
 } from "./native.ts";
 
@@ -14,6 +16,7 @@ export class PolicyEngine {
     assertAbiCompatible(bridge);
     this.#bridge = bridge;
     this.#handle = bridge.keysigNew();
+    trackHandle(this, bridge, this.#handle);
   }
 
   #raw(): bigint {
@@ -75,6 +78,7 @@ export class PolicyEngine {
     if (this.#handle !== 0n) {
       const h = this.#handle;
       this.#handle = 0n;
+      untrackHandle(this);
       this.#bridge.handleFree(h);
     }
   }

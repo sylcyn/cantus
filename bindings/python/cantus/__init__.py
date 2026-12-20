@@ -51,10 +51,36 @@ def _default_lib_name() -> str:
     return "libcantus_ffi.so"
 
 
+def _resolve_lib_path(path: Optional[str] = None) -> Path:
+    """Returns the absolute path the native library is loaded from.
+
+    The library is only ever loaded from an absolute path, never by bare name, so the OS
+    library search order (current directory, PATH, LD_LIBRARY_PATH) is never consulted. By
+    default that path is the platform library file next to this package's ``__init__.py``.
+
+    ``CANTUS_NATIVE_LIB`` is a development override: when set it must be an absolute path to
+    the library file. A relative value is rejected, not resolved. Anything able to set this
+    variable for the process chooses the code that gets loaded, so do not set it in production
+    environments.
+    """
+    override = path or os.environ.get("CANTUS_NATIVE_LIB")
+    if override:
+        lib_path = Path(override)
+        if not lib_path.is_absolute():
+            raise OSError(
+                "CANTUS_NATIVE_LIB must be an absolute path to the cantus_ffi library; "
+                f"refusing relative value {override!r}"
+            )
+    else:
+        lib_path = Path(__file__).resolve().parent / _default_lib_name()
+    if not lib_path.is_file():
+        raise OSError(f"Cantus native library not found at {lib_path}")
+    return lib_path
+
+
 class _Native:
     def __init__(self, path: Optional[str] = None) -> None:
-        lib_path = path or os.environ.get("CANTUS_NATIVE_LIB") or _default_lib_name()
-        self.lib = ctypes.CDLL(str(Path(lib_path)))
+        self.lib = ctypes.CDLL(str(_resolve_lib_path(path)))
         self._bind()
         abi = self.lib.cantus_abi_version()
         if abi != EXPECTED_ABI_VERSION:
@@ -143,6 +169,10 @@ class _Native:
         # Clef zero-knowledge identity
         self.lib.cantus_clef_new_memory.argtypes = [ctypes.c_uint8, u64_p]
         self.lib.cantus_clef_new_memory.restype = ctypes.c_int32
+        self.lib.cantus_clef_open_sqlite_sealed.argtypes = [
+            u8_p, ctypes.c_size_t, u8_p, ctypes.c_size_t, ctypes.c_uint8, u64_p,
+        ]
+        self.lib.cantus_clef_open_sqlite_sealed.restype = ctypes.c_int32
         self.lib.cantus_clef_register_user.argtypes = [
             ctypes.c_uint64, u8_p, u8_p, u8_p, ctypes.c_size_t,
             u8_p, ctypes.c_size_t, ctypes.c_uint64, u8_p, u64_p, buf_p,
@@ -214,11 +244,15 @@ class _Native:
             ctypes.c_uint64, buf_p,
         ]
         self.lib.cantus_echo_client_server_version.restype = ctypes.c_int32
-        self.lib.cantus_echo_client_register_user.argtypes = [
+        self.lib.cantus_echo_client_register_user_with_invite.argtypes = [
             ctypes.c_uint64, u8_p, u8_p, u8_p, ctypes.c_size_t, u8_p, ctypes.c_size_t,
-            ctypes.c_uint64, ctypes.c_char_p, u64_p, buf_p,
+            u8_p, ctypes.c_uint64, ctypes.c_char_p, u64_p, buf_p,
         ]
-        self.lib.cantus_echo_client_register_user.restype = ctypes.c_int32
+        self.lib.cantus_echo_client_register_user_with_invite.restype = ctypes.c_int32
+        self.lib.cantus_echo_issue_registration_invite.argtypes = [
+            ctypes.c_uint64, u8_p, u8_p, ctypes.c_uint64, ctypes.c_char_p,
+        ]
+        self.lib.cantus_echo_issue_registration_invite.restype = ctypes.c_int32
         self.lib.cantus_echo_client_login_password.argtypes = [
             ctypes.c_uint64, u8_p, u8_p, ctypes.c_size_t, u8_p, ctypes.c_size_t,
             ctypes.c_int64, buf_p, u64_p,
@@ -316,10 +350,42 @@ def _zero_bytearray(buf: bytearray) -> None:
 
 
 def _secret_c_buf(text: str) -> tuple[ctypes.Array, int]:
-    raw = text.encode("utf-8")
-    n = len(raw)
-    cbuf = (ctypes.c_char * n).from_buffer_copy(raw) if n > 0 else (ctypes.c_char * 1)()
-    return cbuf, n
+    """Encodes a secret as UTF-8 directly into a mutable buffer and returns ``(buffer, length)``.
+
+    ``str.encode`` would leave the secret in an immutable ``bytes`` object that cannot be
+    cleared, so the code points are encoded one at a time into a preallocated ``bytearray``.
+    The returned ctypes array shares that bytearray's memory (no further copy); callers pass it
+    to the native call and clear it with ``_wipe_c_buf`` in a ``finally`` block.
+    """
+    raw = bytearray(max(1, 4 * len(text)))
+    n = 0
+    try:
+        for ch in text:
+            cp = ord(ch)
+            if cp < 0x80:
+                raw[n] = cp
+                n += 1
+            elif cp < 0x800:
+                raw[n] = 0xC0 | (cp >> 6)
+                raw[n + 1] = 0x80 | (cp & 0x3F)
+                n += 2
+            elif cp < 0x10000:
+                if 0xD800 <= cp <= 0xDFFF:
+                    raise ValueError("secret text contains an unpaired surrogate")
+                raw[n] = 0xE0 | (cp >> 12)
+                raw[n + 1] = 0x80 | ((cp >> 6) & 0x3F)
+                raw[n + 2] = 0x80 | (cp & 0x3F)
+                n += 3
+            else:
+                raw[n] = 0xF0 | (cp >> 18)
+                raw[n + 1] = 0x80 | ((cp >> 12) & 0x3F)
+                raw[n + 2] = 0x80 | ((cp >> 6) & 0x3F)
+                raw[n + 3] = 0x80 | (cp & 0x3F)
+                n += 4
+    except BaseException:
+        _zero_bytearray(raw)
+        raise
+    return (ctypes.c_char * len(raw)).from_buffer(raw), n
 
 
 def _wipe_c_buf(cbuf: ctypes.Array, n: int) -> None:
@@ -590,6 +656,31 @@ class ClefService(_ManagedHandle):
         n.check(n.lib.cantus_clef_new_memory(1 if fast_test_kdf else 0, ctypes.byref(out)))
         return cls(out.value)
 
+    @classmethod
+    def open_sqlite_sealed(
+        cls, db_path: str, passphrase: str, fast_test_kdf: bool = False
+    ) -> "ClefService":
+        """Opens a persistent SQLite-backed service whose sidecar key file is passphrase-sealed.
+
+        The service's signing key, TOTP sealing key and OPAQUE setup live in ``<db_path>.keys``,
+        encrypted under ``passphrase``. A missing sidecar is created sealed; an existing one must
+        unseal with the same non-empty passphrase, otherwise ``CantusError`` is raised.
+        """
+        n = _native()
+        pb = db_path.encode("utf-8")
+        pass_buf, pass_len = _secret_c_buf(passphrase)
+        out = ctypes.c_uint64(0)
+        try:
+            n.check(
+                n.lib.cantus_clef_open_sqlite_sealed(
+                    pb, len(pb), pass_buf, pass_len,
+                    1 if fast_test_kdf else 0, ctypes.byref(out),
+                )
+            )
+            return cls(out.value)
+        finally:
+            _wipe_c_buf(pass_buf, pass_len)
+
     def register_user(
         self, opus_id: bytes, octave_id: bytes, username: str, password: str, now_ms: int
     ) -> tuple[bytes, MasterKey, str]:
@@ -777,6 +868,18 @@ class EchoServer(_ManagedHandle):
         addr = n.take_and_free(addr_buf).decode("utf-8")
         return cls(out_h.value, addr, vk_buf.raw)
 
+    def issue_registration_invite(self, opus_id: bytes, octave_id: bytes, ttl_ms: int) -> bytes:
+        """Mints a single-use 32-byte invite for registering one user into ``(opus, octave)``."""
+        n = _native()
+        out = ctypes.create_string_buffer(32)
+        n.check(
+            n.lib.cantus_echo_issue_registration_invite(
+                self.raw, _check_id16(opus_id, "opus_id"), _check_id16(octave_id, "octave_id"),
+                ttl_ms, out,
+            )
+        )
+        return out.raw
+
 
 class EchoClient(_ManagedHandle):
     """Live encrypted TCP client connected to a Cantus EchoServer."""
@@ -804,9 +907,14 @@ class EchoClient(_ManagedHandle):
         return n.take_and_free(out).decode("utf-8")
 
     def register_user(
-        self, opus_id: bytes, octave_id: bytes, username: str, password: str, now_ms: int
+        self, opus_id: bytes, octave_id: bytes, username: str, password: str, now_ms: int,
+        invite: Optional[bytes] = None,
     ) -> tuple[bytes, MasterKey, str]:
+        """Registers a user. ``invite`` is the single-use 32-byte token an invite-only relay
+        requires, and the only way to join an Octave that already exists."""
         n = _native()
+        if invite is not None and (not isinstance(invite, (bytes, bytearray)) or len(invite) != 32):
+            raise ValueError("invite must be exactly 32 bytes")
         ub = username.encode("utf-8")
         pb_buf, pb_len = _secret_c_buf(password)
         uid_buf = ctypes.create_string_buffer(16)
@@ -814,11 +922,12 @@ class EchoClient(_ManagedHandle):
         kit_buf = _CantusBuffer()
         try:
             n.check(
-                n.lib.cantus_echo_client_register_user(
+                n.lib.cantus_echo_client_register_user_with_invite(
                     self.raw,
                     _check_id16(opus_id, "opus_id"),
                     _check_id16(octave_id, "octave_id"),
-                    ub, len(ub), pb_buf, pb_len, now_ms,
+                    ub, len(ub), pb_buf, pb_len,
+                    None if invite is None else bytes(invite), now_ms,
                     uid_buf, ctypes.byref(mk_out), ctypes.byref(kit_buf),
                 )
             )

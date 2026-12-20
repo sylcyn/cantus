@@ -161,6 +161,33 @@ export interface CantusNativeBridge {
   ): { pushedOps: bigint; appliedRemoteOps: bigint };
 }
 
+/**
+ * Safety net for handle owners that are garbage collected without `dispose()` having been
+ * called: the registry frees the native handle so its key material does not stay in native
+ * memory for the life of the process. `dispose()` remains the way to release a handle at a known
+ * time; the JavaScript engine gives no guarantee about when, or whether, this callback runs.
+ * The held value references only the bridge and the handle number, never the owner.
+ */
+const handleRegistry = new FinalizationRegistry<{ bridge: CantusNativeBridge; handle: bigint }>(
+  ({ bridge, handle }) => {
+    try {
+      bridge.handleFree(handle);
+    } catch {
+      // Nothing can be reported from a finalization callback.
+    }
+  },
+);
+
+/** Registers `owner` so its native `handle` is freed if it is collected without `dispose()`. */
+export function trackHandle(owner: object, bridge: CantusNativeBridge, handle: bigint): void {
+  handleRegistry.register(owner, { bridge, handle }, owner);
+}
+
+/** Cancels the registration made by `trackHandle`; called by `dispose()` before it frees. */
+export function untrackHandle(owner: object): void {
+  handleRegistry.unregister(owner);
+}
+
 export const DEFAULT_ID: Uint8Array = new Uint8Array([
   0, 0, 0, 0, 0, 0, 0x40, 0, 0x80, 0, 0, 0, 0, 0, 0, 1,
 ]);

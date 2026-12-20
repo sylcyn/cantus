@@ -19,13 +19,21 @@ const ENGINE_VERSION: u8 = 1;
 #[derive(Debug, Default, Clone)]
 pub struct PolicyEngineBuilder {
     engine: PolicyEngine,
+    error: Option<KeysigError>,
 }
 
 impl PolicyEngineBuilder {
     /// Adds a [`PolicyStatement`] (`Allow` or `Deny`).
+    ///
+    /// A statement that reuses an id or lists no actions or resource types is not added; the
+    /// first such problem is returned by [`Self::build`].
     #[must_use]
     pub fn with_policy(mut self, policy: PolicyStatement) -> Self {
-        self.engine.add_policy(policy);
+        if let Err(err) = self.engine.try_add_policy(policy)
+            && self.error.is_none()
+        {
+            self.error = Some(err);
+        }
         self
     }
 
@@ -73,10 +81,13 @@ impl PolicyEngineBuilder {
         self
     }
 
-    /// Finalizes and returns the configured [`PolicyEngine`].
-    #[must_use]
-    pub fn build(self) -> PolicyEngine {
-        self.engine
+    /// Finalizes and returns the configured [`PolicyEngine`], or the first error raised by a
+    /// rejected [`Self::with_policy`] statement.
+    pub fn build(self) -> Result<PolicyEngine, KeysigError> {
+        match self.error {
+            Some(err) => Err(err),
+            None => Ok(self.engine),
+        }
     }
 }
 
@@ -113,12 +124,39 @@ impl PolicyEngine {
     pub fn builder() -> PolicyEngineBuilder {
         PolicyEngineBuilder {
             engine: Self::new(),
+            error: None,
         }
     }
 
-    /// Dynamically adds or replaces a [`PolicyStatement`] by its `id`.
-    pub fn add_policy(&mut self, policy: PolicyStatement) {
+    /// Dynamically adds a new [`PolicyStatement`].
+    ///
+    /// Fails, leaving the engine unchanged, when a policy with the same `id` is already present
+    /// ([`KeysigError::DuplicatePolicyId`]) or when the statement lists no actions or no
+    /// resource types ([`KeysigError::InvalidPolicy`]).
+    pub fn try_add_policy(&mut self, policy: PolicyStatement) -> Result<(), KeysigError> {
+        policy.validate()?;
+        if self.policies.contains_key(&policy.id) {
+            return Err(KeysigError::DuplicatePolicyId(policy.id));
+        }
         self.policies.insert(policy.id.clone(), policy);
+        Ok(())
+    }
+
+    /// Intentionally replaces the policy stored under `policy.id` (or adds it when absent),
+    /// returning the statement it replaced. Fails on a statement that lists no actions or no
+    /// resource types.
+    pub fn replace_policy(
+        &mut self,
+        policy: PolicyStatement,
+    ) -> Result<Option<PolicyStatement>, KeysigError> {
+        policy.validate()?;
+        Ok(self.policies.insert(policy.id.clone(), policy))
+    }
+
+    /// Same as [`Self::try_add_policy`]: fails on a duplicate `id` or a statement that lists no
+    /// actions or no resource types. Use [`Self::replace_policy`] to replace a stored policy.
+    pub fn add_policy(&mut self, policy: PolicyStatement) -> Result<(), KeysigError> {
+        self.try_add_policy(policy)
     }
 
     /// Dynamically revokes/removes a policy statement by `policy_id`.
@@ -322,6 +360,9 @@ impl PolicyEngine {
     }
 
     /// Decodes a canonical binary [`PolicyEngine`] snapshot.
+    ///
+    /// A snapshot that repeats a policy id, or holds a statement without actions or resource
+    /// types, is rejected rather than loaded with policies missing.
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, KeysigError> {
         let mut dec = WireDecoder::new(bytes);
         if dec.read_bytes()? != ENGINE_MAGIC {
@@ -335,7 +376,7 @@ impl PolicyEngine {
 
         let p_count = dec.enter_array()? as usize;
         for _ in 0..p_count {
-            engine.add_policy(PolicyStatement::decode(&mut dec)?);
+            engine.try_add_policy(PolicyStatement::decode(&mut dec)?)?;
         }
         dec.exit_array();
 

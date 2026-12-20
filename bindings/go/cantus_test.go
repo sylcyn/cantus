@@ -318,6 +318,23 @@ func TestCantusFfiEndToEnd(t *testing.T) {
 		t.Fatalf("tcp synced title mismatch: %q err=%v", got, err)
 	}
 
+	// A second user joins the existing Octave only with a single-use invite.
+	if _, _, _, err := bcliB.RegisterUser(DefaultID, DefaultID, "go_tcp_bob", "Strong!Pass99#Bob", t0+240); err == nil {
+		t.Fatal("joining an existing Octave without an invite must be rejected")
+	}
+	invite, err := srv.IssueRegistrationInvite(DefaultID, DefaultID, 60_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, bobMk, _, err := bcliB.RegisterUserWithInvite(DefaultID, DefaultID, "go_tcp_bob", "Strong!Pass99#Bob", &invite, t0+240)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bobMk.Close()
+	if _, _, _, err := bcliB.RegisterUserWithInvite(DefaultID, DefaultID, "go_tcp_carol", "Strong!Pass99#Bob", &invite, t0+240); err == nil {
+		t.Fatal("a registration invite must be single-use")
+	}
+
 	// Mode 2 cross-process LocalIpcServer / LocalIpcClient per-app isolation + Lock
 	ipcSrv, err := StartLocalIpcUnlocked(umk, opus, octHome, alice, t0, 60_000)
 	if err != nil {

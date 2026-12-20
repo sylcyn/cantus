@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use cantus_cadence::SqliteCadenceStore;
 use cantus_cadence::{
     BlindRelayHub, CadenceEngine, CadenceError, CadenceStore, ConflictPolicy, FieldValue,
-    MemoryCadenceStore,
+    MemoryCadenceStore, SyncSummary,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use cantus_clef::SqliteClefStore;
@@ -20,7 +20,8 @@ use cantus_clef::{
 #[cfg(feature = "fast-test-kdf")]
 use cantus_fermata::Argon2Params;
 use cantus_fermata::{EpochKey, HybridKeyPair, SigningKeyPair, StreamMember, StreamSession};
-use cantus_tonic::{DeviceId, OctaveId, OpusId, RecordId, UserId};
+use cantus_tonic::secret::zeroize_slice;
+use cantus_tonic::{DeviceId, OctaveId, OpusId, RecordId, SecretBytes, UserId};
 
 use crate::arena::{
     self, CadenceHandleState, CantusHandle, ClefBackend, ClefHandleState, ManagedObject,
@@ -80,9 +81,10 @@ pub(crate) fn map_cadence_err(err: CadenceError) -> (CantusStatus, String) {
     let status = match err {
         CadenceError::NotFound => CantusStatus::NotFound,
         CadenceError::Fermata(e) => return map_fermata_err(e),
-        CadenceError::InvalidOperation | CadenceError::FieldTypeMismatch => {
-            CantusStatus::InvalidArgument
-        }
+        CadenceError::InvalidOperation
+        | CadenceError::FieldTypeMismatch
+        | CadenceError::OpTooLarge { .. }
+        | CadenceError::RecordTooLarge { .. } => CantusStatus::InvalidArgument,
         _ => CantusStatus::CryptoError,
     };
     (status, err.to_string())
@@ -142,9 +144,16 @@ pub extern "C" fn cantus_stream_create_pair(
         let (sess0, genesis) =
             StreamSession::create(opus, octave, group_id, 0, &sig0, vec![m0, m1])
                 .map_err(map_fermata_err)?;
-        let sess1 =
-            StreamSession::join_from_commit(&genesis, 1, &enc1, &sig1, &sig0.verifying_key())
-                .map_err(map_fermata_err)?;
+        let sess1 = StreamSession::join_from_commit_expecting(
+            &genesis,
+            1,
+            &enc1,
+            &sig1,
+            &sig0.verifying_key(),
+            Some((opus, octave, group_id)),
+            1,
+        )
+        .map_err(map_fermata_err)?;
 
         let h0 = arena::insert(ManagedObject::StreamSession(Arc::new(Mutex::new(sess0))));
         let h1 = arena::insert(ManagedObject::StreamSession(Arc::new(Mutex::new(sess1))));
@@ -239,12 +248,34 @@ pub extern "C" fn cantus_clef_new_memory(
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn insert_sqlite_clef(
+    store: SqliteClefStore,
+    bundle: cantus_echo::EchoKeyBundle,
+    fast_kdf: bool,
+) -> Result<CantusHandle, (CantusStatus, String)> {
+    let svc = apply_optional_fast_kdf(
+        ClefService::new(store, bundle.authority_keypair, bundle.totp_seal_key)
+            .with_opaque_setup(bundle.opaque_setup),
+        fast_kdf,
+    );
+    svc.bootstrap_default_workspace(0).map_err(map_clef_err)?;
+    Ok(arena::insert(ManagedObject::ClefService(Arc::new(
+        ClefHandleState {
+            backend: ClefBackend::Sqlite(Box::new(svc)),
+            fast_test_kdf: fast_kdf,
+        },
+    ))))
+}
+
 /// Opens a persistent SQLite-backed `Clef` identity service handle at `db_path` (native only).
 ///
 /// Persists and reloads the service's authority signing keypair, TOTP sealing key, and `OPAQUE`
-/// server setup in a restricted sidecar key bundle (`<db_path>.keys`, owner-only permissions) so
-/// existing users and issued tokens remain valid across restarts. Passing `fast_test_kdf != 0`
-/// requires the opt-in Cargo feature `fast-test-kdf` (disabled by default in production builds).
+/// server setup in a sidecar key bundle (`<db_path>.keys`) so existing users and issued tokens
+/// remain valid across restarts. The sidecar is written in PLAINTEXT, protected only by
+/// owner-only file permissions; use [`cantus_clef_open_sqlite_sealed`] to keep it encrypted under
+/// a passphrase instead. Passing `fast_test_kdf != 0` requires the opt-in Cargo feature
+/// `fast-test-kdf` (disabled by default in production builds).
 #[cfg(not(target_arch = "wasm32"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn cantus_clef_open_sqlite(
@@ -261,18 +292,80 @@ pub extern "C" fn cantus_clef_open_sqlite(
         let key_path = std::path::PathBuf::from(format!("{path}.keys"));
         let bundle = cantus_echo::EchoKeyBundle::load_or_create_unsealed(&key_path)
             .map_err(|e| (CantusStatus::CryptoError, e.to_string()))?;
-        let svc = apply_optional_fast_kdf(
-            ClefService::new(store, bundle.authority_keypair, bundle.totp_seal_key)
-                .with_opaque_setup(bundle.opaque_setup),
-            fast_kdf,
-        );
-        svc.bootstrap_default_workspace(0).map_err(map_clef_err)?;
-        let h = arena::insert(ManagedObject::ClefService(Arc::new(ClefHandleState {
-            backend: ClefBackend::Sqlite(Box::new(svc)),
-            fast_test_kdf: fast_kdf,
-        })));
+        let h = insert_sqlite_clef(store, bundle, fast_kdf)?;
         write_out(out_clef_handle, h)
     })
+}
+
+/// Opens a persistent SQLite-backed `Clef` identity service handle at `db_path` whose sidecar key
+/// bundle (`<db_path>.keys`) is sealed under `passphrase` (native only).
+///
+/// Like [`cantus_clef_open_sqlite`], but the authority signing keypair, TOTP sealing key, and
+/// `OPAQUE` server setup are stored encrypted (`Argon2id` + a `Fermata` Vault envelope) instead of
+/// in plaintext. A missing sidecar is created sealed with `Argon2Params::MIN_PRODUCTION`; an
+/// existing one must unseal with the same passphrase, so a wrong passphrase or a plaintext sidecar
+/// written by [`cantus_clef_open_sqlite`] fails and no handle is created. The passphrase is read
+/// in place from the caller's buffer (which the caller should wipe afterwards), never copied, and
+/// must not be empty. Passing `fast_test_kdf != 0` requires the opt-in Cargo feature
+/// `fast-test-kdf` and also seals a newly created sidecar with the weak test parameters.
+#[cfg(not(target_arch = "wasm32"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn cantus_clef_open_sqlite_sealed(
+    db_path_ptr: *const u8,
+    db_path_len: usize,
+    passphrase_ptr: *const u8,
+    passphrase_len: usize,
+    fast_test_kdf: u8,
+    out_clef_handle: *mut CantusHandle,
+) -> i32 {
+    run_ffi(|| {
+        ensure_out_ptr(out_clef_handle)?;
+        let fast_kdf = validate_fast_test_kdf(fast_test_kdf)?;
+        let path = read_str(db_path_ptr, db_path_len)?;
+        let passphrase = read_bytes(passphrase_ptr, passphrase_len)?;
+        if passphrase.is_empty() {
+            return Err((
+                CantusStatus::InvalidArgument,
+                "key bundle passphrase must not be empty".to_owned(),
+            ));
+        }
+        #[cfg(feature = "fast-test-kdf")]
+        let params = if fast_kdf {
+            FAST_TEST_ARGON2
+        } else {
+            Argon2Params::MIN_PRODUCTION
+        };
+        #[cfg(not(feature = "fast-test-kdf"))]
+        let params = cantus_fermata::Argon2Params::MIN_PRODUCTION;
+
+        // Unseal (or create) the key bundle before touching the database so a wrong passphrase
+        // leaves no new database file behind.
+        let key_path = std::path::PathBuf::from(format!("{path}.keys"));
+        let bundle =
+            cantus_echo::EchoKeyBundle::load_or_create_sealed(&key_path, passphrase, params)
+                .map_err(|e| (CantusStatus::CryptoError, e.to_string()))?;
+        let store = SqliteClefStore::open_file(path).map_err(map_clef_err)?;
+        let h = insert_sqlite_clef(store, bundle, fast_kdf)?;
+        write_out(out_clef_handle, h)
+    })
+}
+
+/// Wipes a string's bytes in place (its length and allocation are left unchanged).
+pub(crate) fn wipe_string(text: &mut str) {
+    // SAFETY: Every byte is overwritten with `0`, and an all-NUL buffer is valid UTF-8, so the
+    // `str` invariant holds when the mutable byte borrow ends.
+    zeroize_slice(unsafe { text.as_bytes_mut() });
+}
+
+/// Owns a registration request and wipes its plaintext password copy when dropped, so the copy
+/// is cleared on normal return, on early error returns, and when a panic unwinds through the
+/// registration call.
+pub(crate) struct WipedRegisterRequest(pub(crate) RegisterUserRequest);
+
+impl Drop for WipedRegisterRequest {
+    fn drop(&mut self) {
+        wipe_string(&mut self.0.password);
+    }
 }
 
 fn clef_register_impl<S: ClefStore>(
@@ -282,22 +375,19 @@ fn clef_register_impl<S: ClefStore>(
     username_str: &str,
     password_str: &str,
     now_ms: u64,
-) -> Result<(UserId, cantus_fermata::UserMasterKey, String), (CantusStatus, String)> {
+) -> Result<(UserId, cantus_fermata::UserMasterKey, SecretBytes), (CantusStatus, String)> {
     let username = Username::parse(username_str).map_err(map_clef_err)?;
     let profile = UserProfile::new(&username);
-    let req = RegisterUserRequest {
+    let req = WipedRegisterRequest(RegisterUserRequest {
         opus_id: opus,
         octave_id: octave,
         username,
         password: password_str.to_owned(),
         profile,
-    };
-    let res = svc.register_user(&req, now_ms);
-    let mut pw_bytes = req.password.into_bytes();
-    cantus_tonic::secret::zeroize_slice(&mut pw_bytes);
-    let reg = res.map_err(map_clef_err)?;
-    let kit_str = reg.recovery_kit.to_printable();
-    Ok((reg.user_id, reg.master_key, kit_str))
+    });
+    let reg = svc.register_user(&req.0, now_ms).map_err(map_clef_err)?;
+    let kit = reg.recovery_kit.to_printable_secret();
+    Ok((reg.user_id, reg.master_key, kit))
 }
 
 /// Registers a user with password policy enforcement, returning `out_user_id_16`, a trapped
@@ -342,7 +432,7 @@ pub extern "C" fn cantus_clef_register_user(
         write_out(out_master_handle, mk_handle)?;
         write_out(
             out_recovery_kit_utf8,
-            CantusBuffer::from_vec(kit.into_bytes()),
+            CantusBuffer::from_vec(kit.as_slice().to_vec()),
         )
     })
 }
@@ -779,8 +869,33 @@ pub extern "C" fn cantus_cadence_record_status(
     })
 }
 
+/// Most back-to-back `sync_with` rounds one FFI sync call runs while the relay still has more
+/// ops than a single round pulls.
+const MAX_SYNC_ROUNDS: usize = 64;
+
+/// Calls `sync_once` until it reports nothing more pending (at most [`MAX_SYNC_ROUNDS`] times) and
+/// returns the summed `(pushed, applied)` op counts, so FFI callers get a complete sync from one
+/// call. An error in a later round is returned as-is; the rounds before it stay applied.
+pub(crate) fn sync_until_drained(
+    mut sync_once: impl FnMut() -> Result<SyncSummary, (CantusStatus, String)>,
+) -> Result<(u64, u64), (CantusStatus, String)> {
+    let (mut pushed, mut applied) = (0u64, 0u64);
+    for _ in 0..MAX_SYNC_ROUNDS {
+        let summary = sync_once()?;
+        pushed = pushed.saturating_add(summary.pushed_ops as u64);
+        applied = applied.saturating_add(summary.applied_remote_ops as u64);
+        if !summary.more_pending {
+            break;
+        }
+    }
+    Ok((pushed, applied))
+}
+
 /// Synchronizes `cadence_handle` with `relay_handle` (pushing local encrypted ops and merging
 /// remote encrypted ops), writing counts into `out_pushed` and `out_applied`.
+///
+/// Repeats the sync while the engine reports more remote ops pending (at most 64 rounds) and
+/// reports the summed counts.
 #[unsafe(no_mangle)]
 pub extern "C" fn cantus_cadence_sync_with_relay(
     cadence_handle: CantusHandle,
@@ -798,21 +913,23 @@ pub extern "C" fn cantus_cadence_sync_with_relay(
         ensure_out_ptr(out_pushed)?;
         ensure_out_ptr(out_applied)?;
         let cursor = read_str(cursor_ptr, cursor_len)?;
-        let summary = arena::with_cadence_relay_and_app_key(
+        let (pushed, applied) = arena::with_cadence_relay_and_app_key(
             cadence_handle,
             relay_handle,
             app_key_handle,
             |state, relay, ak| {
                 let epoch = ak.as_epoch_key().map_err(map_fermata_err)?;
-                with_cadence_engine!(state, |eng| {
-                    eng.sync_with(relay, cursor, &epoch, now_ms)
-                        .map_err(map_cadence_err)
+                sync_until_drained(|| {
+                    with_cadence_engine!(&mut *state, |eng| {
+                        eng.sync_with(relay, cursor, &epoch, now_ms)
+                            .map_err(map_cadence_err)
+                    })
                 })
             },
         )
         .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))??;
-        write_out(out_pushed, summary.pushed_ops as u64)?;
-        write_out(out_applied, summary.applied_remote_ops as u64)
+        write_out(out_pushed, pushed)?;
+        write_out(out_applied, applied)
     })
 }
 
@@ -820,6 +937,44 @@ pub extern "C" fn cantus_cadence_sync_with_relay(
 mod tests {
     use super::*;
     use crate::c_api::{cantus_buffer_free, cantus_handle_free};
+
+    #[test]
+    fn sync_until_drained_sums_rounds_and_stops_at_the_round_bound() {
+        let round = |more_pending| SyncSummary {
+            pushed_ops: 2,
+            applied_remote_ops: 3,
+            more_pending,
+            ..SyncSummary::default()
+        };
+        let mut calls = 0usize;
+        let drained = sync_until_drained(|| {
+            calls += 1;
+            Ok(round(calls < 3))
+        });
+        assert_eq!((drained, calls), (Ok((6, 9)), 3));
+
+        let mut calls = 0usize;
+        let bounded = sync_until_drained(|| {
+            calls += 1;
+            Ok(round(true))
+        });
+        assert_eq!(calls, MAX_SYNC_ROUNDS);
+        assert_eq!(bounded, Ok((2 * 64, 3 * 64)));
+
+        let mut calls = 0usize;
+        let failed = sync_until_drained(|| {
+            calls += 1;
+            if calls == 2 {
+                Err((CantusStatus::CryptoError, "transport".to_owned()))
+            } else {
+                Ok(round(true))
+            }
+        });
+        assert_eq!(
+            failed,
+            Err((CantusStatus::CryptoError, "transport".to_owned()))
+        );
+    }
 
     #[test]
     fn sqlite_clef_persists_opaque_and_authority_keys_across_reopen() {
@@ -926,6 +1081,70 @@ mod tests {
         for h in [mk2, clef2] {
             assert_eq!(cantus_handle_free(h), 0);
         }
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(&key_path);
+    }
+
+    #[test]
+    fn wipe_string_zeroes_the_password_copy_in_place() {
+        let mut text = "Strong!Pass99#Wipe".to_owned();
+        let (ptr, len) = (text.as_ptr(), text.len());
+        wipe_string(&mut text);
+        assert_eq!((text.as_ptr(), text.len()), (ptr, len));
+        assert!(text.bytes().all(|b| b == 0));
+    }
+
+    #[test]
+    fn sealed_sqlite_clef_requires_the_passphrase_and_never_writes_a_plaintext_bundle() {
+        let suffix = u64::from_be_bytes(cantus_fermata::random_array::<8>().unwrap_or([0; 8]));
+        let db_path = std::env::temp_dir().join(format!("cantus_ffi_sealed_{suffix:016x}.db"));
+        let key_path = std::path::PathBuf::from(format!("{}.keys", db_path.display()));
+        let db_str = db_path.to_string_lossy().into_owned();
+        let fast = u8::from(cfg!(feature = "fast-test-kdf"));
+        let open = |passphrase: &[u8], out: *mut CantusHandle| {
+            cantus_clef_open_sqlite_sealed(
+                db_str.as_ptr(),
+                db_str.len(),
+                passphrase.as_ptr(),
+                passphrase.len(),
+                fast,
+                out,
+            )
+        };
+
+        // Bad arguments are rejected before any file is created.
+        let mut h: CantusHandle = 0;
+        assert_eq!(
+            open(b"pass", core::ptr::null_mut()),
+            CantusStatus::InvalidArgument as i32
+        );
+        assert_eq!(open(b"", &raw mut h), CantusStatus::InvalidArgument as i32);
+        assert_eq!(h, 0);
+        assert!(!key_path.exists());
+        assert!(!db_path.exists());
+
+        // First open creates a sealed sidecar; the same passphrase reopens it.
+        assert_eq!(open(b"correct horse battery", &raw mut h), 0);
+        assert_ne!(h, 0);
+        assert_eq!(cantus_handle_free(h), 0);
+        let sealed = std::fs::read(&key_path).unwrap_or_default();
+        assert_ne!(sealed.len(), 0);
+        assert!(cantus_echo::EchoKeyBundle::from_canonical_bytes(&sealed).is_err());
+        let mut h2: CantusHandle = 0;
+        assert_eq!(open(b"correct horse battery", &raw mut h2), 0);
+        assert_eq!(cantus_handle_free(h2), 0);
+
+        // A wrong passphrase, and the unsealed opener, both fail closed on the sealed sidecar.
+        let mut h3: CantusHandle = 0;
+        assert_ne!(open(b"wrong passphrase", &raw mut h3), 0);
+        assert_eq!(h3, 0);
+        assert_ne!(
+            cantus_clef_open_sqlite(db_str.as_ptr(), db_str.len(), 0, &raw mut h3),
+            0
+        );
+        assert_eq!(h3, 0);
+        assert_eq!(std::fs::read(&key_path).unwrap_or_default(), sealed);
 
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(&key_path);

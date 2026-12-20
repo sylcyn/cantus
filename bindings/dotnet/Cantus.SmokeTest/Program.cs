@@ -118,6 +118,31 @@ using LoginResult login = await clef.LoginPasswordAsync(
 Assert(clef.VerifyToken(login.IdentityTokenBytes, t0 + 150).SequenceEqual(reg.UserId),
     "Clef offline token verification failed");
 
+// Sealed SQLite Clef: the sidecar key file only opens with the passphrase that created it.
+{
+    string sealedDb = Path.Combine(Path.GetTempPath(), $"cantus_dotnet_sealed_{Guid.NewGuid():N}.db");
+    try
+    {
+        using (ClefClient.OpenSqliteSealed(sealedDb, "correct horse battery")) { }
+        using (ClefClient.OpenSqliteSealed(sealedDb, "correct horse battery")) { }
+        bool wrongPassRejected = false;
+        try { using var _ = ClefClient.OpenSqliteSealed(sealedDb, "wrong passphrase"); }
+        catch (CantusException) { wrongPassRejected = true; }
+        Assert(wrongPassRejected, "Sealed Clef key file must reject a wrong passphrase");
+        bool unsealedRejected = false;
+        try { using var _ = ClefClient.OpenSqlite(sealedDb); }
+        catch (CantusException) { unsealedRejected = true; }
+        Assert(unsealedRejected, "Unsealed open must not accept a sealed key file");
+    }
+    finally
+    {
+        foreach (string suffix in new[] { "", ".keys", "-wal", "-shm" })
+        {
+            try { File.Delete(sealedDb + suffix); } catch (IOException) { }
+        }
+    }
+}
+
 // Verify CancellationToken short-circuits before entering native KDF
 using (CancellationTokenSource cts = new())
 {
@@ -187,6 +212,22 @@ Assert(pushTcp.PushedOps == 1, "Expected 1 op pushed over TCP");
 SyncStats pullTcp = await tcpB.SyncWithAsync(EchoClientB, "tcp-b", syncAppKey, t0 + 320);
 Assert(pullTcp.AppliedRemoteOps == 1, "Expected 1 op applied over TCP");
 Assert(tcpB.GetTextField(syncAppKey, tcpRec, "title") == "TCP Encrypted Sync", "TCP synced field mismatch");
+
+// A second user joins the existing Octave only with a single-use invite.
+bool uninvitedRejected = false;
+try { using var _ = EchoClientB.RegisterUser(ClefClient.DefaultId, ClefClient.DefaultId, "dotnet_tcp_bob", "Strong!Pass99#Bob", t0 + 330); }
+catch (CantusException) { uninvitedRejected = true; }
+Assert(uninvitedRejected, "Joining an existing Octave without an invite must be rejected");
+byte[] invite = EchoServer.IssueRegistrationInvite(ClefClient.DefaultId, ClefClient.DefaultId, 60_000);
+using (RegisteredAccount bobReg = await EchoClientB.RegisterUserAsync(
+    ClefClient.DefaultId, ClefClient.DefaultId, "dotnet_tcp_bob", "Strong!Pass99#Bob", t0 + 330, invite: invite))
+{
+    Assert(bobReg.UserId.Length == 16, "Invited registration must return a user id");
+}
+bool inviteReuseRejected = false;
+try { using var _ = EchoClientB.RegisterUser(ClefClient.DefaultId, ClefClient.DefaultId, "dotnet_tcp_carol", "Strong!Pass99#Bob", t0 + 330, invite); }
+catch (CantusException) { inviteReuseRejected = true; }
+Assert(inviteReuseRejected, "A registration invite must be single-use");
 
 // 8. Mode 2 cross-process LocalIpcServer / LocalIpcClient per-app isolated descriptors (async) + Revoke + Lock
 using LocalIpcServer ipcServer = LocalIpcServer.StartUnlocked(umk, opus, octaveHome, aliceId, t0, 60_000);

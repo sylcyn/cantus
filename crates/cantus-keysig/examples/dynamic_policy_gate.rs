@@ -27,7 +27,7 @@ fn main() -> Result<(), KeysigError> {
             .on_resource_type("note")
             .when(Condition::OpusMatchesResource)
             .when(Condition::OctaveMatchesResource),
-    );
+    )?;
 
     let alice = PrincipalContext::new(alice_id, opus, home, vec![editors_group]);
     let home_note = ResourceContext::new(opus, home, "note", "grocery-list");
@@ -74,7 +74,7 @@ fn main() -> Result<(), KeysigError> {
                 key: "locked".to_owned(),
                 value: "true".to_owned(),
             }),
-    );
+    )?;
     let locked_edit = engine.evaluate(&alice, "docs:edit", &locked_plan);
     assert_eq!(locked_edit.decision, Decision::Deny);
     println!("Explicit-Deny over ReBAC owner: {:?}", locked_edit.reason);

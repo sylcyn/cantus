@@ -4,6 +4,8 @@ import {
   CantusStatus,
   assertAbiCompatible,
   assertId16,
+  trackHandle,
+  untrackHandle,
   type CantusNativeBridge,
 } from "./native.ts";
 
@@ -31,6 +33,7 @@ export class BlindRelay {
     assertAbiCompatible(bridge);
     this.#bridge = bridge;
     this.#handle = bridge.cadenceRelayNew();
+    trackHandle(this, bridge, this.#handle);
   }
 
   rawHandle(): bigint {
@@ -44,6 +47,7 @@ export class BlindRelay {
     if (this.#handle !== 0n) {
       const h = this.#handle;
       this.#handle = 0n;
+      untrackHandle(this);
       this.#bridge.handleFree(h);
     }
   }
@@ -57,6 +61,7 @@ export class CadenceEngine {
   private constructor(bridge: CantusNativeBridge, handle: bigint) {
     this.#bridge = bridge;
     this.#handle = handle;
+    trackHandle(this, bridge, this.#handle);
   }
 
   static createInMemory(
@@ -189,6 +194,7 @@ export class CadenceEngine {
     if (this.#handle !== 0n) {
       const h = this.#handle;
       this.#handle = 0n;
+      untrackHandle(this);
       this.#bridge.handleFree(h);
     }
   }

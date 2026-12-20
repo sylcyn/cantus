@@ -127,7 +127,7 @@ namespace Cantus.Fermata
 
         public static MasterKeyHandle RecoverMasterKey(string printableKit, byte[] wrappedMasterKey)
         {
-            byte[] kitBytes = Encoding.UTF8.GetBytes(printableKit);
+            byte[] kitBytes = NativeMethods.SecretUtf8(printableKit);
             try
             {
                 NativeMethods.CheckStatus(NativeMethods.cantus_recovery_kit_unwrap(
@@ -307,6 +307,11 @@ namespace Cantus.Clef
             return new ClefClient(h);
         }
 
+        /// <summary>
+        /// Opens a persistent SQLite-backed service. Its signing key, TOTP sealing key and OPAQUE
+        /// setup are kept in the sidecar file <c>&lt;dbPath&gt;.keys</c> in plaintext, protected
+        /// only by owner-only file permissions. Prefer <see cref="OpenSqliteSealed"/>.
+        /// </summary>
         public static ClefClient OpenSqlite(string dbPath, bool fastTestKdf = false)
         {
             NativeMethods.EnsureAbiCompatible();
@@ -314,6 +319,30 @@ namespace Cantus.Clef
             NativeMethods.CheckStatus(NativeMethods.cantus_clef_open_sqlite(
                 pathBytes, (nuint)pathBytes.Length, fastTestKdf ? (byte)1 : (byte)0, out ulong h));
             return new ClefClient(h);
+        }
+
+        /// <summary>
+        /// Opens a persistent SQLite-backed service whose sidecar key file
+        /// (<c>&lt;dbPath&gt;.keys</c>) is sealed under <paramref name="passphrase"/>. A missing
+        /// sidecar is created sealed; an existing one must unseal with the same non-empty
+        /// passphrase, otherwise the call throws.
+        /// </summary>
+        public static ClefClient OpenSqliteSealed(string dbPath, string passphrase, bool fastTestKdf = false)
+        {
+            NativeMethods.EnsureAbiCompatible();
+            byte[] pathBytes = Encoding.UTF8.GetBytes(dbPath);
+            byte[] passBytes = NativeMethods.SecretUtf8(passphrase);
+            try
+            {
+                NativeMethods.CheckStatus(NativeMethods.cantus_clef_open_sqlite_sealed(
+                    pathBytes, (nuint)pathBytes.Length, passBytes, (nuint)passBytes.Length,
+                    fastTestKdf ? (byte)1 : (byte)0, out ulong h));
+                return new ClefClient(h);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(passBytes);
+            }
         }
 
         public RegisteredAccount RegisterUser(
@@ -324,7 +353,7 @@ namespace Cantus.Clef
             ulong nowMs)
         {
             byte[] uBytes = Encoding.UTF8.GetBytes(username);
-            byte[] pBytes = Encoding.UTF8.GetBytes(password);
+            byte[] pBytes = NativeMethods.SecretUtf8(password);
             try
             {
                 byte[] userId = new byte[16];
@@ -359,7 +388,7 @@ namespace Cantus.Clef
             uint? totpCode = null)
         {
             byte[] uBytes = Encoding.UTF8.GetBytes(username);
-            byte[] pBytes = Encoding.UTF8.GetBytes(password);
+            byte[] pBytes = NativeMethods.SecretUtf8(password);
             try
             {
                 CantusBuffer tokBuf = default;
@@ -583,6 +612,15 @@ namespace Cantus.Echo
             return new EchoServer(h, actualAddr, vk);
         }
 
+        /// <summary>Mints a single-use 32-byte invite for registering one user into the given Opus and Octave.</summary>
+        public byte[] IssueRegistrationInvite(byte[] opusId16, byte[] octaveId16, ulong ttlMs)
+        {
+            byte[] invite = new byte[32];
+            NativeMethods.CheckStatus(NativeMethods.cantus_echo_issue_registration_invite(
+                _handle.RawId, opusId16, octaveId16, ttlMs, invite));
+            return invite;
+        }
+
         public void Dispose() => _handle.Dispose();
     }
 
@@ -621,26 +659,35 @@ namespace Cantus.Echo
             return Encoding.UTF8.GetString(NativeMethods.TakeAndFree(ref outBuf));
         }
 
-        /// <summary>Fetches the remote broker's 4-part version asynchronously off the calling thread.</summary>
+        /// <summary>Fetches the Echo relay's 4-part version asynchronously off the calling thread.</summary>
         public Task<string> ServerVersionAsync(CancellationToken cancellationToken = default) =>
             Task.Run(ServerVersion, cancellationToken);
 
+        /// <summary>
+        /// Registers a user. <paramref name="invite"/> is the single-use 32-byte token an invite-only relay
+        /// requires, and the only way to join an Octave that already exists.
+        /// </summary>
         public Cantus.Clef.RegisteredAccount RegisterUser(
             byte[] opusId16,
             byte[] octaveId16,
             string username,
             string password,
-            ulong nowMs)
+            ulong nowMs,
+            byte[]? invite = null)
         {
+            if (invite is not null && invite.Length != 32)
+            {
+                throw new ArgumentException("Invite must be exactly 32 bytes.", nameof(invite));
+            }
             byte[] uBytes = Encoding.UTF8.GetBytes(username);
-            byte[] pBytes = Encoding.UTF8.GetBytes(password);
+            byte[] pBytes = NativeMethods.SecretUtf8(password);
             try
             {
                 byte[] userId = new byte[16];
                 CantusBuffer kitBuf = default;
-                NativeMethods.CheckStatus(NativeMethods.cantus_echo_client_register_user(
+                NativeMethods.CheckStatus(NativeMethods.cantus_echo_client_register_user_with_invite(
                     Handle.RawId, opusId16, octaveId16, uBytes, (nuint)uBytes.Length,
-                    pBytes, (nuint)pBytes.Length, nowMs, userId, out ulong mkHandle, ref kitBuf));
+                    pBytes, (nuint)pBytes.Length, invite, nowMs, userId, out ulong mkHandle, ref kitBuf));
                 string kit = Encoding.UTF8.GetString(NativeMethods.TakeAndFree(ref kitBuf));
                 return new Cantus.Clef.RegisteredAccount(userId, new MasterKeyHandle(mkHandle), kit);
             }
@@ -656,8 +703,9 @@ namespace Cantus.Echo
             string username,
             string password,
             ulong nowMs,
-            CancellationToken cancellationToken = default) =>
-            Task.Run(() => RegisterUser(opusId16, octaveId16, username, password, nowMs), cancellationToken);
+            CancellationToken cancellationToken = default,
+            byte[]? invite = null) =>
+            Task.Run(() => RegisterUser(opusId16, octaveId16, username, password, nowMs, invite), cancellationToken);
 
         public Cantus.Clef.LoginResult LoginPassword(
             byte[] opusId16,
@@ -666,7 +714,7 @@ namespace Cantus.Echo
             uint? totpCode = null)
         {
             byte[] uBytes = Encoding.UTF8.GetBytes(username);
-            byte[] pBytes = Encoding.UTF8.GetBytes(password);
+            byte[] pBytes = NativeMethods.SecretUtf8(password);
             try
             {
                 CantusBuffer tokBuf = default;

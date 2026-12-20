@@ -1,6 +1,9 @@
 """Live FFI smoke test for Python Cantus bindings against cantus_ffi."""
 
+import os
+import tempfile
 import unittest
+from pathlib import Path
 
 import cantus
 
@@ -120,6 +123,20 @@ class TestCantusFfi(unittest.TestCase):
                                     self.assertEqual(applied, 1)
                                     self.assertEqual(tb.get_text_field(ak, tcp_rec, "title"), "Python TCP Sync")
 
+                            # A second user joins the existing Octave only with a single-use invite.
+                            bob = ("py_tcp_bob", "Strong!Pass99#Bob", t0 + 240)
+                            with self.assertRaises(cantus.CantusError):
+                                bcli_b.register_user(cantus.DEFAULT_ID, cantus.DEFAULT_ID, *bob)
+                            invite = srv.issue_registration_invite(cantus.DEFAULT_ID, cantus.DEFAULT_ID, 60_000)
+                            _, bob_mk, _ = bcli_b.register_user(
+                                cantus.DEFAULT_ID, cantus.DEFAULT_ID, *bob, invite=invite
+                            )
+                            bob_mk.close()
+                            with self.assertRaises(cantus.CantusError):
+                                bcli_b.register_user(
+                                    cantus.DEFAULT_ID, cantus.DEFAULT_ID, "py_tcp_carol", bob[1], bob[2], invite=invite
+                                )
+
                     # Mode 2 cross-process LocalIpcServer / LocalIpcClient per-app isolation + Revoke + Lock
                     with cantus.LocalIpcServer.start_unlocked(
                         login_mk, opus, oct_home, alice, t0, 60_000
@@ -158,6 +175,50 @@ class TestCantusFfi(unittest.TestCase):
                             with self.assertRaises(cantus.CantusError) as lctx:
                                 ipc_todo_cli.request_app_key("todo", t0 + 90)
                             self.assertEqual(lctx.exception.status, cantus.CantusStatus.DECRYPTION_FAILED)
+
+    def test_native_library_path_must_be_absolute(self) -> None:
+        with self.assertRaises(OSError):
+            cantus._resolve_lib_path("cantus_ffi.dll")
+        with self.assertRaises(OSError):
+            cantus._resolve_lib_path(os.path.join("relative", "libcantus_ffi.so"))
+        saved = os.environ.pop("CANTUS_NATIVE_LIB", None)
+        try:
+            os.environ["CANTUS_NATIVE_LIB"] = "libcantus_ffi.so"
+            with self.assertRaises(OSError):
+                cantus._resolve_lib_path()
+            del os.environ["CANTUS_NATIVE_LIB"]
+            # Without the override only the file next to the package is considered.
+            default = Path(cantus.__file__).resolve().parent / cantus._default_lib_name()
+            if default.is_file():
+                self.assertEqual(cantus._resolve_lib_path(), default)
+            else:
+                with self.assertRaises(OSError):
+                    cantus._resolve_lib_path()
+        finally:
+            os.environ.pop("CANTUS_NATIVE_LIB", None)
+            if saved is not None:
+                os.environ["CANTUS_NATIVE_LIB"] = saved
+
+    def test_secret_buffer_matches_utf8_and_wipes(self) -> None:
+        for text in ["", "Strong!Pass99#Python", "p\u00e4ss\u20acw\u00f6rd \U0001f511"]:
+            buf, n = cantus._secret_c_buf(text)
+            self.assertEqual(bytes(buf[:n]), text.encode("utf-8"))
+            cantus._wipe_c_buf(buf, n)
+            self.assertEqual(bytes(buf), bytes(len(buf)))
+        with self.assertRaises(ValueError):
+            cantus._secret_c_buf("bad\ud800")
+
+    def test_sealed_sqlite_clef_requires_passphrase(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "clef.db")
+            cantus.ClefService.open_sqlite_sealed(db, "correct horse battery").close()
+            self.assertTrue(os.path.isfile(db + ".keys"))
+            cantus.ClefService.open_sqlite_sealed(db, "correct horse battery").close()
+            with self.assertRaises(cantus.CantusError):
+                cantus.ClefService.open_sqlite_sealed(db, "wrong passphrase")
+            with self.assertRaises(cantus.CantusError) as ctx:
+                cantus.ClefService.open_sqlite_sealed(db, "")
+            self.assertEqual(ctx.exception.status, cantus.CantusStatus.INVALID_ARGUMENT)
 
 
 if __name__ == "__main__":

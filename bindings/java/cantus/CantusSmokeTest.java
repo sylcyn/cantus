@@ -96,6 +96,41 @@ public final class CantusSmokeTest {
         catch (CantusNative.CantusException ex) { fastKdfBlocked = ex.status() == CantusNative.STATUS_INVALID_ARGUMENT; }
         check(fastKdfBlocked, "production FFI build must reject fastTestKdf=true");
 
+        // Handles: close() is idempotent, and a login with no TOTP code goes through the overload.
+        CantusNative.MasterKey closedTwice = CantusNative.MasterKey.generate();
+        closedTwice.close();
+        closedTwice.close();
+        boolean closedRejected = false;
+        try (CantusNative.AppKey _ = closedTwice.deriveAppKey(opus, octHome, "todo")) {}
+        catch (CantusNative.CantusException ex) { closedRejected = ex.status() == CantusNative.STATUS_INVALID_HANDLE; }
+        check(closedRejected, "a closed handle must be rejected");
+        try (CantusNative.ClefService totpClef = CantusNative.ClefService.createInMemory(false);
+             CantusNative.RegisteredUser totpReg = totpClef.registerUser(
+                 CantusNative.DEFAULT_ID, CantusNative.DEFAULT_ID, "java_totp_alice", "Strong!Pass99#JavaTotp", t0);
+             CantusNative.LoginSession totpLogin = totpClef.loginPassword(
+                 CantusNative.DEFAULT_ID, "java_totp_alice", "Strong!Pass99#JavaTotp", t0 + 50, null)) {
+            check(Arrays.equals(totpClef.verifyToken(totpLogin.tokenBytes(), t0 + 80), totpReg.userId()),
+                "login without a TOTP code");
+        }
+
+        // Sealed SQLite Clef: the sidecar key file only opens with the passphrase that created it.
+        java.nio.file.Path sealedDb = java.nio.file.Path.of(
+            System.getProperty("java.io.tmpdir"), "cantus_java_sealed_" + System.nanoTime() + ".db");
+        try {
+            CantusNative.ClefService.openSqliteSealed(sealedDb.toString(), "correct horse battery", false).close();
+            CantusNative.ClefService.openSqliteSealed(sealedDb.toString(), "correct horse battery", false).close();
+            boolean wrongPassRejected = false;
+            try (CantusNative.ClefService _ = CantusNative.ClefService.openSqliteSealed(
+                     sealedDb.toString(), "wrong passphrase", false)) {}
+            catch (CantusNative.CantusException ex) { wrongPassRejected = true; }
+            check(wrongPassRejected, "sealed Clef key file must reject a wrong passphrase");
+        } finally {
+            for (String suffix : new String[] {"", ".keys", "-wal", "-shm"}) {
+                try { java.nio.file.Files.deleteIfExists(java.nio.file.Path.of(sealedDb + suffix)); }
+                catch (java.io.IOException ignored) { }
+            }
+        }
+
         try (CantusNative.ClefService clef = CantusNative.ClefService.createInMemory(false);
              CantusNative.RegisteredUser reg = clef.registerUser(
                  CantusNative.DEFAULT_ID, CantusNative.DEFAULT_ID, "java_alice", "Strong!Pass99#Java", t0);
@@ -152,6 +187,18 @@ public final class CantusSmokeTest {
                     check(s2[1] == 1L, "expected 1 applied op over TCP");
                     check("Java TCP Sync".equals(tb.getTextField(ak, tcpRec, "title")), "tcp synced title");
                 }
+
+                // A second user joins the existing Octave only with a single-use invite.
+                boolean uninvitedRejected = false;
+                try { bcliB.registerUser(CantusNative.DEFAULT_ID, CantusNative.DEFAULT_ID, "java_tcp_bob", "Strong!Pass99#Bob", t0 + 240).close(); }
+                catch (CantusNative.CantusException ex) { uninvitedRejected = true; }
+                check(uninvitedRejected, "joining an existing Octave without an invite must be rejected");
+                byte[] invite = srv.issueRegistrationInvite(CantusNative.DEFAULT_ID, CantusNative.DEFAULT_ID, 60_000L);
+                bcliB.registerUser(CantusNative.DEFAULT_ID, CantusNative.DEFAULT_ID, "java_tcp_bob", "Strong!Pass99#Bob", invite, t0 + 240).close();
+                boolean inviteReuseRejected = false;
+                try { bcliB.registerUser(CantusNative.DEFAULT_ID, CantusNative.DEFAULT_ID, "java_tcp_carol", "Strong!Pass99#Bob", invite, t0 + 240).close(); }
+                catch (CantusNative.CantusException ex) { inviteReuseRejected = true; }
+                check(inviteReuseRejected, "a registration invite must be single-use");
             }
 
             // Mode 2 cross-process LocalIpcServer / LocalIpcClient per-app isolation + Revoke + Lock

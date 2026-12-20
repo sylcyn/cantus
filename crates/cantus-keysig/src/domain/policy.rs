@@ -157,6 +157,9 @@ impl PolicyStatement {
     }
 
     /// Sets action patterns (e.g., `&["contacts:read", "contacts:write"]` or `&["contacts:*"]`).
+    ///
+    /// At least one pattern is required; a statement without actions is rejected when it is
+    /// added to a [`crate::PolicyEngine`]. Use `&["*"]` to cover every action.
     #[must_use]
     pub fn actions(mut self, actions: &[&str]) -> Self {
         self.actions = actions.iter().map(|s| (*s).to_owned()).collect();
@@ -182,6 +185,18 @@ impl PolicyStatement {
     pub fn when(mut self, condition: Condition) -> Self {
         self.conditions.push(condition);
         self
+    }
+
+    /// Checks that this statement can match something: it must list at least one action
+    /// pattern and at least one resource type pattern.
+    ///
+    /// A statement with an empty list never applies, so a `Deny` written without actions would
+    /// silently deny nothing. Matching everything has to be spelled out with the `"*"` wildcard.
+    pub fn validate(&self) -> Result<(), KeysigError> {
+        if self.actions.is_empty() || self.resource_types.is_empty() {
+            return Err(KeysigError::InvalidPolicy(self.id.clone()));
+        }
+        Ok(())
     }
 
     /// Evaluates whether this statement applies to `(principal, effective_roles, action, resource)`.

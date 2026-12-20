@@ -11,6 +11,12 @@ pub enum KeysigError {
     Tonic(TonicError),
     /// Encoded policy or tuple binary frame was invalid.
     InvalidEncoding,
+    /// A policy with this id is already present. Use `PolicyEngine::replace_policy` to replace
+    /// it on purpose.
+    DuplicatePolicyId(String),
+    /// The policy statement with this id could never match: it lists no actions or no resource
+    /// types. Use the explicit `"*"` wildcard to match everything.
+    InvalidPolicy(String),
 }
 
 impl From<TonicError> for KeysigError {
@@ -24,6 +30,11 @@ impl fmt::Display for KeysigError {
         match self {
             Self::Tonic(e) => write!(f, "tonic error: {e}"),
             Self::InvalidEncoding => f.write_str("invalid keysig binary payload"),
+            Self::DuplicatePolicyId(id) => write!(f, "policy id '{id}' is already in use"),
+            Self::InvalidPolicy(id) => write!(
+                f,
+                "policy '{id}' has no actions or no resource types (use \"*\" to match all)"
+            ),
         }
     }
 }

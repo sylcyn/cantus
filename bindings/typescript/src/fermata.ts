@@ -4,6 +4,8 @@ import {
   CantusError,
   CantusStatus,
   PaddingProfile,
+  trackHandle,
+  untrackHandle,
   type CantusNativeBridge,
   type PaddingProfileCode,
 } from "./native.ts";
@@ -17,6 +19,7 @@ export class AppKey {
   constructor(bridge: CantusNativeBridge, handle: bigint) {
     this.#bridge = bridge;
     this.#handle = handle;
+    trackHandle(this, bridge, this.#handle);
   }
 
   #raw(): bigint {
@@ -71,6 +74,7 @@ export class AppKey {
     if (this.#handle !== 0n) {
       const h = this.#handle;
       this.#handle = 0n;
+      untrackHandle(this);
       this.#bridge.handleFree(h);
     }
   }
@@ -83,6 +87,7 @@ export class MasterKey {
   private constructor(bridge: CantusNativeBridge, handle: bigint) {
     this.#bridge = bridge;
     this.#handle = handle;
+    trackHandle(this, bridge, this.#handle);
   }
 
   static generate(bridge: CantusNativeBridge): MasterKey {
@@ -128,6 +133,7 @@ export class MasterKey {
     if (this.#handle !== 0n) {
       const h = this.#handle;
       this.#handle = 0n;
+      untrackHandle(this);
       this.#bridge.handleFree(h);
     }
   }
@@ -140,6 +146,7 @@ export class StreamSession {
   private constructor(bridge: CantusNativeBridge, handle: bigint) {
     this.#bridge = bridge;
     this.#handle = handle;
+    trackHandle(this, bridge, this.#handle);
   }
 
   static createPair(
@@ -176,6 +183,7 @@ export class StreamSession {
     if (this.#handle !== 0n) {
       const h = this.#handle;
       this.#handle = 0n;
+      untrackHandle(this);
       this.#bridge.handleFree(h);
     }
   }

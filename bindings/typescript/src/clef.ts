@@ -5,6 +5,8 @@ import {
   DEFAULT_ID,
   assertAbiCompatible,
   assertId16,
+  trackHandle,
+  untrackHandle,
   type CantusNativeBridge,
 } from "./native.ts";
 
@@ -27,6 +29,7 @@ export class ClefService {
   private constructor(bridge: CantusNativeBridge, handle: bigint) {
     this.#bridge = bridge;
     this.#handle = handle;
+    trackHandle(this, bridge, this.#handle);
   }
 
   static createInMemory(bridge: CantusNativeBridge, fastTestKdf = false): ClefService {
@@ -92,6 +95,7 @@ export class ClefService {
     if (this.#handle !== 0n) {
       const h = this.#handle;
       this.#handle = 0n;
+      untrackHandle(this);
       this.#bridge.handleFree(h);
     }
   }

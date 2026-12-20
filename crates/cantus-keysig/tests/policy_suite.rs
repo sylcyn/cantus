@@ -7,7 +7,7 @@ use cantus_keysig::{
 };
 
 #[test]
-fn rbac_abac_and_dynamic_policy_add_drop() {
+fn rbac_abac_and_dynamic_policy_add_drop() -> Result<(), KeysigError> {
     let opus = OpusId::DEFAULT;
     let octave_seattle = OctaveId::from_bytes([0x01; 16]);
     let octave_austin = OctaveId::from_bytes([0x02; 16]);
@@ -23,7 +23,7 @@ fn rbac_abac_and_dynamic_policy_add_drop() {
             .on_resource_type("invoice")
             .when(Condition::OpusMatchesResource)
             .when(Condition::OctaveMatchesResource),
-    );
+    )?;
 
     let alice = PrincipalContext::new(alice_id, opus, octave_seattle, vec![finance_group]);
     let seattle_invoice = ResourceContext::new(opus, octave_seattle, "invoice", "inv-100");
@@ -52,6 +52,7 @@ fn rbac_abac_and_dynamic_policy_add_drop() {
             .decision,
         Decision::Deny
     );
+    Ok(())
 }
 
 #[test]
@@ -104,7 +105,7 @@ fn explicit_deny_overrides_both_rbac_allow_and_rebac_inheritance() -> Result<(),
                 key: "locked".to_owned(),
                 value: "true".to_owned(),
             }),
-    );
+    )?;
 
     let denied = engine.evaluate(&alice, "docs:edit", &doc_res);
     assert_eq!(denied.decision, Decision::Deny);
@@ -131,7 +132,7 @@ fn explicit_deny_overrides_both_rbac_allow_and_rebac_inheritance() -> Result<(),
 }
 
 #[test]
-fn fluent_policy_engine_builder_and_default_workspace_helpers() {
+fn fluent_policy_engine_builder_and_default_workspace_helpers() -> Result<(), KeysigError> {
     let alice = UserId::from_bytes([0xa1; 16]);
     let bob = UserId::from_bytes([0xb2; 16]);
 
@@ -153,7 +154,7 @@ fn fluent_policy_engine_builder_and_default_workspace_helpers() {
                     value: "public".to_owned(),
                 }),
         )
-        .build();
+        .build()?;
 
     let alice_ctx = PrincipalContext::in_default_workspace(alice, vec![]);
     let bob_ctx = PrincipalContext::in_default_workspace(bob, vec![]);
@@ -176,4 +177,124 @@ fn fluent_policy_engine_builder_and_default_workspace_helpers() {
             .evaluate(&bob_ctx, "vault:read", &private_note)
             .is_allowed()
     );
+    Ok(())
+}
+
+/// Encodes an engine snapshot holding exactly `policies` and nothing else.
+fn snapshot_with_policies(policies: &[PolicyStatement]) -> Result<Vec<u8>, KeysigError> {
+    let mut enc = cantus_tonic::codec::WireEncoder::new();
+    enc.write_bytes(b"KSIG")?;
+    enc.write_u8(1);
+    enc.write_array_header(
+        u32::try_from(policies.len()).map_err(|_| KeysigError::InvalidEncoding)?,
+    );
+    for policy in policies {
+        policy.encode(&mut enc)?;
+    }
+    for _ in 0..5 {
+        enc.write_array_header(0);
+    }
+    Ok(enc.finish())
+}
+
+#[test]
+fn duplicate_policy_ids_are_rejected_on_add_builder_and_decode() -> Result<(), KeysigError> {
+    let principal = PrincipalContext::in_default_workspace(UserId::from_bytes([0xa1; 16]), vec![]);
+    let note = ResourceContext::in_default_workspace("note", "n-1");
+    let deny = || PolicyStatement::deny("rule-1").actions(&["vault:delete"]);
+    let allow = || PolicyStatement::allow("rule-1").actions(&["vault:delete"]);
+
+    let mut engine = PolicyEngine::new();
+    engine.try_add_policy(deny())?;
+    // A second statement under the same id must not silently erase the deny.
+    assert_eq!(
+        engine.try_add_policy(allow()),
+        Err(KeysigError::DuplicatePolicyId("rule-1".to_owned()))
+    );
+    assert_eq!(
+        engine.evaluate(&principal, "vault:delete", &note).decision,
+        Decision::Deny
+    );
+
+    // Replacement is available, but only when asked for by name.
+    assert_eq!(engine.replace_policy(allow())?, Some(deny()));
+    assert!(
+        engine
+            .evaluate(&principal, "vault:delete", &note)
+            .is_allowed()
+    );
+    assert_eq!(
+        engine.replace_policy(PolicyStatement::allow("rule-2").actions(&["*"]))?,
+        None
+    );
+
+    assert_eq!(
+        PolicyEngine::builder()
+            .with_policy(deny())
+            .with_policy(allow())
+            .build(),
+        Err(KeysigError::DuplicatePolicyId("rule-1".to_owned()))
+    );
+
+    // A snapshot repeating an id is refused instead of collapsing to the last statement.
+    assert_eq!(
+        PolicyEngine::from_canonical_bytes(&snapshot_with_policies(&[deny(), allow()])?),
+        Err(KeysigError::DuplicatePolicyId("rule-1".to_owned()))
+    );
+    let single = PolicyEngine::from_canonical_bytes(&snapshot_with_policies(&[deny()])?)?;
+    assert_eq!(
+        single.to_canonical_bytes()?,
+        snapshot_with_policies(&[deny()])?
+    );
+    Ok(())
+}
+
+#[test]
+fn policy_without_actions_or_resource_types_is_rejected() -> Result<(), KeysigError> {
+    let principal = PrincipalContext::in_default_workspace(UserId::from_bytes([0xa1; 16]), vec![]);
+    let note = ResourceContext::in_default_workspace("note", "n-1");
+    let invalid = || Err(KeysigError::InvalidPolicy("lockdown".to_owned()));
+
+    // A deny written without actions would deny nothing; it is refused up front.
+    let no_actions = PolicyStatement::deny("lockdown");
+    assert_eq!(no_actions.validate(), invalid());
+    let no_types = PolicyStatement::deny("lockdown")
+        .actions(&["*"])
+        .on_resource_types(&[]);
+    assert_eq!(no_types.validate(), invalid());
+
+    let mut engine = PolicyEngine::new();
+    assert_eq!(engine.try_add_policy(no_actions.clone()), invalid());
+    assert_eq!(engine.try_add_policy(no_types.clone()), invalid());
+    assert_eq!(
+        engine.replace_policy(no_actions.clone()).map(|_| ()),
+        invalid()
+    );
+    assert_eq!(
+        PolicyEngine::builder()
+            .with_policy(no_actions.clone())
+            .build()
+            .map(|_| ()),
+        invalid()
+    );
+    assert_eq!(
+        PolicyEngine::from_canonical_bytes(&snapshot_with_policies(std::slice::from_ref(
+            &no_actions
+        ))?)
+        .map(|_| ()),
+        invalid()
+    );
+    assert_eq!(engine.add_policy(no_actions), invalid());
+    assert_eq!(engine, PolicyEngine::new());
+
+    // The explicit wildcard is the way to cover everything.
+    engine.try_add_policy(PolicyStatement::deny("lockdown").actions(&["*"]))?;
+    let report = engine.evaluate(&principal, "vault:read", &note);
+    assert_eq!(
+        report.reason,
+        EvaluationReason::ExplicitDeny {
+            policy_id: "lockdown".to_owned()
+        }
+    );
+    Ok(())
 }

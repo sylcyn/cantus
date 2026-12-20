@@ -130,6 +130,26 @@ login.masterKey.dispose();
 reg.masterKey.dispose();
 clefSvc.dispose();
 
+// dispose() is idempotent, and an owner collected without dispose() has its handle freed by the
+// finalization safety net (only observable when Node runs with --expose-gc).
+const disposedTwice = fermata.MasterKey.generate(bridge);
+disposedTwice.dispose();
+disposedTwice.dispose();
+if (typeof globalThis.gc === "function") {
+  const freed = [];
+  const countingBridge = {
+    abiVersion: () => bridge.abiVersion(),
+    masterKeyGenerate: () => bridge.masterKeyGenerate(),
+    handleFree: (h) => { freed.push(h); bridge.handleFree(h); },
+  };
+  (() => { fermata.MasterKey.generate(countingBridge); })();
+  for (let i = 0; i < 200 && freed.length === 0; i++) {
+    globalThis.gc();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(freed.length, 1, "an undisposed MasterKey must be freed by the finalizer");
+}
+
 console.log(
   `[TypeScript / Node ${process.version} LIVE WASM OK] Cantus ${bridge.versionInfoString()} verified (Vault, Stream 0x02, Clef, Keysig, Cadence).`,
 );

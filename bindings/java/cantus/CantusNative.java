@@ -9,13 +9,40 @@ import java.lang.foreign.StructLayout;
 import java.lang.foreign.SymbolLookup;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
+import java.lang.ref.Cleaner;
+import java.lang.ref.Reference;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Java 22+ / OpenJDK 25 Foreign Function & Memory (FFM) bindings for the unified Cantus native library.
  *
  * All cryptographic keys remain trapped inside Rust memory behind AutoCloseable opaque handles.
+ *
+ * <p><b>Releasing handles.</b> Call {@code close()} (or use try-with-resources) on every handle:
+ * that is what releases the native object and wipes its key material at a known time. A
+ * {@link Cleaner} also releases a handle whose owner became unreachable without being closed, but
+ * only as a safety net; the garbage collector gives no guarantee about when that happens.
+ *
+ * <p><b>Threads.</b> Call this class from platform threads. When a native call fails, its error
+ * text is read back from a thread-local slot in the native library by a second native call. A
+ * virtual thread may be remounted on a different carrier thread between the two calls, and the
+ * JDK offers no supported way to pin it there (a {@code synchronized} block no longer pins since
+ * JDK 24). On a virtual thread the status code of a failure is still always correct, because it
+ * is the first call's return value, but the message attached to the exception may be empty or
+ * belong to another call.
+ *
+ * <p><b>Loading the native library.</b> The library is only ever loaded from an absolute path,
+ * never by bare name, so the OS library search order (current directory, {@code PATH},
+ * {@code LD_LIBRARY_PATH}, {@code java.library.path}) is never consulted. By default that path is
+ * the platform library file in the class-path root directory (or next to the jar) this class
+ * was loaded from.
+ * The environment variable {@code CANTUS_NATIVE_LIB} is a development override: when set it must
+ * be an absolute path to the library file, and a relative value is rejected, not resolved.
+ * Anything able to set this variable for the process chooses the code that gets loaded, so do not
+ * set it in production environments.
  */
 public final class CantusNative {
     public static final int EXPECTED_ABI_VERSION = 1;
@@ -214,6 +241,15 @@ public final class CantusNative {
         "cantus_clef_new_memory",
         FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_BYTE, ValueLayout.ADDRESS)
     );
+    private static final MethodHandle FN_CLEF_OPEN_SQLITE_SEALED = downcall(
+        "cantus_clef_open_sqlite_sealed",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+            ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+            ValueLayout.JAVA_BYTE, ValueLayout.ADDRESS
+        )
+    );
     private static final MethodHandle FN_CLEF_REGISTER = downcall(
         "cantus_clef_register_user",
         FunctionDescriptor.of(
@@ -351,14 +387,22 @@ public final class CantusNative {
             ValueLayout.JAVA_LONG, ValueLayout.ADDRESS
         )
     );
+    private static final MethodHandle FN_ECHO_ISSUE_INVITE = downcall(
+        "cantus_echo_issue_registration_invite",
+        FunctionDescriptor.of(
+            ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+            ValueLayout.JAVA_LONG, ValueLayout.ADDRESS
+        )
+    );
     private static final MethodHandle FN_ECHO_REGISTER = downcall(
-        "cantus_echo_client_register_user",
+        "cantus_echo_client_register_user_with_invite",
         FunctionDescriptor.of(
             ValueLayout.JAVA_INT,
             ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
             ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
             ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
-            ValueLayout.JAVA_LONG,
+            ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
             ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS
         )
     );
@@ -450,7 +494,14 @@ public final class CantusNative {
     private static SymbolLookup loadLibrary() {
         String envPath = System.getenv("CANTUS_NATIVE_LIB");
         if (envPath != null && !envPath.isBlank()) {
-            return SymbolLookup.libraryLookup(Path.of(envPath).toAbsolutePath().normalize(), Arena.global());
+            Path overridePath = Path.of(envPath);
+            if (!overridePath.isAbsolute()) {
+                throw new UnsatisfiedLinkError(
+                    "CANTUS_NATIVE_LIB must be an absolute path to the cantus_ffi library; "
+                        + "refusing relative value '" + envPath + "'"
+                );
+            }
+            return SymbolLookup.libraryLookup(overridePath.normalize(), Arena.global());
         }
         // Load strictly from the code-source directory via an absolute path so the OS never
         // searches the current working directory (prevents DLL planting).
@@ -501,7 +552,7 @@ public final class CantusNative {
         if (status == STATUS_OK) {
             return;
         }
-        try (Arena arena = Arena.ofConfined()) {
+        try (Arena arena = new WipingArena()) {
             MemorySegment errBuf = arena.allocate(BUFFER_LAYOUT);
             String detail = "";
             if ((int) FN_LAST_ERROR.invokeExact(errBuf) == STATUS_OK) {
@@ -515,6 +566,39 @@ public final class CantusNative {
         }
     }
 
+    /**
+     * Confined arena that zero-fills every segment it allocated before releasing the memory, so
+     * copies of passwords, plaintext, tokens and descriptors made for a native call do not linger
+     * in freed native memory.
+     */
+    private static final class WipingArena implements Arena {
+        private final Arena inner = Arena.ofConfined();
+        private final ArrayList<MemorySegment> segments = new ArrayList<>();
+
+        @Override
+        public MemorySegment allocate(long byteSize, long byteAlignment) {
+            MemorySegment seg = inner.allocate(byteSize, byteAlignment);
+            segments.add(seg);
+            return seg;
+        }
+
+        @Override
+        public MemorySegment.Scope scope() {
+            return inner.scope();
+        }
+
+        @Override
+        public void close() {
+            try {
+                for (MemorySegment seg : segments) {
+                    seg.fill((byte) 0);
+                }
+            } finally {
+                inner.close();
+            }
+        }
+    }
+
     private static MemorySegment copyBytes(Arena arena, byte[] data) {
         if (data.length == 0) {
             return MemorySegment.NULL;
@@ -522,6 +606,17 @@ public final class CantusNative {
         MemorySegment seg = arena.allocate(data.length);
         MemorySegment.copy(data, 0, seg, ValueLayout.JAVA_BYTE, 0, data.length);
         return seg;
+    }
+
+    /** Encodes an optional TOTP code for the native ABI, where a negative value means "none". */
+    private static long totpArg(Integer totpCode) {
+        if (totpCode == null) {
+            return -1L;
+        }
+        if (totpCode < 0) {
+            throw new IllegalArgumentException("TOTP code must not be negative");
+        }
+        return totpCode.longValue();
     }
 
     private static MemorySegment copyId16(Arena arena, byte[] id16) {
@@ -540,7 +635,7 @@ public final class CantusNative {
     }
 
     public static String fourPartVersion() {
-        try (Arena arena = Arena.ofConfined()) {
+        try (Arena arena = new WipingArena()) {
             MemorySegment buf = arena.allocate(BUFFER_LAYOUT);
             checkStatus((int) FN_VERSION_FOUR_PART.invokeExact(buf));
             return new String(takeAndFree(buf), StandardCharsets.UTF_8);
@@ -552,7 +647,7 @@ public final class CantusNative {
     }
 
     public static String versionInfoString() {
-        try (Arena arena = Arena.ofConfined()) {
+        try (Arena arena = new WipingArena()) {
             MemorySegment buf = arena.allocate(BUFFER_LAYOUT);
             checkStatus((int) FN_VERSION_INFO_STRING.invokeExact(buf));
             return new String(takeAndFree(buf), StandardCharsets.UTF_8);
@@ -564,30 +659,56 @@ public final class CantusNative {
     }
 
     public static abstract class ManagedHandle implements AutoCloseable {
-        private long handle;
+        private static final Cleaner CLEANER = Cleaner.create();
+
+        /**
+         * Frees the native handle exactly once. Holds only the handle value, never the owning
+         * object, so registering it with the cleaner does not keep the owner reachable.
+         */
+        private static final class Release implements Runnable {
+            private final AtomicLong handle;
+
+            Release(long handle) {
+                this.handle = new AtomicLong(handle);
+            }
+
+            @Override
+            public void run() {
+                long h = handle.getAndSet(0);
+                if (h != 0) {
+                    try {
+                        int _ = (int) FN_HANDLE_FREE.invokeExact(h);
+                    } catch (Throwable t) {
+                        throw new RuntimeException(t);
+                    }
+                }
+            }
+        }
+
+        private final Release release;
+        private final Cleaner.Cleanable cleanable;
 
         protected ManagedHandle(long handle) {
-            this.handle = handle;
+            this.release = new Release(handle);
+            this.cleanable = CLEANER.register(this, release);
         }
 
         protected long raw() {
-            if (handle == 0) {
+            long h = release.handle.get();
+            if (h == 0) {
                 throw new CantusException(STATUS_INVALID_HANDLE, "handle already closed");
             }
-            return handle;
+            return h;
         }
 
+        /**
+         * Releases the native handle now. Safe to call more than once and from several threads:
+         * the handle is freed exactly once. This is the primary way to release a handle; the
+         * cleaner registered at construction only covers owners that were never closed.
+         */
         @Override
         public void close() {
-            if (handle != 0) {
-                long h = handle;
-                handle = 0;
-                try {
-                    int _ = (int) FN_HANDLE_FREE.invokeExact(h);
-                } catch (Throwable t) {
-                    throw new RuntimeException(t);
-                }
-            }
+            cleanable.clean();
         }
     }
 
@@ -595,7 +716,7 @@ public final class CantusNative {
         private AppKey(long handle) { super(handle); }
 
         public byte[] seal(byte[] opusId, byte[] octaveId, byte[] recordId, long version, byte[] plaintext, byte padding) {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 MemorySegment outBuf = arena.allocate(BUFFER_LAYOUT);
                 int status = (int) FN_VAULT_SEAL_APP.invokeExact(
                     raw(),
@@ -614,11 +735,13 @@ public final class CantusNative {
                 throw ex;
             } catch (Throwable t) {
                 throw new RuntimeException(t);
+            } finally {
+                Reference.reachabilityFence(this);
             }
         }
 
         public byte[] open(byte[] opusId, byte[] octaveId, byte[] recordId, long version, byte[] envelope) {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 MemorySegment outBuf = arena.allocate(BUFFER_LAYOUT);
                 int status = (int) FN_VAULT_OPEN_APP.invokeExact(
                     raw(),
@@ -636,6 +759,8 @@ public final class CantusNative {
                 throw ex;
             } catch (Throwable t) {
                 throw new RuntimeException(t);
+            } finally {
+                Reference.reachabilityFence(this);
             }
         }
     }
@@ -644,7 +769,7 @@ public final class CantusNative {
         private MasterKey(long handle) { super(handle); }
 
         public static MasterKey generate() {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 MemorySegment out = arena.allocate(ValueLayout.JAVA_LONG);
                 checkStatus((int) FN_MASTER_KEY_GEN.invokeExact(out));
                 return new MasterKey(out.get(ValueLayout.JAVA_LONG, 0));
@@ -657,7 +782,7 @@ public final class CantusNative {
 
         public static MasterKey recover(String printableKit, byte[] wrapped) {
             byte[] kitBytes = printableKit.getBytes(StandardCharsets.UTF_8);
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 MemorySegment kitSeg = copyBytes(arena, kitBytes);
                 MemorySegment out = arena.allocate(ValueLayout.JAVA_LONG);
                 try {
@@ -685,7 +810,7 @@ public final class CantusNative {
         }
 
         public AppKey deriveAppKey(byte[] opusId, byte[] octaveId, String appId) {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 byte[] appBytes = appId.getBytes(StandardCharsets.UTF_8);
                 MemorySegment out = arena.allocate(ValueLayout.JAVA_LONG);
                 int status = (int) FN_DERIVE_APP_KEY.invokeExact(
@@ -702,11 +827,13 @@ public final class CantusNative {
                 throw ex;
             } catch (Throwable t) {
                 throw new RuntimeException(t);
+            } finally {
+                Reference.reachabilityFence(this);
             }
         }
 
         public RecoveryBundle createRecoveryKit() {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 MemorySegment kitBuf = arena.allocate(BUFFER_LAYOUT);
                 MemorySegment wrapBuf = arena.allocate(BUFFER_LAYOUT);
                 checkStatus((int) FN_RECOVERY_CREATE.invokeExact(raw(), kitBuf, wrapBuf));
@@ -718,6 +845,8 @@ public final class CantusNative {
                 throw ex;
             } catch (Throwable t) {
                 throw new RuntimeException(t);
+            } finally {
+                Reference.reachabilityFence(this);
             }
         }
     }
@@ -726,7 +855,7 @@ public final class CantusNative {
         private PolicyEngine(long handle) { super(handle); }
 
         public static PolicyEngine create() {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 MemorySegment out = arena.allocate(ValueLayout.JAVA_LONG);
                 checkStatus((int) FN_KEYSIG_NEW.invokeExact(out));
                 return new PolicyEngine(out.get(ValueLayout.JAVA_LONG, 0));
@@ -738,7 +867,7 @@ public final class CantusNative {
         }
 
         public void assignUserRole(byte[] userId, String role) {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 byte[] rb = role.getBytes(StandardCharsets.UTF_8);
                 checkStatus((int) FN_KEYSIG_ASSIGN_ROLE.invokeExact(
                     raw(), copyId16(arena, userId), copyBytes(arena, rb), (long) rb.length
@@ -747,11 +876,13 @@ public final class CantusNative {
                 throw ex;
             } catch (Throwable t) {
                 throw new RuntimeException(t);
+            } finally {
+                Reference.reachabilityFence(this);
             }
         }
 
         public void revokeUserRole(byte[] userId, String role) {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 byte[] rb = role.getBytes(StandardCharsets.UTF_8);
                 checkStatus((int) FN_KEYSIG_REVOKE_ROLE.invokeExact(
                     raw(), copyId16(arena, userId), copyBytes(arena, rb), (long) rb.length
@@ -760,13 +891,15 @@ public final class CantusNative {
                 throw ex;
             } catch (Throwable t) {
                 throw new RuntimeException(t);
+            } finally {
+                Reference.reachabilityFence(this);
             }
         }
 
         public void addRolePolicy(
             String policyId, boolean allow, String role, String action, String resourceType, boolean requireSameOctave
         ) {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 byte[] pid = policyId.getBytes(StandardCharsets.UTF_8);
                 byte[] rb = role.getBytes(StandardCharsets.UTF_8);
                 byte[] ab = action.getBytes(StandardCharsets.UTF_8);
@@ -784,6 +917,8 @@ public final class CantusNative {
                 throw ex;
             } catch (Throwable t) {
                 throw new RuntimeException(t);
+            } finally {
+                Reference.reachabilityFence(this);
             }
         }
 
@@ -791,7 +926,7 @@ public final class CantusNative {
             byte[] userId, byte[] opusId, byte[] principalOctave,
             String action, String resourceType, String resourceId, byte[] resourceOctave
         ) {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 byte[] ab = action.getBytes(StandardCharsets.UTF_8);
                 byte[] rtb = resourceType.getBytes(StandardCharsets.UTF_8);
                 byte[] ridb = resourceId.getBytes(StandardCharsets.UTF_8);
@@ -812,6 +947,8 @@ public final class CantusNative {
                 throw ex;
             } catch (Throwable t) {
                 throw new RuntimeException(t);
+            } finally {
+                Reference.reachabilityFence(this);
             }
         }
     }
@@ -826,7 +963,7 @@ public final class CantusNative {
         private StreamSession(long handle) { super(handle); }
 
         public static StreamPair createPair(byte[] opusId, byte[] octaveId, byte[] groupId) {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 MemorySegment h0 = arena.allocate(ValueLayout.JAVA_LONG);
                 MemorySegment h1 = arena.allocate(ValueLayout.JAVA_LONG);
                 checkStatus((int) FN_STREAM_CREATE_PAIR.invokeExact(
@@ -840,23 +977,25 @@ public final class CantusNative {
         }
 
         public byte[] seal(byte[] plaintext, byte padding) {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 MemorySegment outBuf = arena.allocate(BUFFER_LAYOUT);
                 checkStatus((int) FN_STREAM_SEAL.invokeExact(
                     raw(), copyBytes(arena, plaintext), (long) plaintext.length, padding, outBuf
                 ));
                 return takeAndFree(outBuf);
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+            finally { Reference.reachabilityFence(this); }
         }
 
         public byte[] open(byte[] envelope) {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 MemorySegment outBuf = arena.allocate(BUFFER_LAYOUT);
                 checkStatus((int) FN_STREAM_OPEN.invokeExact(
                     raw(), copyBytes(arena, envelope), (long) envelope.length, outBuf
                 ));
                 return takeAndFree(outBuf);
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+            finally { Reference.reachabilityFence(this); }
         }
     }
 
@@ -872,17 +1011,38 @@ public final class CantusNative {
         private ClefService(long handle) { super(handle); }
 
         public static ClefService createInMemory(boolean fastTestKdf) {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 MemorySegment out = arena.allocate(ValueLayout.JAVA_LONG);
                 checkStatus((int) FN_CLEF_NEW_MEMORY.invokeExact(fastTestKdf ? (byte) 1 : (byte) 0, out));
                 return new ClefService(out.get(ValueLayout.JAVA_LONG, 0));
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
         }
 
+        /**
+         * Opens a persistent SQLite-backed service whose sidecar key file ({@code dbPath + ".keys"},
+         * holding the signing key, TOTP sealing key and OPAQUE setup) is sealed under
+         * {@code passphrase}. A missing sidecar is created sealed; an existing one must unseal
+         * with the same non-empty passphrase, otherwise a {@link CantusException} is thrown.
+         */
+        public static ClefService openSqliteSealed(String dbPath, String passphrase, boolean fastTestKdf) {
+            byte[] db = dbPath.getBytes(StandardCharsets.UTF_8);
+            byte[] pb = passphrase.getBytes(StandardCharsets.UTF_8);
+            try (Arena arena = new WipingArena()) {
+                MemorySegment out = arena.allocate(ValueLayout.JAVA_LONG);
+                checkStatus((int) FN_CLEF_OPEN_SQLITE_SEALED.invokeExact(
+                    copyBytes(arena, db), (long) db.length,
+                    copyBytes(arena, pb), (long) pb.length,
+                    fastTestKdf ? (byte) 1 : (byte) 0, out
+                ));
+                return new ClefService(out.get(ValueLayout.JAVA_LONG, 0));
+            } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+            finally { java.util.Arrays.fill(pb, (byte) 0); }
+        }
+
         public RegisteredUser registerUser(byte[] opusId, byte[] octaveId, String username, String password, long nowMs) {
             byte[] ub = username.getBytes(StandardCharsets.UTF_8);
             byte[] pb = password.getBytes(StandardCharsets.UTF_8);
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 MemorySegment pbSeg = copyBytes(arena, pb);
                 MemorySegment uidOut = arena.allocate(16);
                 MemorySegment mkOut = arena.allocate(ValueLayout.JAVA_LONG);
@@ -903,13 +1063,22 @@ public final class CantusNative {
                     }
                 }
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
-            finally { java.util.Arrays.fill(pb, (byte) 0); }
+            finally { java.util.Arrays.fill(pb, (byte) 0); Reference.reachabilityFence(this); }
         }
 
         public LoginSession loginPassword(byte[] opusId, String username, String password, long nowMs) {
+            return loginPassword(opusId, username, password, nowMs, null);
+        }
+
+        /**
+         * Password login for accounts with TOTP enabled: {@code totpCode} is the current code, or
+         * {@code null} to send no code.
+         */
+        public LoginSession loginPassword(byte[] opusId, String username, String password, long nowMs, Integer totpCode) {
+            long totpArg = totpArg(totpCode);
             byte[] ub = username.getBytes(StandardCharsets.UTF_8);
             byte[] pb = password.getBytes(StandardCharsets.UTF_8);
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 MemorySegment pbSeg = copyBytes(arena, pb);
                 MemorySegment tokBuf = arena.allocate(BUFFER_LAYOUT);
                 MemorySegment mkOut = arena.allocate(ValueLayout.JAVA_LONG);
@@ -918,7 +1087,7 @@ public final class CantusNative {
                         raw(), copyId16(arena, opusId),
                         copyBytes(arena, ub), (long) ub.length,
                         pbSeg, (long) pb.length,
-                        -1L, nowMs, tokBuf, mkOut
+                        totpArg, nowMs, tokBuf, mkOut
                     ));
                     return new LoginSession(takeAndFree(tokBuf), new MasterKey(mkOut.get(ValueLayout.JAVA_LONG, 0)));
                 } finally {
@@ -927,17 +1096,18 @@ public final class CantusNative {
                     }
                 }
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
-            finally { java.util.Arrays.fill(pb, (byte) 0); }
+            finally { java.util.Arrays.fill(pb, (byte) 0); Reference.reachabilityFence(this); }
         }
 
         public byte[] verifyToken(byte[] tokenBytes, long nowMs) {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 MemorySegment uidOut = arena.allocate(16);
                 checkStatus((int) FN_CLEF_VERIFY_TOKEN.invokeExact(
                     raw(), copyBytes(arena, tokenBytes), (long) tokenBytes.length, nowMs, uidOut
                 ));
                 return uidOut.toArray(ValueLayout.JAVA_BYTE);
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+            finally { Reference.reachabilityFence(this); }
         }
     }
 
@@ -945,7 +1115,7 @@ public final class CantusNative {
         private BlindRelay(long handle) { super(handle); }
 
         public static BlindRelay create() {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 MemorySegment out = arena.allocate(ValueLayout.JAVA_LONG);
                 checkStatus((int) FN_CADENCE_RELAY_NEW.invokeExact(out));
                 return new BlindRelay(out.get(ValueLayout.JAVA_LONG, 0));
@@ -957,7 +1127,7 @@ public final class CantusNative {
         private CadenceEngine(long handle) { super(handle); }
 
         public static CadenceEngine createInMemory(byte[] opusId, byte[] octaveId, byte[] deviceId, long nowMs) {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 MemorySegment out = arena.allocate(ValueLayout.JAVA_LONG);
                 checkStatus((int) FN_CADENCE_NEW_MEMORY.invokeExact(
                     copyId16(arena, opusId), copyId16(arena, octaveId), copyId16(arena, deviceId), nowMs, out
@@ -967,7 +1137,7 @@ public final class CantusNative {
         }
 
         public void setTextField(AppKey ak, byte[] recId, String col, String field, String val, long nowMs) {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 byte[] cb = col.getBytes(StandardCharsets.UTF_8);
                 byte[] fb = field.getBytes(StandardCharsets.UTF_8);
                 byte[] vb = val.getBytes(StandardCharsets.UTF_8);
@@ -978,10 +1148,11 @@ public final class CantusNative {
                     copyBytes(arena, vb), (long) vb.length, nowMs
                 ));
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+            finally { Reference.reachabilityFence(this); Reference.reachabilityFence(ak); }
         }
 
         public String getTextField(AppKey ak, byte[] recId, String field) {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 byte[] fb = field.getBytes(StandardCharsets.UTF_8);
                 MemorySegment outBuf = arena.allocate(BUFFER_LAYOUT);
                 checkStatus((int) FN_CADENCE_GET_TEXT.invokeExact(
@@ -990,10 +1161,11 @@ public final class CantusNative {
                 ));
                 return new String(takeAndFree(outBuf), StandardCharsets.UTF_8);
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+            finally { Reference.reachabilityFence(this); Reference.reachabilityFence(ak); }
         }
 
         public void insertCollabText(AppKey ak, byte[] recId, String col, String field, long pos, String text, long nowMs) {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 byte[] cb = col.getBytes(StandardCharsets.UTF_8);
                 byte[] fb = field.getBytes(StandardCharsets.UTF_8);
                 byte[] tb = text.getBytes(StandardCharsets.UTF_8);
@@ -1004,45 +1176,50 @@ public final class CantusNative {
                     pos, copyBytes(arena, tb), (long) tb.length, nowMs
                 ));
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+            finally { Reference.reachabilityFence(this); Reference.reachabilityFence(ak); }
         }
 
         public void softDelete(AppKey ak, byte[] recId, String col, long nowMs) {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 byte[] cb = col.getBytes(StandardCharsets.UTF_8);
                 checkStatus((int) FN_CADENCE_SOFT_DELETE.invokeExact(
                     raw(), ak.raw(), copyId16(arena, recId), copyBytes(arena, cb), (long) cb.length, nowMs
                 ));
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+            finally { Reference.reachabilityFence(this); Reference.reachabilityFence(ak); }
         }
 
         public void restore(AppKey ak, byte[] recId, String col, long nowMs) {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 byte[] cb = col.getBytes(StandardCharsets.UTF_8);
                 checkStatus((int) FN_CADENCE_RESTORE.invokeExact(
                     raw(), ak.raw(), copyId16(arena, recId), copyBytes(arena, cb), (long) cb.length, nowMs
                 ));
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+            finally { Reference.reachabilityFence(this); Reference.reachabilityFence(ak); }
         }
 
         public void shred(AppKey ak, byte[] recId, String col, long nowMs) {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 byte[] cb = col.getBytes(StandardCharsets.UTF_8);
                 checkStatus((int) FN_CADENCE_SHRED.invokeExact(
                     raw(), ak.raw(), copyId16(arena, recId), copyBytes(arena, cb), (long) cb.length, nowMs
                 ));
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+            finally { Reference.reachabilityFence(this); Reference.reachabilityFence(ak); }
         }
 
         public int recordStatus(AppKey ak, byte[] recId) {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 MemorySegment out = arena.allocate(ValueLayout.JAVA_BYTE);
                 checkStatus((int) FN_CADENCE_STATUS.invokeExact(raw(), ak.raw(), copyId16(arena, recId), out));
                 return Byte.toUnsignedInt(out.get(ValueLayout.JAVA_BYTE, 0));
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+            finally { Reference.reachabilityFence(this); Reference.reachabilityFence(ak); }
         }
 
         public void syncWith(BlindRelay relay, String cursor, AppKey ak, long nowMs) {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 byte[] cb = cursor.getBytes(StandardCharsets.UTF_8);
                 MemorySegment pushed = arena.allocate(ValueLayout.JAVA_LONG);
                 MemorySegment applied = arena.allocate(ValueLayout.JAVA_LONG);
@@ -1050,10 +1227,11 @@ public final class CantusNative {
                     raw(), relay.raw(), copyBytes(arena, cb), (long) cb.length, ak.raw(), nowMs, pushed, applied
                 ));
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+            finally { Reference.reachabilityFence(this); Reference.reachabilityFence(relay); Reference.reachabilityFence(ak); }
         }
 
         public long[] SyncWithEcho(EchoClient client, String cursor, AppKey ak, long nowMs) {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 byte[] cb = cursor.getBytes(StandardCharsets.UTF_8);
                 MemorySegment pushed = arena.allocate(ValueLayout.JAVA_LONG);
                 MemorySegment applied = arena.allocate(ValueLayout.JAVA_LONG);
@@ -1062,6 +1240,7 @@ public final class CantusNative {
                 ));
                 return new long[] { pushed.get(ValueLayout.JAVA_LONG, 0), applied.get(ValueLayout.JAVA_LONG, 0) };
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+            finally { Reference.reachabilityFence(this); Reference.reachabilityFence(client); Reference.reachabilityFence(ak); }
         }
     }
 
@@ -1076,7 +1255,7 @@ public final class CantusNative {
         }
 
         public static EchoServer startInMemory(String bindAddr) {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 byte[] bb = bindAddr.getBytes(StandardCharsets.UTF_8);
                 MemorySegment outH = arena.allocate(ValueLayout.JAVA_LONG);
                 MemorySegment addrBuf = arena.allocate(BUFFER_LAYOUT);
@@ -1091,6 +1270,18 @@ public final class CantusNative {
 
         public String localAddr() { return localAddr; }
         public byte[] nodeVerifyingKey() { return nodeVerifyingKey.clone(); }
+
+        /** Mints a single-use 32-byte invite for registering one user into the given Opus and Octave. */
+        public byte[] issueRegistrationInvite(byte[] opusId, byte[] octaveId, long ttlMs) {
+            try (Arena arena = new WipingArena()) {
+                MemorySegment out = arena.allocate(32);
+                checkStatus((int) FN_ECHO_ISSUE_INVITE.invokeExact(
+                    raw(), copyId16(arena, opusId), copyId16(arena, octaveId), ttlMs, out
+                ));
+                return out.toArray(ValueLayout.JAVA_BYTE);
+            } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+            finally { Reference.reachabilityFence(this); }
+        }
     }
 
     public static final class EchoClient extends ManagedHandle {
@@ -1101,7 +1292,7 @@ public final class CantusNative {
             if (expectedNodeVk.length != 32) {
                 throw new IllegalArgumentException("Expected verifying key must be 32 bytes");
             }
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 byte[] ab = addr.getBytes(StandardCharsets.UTF_8);
                 MemorySegment vkSeg = copyBytes(arena, expectedNodeVk);
                 MemorySegment outH = arena.allocate(ValueLayout.JAVA_LONG);
@@ -1113,18 +1304,31 @@ public final class CantusNative {
         }
 
         public String serverVersion() {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 MemorySegment outBuf = arena.allocate(BUFFER_LAYOUT);
                 checkStatus((int) FN_ECHO_SERVER_VER.invokeExact(raw(), outBuf));
                 return new String(takeAndFree(outBuf), StandardCharsets.UTF_8);
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+            finally { Reference.reachabilityFence(this); }
         }
 
         public RegisteredUser registerUser(byte[] opusId, byte[] octaveId, String username, String password, long nowMs) {
+            return registerUser(opusId, octaveId, username, password, null, nowMs);
+        }
+
+        /**
+         * Registers a user presenting a single-use 32-byte registration invite ({@code null} sends none).
+         * An invite-only relay requires one, and it is the only way to join an existing Octave.
+         */
+        public RegisteredUser registerUser(byte[] opusId, byte[] octaveId, String username, String password, byte[] invite, long nowMs) {
+            if (invite != null && invite.length != 32) {
+                throw new IllegalArgumentException("Invite must be 32 bytes");
+            }
             byte[] ub = username.getBytes(StandardCharsets.UTF_8);
             byte[] pb = password.getBytes(StandardCharsets.UTF_8);
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 MemorySegment pbSeg = copyBytes(arena, pb);
+                MemorySegment inviteSeg = invite == null ? MemorySegment.NULL : copyBytes(arena, invite);
                 MemorySegment uidOut = arena.allocate(16);
                 MemorySegment mkOut = arena.allocate(ValueLayout.JAVA_LONG);
                 MemorySegment kitBuf = arena.allocate(BUFFER_LAYOUT);
@@ -1133,7 +1337,7 @@ public final class CantusNative {
                         raw(), copyId16(arena, opusId), copyId16(arena, octaveId),
                         copyBytes(arena, ub), (long) ub.length,
                         pbSeg, (long) pb.length,
-                        nowMs, uidOut, mkOut, kitBuf
+                        inviteSeg, nowMs, uidOut, mkOut, kitBuf
                     ));
                     return new RegisteredUser(
                         uidOut.toArray(ValueLayout.JAVA_BYTE),
@@ -1146,13 +1350,22 @@ public final class CantusNative {
                     }
                 }
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
-            finally { java.util.Arrays.fill(pb, (byte) 0); }
+            finally { java.util.Arrays.fill(pb, (byte) 0); Reference.reachabilityFence(this); }
         }
 
         public LoginSession loginPassword(byte[] opusId, String username, String password) {
+            return loginPassword(opusId, username, password, null);
+        }
+
+        /**
+         * Password login for accounts with TOTP enabled: {@code totpCode} is the current code, or
+         * {@code null} to send no code.
+         */
+        public LoginSession loginPassword(byte[] opusId, String username, String password, Integer totpCode) {
+            long totpArg = totpArg(totpCode);
             byte[] ub = username.getBytes(StandardCharsets.UTF_8);
             byte[] pb = password.getBytes(StandardCharsets.UTF_8);
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 MemorySegment pbSeg = copyBytes(arena, pb);
                 MemorySegment tokBuf = arena.allocate(BUFFER_LAYOUT);
                 MemorySegment mkOut = arena.allocate(ValueLayout.JAVA_LONG);
@@ -1161,7 +1374,7 @@ public final class CantusNative {
                         raw(), copyId16(arena, opusId),
                         copyBytes(arena, ub), (long) ub.length,
                         pbSeg, (long) pb.length,
-                        -1L, tokBuf, mkOut
+                        totpArg, tokBuf, mkOut
                     ));
                     return new LoginSession(takeAndFree(tokBuf), new MasterKey(mkOut.get(ValueLayout.JAVA_LONG, 0)));
                 } finally {
@@ -1170,15 +1383,16 @@ public final class CantusNative {
                     }
                 }
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
-            finally { java.util.Arrays.fill(pb, (byte) 0); }
+            finally { java.util.Arrays.fill(pb, (byte) 0); Reference.reachabilityFence(this); }
         }
 
         public void authenticate(byte[] tokenBytes) {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 checkStatus((int) FN_ECHO_AUTH.invokeExact(
                     raw(), copyBytes(arena, tokenBytes), (long) tokenBytes.length
                 ));
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+            finally { Reference.reachabilityFence(this); }
         }
     }
 
@@ -1197,7 +1411,7 @@ public final class CantusNative {
         public static LocalIpcServer startUnlocked(
             MasterKey masterKey, byte[] opusId, byte[] octaveId, byte[] userId, long nowMs, long ttlMs
         ) {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 MemorySegment outH = arena.allocate(ValueLayout.JAVA_LONG);
                 MemorySegment descBuf = arena.allocate(BUFFER_LAYOUT);
                 checkStatus((int) FN_IPC_SERVER_START.invokeExact(
@@ -1207,6 +1421,7 @@ public final class CantusNative {
                 ));
                 return new LocalIpcServer(outH.get(ValueLayout.JAVA_LONG, 0), takeAndFree(descBuf));
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+            finally { Reference.reachabilityFence(masterKey); }
         }
 
         public byte[] takeControllerDescriptor() {
@@ -1220,7 +1435,7 @@ public final class CantusNative {
         }
 
         public byte[] issueAppDescriptor(String appId) {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 byte[] ab = appId.getBytes(StandardCharsets.UTF_8);
                 MemorySegment descBuf = arena.allocate(BUFFER_LAYOUT);
                 checkStatus((int) FN_IPC_ISSUE_APP_DESC.invokeExact(
@@ -1228,10 +1443,11 @@ public final class CantusNative {
                 ));
                 return takeAndFree(descBuf);
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+            finally { Reference.reachabilityFence(this); }
         }
 
         public boolean revokeAppToken(String appId) {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 byte[] ab = appId.getBytes(StandardCharsets.UTF_8);
                 MemorySegment outRevoked = arena.allocate(ValueLayout.JAVA_BYTE);
                 checkStatus((int) FN_IPC_REVOKE_APP_TOKEN.invokeExact(
@@ -1239,6 +1455,7 @@ public final class CantusNative {
                 ));
                 return outRevoked.get(ValueLayout.JAVA_BYTE, 0) != 0;
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+            finally { Reference.reachabilityFence(this); }
         }
 
         @Override
@@ -1255,7 +1472,7 @@ public final class CantusNative {
         private LocalIpcClient(long handle) { super(handle); }
 
         public static LocalIpcClient connect(byte[] descriptorBytes) {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 MemorySegment outH = arena.allocate(ValueLayout.JAVA_LONG);
                 checkStatus((int) FN_IPC_CLIENT_CONNECT.invokeExact(
                     copyBytes(arena, descriptorBytes), (long) descriptorBytes.length, outH
@@ -1265,7 +1482,7 @@ public final class CantusNative {
         }
 
         public AppSessionGrant requestAppKey(String appId, long nowMs) {
-            try (Arena arena = Arena.ofConfined()) {
+            try (Arena arena = new WipingArena()) {
                 byte[] ab = appId.getBytes(StandardCharsets.UTF_8);
                 MemorySegment akOut = arena.allocate(ValueLayout.JAVA_LONG);
                 MemorySegment tokBuf = arena.allocate(BUFFER_LAYOUT);
@@ -1274,12 +1491,14 @@ public final class CantusNative {
                 ));
                 return new AppSessionGrant(new AppKey(akOut.get(ValueLayout.JAVA_LONG, 0)), takeAndFree(tokBuf));
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+            finally { Reference.reachabilityFence(this); }
         }
 
         public void lock() {
             try {
                 checkStatus((int) FN_IPC_CLIENT_LOCK.invokeExact(raw()));
             } catch (CantusException ex) { throw ex; } catch (Throwable t) { throw new RuntimeException(t); }
+            finally { Reference.reachabilityFence(this); }
         }
     }
 }

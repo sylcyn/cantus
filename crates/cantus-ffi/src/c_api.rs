@@ -200,13 +200,30 @@ pub extern "C" fn cantus_version_four_part(out_buf: *mut CantusBuffer) -> i32 {
     })
 }
 
+/// Suffix appended to the version display string by builds compiled with the `fast-test-kdf`
+/// Cargo feature, so a deployment can detect (and refuse to ship) a test build.
+pub const FAST_TEST_KDF_MARKER: &str = " [fast-test-kdf]";
+
+fn version_display_string() -> String {
+    let mut text = cantus_tonic::version_info().to_string();
+    if cfg!(feature = "fast-test-kdf") {
+        text.push_str(FAST_TEST_KDF_MARKER);
+    }
+    text
+}
+
 /// Writes the full version display string (e.g., `"0.1.0.6 (115ae693ba28)"`) into `out_buf`.
+///
+/// A library compiled with the test-only `fast-test-kdf` Cargo feature (which lets callers opt
+/// into weak `Argon2id` parameters) appends `" [fast-test-kdf]"`; production builds never do.
 #[unsafe(no_mangle)]
 pub extern "C" fn cantus_version_info_string(out_buf: *mut CantusBuffer) -> i32 {
     run_ffi(|| {
         ensure_out_ptr(out_buf)?;
-        let text = cantus_tonic::version_info().to_string();
-        write_out(out_buf, CantusBuffer::from_vec(text.into_bytes()))
+        write_out(
+            out_buf,
+            CantusBuffer::from_vec(version_display_string().into_bytes()),
+        )
     })
 }
 
@@ -387,14 +404,14 @@ pub extern "C" fn cantus_recovery_kit_create_and_wrap(
         write_out(out_wrapped, CantusBuffer::empty())?;
 
         let kit = RecoveryKit::generate().map_err(map_fermata_err)?;
-        let printable = kit.to_printable();
+        let printable = kit.to_printable_secret();
         let wrapped = arena::with_master_key(master_handle, |umk| kit.wrap_master_key(umk))
             .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))?
             .map_err(map_fermata_err)?;
 
         write_out(
             out_printable_utf8,
-            CantusBuffer::from_vec(printable.into_bytes()),
+            CantusBuffer::from_vec(printable.as_slice().to_vec()),
         )?;
         write_out(out_wrapped, CantusBuffer::from_vec(wrapped))
     })
@@ -472,6 +489,9 @@ pub extern "C" fn cantus_keysig_revoke_user_role(
 /// Adds a dynamic RBAC/ABAC policy statement scoped to `role`, `action`, and `resource_type`.
 ///
 /// `allow`: `1` = `Effect::Allow`, `0` = `Effect::Deny` (Explicit Deny always wins).
+///
+/// Fails with `InvalidArgument`, leaving the engine unchanged, when a policy with the same
+/// `policy_id` is already present; an existing policy is never replaced.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn cantus_keysig_add_role_policy(
@@ -507,10 +527,9 @@ pub extern "C" fn cantus_keysig_add_role_policy(
             stmt = stmt.when(Condition::OctaveMatchesResource);
         }
 
-        arena::with_policy_engine_mut(engine_handle, |eng| {
-            eng.add_policy(stmt);
-        })
-        .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))
+        arena::with_policy_engine_mut(engine_handle, |eng| eng.try_add_policy(stmt))
+            .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))?
+            .map_err(|e| (CantusStatus::InvalidArgument, e.to_string()))
     })
 }
 
@@ -557,6 +576,78 @@ pub extern "C" fn cantus_keysig_evaluate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_string_marks_fast_test_kdf_builds_and_only_those() {
+        let text = version_display_string();
+        assert!(text.starts_with(&cantus_tonic::version_info().to_string()));
+        assert_eq!(
+            text.ends_with(FAST_TEST_KDF_MARKER),
+            cfg!(feature = "fast-test-kdf")
+        );
+        assert_eq!(
+            text.contains("fast-test-kdf"),
+            cfg!(feature = "fast-test-kdf")
+        );
+
+        let mut buf = CantusBuffer::empty();
+        assert_eq!(cantus_version_info_string(&raw mut buf), 0);
+        assert_eq!(buf.len, text.len());
+        cantus_buffer_free(&raw mut buf);
+    }
+
+    #[test]
+    fn keysig_add_role_policy_rejects_a_duplicate_policy_id() {
+        let add = |engine, allow| {
+            cantus_keysig_add_role_policy(
+                engine,
+                b"rule-1".as_ptr(),
+                6,
+                allow,
+                b"editor".as_ptr(),
+                6,
+                b"docs:edit".as_ptr(),
+                9,
+                b"document".as_ptr(),
+                8,
+                0,
+            )
+        };
+        let evaluate = |engine| {
+            let id = [0x11u8; 16];
+            let mut allowed = 0xffu8;
+            let status = cantus_keysig_evaluate(
+                engine,
+                id.as_ptr(),
+                id.as_ptr(),
+                id.as_ptr(),
+                b"docs:edit".as_ptr(),
+                9,
+                b"document".as_ptr(),
+                8,
+                b"doc-1".as_ptr(),
+                5,
+                id.as_ptr(),
+                &raw mut allowed,
+            );
+            (status, allowed)
+        };
+
+        let mut engine = 0;
+        assert_eq!(cantus_keysig_new(&raw mut engine), 0);
+        let user = [0x11u8; 16];
+        assert_eq!(
+            cantus_keysig_assign_user_role(engine, user.as_ptr(), b"editor".as_ptr(), 6),
+            0
+        );
+        assert_eq!(add(engine, 0), 0);
+        assert_eq!(evaluate(engine), (0, 0));
+
+        // Reusing the id must not turn the stored Deny into an Allow.
+        assert_eq!(add(engine, 1), CantusStatus::InvalidArgument as i32);
+        assert_eq!(evaluate(engine), (0, 0));
+        assert_eq!(cantus_handle_free(engine), 0);
+    }
 
     #[test]
     fn metadata_and_last_error_reject_null_out_buf_without_allocating() {

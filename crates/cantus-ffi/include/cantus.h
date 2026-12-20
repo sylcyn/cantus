@@ -43,6 +43,9 @@ typedef struct CantusBuffer {
 /* Diagnostics & memory ownership */
 uint32_t cantus_abi_version(void);
 int32_t cantus_version_four_part(CantusBuffer *out_buf);
+/* Full version display string. A library compiled with the test-only `fast-test-kdf` Cargo
+ * feature appends " [fast-test-kdf]"; production builds never do, so a deployment can check for
+ * that marker and refuse to run a test build. */
 int32_t cantus_version_info_string(CantusBuffer *out_buf);
 int32_t cantus_last_error(CantusBuffer *out_buf);
 void cantus_buffer_free(CantusBuffer *buf);
@@ -112,6 +115,8 @@ int32_t cantus_keysig_revoke_user_role(
     const uint8_t *role_ptr,
     size_t role_len
 );
+/* Fails with CANTUS_INVALID_ARGUMENT, leaving the engine unchanged, when policy_id is
+ * already in use; an existing policy is never replaced. */
 int32_t cantus_keysig_add_role_policy(
     uint64_t engine_handle,
     const uint8_t *policy_id_ptr,
@@ -164,9 +169,24 @@ int32_t cantus_stream_open(
 
 /* Clef Zero-Knowledge Identity Service */
 int32_t cantus_clef_new_memory(uint8_t fast_test_kdf, uint64_t *out_clef_handle);
+/* Persists the authority signing key, TOTP sealing key and OPAQUE server setup in the sidecar
+ * file `<db_path>.keys`. That file is PLAINTEXT, protected only by owner-only file permissions;
+ * use cantus_clef_open_sqlite_sealed to keep it encrypted. */
 int32_t cantus_clef_open_sqlite(
     const uint8_t *db_path_ptr,
     size_t db_path_len,
+    uint8_t fast_test_kdf,
+    uint64_t *out_clef_handle
+);
+/* Like cantus_clef_open_sqlite, but `<db_path>.keys` is sealed under `passphrase` (Argon2id +
+ * Fermata Vault envelope). A missing sidecar is created sealed; an existing one must unseal with
+ * the same non-empty passphrase, so a wrong passphrase or a plaintext sidecar fails and no handle
+ * is created. The passphrase is read in place and never copied; wipe your buffer afterwards. */
+int32_t cantus_clef_open_sqlite_sealed(
+    const uint8_t *db_path_ptr,
+    size_t db_path_len,
+    const uint8_t *passphrase_ptr,
+    size_t passphrase_len,
     uint8_t fast_test_kdf,
     uint64_t *out_clef_handle
 );
@@ -284,6 +304,8 @@ int32_t cantus_cadence_record_status(
     const uint8_t *record_id_16,
     uint8_t *out_status
 );
+/* Both sync calls repeat while more remote ops are pending (at most 64 rounds) and report the
+ * summed pushed / applied counts. */
 int32_t cantus_cadence_sync_with_relay(
     uint64_t cadence_handle,
     uint64_t relay_handle,
@@ -313,6 +335,16 @@ int32_t cantus_echo_client_server_version(
     uint64_t client_handle,
     CantusBuffer *out_version_utf8
 );
+/* Mints a single-use 32-byte registration invite on an in-process Echo server, bound to
+ * (opus, octave) and valid for ttl_ms. */
+int32_t cantus_echo_issue_registration_invite(
+    uint64_t echo_handle,
+    const uint8_t *opus_id_16,
+    const uint8_t *octave_id_16,
+    uint64_t ttl_ms,
+    uint8_t *out_invite_32
+);
+/* Presents no invite: succeeds only where the relay admits the registration without one. */
 int32_t cantus_echo_client_register_user(
     uint64_t client_handle,
     const uint8_t *opus_id_16,
@@ -321,6 +353,22 @@ int32_t cantus_echo_client_register_user(
     size_t username_len,
     const uint8_t *password_ptr,
     size_t password_len,
+    uint64_t now_ms,
+    uint8_t *out_user_id_16,
+    uint64_t *out_master_handle,
+    CantusBuffer *out_recovery_kit_utf8
+);
+/* Same, presenting the single-use invite at invite_32_nullable (NULL presents none). An invite is
+ * required by an invite-only relay and is the only way to join an existing Octave. */
+int32_t cantus_echo_client_register_user_with_invite(
+    uint64_t client_handle,
+    const uint8_t *opus_id_16,
+    const uint8_t *octave_id_16,
+    const uint8_t *username_ptr,
+    size_t username_len,
+    const uint8_t *password_ptr,
+    size_t password_len,
+    const uint8_t *invite_32_nullable,
     uint64_t now_ms,
     uint8_t *out_user_id_16,
     uint64_t *out_master_handle,
