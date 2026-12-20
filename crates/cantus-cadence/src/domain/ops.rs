@@ -23,6 +23,10 @@ const KIND_RESTORE: u8 = 0x04;
 const KIND_SHRED: u8 = 0x05;
 const MAX_TEXT_OPS_PER_DELTA: usize = 65_536;
 
+/// Maximum sealed size in bytes of one [`EncryptedOpEnvelope`] payload (8 MiB), kept well under
+/// the 16 MiB wire frame so every op a device creates can also be pushed and pulled.
+pub const MAX_OP_ENVELOPE_BYTES: usize = 8 * 1024 * 1024;
+
 /// Deterministic 16-byte unique identifier for one replicated CRDT operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OpId([u8; 16]);
@@ -151,6 +155,12 @@ impl SyncOp {
             SyncOpKind::TextDelta { field, ops } => {
                 enc.write_u8(KIND_TEXT_DELTA);
                 enc.write_str(field)?;
+                if ops.len() > MAX_TEXT_OPS_PER_DELTA {
+                    return Err(CadenceError::OpTooLarge {
+                        len: ops.len(),
+                        max: MAX_TEXT_OPS_PER_DELTA,
+                    });
+                }
                 let count = u32::try_from(ops.len()).map_err(|_| CadenceError::InvalidOperation)?;
                 enc.write_array_header(count);
                 for op in ops {
@@ -172,7 +182,7 @@ impl SyncOp {
         }
         let op_version = dec.read_u8()?;
         if op_version != OP_VERSION_V1 && op_version != OP_VERSION_V2 {
-            return Err(CadenceError::InvalidOperation);
+            return Err(CadenceError::UnsupportedOpVersion);
         }
         let opus_id = OpusId::from_bytes(dec.read_id16()?);
         let octave_id = OctaveId::from_bytes(dec.read_id16()?);
@@ -187,7 +197,7 @@ impl SyncOp {
                 let policy = match dec.read_u8()? {
                     1 => ConflictPolicy::LastWriteWins,
                     2 => ConflictPolicy::PreserveConflicts,
-                    _ => return Err(CadenceError::InvalidOperation),
+                    _ => return Err(CadenceError::UnsupportedOpVersion),
                 };
                 let resolve_conflicts = dec.read_bool()?;
                 let base_hlc = if op_version == OP_VERSION_V2 && dec.read_bool()? {
@@ -219,7 +229,7 @@ impl SyncOp {
             KIND_SOFT_DELETE => SyncOpKind::SoftDelete,
             KIND_RESTORE => SyncOpKind::RestoreFromTrash,
             KIND_SHRED => SyncOpKind::ShredRecord,
-            _ => return Err(CadenceError::InvalidOperation),
+            _ => return Err(CadenceError::UnsupportedOpVersion),
         };
         dec.finish()?;
 
@@ -252,6 +262,13 @@ impl SyncOp {
         let fermata_envelope =
             VaultEnvelope::seal(&ctx, &raw, &[VaultRecipient::Epoch(epoch_key)], padding);
         cantus_tonic::secret::zeroize_slice(&mut raw);
+        let fermata_envelope = fermata_envelope?;
+        if fermata_envelope.len() > MAX_OP_ENVELOPE_BYTES {
+            return Err(CadenceError::OpTooLarge {
+                len: fermata_envelope.len(),
+                max: MAX_OP_ENVELOPE_BYTES,
+            });
+        }
 
         Ok(EncryptedOpEnvelope {
             op_id,
@@ -260,7 +277,7 @@ impl SyncOp {
             record_id: self.record_id,
             device_id: self.hlc.device_id,
             hlc: self.hlc,
-            fermata_envelope: fermata_envelope?,
+            fermata_envelope,
             server_seq: None,
             is_shred,
         })
@@ -314,7 +331,10 @@ impl EncryptedOpEnvelope {
             return Err(CadenceError::InvalidOperation);
         }
         let op = op?;
-        if matches!(op.kind, SyncOpKind::ShredRecord) != self.is_shred {
+        // A flagged envelope must carry a shred (relays purge on the flag). An unflagged shred is
+        // an envelope sealed before the flag existed: it authenticated under the flag-free AAD
+        // above and stays valid.
+        if self.is_shred && !matches!(op.kind, SyncOpKind::ShredRecord) {
             return Err(CadenceError::InvalidOperation);
         }
         Ok(op)

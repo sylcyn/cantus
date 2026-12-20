@@ -40,6 +40,29 @@ pub enum CadenceError {
     /// registered in the engine's historical keyring; the op is quarantined and applies once the
     /// key is added.
     LocalSnapshotKeyMissing,
+    /// An authenticated op (or a value inside it) uses an op version, op kind, or value tag this
+    /// build does not understand, typically because a newer peer wrote it. Remote ops failing
+    /// this way are quarantined and apply after the local build is upgraded.
+    UnsupportedOpVersion,
+    /// A remote op was sealed under a retired (historical) epoch key outside the acceptance
+    /// policy registered for that key. The op is quarantined, never dropped: widen the policy
+    /// (e.g. [`crate::CadenceEngine::add_historical_key_with_seq_cutoff`]) to accept it or
+    /// discard it explicitly.
+    RetiredKeyWrite,
+    /// A single op is too large to seal and transmit (`len` bytes or text ops, `max` permitted).
+    OpTooLarge {
+        /// Actual size of the offending op.
+        len: usize,
+        /// Maximum permitted size.
+        max: usize,
+    },
+    /// A record's encrypted snapshot would exceed the size that can be sealed and stored.
+    RecordTooLarge {
+        /// Sealed snapshot size in bytes (`0` when the snapshot could not be sealed at all).
+        len: usize,
+        /// Maximum permitted sealed snapshot size in bytes.
+        max: usize,
+    },
 }
 
 impl From<TonicError> for CadenceError {
@@ -74,6 +97,21 @@ impl fmt::Display for CadenceError {
             }
             Self::LocalSnapshotKeyMissing => {
                 f.write_str("local snapshot key missing from historical keyring")
+            }
+            Self::UnsupportedOpVersion => {
+                f.write_str("op version, kind, or value tag not supported by this build")
+            }
+            Self::RetiredKeyWrite => {
+                f.write_str("remote op sealed under a retired epoch key outside its policy")
+            }
+            Self::OpTooLarge { len, max } => {
+                write!(f, "op size {len} exceeds maximum allowed {max}")
+            }
+            Self::RecordTooLarge { len, max } => {
+                write!(
+                    f,
+                    "record snapshot size {len} exceeds maximum allowed {max}"
+                )
             }
         }
     }

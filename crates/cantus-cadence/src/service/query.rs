@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use cantus_fermata::EpochKey;
 use cantus_tonic::{RecordFilter, RecordId};
 
-use crate::domain::entity::{CantusEntity, EntityReader, IntoFieldValue};
+use crate::domain::entity::{CantusEntity, IntoFieldValue};
 use crate::domain::record::{FieldValue, RecordState};
 use crate::error::CadenceError;
 use crate::ports::store::CadenceStore;
@@ -987,10 +987,11 @@ impl<'a, S: CadenceStore, T: CantusEntity> TypedQuery<'a, S, T> {
     /// Executes the query and hydrates every matching entity into `Vec<T>`.
     pub fn to_vec(self) -> Result<Vec<T>, CadenceError> {
         if self.entity_predicates.is_empty() {
+            let engine = self.inner.engine;
             let rows = self.inner.to_vec()?;
             let mut out = Vec::with_capacity(rows.len());
             for rec in &rows {
-                out.push(T::from_record(&EntityReader::new(rec))?);
+                out.push(engine.hydrate_entity(rec)?);
             }
             return Ok(out);
         }
@@ -1001,11 +1002,12 @@ impl<'a, S: CadenceStore, T: CantusEntity> TypedQuery<'a, S, T> {
         let mut inner = self.inner;
         inner.skip = 0;
         inner.take = None;
+        let engine = inner.engine;
         let rows = inner.to_vec()?;
 
         let mut hydrated = Vec::new();
         for rec in &rows {
-            let entity = T::from_record(&EntityReader::new(rec))?;
+            let entity: T = engine.hydrate_entity(rec)?;
             if self.entity_predicates.iter().all(|pred| pred(&entity)) {
                 hydrated.push(entity);
             }

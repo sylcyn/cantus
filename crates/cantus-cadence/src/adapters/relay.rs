@@ -13,7 +13,7 @@ use crate::domain::blobs::EncryptedBlobChunk;
 use crate::domain::ops::{EncryptedOpEnvelope, OpId};
 use crate::domain::presence::EncryptedPresenceFrame;
 use crate::error::CadenceError;
-use crate::ports::transport::SyncTransport;
+use crate::ports::transport::{SyncTransport, pull_budget_prefix_len};
 
 type ScopeKey = (OpusId, OctaveId);
 
@@ -145,13 +145,14 @@ impl SyncTransport for BlindRelayHub {
         let Some(log) = scopes.get(&(opus_id, octave_id)) else {
             return Ok(Vec::new());
         };
-        Ok(log
-            .ops
-            .iter()
-            .filter(|op| op.server_seq.is_some_and(|s| s > since_seq))
-            .take(limit)
-            .cloned()
-            .collect())
+        let pending = || {
+            log.ops
+                .iter()
+                .filter(|op| op.server_seq.is_some_and(|s| s > since_seq))
+                .take(limit)
+        };
+        let within_budget = pull_budget_prefix_len(pending());
+        Ok(pending().take(within_budget).cloned().collect())
     }
 
     fn broadcast_presence(&self, frame: &EncryptedPresenceFrame) -> Result<(), CadenceError> {

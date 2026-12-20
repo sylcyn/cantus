@@ -16,7 +16,7 @@ use cantus_fermata::{
 };
 use cantus_tonic::codec::{WireDecoder, WireEncoder};
 use cantus_tonic::secret::{ct_eq, zeroize_slice};
-use cantus_tonic::{OctaveId, OpusId, RecordFilter, RecordId, SecretBytes};
+use cantus_tonic::{Hlc, OctaveId, OpusId, RecordFilter, RecordId, SecretBytes};
 
 use crate::domain::blobs::EncryptedBlobChunk;
 use crate::domain::ops::SyncOp;
@@ -302,6 +302,7 @@ pub(crate) fn import_octave_archive<S: CadenceStore>(
     open_key: &ArchiveKey<'_>,
     target_epoch_key: &EpochKey,
     mode: ImportMode,
+    now_ms: u64,
 ) -> Result<ImportSummary, CadenceError> {
     if mode == ImportMode::RequireEmpty {
         let existing = engine
@@ -313,6 +314,9 @@ pub(crate) fn import_octave_archive<S: CadenceStore>(
     }
 
     let (header, frames) = parse_and_verify_outer(archive_bytes)?;
+    if header.octave_id != engine.octave_id() {
+        return Err(CadenceError::InvalidOperation);
+    }
     let derived_key = derive_archive_open_key(open_key, &header.key_mode)?;
     if frames.len() as u64 != header.frame_count {
         return Err(CadenceError::InvalidOperation);
@@ -343,6 +347,15 @@ pub(crate) fn import_octave_archive<S: CadenceStore>(
     if !saw_end {
         return Err(CadenceError::InvalidOperation);
     }
+
+    // Imported timestamps obey the same forward drift bound as remote ops and advance the local
+    // clock, so nothing in an archive can outrank every later local write. Checked before
+    // anything is stored.
+    let imported_hlcs = imported_ops
+        .iter()
+        .map(|op| op.hlc)
+        .chain(imported_records.iter().flat_map(record_hlcs));
+    engine.observe_imported_hlcs(imported_hlcs, now_ms)?;
 
     let mut merged_states = Vec::with_capacity(imported_records.len());
     let mut purges = Vec::new();
@@ -386,6 +399,21 @@ pub(crate) fn import_octave_archive<S: CadenceStore>(
         imported_ops: re_sealed_ops.len(),
         imported_blobs: imported_blobs.len(),
     })
+}
+
+/// Every timestamp of `rec` that takes part in conflict resolution.
+fn record_hlcs(rec: &RecordState) -> Vec<Hlc> {
+    let mut out = vec![rec.updated_at];
+    out.extend(rec.trashed_at);
+    out.extend(rec.restored_at);
+    out.extend(rec.shredded_at);
+    for cell in rec.fields.values() {
+        out.push(cell.updated_at);
+        out.extend(cell.resolved_at);
+        out.extend(cell.conflicts.iter().map(|c| c.hlc));
+        out.extend(cell.superseded.iter().copied());
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]

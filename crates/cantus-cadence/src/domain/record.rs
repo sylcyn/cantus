@@ -46,7 +46,7 @@ impl ConflictPolicy {
         match b {
             POLICY_LWW => Ok(Self::LastWriteWins),
             POLICY_PRESERVE_CONFLICTS => Ok(Self::PreserveConflicts),
-            _ => Err(CadenceError::InvalidOperation),
+            _ => Err(CadenceError::UnsupportedOpVersion),
         }
     }
 }
@@ -160,7 +160,7 @@ impl FieldValue {
             }
             VAL_TEXT_LIST => {
                 let count = dec.enter_array()? as usize;
-                let mut items = Vec::with_capacity(count);
+                let mut items = Vec::with_capacity(count.min(1_024));
                 for _ in 0..count {
                     items.push(dec.read_str()?.to_owned());
                 }
@@ -168,7 +168,7 @@ impl FieldValue {
                 Ok(Self::TextList(items))
             }
             VAL_FLOAT64 => Ok(Self::Float64Bits(dec.read_u64()?)),
-            _ => Err(CadenceError::InvalidOperation),
+            _ => Err(CadenceError::UnsupportedOpVersion),
         }
     }
 }
@@ -470,7 +470,7 @@ impl RecordState {
         let mut dec = WireDecoder::new(bytes);
         let ver = dec.read_u8()?;
         if ver != SNAPSHOT_SCHEMA_V1 && ver != SNAPSHOT_SCHEMA_V2 {
-            return Err(CadenceError::InvalidOperation);
+            return Err(CadenceError::UnsupportedOpVersion);
         }
         let record_id = RecordId::from_bytes(dec.read_id16()?);
         let opus_id = OpusId::from_bytes(dec.read_id16()?);
@@ -489,7 +489,7 @@ impl RecordState {
             let cell_hlc = dec.read_hlc()?;
             let policy = ConflictPolicy::from_u8(dec.read_u8()?)?;
             let c_count = dec.enter_array()? as usize;
-            let mut conflicts = Vec::with_capacity(c_count);
+            let mut conflicts = Vec::with_capacity(c_count.min(1_024));
             for _ in 0..c_count {
                 let c_hlc = dec.read_hlc()?;
                 let c_val = FieldValue::decode_with_snapshot_version(&mut dec, ver)?;
@@ -502,7 +502,7 @@ impl RecordState {
             let (resolved_at, superseded) = if ver == SNAPSHOT_SCHEMA_V2 {
                 let res = read_opt_hlc(&mut dec)?;
                 let s_count = dec.enter_array()? as usize;
-                let mut sup = Vec::with_capacity(s_count);
+                let mut sup = Vec::with_capacity(s_count.min(1_024));
                 for _ in 0..s_count {
                     sup.push(dec.read_hlc()?);
                 }

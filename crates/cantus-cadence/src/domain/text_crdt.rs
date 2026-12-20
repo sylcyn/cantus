@@ -107,7 +107,7 @@ impl TextOp {
                 let target = CharId::decode(dec)?;
                 Ok(Self::Delete { target })
             }
-            _ => Err(CadenceError::InvalidOperation),
+            _ => Err(CadenceError::UnsupportedOpVersion),
         }
     }
 }
@@ -342,7 +342,7 @@ impl TextCrdt {
     /// Decodes a legacy v1 [`TextCrdt`] state snapshot (node array only, empty pending buffers).
     pub fn decode_state_v1(dec: &mut WireDecoder<'_>) -> Result<Self, CadenceError> {
         let count = dec.enter_array()? as usize;
-        let mut nodes = Vec::with_capacity(count);
+        let mut nodes = Vec::with_capacity(count.min(1_024));
         for _ in 0..count {
             let id = CharId::decode(dec)?;
             let origin_left = if dec.read_bool()? {
@@ -373,7 +373,7 @@ impl TextCrdt {
         let mut base = Self::decode_state_v1(dec)?;
 
         let pend_ins_count = dec.enter_array()? as usize;
-        let mut pending_inserts = Vec::with_capacity(pend_ins_count);
+        let mut pending_inserts = Vec::with_capacity(pend_ins_count.min(1_024));
         for _ in 0..pend_ins_count {
             let id = CharId::decode(dec)?;
             let origin_left = if dec.read_bool()? {

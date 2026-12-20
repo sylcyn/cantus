@@ -12,7 +12,7 @@ use crate::domain::blobs::EncryptedBlobChunk;
 use crate::domain::ops::{EncryptedOpEnvelope, OpId};
 use crate::domain::presence::EncryptedPresenceFrame;
 use crate::error::CadenceError;
-use crate::ports::transport::SyncTransport;
+use crate::ports::transport::{SyncTransport, pull_budget_prefix_len};
 
 const WIRE_MAGIC: &[u8; 4] = b"CDWR";
 const WIRE_VERSION: u8 = 1;
@@ -164,7 +164,12 @@ pub fn dispatch_sync_request<T: SyncTransport>(
                 .unwrap_or(MAX_PULL_BATCH_LIMIT)
                 .min(MAX_PULL_BATCH_LIMIT);
             match transport.pull_ops(*opus_id, *octave_id, *since_seq, clamped) {
-                Ok(ops) => SyncWireResponse::PullOpsData { ops },
+                Ok(mut ops) => {
+                    // Never build a response larger than the wire frame, whatever the transport
+                    // returned; the client keeps pulling until a batch comes back empty.
+                    ops.truncate(pull_budget_prefix_len(&ops));
+                    SyncWireResponse::PullOpsData { ops }
+                }
                 Err(err) => SyncWireResponse::Error {
                     message: err.to_string(),
                 },
@@ -594,6 +599,20 @@ pub fn write_length_prefixed<W: Write>(writer: &mut W, payload: &[u8]) -> Result
 ///
 /// Returns `Ok(None)` when the peer closes the connection cleanly before starting a new frame.
 pub fn read_length_prefixed<R: Read>(reader: &mut R) -> Result<Option<Vec<u8>>, CadenceError> {
+    read_length_prefixed_limited(reader, MAX_WIRE_FRAME_LEN)
+}
+
+/// Maximum frame length accepted from a peer before its handshake has completed (64 KiB).
+pub const MAX_HANDSHAKE_FRAME_LEN: usize = 64 * 1024;
+
+/// Like [`read_length_prefixed`], but refuses any frame longer than `max_len` (itself clamped to
+/// [`MAX_WIRE_FRAME_LEN`]) before allocating for it. Use a small `max_len` such as
+/// [`MAX_HANDSHAKE_FRAME_LEN`] for frames read from a peer that has not authenticated yet.
+pub fn read_length_prefixed_limited<R: Read>(
+    reader: &mut R,
+    max_len: usize,
+) -> Result<Option<Vec<u8>>, CadenceError> {
+    let max_len = max_len.min(MAX_WIRE_FRAME_LEN);
     let mut len_buf = [0u8; 4];
     let mut read_so_far = 0usize;
     while read_so_far < 4 {
@@ -611,9 +630,9 @@ pub fn read_length_prefixed<R: Read>(reader: &mut R) -> Result<Option<Vec<u8>>, 
         }
     }
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len > MAX_WIRE_FRAME_LEN {
+    if len > max_len {
         return Err(CadenceError::Transport(format!(
-            "incoming wire frame length {len} exceeds maximum {MAX_WIRE_FRAME_LEN}"
+            "incoming wire frame length {len} exceeds maximum {max_len}"
         )));
     }
     let mut payload = vec![0u8; len];

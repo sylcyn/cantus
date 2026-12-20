@@ -23,8 +23,8 @@ use cantus_tonic::{DeviceId, OctaveId, OpusId, RecordId, SecretBytes};
 
 use crate::adapters::relay::BlindRelayHub;
 use crate::adapters::wire::{
-    SyncWireRequest, SyncWireResponse, dispatch_sync_request, read_length_prefixed,
-    write_length_prefixed,
+    MAX_HANDSHAKE_FRAME_LEN, SyncWireRequest, SyncWireResponse, dispatch_sync_request,
+    read_length_prefixed, read_length_prefixed_limited, write_length_prefixed,
 };
 use crate::domain::blobs::EncryptedBlobChunk;
 use crate::domain::ops::{EncryptedOpEnvelope, OpId};
@@ -402,12 +402,12 @@ fn handle_lan_peer_connection(
     allowed_peers: &BTreeSet<[u8; 32]>,
     allow_any_peer: bool,
 ) -> Result<(), CadenceError> {
-    let Some(msg1) = read_length_prefixed(&mut stream)? else {
+    let Some(msg1) = read_length_prefixed_limited(&mut stream, MAX_HANDSHAKE_FRAME_LEN)? else {
         return Ok(());
     };
     let (responder, msg2) = ChannelResponder::accept(identity, prologue, &msg1, None)?;
     write_length_prefixed(&mut stream, &msg2)?;
-    let Some(msg3) = read_length_prefixed(&mut stream)? else {
+    let Some(msg3) = read_length_prefixed_limited(&mut stream, MAX_HANDSHAKE_FRAME_LEN)? else {
         return Ok(());
     };
     let mut session = responder.finish(&msg3)?;
@@ -541,7 +541,7 @@ impl LanPeerTransportBuilder {
         let prologue = build_lan_prologue(self.opus_id, self.octave_id);
         let (init, msg1) = ChannelInitiator::start(self.identity, &prologue, self.expected_peer)?;
         write_length_prefixed(&mut stream, &msg1)?;
-        let msg2 = read_length_prefixed(&mut stream)?
+        let msg2 = read_length_prefixed_limited(&mut stream, MAX_HANDSHAKE_FRAME_LEN)?
             .ok_or_else(|| CadenceError::Transport("peer closed during handshake".to_owned()))?;
         let (msg3, session) = init.finish(&msg2)?;
         write_length_prefixed(&mut stream, &msg3)?;

@@ -12,7 +12,7 @@ use crate::domain::record::{ConflictPolicy, FieldValue, RecordState};
 use crate::domain::text_crdt::TextCrdt;
 use crate::error::CadenceError;
 use crate::ports::store::CadenceStore;
-use crate::service::engine::{CadenceEngine, encode_snapshot_row};
+use crate::service::engine::{CadenceEngine, encode_snapshot_row, ensure_local_snapshot_fits};
 use crate::service::hooks::{ChangeEvent, ChangeKind, ChangeSource};
 
 /// Summary returned by [`UnitOfWork::save_changes`] and [`CadenceEngine::save_entity`].
@@ -29,6 +29,9 @@ enum PendingMutation {
         record_id: RecordId,
         collection: String,
         writes: Vec<EntityFieldWrite>,
+        /// `true` for a whole-entity save, which is diffed against the values the entity was
+        /// loaded with; an explicit single-field write always means what it says.
+        from_entity: bool,
     },
     SoftDelete {
         record_id: RecordId,
@@ -43,6 +46,10 @@ enum PendingMutation {
         collection: String,
     },
 }
+
+/// Field values each entity saved in this batch now holds, applied to the engine's entity
+/// baselines once the batch has committed.
+type BaselineUpdates = BTreeMap<RecordId, BTreeMap<String, FieldValue>>;
 
 struct StagedRecord {
     state: RecordState,
@@ -76,8 +83,14 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
         }
     }
 
-    /// Queues a strongly-typed [`CantusEntity`] save; only fields whose values differ from the
-    /// stored snapshot will emit CRDT ops on [`Self::save_changes`].
+    /// Queues a strongly-typed [`CantusEntity`] save; only fields the caller changed will emit
+    /// CRDT ops on [`Self::save_changes`].
+    ///
+    /// An entity obtained from this engine (`get_entity`, a typed query, a search) or saved
+    /// through it before is diffed against the values it had at that point, so fields and
+    /// collaborative text merged from other devices in the meantime are left intact. A record
+    /// has one such baseline (its most recent load or save); an entity the engine has never
+    /// seen is diffed against the stored snapshot.
     pub fn save<T: CantusEntity>(&mut self, entity: &T) -> &mut Self {
         let mut writer = EntityWriter::new();
         entity.write_fields(&mut writer);
@@ -85,6 +98,7 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
             record_id: entity.record_id(),
             collection: T::COLLECTION.to_owned(),
             writes: writer.into_writes(),
+            from_entity: true,
         });
         self
     }
@@ -106,6 +120,7 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
                 value: value.into_field_value(),
                 policy,
             }],
+            from_entity: false,
         });
         self
     }
@@ -183,9 +198,16 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
         let mut staged: BTreeMap<RecordId, StagedRecord> = BTreeMap::new();
         let mut envelopes: Vec<EncryptedOpEnvelope> = Vec::new();
         let mut purges: Vec<RecordId> = Vec::new();
+        let mut baselines = BaselineUpdates::new();
 
         for mutation in mutations {
-            self.apply_pending_mutation(mutation, &mut staged, &mut envelopes, &mut purges)?;
+            self.apply_pending_mutation(
+                mutation,
+                &mut staged,
+                &mut envelopes,
+                &mut purges,
+                &mut baselines,
+            )?;
         }
 
         if envelopes.is_empty() && staged.is_empty() {
@@ -194,7 +216,11 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
 
         let mut snapshots = Vec::with_capacity(staged.len());
         for rec in staged.values() {
-            snapshots.push(encode_snapshot_row(&rec.state, self.epoch_key)?);
+            let row = encode_snapshot_row(&rec.state, self.epoch_key)?;
+            if rec.kind == ChangeKind::Upserted {
+                ensure_local_snapshot_fits(&row)?;
+            }
+            snapshots.push(row);
         }
 
         self.engine
@@ -204,6 +230,10 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
         // already deleted quarantined envelopes for shredded records in the same transaction), so
         // an `Err` here would restore `pending` and make a retry emit duplicate ops.
         self.engine.prune_in_memory_quarantine_for_records(&purges);
+        for (record_id, fields) in baselines {
+            self.engine.update_entity_baseline(record_id, fields, false);
+        }
+        self.engine.forget_entity_baselines(&purges);
 
         let summary = SaveSummary {
             emitted_ops: envelopes.len(),
@@ -242,13 +272,22 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
         staged: &mut BTreeMap<RecordId, StagedRecord>,
         envelopes: &mut Vec<EncryptedOpEnvelope>,
         purges: &mut Vec<RecordId>,
+        baselines: &mut BaselineUpdates,
     ) -> Result<(), CadenceError> {
         match mutation {
             PendingMutation::SaveFields {
                 record_id,
                 collection,
                 writes,
-            } => self.stage_field_writes(*record_id, collection, writes, staged, envelopes),
+                from_entity,
+            } => self.stage_field_writes(
+                *record_id,
+                collection,
+                writes,
+                from_entity.then_some(baselines),
+                staged,
+                envelopes,
+            ),
             PendingMutation::SoftDelete {
                 record_id,
                 collection,
@@ -288,11 +327,26 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
         }
     }
 
+    /// Returns what the entity for `record_id` held when it was last loaded or saved, including
+    /// saves staged earlier in this batch.
+    fn entity_baseline(
+        &self,
+        record_id: RecordId,
+        staged_updates: &BaselineUpdates,
+    ) -> BTreeMap<String, FieldValue> {
+        let mut baseline = self.engine.entity_baseline(record_id).unwrap_or_default();
+        if let Some(updates) = staged_updates.get(&record_id) {
+            baseline.extend(updates.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        baseline
+    }
+
     fn stage_field_writes(
         &mut self,
         record_id: RecordId,
         collection: &str,
         writes: &[EntityFieldWrite],
+        mut baselines: Option<&mut BaselineUpdates>,
         staged: &mut BTreeMap<RecordId, StagedRecord>,
         envelopes: &mut Vec<EncryptedOpEnvelope>,
     ) -> Result<(), CadenceError> {
@@ -300,6 +354,9 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
         if existing_opt.as_ref().is_some_and(RecordState::is_shredded) {
             return Err(CadenceError::RecordShredded);
         }
+        let baseline = baselines.as_deref().map_or_else(BTreeMap::new, |updates| {
+            self.entity_baseline(record_id, updates)
+        });
 
         let mut state_opt = existing_opt;
         let mut last_hlc: Option<Hlc> = None;
@@ -313,11 +370,15 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
                     policy,
                 } => {
                     let existing_cell = state_opt.as_ref().and_then(|s| s.fields.get(field));
-                    let unchanged = existing_cell
-                        .is_some_and(|cell| cell.value == *value && cell.policy == *policy);
-                    if unchanged {
-                        continue;
-                    }
+                    // A value the caller left as loaded is not a write: whatever is stored now
+                    // (possibly merged from another device since) stays.
+                    let caller_changed = baseline.get(field) != Some(value);
+                    let value = match existing_cell {
+                        Some(cell) if !caller_changed && cell.policy == *policy => continue,
+                        Some(cell) if !caller_changed => cell.value.clone(),
+                        Some(cell) if cell.value == *value && cell.policy == *policy => continue,
+                        _ => value.clone(),
+                    };
                     let base_hlc = existing_cell.map(|c| c.updated_at);
                     let hlc = self.engine.tick_clock(self.now_ms)?;
                     let state = state_opt.get_or_insert_with(|| {
@@ -344,30 +405,43 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
                         },
                     };
                     envelopes.push(op.seal(self.epoch_key, PaddingProfile::Bucket256)?);
-                    state.apply_set_field_causal(
-                        field,
-                        value.clone(),
-                        hlc,
-                        *policy,
-                        false,
-                        base_hlc,
-                    );
+                    state.apply_set_field_causal(field, value, hlc, *policy, false, base_hlc);
                     last_hlc = Some(hlc);
                     push_unique(&mut changed_fields, field.clone());
                 }
                 EntityFieldWrite::CollaborativeText { field, text } => {
-                    if let Some(hlc) = self.stage_collab_field_write(
+                    let baseline_crdt = match baseline.get(field) {
+                        Some(FieldValue::CollaborativeText(crdt)) => Some(crdt),
+                        _ => None,
+                    };
+                    if let Some((hlc, held)) = self.stage_collab_field_write(
                         record_id,
                         collection,
                         field,
                         text,
+                        baseline_crdt,
                         &mut state_opt,
                         envelopes,
                     )? {
                         last_hlc = Some(hlc);
                         push_unique(&mut changed_fields, field.clone());
+                        if let Some(updates) = baselines.as_deref_mut() {
+                            updates
+                                .entry(record_id)
+                                .or_default()
+                                .insert(field.clone(), FieldValue::CollaborativeText(held));
+                        }
                     }
+                    continue;
                 }
+            }
+            if let (Some(updates), EntityFieldWrite::Scalar { field, value, .. }) =
+                (baselines.as_deref_mut(), write)
+            {
+                updates
+                    .entry(record_id)
+                    .or_default()
+                    .insert(field.clone(), value.clone());
             }
         }
 
@@ -377,29 +451,46 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
         Ok(())
     }
 
+    /// Stages the text ops that turn a collaborative field into `text`. Returns the op `Hlc` and
+    /// the CRDT state the caller's entity now corresponds to, or `None` when nothing changed.
+    ///
+    /// With a `baseline` (the text the entity was loaded with) the edit is diffed
+    /// baseline -> `text` and those ops are applied on top of the stored state, so text merged
+    /// from other devices since the load is kept.
+    #[allow(clippy::too_many_arguments)]
     fn stage_collab_field_write(
         &mut self,
         record_id: RecordId,
         collection: &str,
         field: &str,
         text: &str,
+        baseline: Option<&TextCrdt>,
         state_opt: &mut Option<RecordState>,
         envelopes: &mut Vec<EncryptedOpEnvelope>,
-    ) -> Result<Option<Hlc>, CadenceError> {
-        let existing_text = state_opt
+    ) -> Result<Option<(Hlc, TextCrdt)>, CadenceError> {
+        let existing = state_opt
             .as_ref()
             .and_then(|s| s.fields.get(field))
             .map(|c| match &c.value {
-                FieldValue::CollaborativeText(crdt) => Ok(crdt.render_string()),
+                FieldValue::CollaborativeText(crdt) => Ok(crdt),
                 _ => Err(CadenceError::FieldTypeMismatch),
             })
             .transpose()?;
-
-        if existing_text.as_deref() == Some(text) || (existing_text.is_none() && text.is_empty()) {
+        // Diff from what the caller last saw when known, else from what is stored now.
+        let mut held = match (baseline, existing) {
+            (Some(base), Some(_)) => base.clone(),
+            (_, Some(current)) => current.clone(),
+            (_, None) => TextCrdt::new(),
+        };
+        if held.render_string() == text {
             return Ok(None);
         }
 
         let hlc = self.engine.tick_clock(self.now_ms)?;
+        // Bounded hierarchical (char -> line -> word) Myers LCS diff preserves untouched RGA
+        // CharIds so distant edits (even alongside a large paste) in a single whole-entity save
+        // still merge cleanly with concurrent remote edits in the unchanged regions.
+        let text_ops = held.diff_to_ops(text, hlc);
         let state = state_opt.get_or_insert_with(|| {
             RecordState::new(
                 self.engine.opus_id(),
@@ -409,18 +500,6 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
                 hlc,
             )
         });
-
-        let mut crdt = match state.fields.get(field) {
-            Some(cell) => match &cell.value {
-                FieldValue::CollaborativeText(c) => c.clone(),
-                _ => return Err(CadenceError::FieldTypeMismatch),
-            },
-            None => TextCrdt::new(),
-        };
-        // Bounded hierarchical (char -> line -> word) Myers LCS diff preserves untouched RGA
-        // CharIds so distant edits (even alongside a large paste) in a single whole-entity save
-        // still merge cleanly with concurrent remote edits in the unchanged regions.
-        let text_ops = crdt.diff_to_ops(text, hlc);
 
         let op = SyncOp {
             opus_id: self.engine.opus_id(),
@@ -435,7 +514,7 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
         };
         envelopes.push(op.seal(self.epoch_key, PaddingProfile::Bucket256)?);
         state.apply_text_ops(field, &text_ops, hlc)?;
-        Ok(Some(hlc))
+        Ok(Some((hlc, held)))
     }
 
     #[allow(clippy::too_many_arguments)]

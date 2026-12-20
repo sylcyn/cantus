@@ -38,9 +38,22 @@ pub struct QuarantinedOpEnvelope {
     pub envelope: EncryptedOpEnvelope,
     /// Diagnostic reason the op could not be applied on initial receipt.
     pub reason: String,
-    /// Local timestamp (Unix milliseconds) when the op was quarantined.
+    /// Local timestamp (Unix milliseconds) when the op was first quarantined (a later replay of
+    /// the same envelope never refreshes it).
     pub quarantined_at_ms: u64,
+    /// `true` when the envelope could not be authenticated under any held key (e.g. unknown
+    /// epoch key). Such entries are the cheapest thing a hostile relay can fabricate, so they
+    /// may use at most [`MAX_UNAUTHENTICATED_QUARANTINE`] slots and the oldest one is evicted to
+    /// make room; all other entries are never evicted.
+    pub evictable: bool,
 }
+
+/// Maximum quarantined op envelopes persisted per `(OpusId, OctaveId)` by every store adapter.
+pub const MAX_PERSISTED_QUARANTINE: usize = 1_024;
+
+/// Maximum number of [`QuarantinedOpEnvelope::evictable`] entries per `(OpusId, OctaveId)`
+/// (half of [`MAX_PERSISTED_QUARANTINE`]).
+pub const MAX_UNAUTHENTICATED_QUARANTINE: usize = MAX_PERSISTED_QUARANTINE / 2;
 
 /// Persisted blind-relay op purge queued after a local `ShredRecord` push so transient transport
 /// failures never lose remote ciphertext purging.
@@ -178,6 +191,12 @@ pub trait CadenceStore {
     ///
     /// Returns `Ok(true)` if inserted/updated, or `Ok(false)` if this `(opus_id, octave_id)`
     /// quarantine is already at capacity (leaving existing potentially-decryptable ops intact).
+    ///
+    /// Implementations MUST keep the original `quarantined_at_ms` when the envelope is already
+    /// quarantined, cap each scope at [`MAX_PERSISTED_QUARANTINE`] entries, and make room for a
+    /// new entry by evicting the oldest [`QuarantinedOpEnvelope::evictable`] entry when either
+    /// the scope is full or a new evictable entry would exceed
+    /// [`MAX_UNAUTHENTICATED_QUARANTINE`]. Non-evictable entries are never evicted.
     fn save_quarantined_op(&self, item: &QuarantinedOpEnvelope) -> Result<bool, CadenceError>;
 
     /// Lists all persisted quarantined op envelopes for `(opus_id, octave_id)` ordered by `Hlc`.

@@ -9,10 +9,9 @@ use crate::domain::blobs::EncryptedBlobChunk;
 use crate::domain::ops::{EncryptedOpEnvelope, OpId};
 use crate::error::CadenceError;
 use crate::ports::store::{
-    CadenceStore, PendingRecordPurge, QuarantinedOpEnvelope, StoredRecordRow,
+    CadenceStore, MAX_PERSISTED_QUARANTINE, MAX_UNAUTHENTICATED_QUARANTINE, PendingRecordPurge,
+    QuarantinedOpEnvelope, StoredRecordRow,
 };
-
-const MAX_PERSISTED_QUARANTINE: usize = 4_096;
 
 #[derive(Default)]
 struct MemoryState {
@@ -234,18 +233,35 @@ impl CadenceStore for MemoryCadenceStore {
             item.envelope.octave_id,
             item.envelope.op_id,
         );
-        if !s.quarantined.contains_key(&key) {
-            let octave_count = s
+        if let Some(existing) = s.quarantined.get_mut(&key) {
+            // A replay keeps the first-seen time so it cannot postpone expiry forever.
+            existing.reason.clone_from(&item.reason);
+            existing.evictable = item.evictable;
+            return Ok(true);
+        }
+        let in_scope = |(oid, oct, _): &(OpusId, OctaveId, OpId)| {
+            *oid == item.envelope.opus_id && *oct == item.envelope.octave_id
+        };
+        let total = s.quarantined.keys().filter(|k| in_scope(k)).count();
+        let evictable = s
+            .quarantined
+            .iter()
+            .filter(|(k, q)| in_scope(k) && q.evictable)
+            .count();
+        if total >= MAX_PERSISTED_QUARANTINE
+            || (item.evictable && evictable >= MAX_UNAUTHENTICATED_QUARANTINE)
+        {
+            // Only envelopes nobody could authenticate are ever evicted (oldest first).
+            let oldest = s
                 .quarantined
-                .keys()
-                .filter(|(oid, oct, _)| {
-                    *oid == item.envelope.opus_id && *oct == item.envelope.octave_id
-                })
-                .count();
-            if octave_count >= MAX_PERSISTED_QUARANTINE {
-                // Never evict existing potentially-decryptable ops in this or any other Octave.
+                .iter()
+                .filter(|(k, q)| in_scope(k) && q.evictable)
+                .min_by_key(|(_, q)| q.quarantined_at_ms)
+                .map(|(k, _)| *k);
+            let Some(oldest) = oldest else {
                 return Ok(false);
-            }
+            };
+            s.quarantined.remove(&oldest);
         }
         s.quarantined.insert(key, item.clone());
         Ok(true)

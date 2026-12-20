@@ -26,8 +26,9 @@ pub use adapters::relay::BlindRelayHub;
 #[cfg(feature = "sqlite")]
 pub use adapters::sqlite::{SharedSqliteConnection, SqliteCadenceStore};
 pub use adapters::wire::{
-    MAX_WIRE_FRAME_LEN, SyncWireRequest, SyncWireResponse, dispatch_sync_request,
-    read_length_prefixed, write_length_prefixed,
+    MAX_HANDSHAKE_FRAME_LEN, MAX_WIRE_FRAME_LEN, SyncWireRequest, SyncWireResponse,
+    dispatch_sync_request, read_length_prefixed, read_length_prefixed_limited,
+    write_length_prefixed,
 };
 pub use cantus_fermata::EnvelopeMode;
 pub use cantus_tonic::{DeviceId, Hlc, OctaveId, OpusId, RecordFilter, RecordId};
@@ -37,21 +38,24 @@ pub use domain::blobs::{
 pub use domain::entity::{
     CantusEntity, EntityFieldWrite, EntityReader, EntityWriter, FromFieldValue, IntoFieldValue,
 };
-pub use domain::ops::{EncryptedOpEnvelope, OpId, SyncOp, SyncOpKind};
+pub use domain::ops::{EncryptedOpEnvelope, MAX_OP_ENVELOPE_BYTES, OpId, SyncOp, SyncOpKind};
 pub use domain::presence::{
     DEFAULT_PRESENCE_TTL_MS, EncryptedPresenceFrame, PresenceTracker, PresenceUpdate,
 };
 pub use domain::record::{ConflictPolicy, FieldCell, FieldConflict, FieldValue, RecordState};
 pub use domain::text_crdt::{CharId, CursorAnchor, TextCrdt, TextOp};
 pub use error::CadenceError;
-pub use ports::store::{CadenceStore, PendingRecordPurge, QuarantinedOpEnvelope, StoredRecordRow};
-pub use ports::transport::SyncTransport;
+pub use ports::store::{
+    CadenceStore, MAX_PERSISTED_QUARANTINE, MAX_UNAUTHENTICATED_QUARANTINE, PendingRecordPurge,
+    QuarantinedOpEnvelope, StoredRecordRow,
+};
+pub use ports::transport::{MAX_PULL_RESPONSE_BYTES, SyncTransport, pull_budget_prefix_len};
 pub use service::archive::{
     ArchiveExportOptions, ArchiveHeader, ArchiveKey, ArchiveKeyMode, ArchiveScope,
     BackupDescriptor, GfsRetentionPolicy, GfsRetentionPolicyBuilder, ImportMode, ImportSummary,
     OctaveArchive, RetentionPlan,
 };
-pub use service::engine::{CadenceEngine, QuarantinedOp, SyncSummary};
+pub use service::engine::{CadenceEngine, MAX_RECORD_SNAPSHOT_BYTES, QuarantinedOp, SyncSummary};
 pub use service::hooks::{ChangeEvent, ChangeKind, ChangeListenerId, ChangeSource};
 pub use service::query::{
     Page, RecordQuery, SortDirection, TypedCollection, TypedCollectionMut, TypedQuery,

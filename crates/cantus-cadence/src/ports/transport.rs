@@ -11,6 +11,33 @@ use crate::domain::ops::{EncryptedOpEnvelope, OpId};
 use crate::domain::presence::EncryptedPresenceFrame;
 use crate::error::CadenceError;
 
+/// Byte budget for the op envelopes returned by one `pull_ops` call (8 MiB, half the wire frame).
+pub const MAX_PULL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Fixed per-op framing overhead assumed when budgeting pull and push batches.
+pub(crate) const OP_ENVELOPE_OVERHEAD_BYTES: usize = 128;
+
+/// Returns how many leading `ops` fit in [`MAX_PULL_RESPONSE_BYTES`] (always at least one when
+/// `ops` is non-empty, so a single oversized op can never stall a pull).
+///
+/// Relay and peer implementations of [`SyncTransport::pull_ops`] use this to return a short
+/// batch instead of a response that exceeds the wire frame; callers keep pulling until a batch
+/// comes back empty.
+pub fn pull_budget_prefix_len<'a>(ops: impl IntoIterator<Item = &'a EncryptedOpEnvelope>) -> usize {
+    let mut total = 0usize;
+    let mut count = 0usize;
+    for op in ops {
+        total = total
+            .saturating_add(op.fermata_envelope.len())
+            .saturating_add(OP_ENVELOPE_OVERHEAD_BYTES);
+        if count > 0 && total > MAX_PULL_RESPONSE_BYTES {
+            break;
+        }
+        count += 1;
+    }
+    count
+}
+
 /// Pluggable blind transport supporting durable op deltas, ephemeral live presence, and lazy blobs.
 pub trait SyncTransport {
     /// Pushes encrypted durable ops (`SyncChannel::DurableOps`) to the remote relay/peer and
@@ -22,7 +49,11 @@ pub trait SyncTransport {
         ops: &[EncryptedOpEnvelope],
     ) -> Result<Vec<(OpId, u64)>, CadenceError>;
 
-    /// Pulls encrypted durable ops with `server_seq > since_seq` (up to `limit` items).
+    /// Pulls encrypted durable ops with `server_seq > since_seq` in ascending `server_seq` order
+    /// (up to `limit` items).
+    ///
+    /// A batch may be shorter than `limit` (see [`pull_budget_prefix_len`]); only an empty batch
+    /// means the log is exhausted.
     fn pull_ops(
         &self,
         opus_id: OpusId,

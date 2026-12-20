@@ -15,10 +15,9 @@ use crate::domain::blobs::EncryptedBlobChunk;
 use crate::domain::ops::{EncryptedOpEnvelope, OpId};
 use crate::error::CadenceError;
 use crate::ports::store::{
-    CadenceStore, PendingRecordPurge, QuarantinedOpEnvelope, StoredRecordRow,
+    CadenceStore, MAX_PERSISTED_QUARANTINE, MAX_UNAUTHENTICATED_QUARANTINE, PendingRecordPurge,
+    QuarantinedOpEnvelope, StoredRecordRow,
 };
-
-const MAX_PERSISTED_QUARANTINE: i64 = 4_096;
 
 /// Shared handle to a SQLite [`Connection`] compatible with `SqliteClefStore::shared_connection()`.
 pub type SharedSqliteConnection = Arc<Mutex<Connection>>;
@@ -30,7 +29,17 @@ pub struct SqliteCadenceStore {
 
 impl SqliteCadenceStore {
     /// Opens or creates a persistent SQLite database at `path` and applies `cantus-cadence` migrations.
+    ///
+    /// A database file that does not exist yet is created with owner-only permissions.
     pub fn open_file(path: impl AsRef<Path>) -> Result<Self, CadenceError> {
+        let path = path.as_ref();
+        if !path.exists() {
+            // An empty file is a valid new SQLite database; creating it here first means it is
+            // never readable by other local users, whatever the process umask or directory ACL.
+            cantus_tonic::os_security::write_owner_only_file(path, &[]).map_err(|e| {
+                CadenceError::Storage(format!("creating owner-only database file failed: {e}"))
+            })?;
+        }
         let mut conn = Connection::open(path).map_err(|e| CadenceError::Storage(e.to_string()))?;
         enable_secure_delete(&conn)?;
         migrations::run_migrations(&mut conn)?;
@@ -586,30 +595,47 @@ impl CadenceStore for SqliteCadenceStore {
             )
             .map_err(map_sql_err)?;
         if exists == 0 {
-            // Enforce per-Octave capacity WITHOUT evicting existing potentially-decryptable ops
-            // in this or any other Octave.
-            let octave_total: i64 = tx
+            let scope = params![
+                item.envelope.opus_id.as_bytes().as_slice(),
+                item.envelope.octave_id.as_bytes().as_slice(),
+            ];
+            let (total, evictable): (i64, i64) = tx
                 .query_row(
-                    "SELECT COUNT(*) FROM cadence_quarantined_ops
+                    "SELECT COUNT(*), COALESCE(SUM(evictable), 0) FROM cadence_quarantined_ops
                      WHERE opus_id = ?1 AND octave_id = ?2",
-                    params![
-                        item.envelope.opus_id.as_bytes().as_slice(),
-                        item.envelope.octave_id.as_bytes().as_slice(),
-                    ],
-                    |r| r.get(0),
+                    scope,
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .map_err(map_sql_err)?;
-            if octave_total >= MAX_PERSISTED_QUARANTINE {
-                return Ok(false);
+            let total = usize::try_from(total).unwrap_or(usize::MAX);
+            let evictable = usize::try_from(evictable).unwrap_or(usize::MAX);
+            if total >= MAX_PERSISTED_QUARANTINE
+                || (item.evictable && evictable >= MAX_UNAUTHENTICATED_QUARANTINE)
+            {
+                // Only envelopes nobody could authenticate are ever evicted (oldest first).
+                let evicted = tx
+                    .execute(
+                        "DELETE FROM cadence_quarantined_ops
+                         WHERE opus_id = ?1 AND octave_id = ?2 AND op_id = (
+                             SELECT op_id FROM cadence_quarantined_ops
+                             WHERE opus_id = ?1 AND octave_id = ?2 AND evictable = 1
+                             ORDER BY quarantined_at_ms ASC, op_id ASC LIMIT 1)",
+                        scope,
+                    )
+                    .map_err(map_sql_err)?;
+                if evicted == 0 {
+                    return Ok(false);
+                }
             }
         }
+        // A replay keeps the first-seen `quarantined_at_ms` so it cannot postpone expiry forever.
         tx.execute(
             "INSERT INTO cadence_quarantined_ops
-             (opus_id, octave_id, op_id, record_id, device_id, hlc, server_seq, fermata_envelope, is_shred, reason, quarantined_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             (opus_id, octave_id, op_id, record_id, device_id, hlc, server_seq, fermata_envelope, is_shred, reason, quarantined_at_ms, evictable)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(opus_id, octave_id, op_id) DO UPDATE SET
                reason = excluded.reason,
-               quarantined_at_ms = excluded.quarantined_at_ms",
+               evictable = excluded.evictable",
             params![
                 item.envelope.opus_id.as_bytes().as_slice(),
                 item.envelope.octave_id.as_bytes().as_slice(),
@@ -622,6 +648,7 @@ impl CadenceStore for SqliteCadenceStore {
                 i64::from(item.envelope.is_shred),
                 item.reason.as_str(),
                 item.quarantined_at_ms.cast_signed(),
+                i64::from(item.evictable),
             ],
         )
         .map_err(map_sql_err)?;
@@ -637,7 +664,7 @@ impl CadenceStore for SqliteCadenceStore {
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
-                "SELECT op_id, record_id, device_id, hlc, server_seq, fermata_envelope, is_shred, reason, quarantined_at_ms
+                "SELECT op_id, record_id, device_id, hlc, server_seq, fermata_envelope, is_shred, reason, quarantined_at_ms, evictable
                  FROM cadence_quarantined_ops
                  WHERE opus_id = ?1 AND octave_id = ?2
                  ORDER BY hlc ASC",
@@ -660,6 +687,7 @@ impl CadenceStore for SqliteCadenceStore {
                         row.get::<_, i64>(6)?,
                         row.get::<_, String>(7)?,
                         row.get::<_, i64>(8)?,
+                        row.get::<_, i64>(9)?,
                     ))
                 },
             )
@@ -667,7 +695,7 @@ impl CadenceStore for SqliteCadenceStore {
 
         let mut out = Vec::new();
         for item in rows {
-            let (op_id_b, rec_b, dev_b, hlc_b, seq_opt, env, is_shred, reason, q_ms) =
+            let (op_id_b, rec_b, dev_b, hlc_b, seq_opt, env, is_shred, reason, q_ms, evictable) =
                 item.map_err(map_sql_err)?;
             out.push(QuarantinedOpEnvelope {
                 envelope: EncryptedOpEnvelope {
@@ -683,6 +711,7 @@ impl CadenceStore for SqliteCadenceStore {
                 },
                 reason,
                 quarantined_at_ms: q_ms.cast_unsigned(),
+                evictable: evictable != 0,
             });
         }
         Ok(out)

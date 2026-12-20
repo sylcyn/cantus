@@ -6,6 +6,7 @@
 
 pub mod m0001_init;
 pub mod m0002_quarantine_and_pending_purges;
+pub mod m0003_shred_flag_and_quarantine_class;
 
 use core::fmt::Write;
 
@@ -16,8 +17,11 @@ use cantus_tonic::migration::{MigrationSpec, SchemaSnapshot, SqlDialect};
 pub const MIGRATION_COMPONENT: &str = "cantus-cadence";
 
 /// Ordered list of all `cantus-cadence` schema migrations.
-pub const MIGRATIONS: &[MigrationSpec] =
-    &[m0001_init::SPEC, m0002_quarantine_and_pending_purges::SPEC];
+pub const MIGRATIONS: &[MigrationSpec] = &[
+    m0001_init::SPEC,
+    m0002_quarantine_and_pending_purges::SPEC,
+    m0003_shred_flag_and_quarantine_class::SPEC,
+];
 
 /// Computes the live [`SchemaSnapshot`] for `cantus-cadence` by replaying [`MIGRATIONS`].
 pub fn schema_snapshot() -> Result<SchemaSnapshot, TonicError> {

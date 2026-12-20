@@ -616,7 +616,9 @@ fn shared_sqlite_connection_coexists_with_clef_and_supports_rollback() -> Result
     assert_eq!(trashed.len(), 1);
     assert_eq!(trashed[0].record_id, rec_trashed);
 
-    // 3. Roll back cadence v2 & v1 cleanly without disturbing clef_* tables in the same DB!
+    // 3. Roll back cadence v3, v2 & v1 cleanly without disturbing clef_* tables in the same DB!
+    let rolled_v3 = engine.store().rollback_last_migration()?;
+    assert_eq!(rolled_v3, Some(3));
     let rolled_v2 = engine.store().rollback_last_migration()?;
     assert_eq!(rolled_v2, Some(2));
     let rolled_v1 = engine.store().rollback_last_migration()?;
