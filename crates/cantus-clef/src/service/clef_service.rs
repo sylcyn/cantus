@@ -37,6 +37,12 @@ const DEFAULT_CHALLENGE_TTL_MS: u64 = 2 * 60 * 1_000; // 2 minutes
 const DEFAULT_MAX_AUTH_FAILURES: u32 = 5;
 const DEFAULT_AUTH_RATE_WINDOW_MS: u64 = 60 * 1_000; // 1 minute
 const MAX_AUTH_LOCKOUT_MS: u64 = 60 * 60 * 1_000; // 1 hour cap
+/// Lockout cap for per-user buckets that are not scoped to a client tag: every caller shares
+/// such a bucket, so one caller's failures must not lock the account owner out for long.
+const MAX_UNSCOPED_AUTH_LOCKOUT_MS: u64 = 5 * 60 * 1_000;
+const MAX_LOCKOUT_LEVEL: u32 = 10;
+/// How long the cached census of stored `Argon2id` parameter sets is reused.
+const ARGON2_CENSUS_TTL_MS: u64 = 30 * 1_000;
 const MAX_RATE_LIMIT_BUCKETS: usize = 16_384;
 /// While a bucket map is saturated with live buckets it is re-scanned for expired entries at most
 /// once per this interval, so a flood of fresh keys costs `O(1)` per failure instead of `O(n)`.
@@ -69,6 +75,12 @@ struct AuthRateBucket {
     failures: u32,
     window_start_ms: u64,
     locked_until_ms: u64,
+    /// Escalation level: the next lockout lasts `base_lockout_ms << level`.
+    level: u32,
+    /// Duration of the most recent lockout (the quiet period that halves `level`).
+    last_lockout_ms: u64,
+    /// Start of the quiet time not yet credited against `level` (the last lockout's expiry).
+    decay_from_ms: u64,
 }
 
 struct RateBuckets {
@@ -87,8 +99,9 @@ struct RateBucketMap {
 }
 
 impl RateBucketMap {
-    /// The first lockout lasts `base_lockout_ms`, doubling per further failure up to
-    /// `max_lockout_ms`.
+    /// The first lockout lasts `base_lockout_ms`, doubling per consecutive lockout up to
+    /// `max_lockout_ms`. The escalation level halves for each full quiet period as long as the
+    /// last lockout, and at level zero the bucket counts `max_failures` afresh.
     const fn new(
         max_failures: u32,
         window_ms: u64,
@@ -127,6 +140,12 @@ impl RateBucketMap {
     }
 
     fn record_failure(&self, key: [u8; 32], now_ms: u64) {
+        self.record_failure_capped(key, now_ms, self.max_lockout_ms);
+    }
+
+    /// Records a failure, limiting any lockout it triggers to `lockout_cap_ms` (never below the
+    /// base lockout).
+    fn record_failure_capped(&self, key: [u8; 32], now_ms: u64, lockout_cap_ms: u64) {
         if self.max_failures == 0 {
             return;
         }
@@ -161,30 +180,52 @@ impl RateBucketMap {
             failures: 0,
             window_start_ms: now_ms,
             locked_until_ms: 0,
+            level: 0,
+            last_lockout_ms: 0,
+            decay_from_ms: 0,
         });
-        // Reset failure counts once a full quiet window has elapsed. For exponential-backoff maps
-        // (`max_lockout_ms > base_lockout_ms`), require a quiet window *after* the previous
-        // lockout expired so consecutive failures immediately after expiry actually double the
-        // lockout duration instead of resetting back to 0.
-        let reset_reference_ms = if self.max_lockout_ms > self.base_lockout_ms {
-            entry.window_start_ms.max(entry.locked_until_ms)
-        } else {
-            entry.window_start_ms
-        };
-        if now_ms >= entry.locked_until_ms
-            && now_ms.saturating_sub(reset_reference_ms) >= self.window_ms
-        {
-            entry.failures = 0;
-            entry.window_start_ms = now_ms;
+        // Escalation decays: each full quiet period as long as the last lockout halves the level,
+        // and a bucket whose level reaches zero starts over with a fresh failure allowance.
+        if entry.level > 0 && now_ms >= entry.locked_until_ms {
+            let period = entry.last_lockout_ms.max(1);
+            let periods = now_ms.saturating_sub(entry.decay_from_ms) / period;
+            if periods > 0 {
+                entry.level = u32::try_from(periods)
+                    .ok()
+                    .and_then(|shift| entry.level.checked_shr(shift))
+                    .unwrap_or(0);
+                entry.decay_from_ms = entry
+                    .decay_from_ms
+                    .saturating_add(periods.saturating_mul(period));
+                if entry.level == 0 {
+                    entry.failures = 0;
+                    entry.window_start_ms = now_ms;
+                }
+            }
         }
-        entry.failures = entry.failures.saturating_add(1);
-        if entry.failures >= self.max_failures {
-            let exponent = (entry.failures - self.max_failures).min(10);
-            let lockout = self
-                .base_lockout_ms
-                .saturating_mul(1u64 << exponent)
-                .min(self.max_lockout_ms);
-            entry.locked_until_ms = now_ms.saturating_add(lockout);
+        if entry.level == 0 {
+            if now_ms.saturating_sub(entry.window_start_ms) >= self.window_ms {
+                entry.failures = 0;
+                entry.window_start_ms = now_ms;
+            }
+            entry.failures = entry.failures.saturating_add(1);
+            if entry.failures < self.max_failures {
+                return;
+            }
+        }
+        // While escalated (`level > 0`) a single further failure locks again, for longer.
+        let cap_ms = self
+            .max_lockout_ms
+            .min(lockout_cap_ms.max(self.base_lockout_ms));
+        let uncapped_ms = self
+            .base_lockout_ms
+            .saturating_mul(1u64 << entry.level.min(MAX_LOCKOUT_LEVEL));
+        let lockout = uncapped_ms.min(cap_ms);
+        entry.locked_until_ms = now_ms.saturating_add(lockout);
+        entry.last_lockout_ms = lockout;
+        entry.decay_from_ms = entry.locked_until_ms;
+        if uncapped_ms < cap_ms {
+            entry.level = entry.level.saturating_add(1).min(MAX_LOCKOUT_LEVEL);
         }
     }
 
@@ -301,8 +342,16 @@ impl AuthRateLimiter {
     ) {
         self.account_buckets
             .record_failure(Self::user_key(user_id), now_ms);
-        self.user_buckets
-            .record_failure(Self::scoped_user_key(user_id, client_tag), now_ms);
+        let lockout_cap_ms = if client_tag.is_some() {
+            MAX_AUTH_LOCKOUT_MS
+        } else {
+            MAX_UNSCOPED_AUTH_LOCKOUT_MS
+        };
+        self.user_buckets.record_failure_capped(
+            Self::scoped_user_key(user_id, client_tag),
+            now_ms,
+            lockout_cap_ms,
+        );
         if let Some(tag) = client_tag {
             self.client_buckets
                 .record_failure(Self::client_key(tag), now_ms);
@@ -335,6 +384,33 @@ fn pick_fake_octave(octave_ids: &[OctaveId], pick: u64) -> OctaveId {
         .and_then(|idx| octave_ids.get(idx))
         .copied()
         .unwrap_or(OctaveId::DEFAULT)
+}
+
+/// Stored `Argon2id` parameter sets with the number of credentials using each.
+type Argon2Census = Vec<(Argon2Params, u64)>;
+
+/// Picks the `Argon2id` parameters reported for a fake login: a draw from `census` (parameter
+/// sets stored on real credentials, weighted by how many credentials use each) selected by the
+/// keyed per-lookup-hash value `pick`, or `current` when no credential exists yet.
+fn pick_fake_argon2_params(
+    census: &[(Argon2Params, u64)],
+    pick: u64,
+    current: Argon2Params,
+) -> Argon2Params {
+    let total = census
+        .iter()
+        .fold(0u64, |acc, (_, count)| acc.saturating_add(*count));
+    if total == 0 {
+        return current;
+    }
+    let mut remaining = pick % total;
+    for (params, count) in census {
+        if remaining < *count {
+            return *params;
+        }
+        remaining -= *count;
+    }
+    current
 }
 
 /// Input parameters for registering a new user account.
@@ -636,6 +712,8 @@ pub struct ClefService<S: ClefStore> {
     token_ttl_ms: u64,
     token_audience: Option<String>,
     rate_limiter: AuthRateLimiter,
+    /// `(refreshed_at_ms, census)` cache of [`ClefStore::count_password_argon2_params`].
+    argon2_census: Mutex<Option<(u64, Argon2Census)>>,
 }
 
 impl<S: ClefStore> ClefService<S> {
@@ -655,6 +733,7 @@ impl<S: ClefStore> ClefService<S> {
                 DEFAULT_MAX_AUTH_FAILURES,
                 DEFAULT_AUTH_RATE_WINDOW_MS,
             ),
+            argon2_census: Mutex::new(None),
         }
     }
 
@@ -757,7 +836,7 @@ impl<S: ClefStore> ClefService<S> {
             encrypted_metadata,
             created_at_ms: now_ms,
         };
-        self.store.save_opus(&opus)?;
+        self.store.create_opus(&opus)?;
         Ok(opus)
     }
 
@@ -779,7 +858,7 @@ impl<S: ClefStore> ClefService<S> {
             encrypted_metadata,
             created_at_ms: now_ms,
         };
-        self.store.save_octave(&octave)?;
+        self.store.create_octave(&octave)?;
         Ok(octave)
     }
 
@@ -813,9 +892,12 @@ impl<S: ClefStore> ClefService<S> {
         Ok(registered)
     }
 
-    /// Blind Mode 3 server-side Step 1 of `OPAQUE` registration: validates scope existence and
-    /// username uniqueness, allocates an opaque `UserId`, evaluates the blinded Ristretto255
-    /// password element, and returns [`BlindRegistrationStartResponse`].
+    /// Blind Mode 3 server-side Step 1 of `OPAQUE` registration: validates scope existence,
+    /// allocates an opaque `UserId`, evaluates the blinded Ristretto255 password element, and
+    /// returns [`BlindRegistrationStartResponse`].
+    ///
+    /// Persists nothing and does not reveal whether the username is already taken: a taken
+    /// username only fails at [`Self::commit_blind_registration`].
     pub fn begin_blind_registration(
         &self,
         req: &BlindRegistrationStartRequest,
@@ -827,13 +909,17 @@ impl<S: ClefStore> ClefService<S> {
         if octave.opus_id != req.opus_id {
             return Err(ClefError::NotFound);
         }
-        if self
-            .store
-            .find_user_by_lookup_hash(req.opus_id, &req.username_lookup_hash)?
-            .is_some()
-        {
-            return Err(ClefError::AlreadyExists);
-        }
+        self.begin_blind_registration_unscoped(req)
+    }
+
+    /// Same as [`Self::begin_blind_registration`] without requiring the target `Octave` to exist
+    /// yet, for callers that create the workspace when the registration commits
+    /// ([`Self::commit_founding_registration`]). The response is identical in shape for every
+    /// request and nothing is persisted.
+    pub fn begin_blind_registration_unscoped(
+        &self,
+        req: &BlindRegistrationStartRequest,
+    ) -> Result<BlindRegistrationStartResponse, ClefError> {
         let user_id = UserId::from_bytes(random_array::<16>()?);
         let cred_id = opaque_credential_id(req.opus_id, req.octave_id, user_id);
         let opaque_response = self.with_resolved_opaque_setup(|setup| {
@@ -874,6 +960,63 @@ impl<S: ClefStore> ClefService<S> {
         }
         self.store
             .create_user_with_password(&payload.user, &payload.credential)
+    }
+
+    /// Validates `payload` and works out which workspace rows its registration still needs:
+    /// `(new Opus, new Octave)`, each `None` when that row already exists.
+    ///
+    /// Fails with [`ClefError::NotFound`] when the target `Octave` exists under a different
+    /// `Opus`. Persists nothing; pass the result to [`ClefStore::create_registration`] so the
+    /// missing rows are created (create-only) in the same transaction as the user.
+    pub fn plan_founding_registration(
+        &self,
+        payload: &BlindRegistrationPayload,
+        now_ms: u64,
+    ) -> Result<(Option<OpusRecord>, Option<OctaveRecord>), ClefError> {
+        if payload.credential.user_id != payload.user.user_id {
+            return Err(ClefError::Unauthorized);
+        }
+        payload.credential.argon2_params.validate_bounds()?;
+        if let Some(octave) = self.store.get_octave(payload.user.octave_id)? {
+            if octave.opus_id != payload.user.opus_id {
+                return Err(ClefError::NotFound);
+            }
+            return Ok((None, None));
+        }
+        let new_opus = if self.store.get_opus(payload.user.opus_id)?.is_some() {
+            None
+        } else {
+            Some(OpusRecord {
+                opus_id: payload.user.opus_id,
+                authority_verifying_key: self.authority_keypair.verifying_key(),
+                encrypted_metadata: Vec::new(),
+                created_at_ms: now_ms,
+            })
+        };
+        let new_octave = OctaveRecord {
+            octave_id: payload.user.octave_id,
+            opus_id: payload.user.opus_id,
+            escrow_public_key: None,
+            encrypted_metadata: Vec::new(),
+            created_at_ms: now_ms,
+        };
+        Ok((new_opus, Some(new_octave)))
+    }
+
+    /// Commits a registration whose `Opus` and/or `Octave` may not exist yet, creating the missing
+    /// rows and the user atomically. Existing workspace rows are never modified.
+    pub fn commit_founding_registration(
+        &self,
+        payload: &BlindRegistrationPayload,
+        now_ms: u64,
+    ) -> Result<(), ClefError> {
+        let (new_opus, new_octave) = self.plan_founding_registration(payload, now_ms)?;
+        self.store.create_registration(
+            new_opus.as_ref(),
+            new_octave.as_ref(),
+            &payload.user,
+            &payload.credential,
+        )
     }
 
     /// Decrypts a user's encrypted profile (display username + optional custom attributes) client-side.
@@ -958,6 +1101,9 @@ impl<S: ClefStore> ClefService<S> {
             _ => None,
         };
 
+        // Loaded for real and fake logins alike so both do the same storage work.
+        let argon2_census = self.argon2_census(now_ms)?;
+
         let (user_id, octave_id, ke2, sealed_state) = if let Some((user, cred)) = active {
             self.rate_limiter
                 .check_user_or_pair_allowed(user.user_id, client_tag, now_ms)?;
@@ -990,6 +1136,7 @@ impl<S: ClefStore> ClefService<S> {
                 seed_in.extend_from_slice(lookup_hash);
                 let uid_digest = kdf_derive_key("cantus.clef.v1.opaque.fake-uid", &seed_in);
                 let octave_digest = kdf_derive_key("cantus.clef.v1.opaque.fake-octave", &seed_in);
+                let argon2_digest = kdf_derive_key("cantus.clef.v1.opaque.fake-argon2", &seed_in);
                 zeroize_slice(&mut seed_in);
                 let mut uid_bytes = [0u8; 16];
                 uid_bytes.copy_from_slice(&uid_digest[..16]);
@@ -1003,8 +1150,18 @@ impl<S: ClefStore> ClefService<S> {
                 self.rate_limiter
                     .check_user_or_pair_allowed(fake_uid, client_tag, now_ms)?;
                 let fake_cred_id = opaque_credential_id(opus_id, fake_octave_id, fake_uid);
+                // Report `Argon2id` parameters drawn from the ones stored on real credentials
+                // (stable per lookup hash), so a change of the server default does not mark
+                // every unknown account.
+                let mut argon2_pick = [0u8; 8];
+                argon2_pick.copy_from_slice(&argon2_digest[..8]);
+                let fake_params = pick_fake_argon2_params(
+                    &argon2_census,
+                    u64::from_be_bytes(argon2_pick),
+                    self.argon2_params,
+                );
                 let (fake_ke2, fake_state) =
-                    setup.start_fake_login(ke1, &fake_cred_id, self.argon2_params)?;
+                    setup.start_fake_login(ke1, &fake_cred_id, fake_params)?;
                 let sealed_state = setup.seal_login_state(&challenge_id, &fake_state)?;
                 Ok((fake_uid, fake_octave_id, fake_ke2, sealed_state))
             })?
@@ -1181,11 +1338,6 @@ impl<S: ClefStore> ClefService<S> {
     /// the active factor first before re-enrolling).
     pub fn enroll_totp(&self, user_id: UserId) -> Result<TotpSecret, ClefError> {
         let user = self.store.get_user(user_id)?.ok_or(ClefError::NotFound)?;
-        if let Some(existing) = self.store.get_totp_credential(user_id)?
-            && existing.enabled
-        {
-            return Err(ClefError::AlreadyExists);
-        }
         let secret = TotpSecret::generate()?;
         let encrypted_secret = self.seal_totp_secret(&user, &secret)?;
 
@@ -1195,7 +1347,8 @@ impl<S: ClefStore> ClefService<S> {
             last_used_step: None,
             enabled: false,
         };
-        self.store.save_totp_credential(&rec)?;
+        // Refused atomically by the store when a factor is already enabled.
+        self.store.enroll_totp_credential(&rec)?;
         Ok(secret)
     }
 
@@ -1466,6 +1619,10 @@ impl<S: ClefStore> ClefService<S> {
 
     /// Issues a one-time [`LoginChallenge`] directly from a Passkey `credential_id` for
     /// passwordless discoverable login without supplying a username.
+    ///
+    /// Unknown credential ids and disabled accounts receive a challenge indistinguishable from a
+    /// real one (it always fails at [`Self::finish_passkey_login`]), preventing credential-id and
+    /// account-status enumeration.
     pub fn begin_passkey_login(
         &self,
         credential_id: &[u8],
@@ -1492,20 +1649,20 @@ impl<S: ClefStore> ClefService<S> {
             Some(passkey) => self.store.get_user(passkey.user_id)?,
             None => None,
         };
-        let Some(user) = user.filter(|u| !u.disabled) else {
-            // Probing for valid credential ids counts against the probing client.
-            if let Some(tag) = client_tag {
-                self.rate_limiter.record_client_failure(tag, now_ms);
-            }
-            return Err(ClefError::PasskeyInvalid);
+        let (user_id, opus_id, octave_id) = match user.filter(|u| !u.disabled) {
+            Some(u) => (u.user_id, u.opus_id, u.octave_id),
+            // Unknown credential id or disabled account: issue a challenge for an identity
+            // derived from the server secret and the credential id (stable across repeated
+            // queries). It is stored and limited like a real one and can never pass `finish`.
+            None => self.fake_passkey_identity(credential_id)?,
         };
         self.rate_limiter
-            .check_user_or_pair_allowed(user.user_id, client_tag, now_ms)?;
+            .check_user_or_pair_allowed(user_id, client_tag, now_ms)?;
         let challenge = LoginChallenge {
             challenge_id: random_array::<16>()?,
-            user_id: user.user_id,
-            opus_id: user.opus_id,
-            octave_id: user.octave_id,
+            user_id,
+            opus_id,
+            octave_id,
             pw_salt: [0u8; 16],
             argon2_params: self.argon2_params,
             server_nonce: random_array::<32>()?,
@@ -1517,6 +1674,54 @@ impl<S: ClefStore> ClefService<S> {
             now_ms,
         )?;
         Ok(challenge)
+    }
+
+    fn fake_passkey_identity(
+        &self,
+        credential_id: &[u8],
+    ) -> Result<(UserId, OpusId, OctaveId), ClefError> {
+        let digest = self.with_resolved_opaque_setup(|setup| {
+            let mut seed_in =
+                Vec::with_capacity(setup.oprf_seed_bytes().len() + credential_id.len());
+            seed_in.extend_from_slice(setup.oprf_seed_bytes());
+            seed_in.extend_from_slice(credential_id);
+            let digest = kdf_derive_key("cantus.clef.v1.passkey.fake-identity", &seed_in);
+            zeroize_slice(&mut seed_in);
+            Ok(digest)
+        })?;
+        let mut uid_bytes = [0u8; 16];
+        uid_bytes.copy_from_slice(&digest[..16]);
+        let mut opus_pick = [0u8; 8];
+        opus_pick.copy_from_slice(&digest[16..24]);
+        let mut octave_pick = [0u8; 8];
+        octave_pick.copy_from_slice(&digest[24..32]);
+
+        let mut opus_ids: Vec<OpusId> = self
+            .store
+            .list_opuses()?
+            .iter()
+            .map(|o| o.opus_id)
+            .collect();
+        opus_ids.sort_unstable();
+        let opus_id = u64::try_from(opus_ids.len())
+            .ok()
+            .filter(|len| *len > 0)
+            .and_then(|len| usize::try_from(u64::from_be_bytes(opus_pick) % len).ok())
+            .and_then(|idx| opus_ids.get(idx))
+            .copied()
+            .unwrap_or(OpusId::DEFAULT);
+        let mut octave_ids: Vec<OctaveId> = self
+            .store
+            .list_octaves(opus_id)?
+            .iter()
+            .map(|o| o.octave_id)
+            .collect();
+        octave_ids.sort_unstable();
+        Ok((
+            UserId::from_bytes(uid_bytes),
+            opus_id,
+            pick_fake_octave(&octave_ids, u64::from_be_bytes(octave_pick)),
+        ))
     }
 
     /// Completes passwordless Passkey login, validating monotonic `sign_count` and releasing any
@@ -1883,6 +2088,25 @@ impl<S: ClefStore> ClefService<S> {
             .commit_roster_event(group_id, verified.current_epoch, &verified.members, event)
     }
 
+    /// Returns the stored `Argon2id` parameter sets with their credential counts, re-reading them
+    /// from the store at most once per [`ARGON2_CENSUS_TTL_MS`].
+    fn argon2_census(&self, now_ms: u64) -> Result<Argon2Census, ClefError> {
+        let mut guard = self
+            .argon2_census
+            .lock()
+            .map_err(|_| ClefError::Storage("argon2 census mutex poisoned".to_owned()))?;
+        if let Some((refreshed_at_ms, census)) = guard.as_ref()
+            && !census.is_empty()
+            && now_ms >= *refreshed_at_ms
+            && now_ms - *refreshed_at_ms < ARGON2_CENSUS_TTL_MS
+        {
+            return Ok(census.clone());
+        }
+        let census = self.store.count_password_argon2_params()?;
+        *guard = Some((now_ms, census.clone()));
+        Ok(census)
+    }
+
     fn with_resolved_opaque_setup<T>(
         &self,
         f: impl FnOnce(&OpaqueServerSetup) -> Result<T, ClefError>,
@@ -2159,6 +2383,88 @@ mod rate_limiter_tests {
             limiter
                 .check_user_or_pair_allowed(uid, Some(ip), t0 + 180_002)
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn unscoped_lockout_is_capped_and_escalation_decays_over_quiet_periods() {
+        let limiter = AuthRateLimiter::new(3, 60_000);
+        let uid = UserId::from_bytes([0xD1; 16]);
+        let mut now: u64 = 1_770_000_000_000;
+
+        // A caller failing once right after every expiry escalates the shared (untagged)
+        // bucket, but never beyond the 5 minute cap.
+        for _ in 0..3 {
+            limiter.record_user_and_client_failure(uid, None, now);
+        }
+        for _ in 0..12 {
+            let mut probe = now;
+            while limiter
+                .user_buckets
+                .check_allowed(AuthRateLimiter::user_key(uid), probe)
+                .is_err()
+            {
+                probe += 1_000;
+            }
+            assert!(probe - now <= MAX_UNSCOPED_AUTH_LOCKOUT_MS);
+            now = probe;
+            limiter.user_buckets.record_failure_capped(
+                AuthRateLimiter::user_key(uid),
+                now,
+                MAX_UNSCOPED_AUTH_LOCKOUT_MS,
+            );
+        }
+        let key = AuthRateLimiter::user_key(uid);
+        assert!(
+            limiter
+                .user_buckets
+                .check_allowed(key, now + 299_000)
+                .is_err()
+        );
+        assert!(
+            limiter
+                .user_buckets
+                .check_allowed(key, now + 300_000)
+                .is_ok()
+        );
+
+        // One quiet lockout period after expiry halves the level: the next failure locks for
+        // less than the cap instead of the full 5 minutes again.
+        let after_quiet = now + 300_000 + 300_000;
+        limiter
+            .user_buckets
+            .record_failure_capped(key, after_quiet, MAX_UNSCOPED_AUTH_LOCKOUT_MS);
+        assert!(
+            limiter
+                .user_buckets
+                .check_allowed(key, after_quiet + 119_000)
+                .is_err()
+        );
+        assert!(
+            limiter
+                .user_buckets
+                .check_allowed(key, after_quiet + 120_000)
+                .is_ok()
+        );
+
+        // A tagged (per-client) bucket still escalates past 5 minutes.
+        let ip = b"203.0.113.77";
+        let tagged = AuthRateLimiter::client_user_key(uid, ip);
+        let mut t: u64 = 1_780_000_000_000;
+        for _ in 0..3 {
+            limiter.record_user_and_client_failure(uid, Some(ip), t);
+        }
+        for _ in 0..5 {
+            while limiter.user_buckets.check_allowed(tagged, t).is_err() {
+                t += 1_000;
+            }
+            limiter.record_user_and_client_failure(uid, Some(ip), t);
+        }
+        assert!(
+            limiter
+                .user_buckets
+                .check_allowed(tagged, t + 16 * 60_000)
+                .is_err()
         );
     }
 

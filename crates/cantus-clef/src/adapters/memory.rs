@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::RwLock;
 
+use cantus_fermata::Argon2Params;
 use cantus_tonic::{GroupId, OctaveId, OpusId, UserId};
 
 use crate::domain::auth::{
@@ -13,7 +14,8 @@ use crate::domain::entities::{GroupRecord, OctaveRecord, OpusRecord, UserRecord}
 use crate::domain::roster::SignedRosterEvent;
 use crate::error::ClefError;
 use crate::ports::store::{
-    ClefStore, MAX_CHALLENGES_PER_CLIENT, MAX_CHALLENGES_PER_USER_CLIENT, MAX_CHALLENGES_TOTAL,
+    ClefStore, MAX_CHALLENGES_PER_CLIENT, MAX_CHALLENGES_PER_CLIENT_UNDER_PRESSURE,
+    MAX_CHALLENGES_PER_USER_CLIENT, MAX_CHALLENGES_TOTAL,
 };
 
 /// Hashed client tag recorded with each login challenge (`None` when issued without one).
@@ -21,7 +23,8 @@ type ClientTagHash = Option<[u8; 32]>;
 
 /// Applies the [`ClefStore::save_opaque_challenge`] bounds to one challenge table before an
 /// insert: purges expired entries, evicts only `(user_id, client)`'s own oldest challenges at the
-/// per-pair cap, and refuses the insert at the global cap.
+/// per-pair cap, refuses a client holding too many once the table is over half full, and at the
+/// global cap evicts the oldest challenge of the client holding the most.
 fn make_room<V>(
     table: &mut BTreeMap<[u8; 16], V>,
     describe: impl Fn(&V) -> (UserId, ClientTagHash, u64),
@@ -60,8 +63,33 @@ fn make_room<V>(
             }
         }
     }
-    if table.len() >= MAX_CHALLENGES_TOTAL {
+    let mut per_tag: BTreeMap<ClientTagHash, usize> = BTreeMap::new();
+    for v in table.values() {
+        *per_tag.entry(describe(v).1).or_insert(0) += 1;
+    }
+    if table.len() > MAX_CHALLENGES_TOTAL / 2
+        && per_tag.get(&client).copied().unwrap_or(0) > MAX_CHALLENGES_PER_CLIENT_UNDER_PRESSURE
+    {
         return Err(ClefError::RateLimited);
+    }
+    if table.len() >= MAX_CHALLENGES_TOTAL {
+        let heaviest = per_tag
+            .iter()
+            .max_by_key(|(_, count)| **count)
+            .map(|(tag, _)| *tag);
+        let oldest = table
+            .iter()
+            .filter_map(|(id, v)| {
+                let (_, tag, expires_at_ms) = describe(v);
+                (Some(tag) == heaviest).then_some((expires_at_ms, *id))
+            })
+            .min();
+        match oldest {
+            Some((_, id)) => {
+                table.remove(&id);
+            }
+            None => return Err(ClefError::RateLimited),
+        }
     }
     Ok(())
 }
@@ -116,6 +144,15 @@ impl ClefStore for MemoryClefStore {
         Ok(())
     }
 
+    fn create_opus(&self, opus: &OpusRecord) -> Result<(), ClefError> {
+        let mut s = self.write_state()?;
+        if s.opuses.contains_key(&opus.opus_id) {
+            return Err(ClefError::AlreadyExists);
+        }
+        s.opuses.insert(opus.opus_id, opus.clone());
+        Ok(())
+    }
+
     fn get_opus(&self, opus_id: OpusId) -> Result<Option<OpusRecord>, ClefError> {
         Ok(self.read_state()?.opuses.get(&opus_id).cloned())
     }
@@ -125,9 +162,29 @@ impl ClefStore for MemoryClefStore {
     }
 
     fn save_octave(&self, octave: &OctaveRecord) -> Result<(), ClefError> {
-        self.write_state()?
-            .octaves
-            .insert(octave.octave_id, octave.clone());
+        let mut s = self.write_state()?;
+        if let Some(existing) = s.octaves.get_mut(&octave.octave_id) {
+            if existing.opus_id != octave.opus_id {
+                return Err(ClefError::AlreadyExists);
+            }
+            existing
+                .escrow_public_key
+                .clone_from(&octave.escrow_public_key);
+            existing
+                .encrypted_metadata
+                .clone_from(&octave.encrypted_metadata);
+        } else {
+            s.octaves.insert(octave.octave_id, octave.clone());
+        }
+        Ok(())
+    }
+
+    fn create_octave(&self, octave: &OctaveRecord) -> Result<(), ClefError> {
+        let mut s = self.write_state()?;
+        if s.octaves.contains_key(&octave.octave_id) {
+            return Err(ClefError::AlreadyExists);
+        }
+        s.octaves.insert(octave.octave_id, octave.clone());
         Ok(())
     }
 
@@ -154,6 +211,34 @@ impl ClefStore for MemoryClefStore {
         let key = (user.opus_id, user.username_lookup_hash);
         if s.username_index.contains_key(&key) || s.users.contains_key(&user.user_id) {
             return Err(ClefError::AlreadyExists);
+        }
+        s.username_index.insert(key, user.user_id);
+        s.users.insert(user.user_id, user.clone());
+        s.passwords.insert(cred.user_id, cred.clone());
+        Ok(())
+    }
+
+    fn create_registration(
+        &self,
+        new_opus: Option<&OpusRecord>,
+        new_octave: Option<&OctaveRecord>,
+        user: &UserRecord,
+        cred: &PasswordCredentialRecord,
+    ) -> Result<(), ClefError> {
+        let mut s = self.write_state()?;
+        let key = (user.opus_id, user.username_lookup_hash);
+        if new_opus.is_some_and(|o| s.opuses.contains_key(&o.opus_id))
+            || new_octave.is_some_and(|o| s.octaves.contains_key(&o.octave_id))
+            || s.username_index.contains_key(&key)
+            || s.users.contains_key(&user.user_id)
+        {
+            return Err(ClefError::AlreadyExists);
+        }
+        if let Some(opus) = new_opus {
+            s.opuses.insert(opus.opus_id, opus.clone());
+        }
+        if let Some(octave) = new_octave {
+            s.octaves.insert(octave.octave_id, octave.clone());
         }
         s.username_index.insert(key, user.user_id);
         s.users.insert(user.user_id, user.clone());
@@ -202,8 +287,41 @@ impl ClefStore for MemoryClefStore {
         Ok(())
     }
 
+    fn count_password_argon2_params(&self) -> Result<Vec<(Argon2Params, u64)>, ClefError> {
+        let s = self.read_state()?;
+        let mut counts: BTreeMap<(u32, u32, u32), u64> = BTreeMap::new();
+        for cred in s.passwords.values() {
+            let p = cred.argon2_params;
+            *counts
+                .entry((p.memory_kib, p.iterations, p.lanes))
+                .or_insert(0) += 1;
+        }
+        Ok(counts
+            .into_iter()
+            .map(|((memory_kib, iterations, lanes), n)| {
+                (
+                    Argon2Params {
+                        memory_kib,
+                        iterations,
+                        lanes,
+                    },
+                    n,
+                )
+            })
+            .collect())
+    }
+
     fn save_totp_credential(&self, totp: &TotpCredentialRecord) -> Result<(), ClefError> {
         self.write_state()?.totp.insert(totp.user_id, totp.clone());
+        Ok(())
+    }
+
+    fn enroll_totp_credential(&self, totp: &TotpCredentialRecord) -> Result<(), ClefError> {
+        let mut s = self.write_state()?;
+        if s.totp.get(&totp.user_id).is_some_and(|rec| rec.enabled) {
+            return Err(ClefError::AlreadyExists);
+        }
+        s.totp.insert(totp.user_id, totp.clone());
         Ok(())
     }
 
@@ -217,6 +335,9 @@ impl ClefStore for MemoryClefStore {
     fn update_totp_last_step(&self, user_id: UserId, step: u64) -> Result<(), ClefError> {
         let mut s = self.write_state()?;
         let rec = s.totp.get_mut(&user_id).ok_or(ClefError::NotFound)?;
+        if rec.last_used_step.is_some_and(|last| last >= step) {
+            return Err(ClefError::TotpReplayDetected);
+        }
         rec.last_used_step = Some(step);
         Ok(())
     }
@@ -450,5 +571,71 @@ impl ClefStore for MemoryClefStore {
             .get(&group_id)
             .cloned()
             .unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(n: usize) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[..8].copy_from_slice(&(n as u64).to_be_bytes());
+        out
+    }
+
+    fn tag(n: usize) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out[..8].copy_from_slice(&(n as u64).to_be_bytes());
+        out
+    }
+
+    type Row = (UserId, ClientTagHash, u64);
+
+    fn describe(row: &Row) -> Row {
+        *row
+    }
+
+    #[test]
+    fn full_challenge_table_displaces_the_heaviest_client_instead_of_refusing()
+    -> Result<(), ClefError> {
+        let now_ms = 1_000;
+        let flood = Some(tag(0));
+        let mut table: BTreeMap<[u8; 16], Row> = BTreeMap::new();
+        let mut n = 0usize;
+        // One flooding tag at its per-client cap, everyone else holding four rows each.
+        for _ in 0..MAX_CHALLENGES_PER_CLIENT {
+            table.insert(id(n), (UserId::from_bytes(id(n)), flood, 5_000 + n as u64));
+            n += 1;
+        }
+        let mut other = 1usize;
+        while table.len() < MAX_CHALLENGES_TOTAL {
+            table.insert(id(n), (UserId::from_bytes(id(n)), Some(tag(other)), 9_000));
+            n += 1;
+            if n.is_multiple_of(4) {
+                other += 1;
+            }
+        }
+        let flood_rows = |t: &BTreeMap<[u8; 16], Row>| t.values().filter(|r| r.1 == flood).count();
+
+        // A new client is admitted at the global cap by evicting the flood's oldest row.
+        let newcomer = UserId::from_bytes([0xEE; 16]);
+        make_room(
+            &mut table,
+            describe,
+            newcomer,
+            Some(tag(usize::MAX)),
+            now_ms,
+        )?;
+        assert_eq!(table.len(), MAX_CHALLENGES_TOTAL - 1);
+        assert_eq!(flood_rows(&table), MAX_CHALLENGES_PER_CLIENT - 1);
+        assert!(!table.contains_key(&id(0)));
+
+        // Over half full, the flooding tag itself is refused more rows.
+        assert_eq!(
+            make_room(&mut table, describe, newcomer, flood, now_ms),
+            Err(ClefError::RateLimited)
+        );
+        Ok(())
     }
 }

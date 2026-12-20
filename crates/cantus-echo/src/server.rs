@@ -4,6 +4,7 @@
 //! endpoints over `std::net::TcpListener` with zero async runtime dependencies.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -12,19 +13,18 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cantus_cadence::{
-    SyncTransport, SyncWireRequest, SyncWireResponse, dispatch_sync_request, read_length_prefixed,
+    MAX_WIRE_FRAME_LEN, SyncTransport, SyncWireRequest, SyncWireResponse, dispatch_sync_request,
     write_length_prefixed,
 };
 use cantus_clef::{
-    ClefService, ClefStore, IdentityClaims, MAX_TOKEN_CLOCK_SKEW_MS, OctaveRecord, OpusRecord,
-    PasswordPolicy, SharedSqliteConnection, SqliteClefStore,
+    BlindRegistrationPayload, ClefError, ClefService, ClefStore, IdentityClaims,
+    MAX_TOKEN_CLOCK_SKEW_MS, PasswordPolicy, SharedSqliteConnection, SqliteClefStore,
 };
 use cantus_fermata::{
     Argon2Params, ChannelResponder, EpochKey, OpaqueServerSetup, SigningKeyPair, VerifyingKey,
-    kdf_derive_key, random_array,
 };
 use cantus_tonic::migration::MigrationReport;
-use cantus_tonic::{OctaveId, OpusId};
+use cantus_tonic::{OctaveId, OpusId, UserId};
 
 use crate::config::{EchoConfig, EchoKeyBundle, RegistrationPolicy};
 use crate::error::EchoError;
@@ -41,62 +41,26 @@ const MAX_WATCH_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_MAX_ECHO_CONNECTIONS: usize = 256;
 const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 16;
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 5 * 60;
-const MAX_ACTIVE_INVITES: usize = 4_096;
+const DEFAULT_HANDSHAKE_TIMEOUT_SECS: u64 = 10;
+const DEFAULT_FRAME_TIMEOUT_SECS: u64 = 30;
+/// Largest frame accepted before the channel handshake completes (handshake messages are a few
+/// KiB), so an unauthenticated peer cannot make the server buffer a full-size frame.
+const MAX_HANDSHAKE_FRAME_LEN: usize = 64 * 1024;
+const FRAME_READ_CHUNK_LEN: usize = 64 * 1024;
 const MAX_REG_REQUESTS_PER_PEER_WINDOW: u32 = 20;
 const REG_RATE_WINDOW_MS: u64 = 60_000;
 const MAX_REG_RATE_BUCKETS: usize = 4_096;
-
-#[derive(Debug, Clone, Copy)]
-struct RegistrationInvite {
-    opus_id: OpusId,
-    octave_id: OctaveId,
-    expires_at_ms: u64,
-}
+/// How recently a connection must have logged in (password or Passkey, on that connection) to
+/// change credentials or register members.
+const FRESH_LOGIN_WINDOW_MS: u64 = 5 * 60 * 1_000;
+const REGISTRATION_FAILED_MSG: &str = "registration could not be completed";
 
 #[derive(Default)]
 struct RegistrationGate {
-    invites: Mutex<BTreeMap<[u8; 32], RegistrationInvite>>,
     peer_rates: Mutex<BTreeMap<Vec<u8>, (u32, u64)>>,
-    /// Tracks brand-new Opuses provisionally created in `BeginBlindRegistration` under
-    /// `OpenIsolatedOpus` so `FinishBlindRegistration` can commit the founding user exactly once.
-    pending_open_opuses: Mutex<BTreeMap<OpusId, (OctaveId, u64)>>,
 }
 
 impl RegistrationGate {
-    fn hash_invite(token: &[u8; 32]) -> [u8; 32] {
-        kdf_derive_key("cantus.echo.v1.registration-invite", token)
-    }
-
-    fn issue_invite(
-        &self,
-        opus_id: OpusId,
-        octave_id: OctaveId,
-        now_ms: u64,
-        ttl_ms: u64,
-    ) -> Result<[u8; 32], EchoError> {
-        let raw = random_array::<32>()?;
-        let hash = Self::hash_invite(&raw);
-        let mut map = self
-            .invites
-            .lock()
-            .map_err(|_| EchoError::Storage("registration invite lock poisoned".to_owned()))?;
-        map.retain(|_, inv| inv.expires_at_ms > now_ms);
-        if map.len() >= MAX_ACTIVE_INVITES {
-            return Err(EchoError::Protocol(
-                "registration invite capacity reached".to_owned(),
-            ));
-        }
-        map.insert(
-            hash,
-            RegistrationInvite {
-                opus_id,
-                octave_id,
-                expires_at_ms: now_ms.saturating_add(ttl_ms),
-            },
-        );
-        Ok(raw)
-    }
-
     fn check_peer_rate(&self, peer_tag: &[u8], now_ms: u64) -> Result<(), String> {
         let mut map = self
             .peer_rates
@@ -104,8 +68,14 @@ impl RegistrationGate {
             .map_err(|_| "registration rate limiter lock poisoned".to_owned())?;
         if !map.contains_key(peer_tag) && map.len() >= MAX_REG_RATE_BUCKETS {
             map.retain(|_, (_, win_start)| now_ms.saturating_sub(*win_start) < REG_RATE_WINDOW_MS);
-            if map.len() >= MAX_REG_RATE_BUCKETS {
-                return Err("too many registration requests".to_owned());
+            // Still full of live windows: drop the oldest one rather than refuse a new peer.
+            if map.len() >= MAX_REG_RATE_BUCKETS
+                && let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, (_, win_start))| *win_start)
+                    .map(|(tag, _)| tag.clone())
+            {
+                map.remove(&oldest);
             }
         }
         let entry = map.entry(peer_tag.to_vec()).or_insert((0, now_ms));
@@ -118,34 +88,30 @@ impl RegistrationGate {
         entry.0 = entry.0.saturating_add(1);
         Ok(())
     }
+}
 
-    fn verify_invite(
-        &self,
-        token: &[u8; 32],
-        opus_id: OpusId,
-        octave_id: OctaveId,
-        now_ms: u64,
-        consume: bool,
-    ) -> Result<bool, String> {
-        let hash = Self::hash_invite(token);
-        let mut map = self
-            .invites
+#[cfg(test)]
+mod registration_gate_tests {
+    use super::*;
+
+    #[test]
+    fn full_rate_map_evicts_the_oldest_window_instead_of_refusing_new_peers() {
+        let gate = RegistrationGate::default();
+        let t0 = 1_000_000u64;
+        for i in 0..MAX_REG_RATE_BUCKETS {
+            let tag = format!("peer-{i}").into_bytes();
+            assert!(gate.check_peer_rate(&tag, t0 + i as u64).is_ok());
+        }
+        // Every window is still live, yet a new peer is admitted...
+        assert!(gate.check_peer_rate(b"new-peer", t0 + 10_000).is_ok());
+        let map = gate
+            .peer_rates
             .lock()
-            .map_err(|_| "registration invite lock poisoned".to_owned())?;
-        let Some(inv) = map.get(&hash).copied() else {
-            return Ok(false);
-        };
-        if now_ms >= inv.expires_at_ms {
-            map.remove(&hash);
-            return Ok(false);
-        }
-        if inv.opus_id != opus_id || inv.octave_id != octave_id {
-            return Ok(false);
-        }
-        if consume {
-            map.remove(&hash);
-        }
-        Ok(true)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(map.len(), MAX_REG_RATE_BUCKETS);
+        // ...by displacing the oldest window only.
+        assert!(!map.contains_key(b"peer-0".as_slice()));
+        assert!(map.contains_key(b"peer-1".as_slice()));
     }
 }
 
@@ -295,7 +261,10 @@ pub struct EchoServerBuilder {
     max_connections: usize,
     max_connections_per_ip: usize,
     idle_timeout: Duration,
+    handshake_timeout: Duration,
+    frame_timeout: Duration,
     registration_policy: RegistrationPolicy,
+    allow_member_registration: bool,
 }
 
 impl EchoServerBuilder {
@@ -381,6 +350,10 @@ impl EchoServerBuilder {
             TransportSecurity::FermataChannel
         };
         self.registration_policy = config.registration_policy;
+        self.allow_member_registration = config.allow_member_registration;
+        self.max_connections_per_ip = config.max_connections_per_ip.max(1);
+        self.handshake_timeout = Duration::from_secs(config.handshake_timeout_secs.max(1));
+        self.idle_timeout = Duration::from_secs(config.idle_timeout_secs.max(1));
         self
     }
 
@@ -432,7 +405,8 @@ impl EchoServerBuilder {
         self
     }
 
-    /// Configures per-connection read/write timeouts (defaults to 10 seconds).
+    /// Configures the per-connection socket write timeout (defaults to 10 seconds). Reads are
+    /// bounded by the handshake, frame and idle timeouts instead.
     #[must_use]
     pub const fn with_io_timeout(mut self, timeout: Duration) -> Self {
         self.io_timeout = timeout;
@@ -458,11 +432,38 @@ impl EchoServerBuilder {
         self
     }
 
-    /// Configures maximum idle duration before an inactive TCP connection is closed (defaults to
-    /// 5 minutes).
+    /// Configures how long a connection may stay open without completing a request frame
+    /// (defaults to 5 minutes). Time spent trickling an unfinished frame does not count as
+    /// activity.
     #[must_use]
     pub const fn with_idle_timeout(mut self, timeout: Duration) -> Self {
         self.idle_timeout = timeout;
+        self
+    }
+
+    /// Configures the total time a new connection has, from accept, to complete the encrypted
+    /// channel handshake (defaults to 10 seconds).
+    #[must_use]
+    pub const fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = timeout;
+        self
+    }
+
+    /// Configures how long one request frame may take to arrive in full once its first byte has
+    /// been received (defaults to 30 seconds).
+    #[must_use]
+    pub const fn with_frame_timeout(mut self, timeout: Duration) -> Self {
+        self.frame_timeout = timeout;
+        self
+    }
+
+    /// Lets an authenticated member register further users into their own `Octave` without an
+    /// invite (`false` by default, so invites are the only way into an existing `Octave`). Even
+    /// when enabled, the member must have logged in on the same connection within the last
+    /// 5 minutes.
+    #[must_use]
+    pub const fn allow_member_registration(mut self, allow: bool) -> Self {
+        self.allow_member_registration = allow;
         self
     }
 
@@ -518,19 +519,21 @@ impl EchoServerBuilder {
         let node_verifying_key = node_identity.verifying_key();
         let authority_verifying_key = clef.authority_verifying_key();
         let watch_hub = Arc::new(OctaveWatchHub::default());
-        let reg_gate = Arc::new(RegistrationGate::default());
         let state = Arc::new(EchoSharedState {
             node_identity,
             clef: Arc::clone(&clef),
             relay: Arc::clone(&relay),
             watch_hub: Arc::clone(&watch_hub),
-            reg_gate: Arc::clone(&reg_gate),
+            reg_gate: RegistrationGate::default(),
             security: self.security,
             require_session_auth: self.require_session_auth,
             registration_policy: self.registration_policy,
+            allow_member_registration: self.allow_member_registration,
             clock: self.clock,
             io_timeout: self.io_timeout,
             idle_timeout: self.idle_timeout,
+            handshake_timeout: self.handshake_timeout,
+            frame_timeout: self.frame_timeout,
         });
 
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -542,68 +545,61 @@ impl EchoServerBuilder {
         let max_conns = self.max_connections;
         let max_per_ip = self.max_connections_per_ip;
 
-        let accept_thread = thread::spawn(move || {
-            for incoming in listener.incoming() {
-                if loop_shutdown.load(Ordering::Acquire) {
-                    break;
-                }
-                let Ok(stream) = incoming else {
-                    continue;
-                };
-                if active_conns.fetch_add(1, Ordering::AcqRel) >= max_conns {
-                    active_conns.fetch_sub(1, Ordering::AcqRel);
-                    drop(stream);
-                    continue;
-                }
-                let peer_key = stream.peer_addr().ok().map_or_else(
-                    || b"<unknown-peer>".to_vec(),
-                    |addr| rate_limit_client_tag(addr.ip()),
-                );
-                let per_ip_ok = per_ip_conns.lock().is_ok_and(|mut map| {
-                    let count = map.entry(peer_key.clone()).or_insert(0);
-                    if *count >= max_per_ip {
-                        false
-                    } else {
-                        *count += 1;
-                        true
+        let accept_thread = thread::Builder::new()
+            .name("cantus-echo-accept".to_owned())
+            .spawn(move || {
+                for incoming in listener.incoming() {
+                    if loop_shutdown.load(Ordering::Acquire) {
+                        break;
                     }
-                });
-                if !per_ip_ok {
-                    active_conns.fetch_sub(1, Ordering::AcqRel);
-                    drop(stream);
-                    continue;
-                }
-                let conn_state = Arc::clone(&loop_state);
-                let conn_counter = Arc::clone(&active_conns);
-                let conn_per_ip = Arc::clone(&per_ip_conns);
-                thread::spawn(move || {
-                    struct ConnGuard {
-                        total: Arc<AtomicUsize>,
-                        per_ip: Arc<Mutex<BTreeMap<Vec<u8>, usize>>>,
-                        peer_key: Vec<u8>,
-                    }
-                    impl Drop for ConnGuard {
-                        fn drop(&mut self) {
-                            self.total.fetch_sub(1, Ordering::AcqRel);
-                            if let Ok(mut map) = self.per_ip.lock()
-                                && let Some(c) = map.get_mut(&self.peer_key)
-                            {
-                                *c = c.saturating_sub(1);
-                                if *c == 0 {
-                                    map.remove(&self.peer_key);
-                                }
-                            }
-                        }
-                    }
-                    let _guard = ConnGuard {
-                        total: conn_counter,
-                        per_ip: conn_per_ip,
-                        peer_key: peer_key.clone(),
+                    let Ok(stream) = incoming else {
+                        // E.g. out of file descriptors: back off instead of spinning.
+                        thread::sleep(Duration::from_millis(50));
+                        continue;
                     };
-                    let _ = handle_connection(stream, &conn_state, &peer_key);
-                });
-            }
-        });
+                    if active_conns.fetch_add(1, Ordering::AcqRel) >= max_conns {
+                        active_conns.fetch_sub(1, Ordering::AcqRel);
+                        drop(stream);
+                        continue;
+                    }
+                    // A peer whose address cannot be read shares one tag, so it is still limited.
+                    let peer_key = stream.peer_addr().ok().map_or_else(
+                        || UNKNOWN_PEER_TAG.to_vec(),
+                        |addr| rate_limit_client_tag(addr.ip()),
+                    );
+                    let per_ip_ok = per_ip_conns.lock().is_ok_and(|mut map| {
+                        let count = map.entry(peer_key.clone()).or_insert(0);
+                        if *count >= max_per_ip {
+                            false
+                        } else {
+                            *count += 1;
+                            true
+                        }
+                    });
+                    if !per_ip_ok {
+                        active_conns.fetch_sub(1, Ordering::AcqRel);
+                        drop(stream);
+                        continue;
+                    }
+                    // Releases both counters when the connection ends, when its thread panics,
+                    // and when the thread cannot be spawned at all.
+                    let guard = ConnGuard {
+                        total: Arc::clone(&active_conns),
+                        per_ip: Arc::clone(&per_ip_conns),
+                        peer_key,
+                    };
+                    let conn_state = Arc::clone(&loop_state);
+                    let spawned = thread::Builder::new()
+                        .name("cantus-echo-conn".to_owned())
+                        .spawn(move || {
+                            let _ = handle_connection(stream, &conn_state, &guard.peer_key);
+                        });
+                    if spawned.is_err() {
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            })
+            .map_err(|e| EchoError::Io(format!("failed to spawn accept loop: {e}")))?;
 
         Ok(EchoServer {
             local_addr,
@@ -613,10 +609,64 @@ impl EchoServerBuilder {
             clef,
             relay,
             watch_hub,
-            reg_gate,
             clock: Arc::clone(&state.clock),
             shutdown,
             accept_thread: Some(accept_thread),
+        })
+    }
+}
+
+const UNKNOWN_PEER_TAG: &[u8] = b"<unknown-peer>";
+
+struct ConnGuard {
+    total: Arc<AtomicUsize>,
+    per_ip: Arc<Mutex<BTreeMap<Vec<u8>, usize>>>,
+    peer_key: Vec<u8>,
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.total.fetch_sub(1, Ordering::AcqRel);
+        if let Ok(mut map) = self.per_ip.lock()
+            && let Some(c) = map.get_mut(&self.peer_key)
+        {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                map.remove(&self.peer_key);
+            }
+        }
+    }
+}
+
+/// Per-connection authentication state.
+#[derive(Default)]
+struct ConnSession {
+    /// Claims of the session this connection is acting under.
+    claims: Option<IdentityClaims>,
+    /// `(user, server time)` of the last password or Passkey login completed on this connection.
+    /// A session resumed from a bearer token alone never sets it.
+    login: Option<(UserId, u64)>,
+}
+
+impl ConnSession {
+    fn set_login(&mut self, claims: IdentityClaims, now_ms: u64) {
+        self.login = Some((claims.user_id, now_ms));
+        self.claims = Some(claims);
+    }
+
+    fn set_resumed(&mut self, claims: IdentityClaims) {
+        if self
+            .login
+            .is_some_and(|(user_id, _)| user_id != claims.user_id)
+        {
+            self.login = None;
+        }
+        self.claims = Some(claims);
+    }
+
+    fn has_fresh_login(&self, user_id: UserId, now_ms: u64) -> bool {
+        self.login.is_some_and(|(login_user, at_ms)| {
+            login_user == user_id && now_ms >= at_ms && now_ms - at_ms <= FRESH_LOGIN_WINDOW_MS
         })
     }
 }
@@ -626,13 +676,16 @@ struct EchoSharedState {
     clef: Arc<ClefService<SqliteClefStore>>,
     relay: Arc<EchoRelayStore>,
     watch_hub: Arc<OctaveWatchHub>,
-    reg_gate: Arc<RegistrationGate>,
+    reg_gate: RegistrationGate,
     security: TransportSecurity,
     require_session_auth: bool,
     registration_policy: RegistrationPolicy,
+    allow_member_registration: bool,
     clock: EchoClockFn,
     io_timeout: Duration,
     idle_timeout: Duration,
+    handshake_timeout: Duration,
+    frame_timeout: Duration,
 }
 
 /// Derives the per-connection client tag that `ClefService` rate limits on from the TCP peer IP.
@@ -687,55 +740,144 @@ mod client_tag_tests {
     }
 }
 
+/// Reads one length-prefixed (`u32` big-endian) frame of at most `max_len` bytes.
+///
+/// The first byte must arrive by `first_byte_deadline` (`Ok(None)` otherwise, and on a clean
+/// close). From its first byte the whole frame must arrive within `frame_timeout`, and never
+/// later than `hard_deadline`, however slowly the peer trickles bytes. The body buffer grows
+/// only as bytes arrive, so a length prefix alone never reserves memory.
+fn read_frame_bounded(
+    stream: &mut TcpStream,
+    max_len: usize,
+    first_byte_deadline: Instant,
+    frame_timeout: Duration,
+    hard_deadline: Option<Instant>,
+) -> Result<Option<Vec<u8>>, EchoError> {
+    let clamp = |deadline: Instant| hard_deadline.map_or(deadline, |hard| deadline.min(hard));
+    let mut deadline = clamp(first_byte_deadline);
+    let mut started = false;
+    let mut len_buf = [0u8; 4];
+    let mut have = 0usize;
+    let mut body_len: Option<usize> = None;
+    let mut payload: Vec<u8> = Vec::new();
+    let mut chunk = vec![0u8; 4];
+
+    loop {
+        if let Some(len) = body_len
+            && payload.len() >= len
+        {
+            return Ok(Some(payload));
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            if started {
+                return Err(EchoError::Io("timed out reading request frame".to_owned()));
+            }
+            return Ok(None);
+        };
+        stream
+            .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
+            .map_err(|e| EchoError::Io(format!("set read timeout failed: {e}")))?;
+        let want = body_len.map_or(4 - have, |len| {
+            (len - payload.len()).min(FRAME_READ_CHUNK_LEN)
+        });
+        chunk.resize(want, 0);
+        let n = match stream.read(&mut chunk) {
+            Ok(0) => {
+                if started {
+                    return Err(EchoError::Io("unexpected EOF inside frame".to_owned()));
+                }
+                return Ok(None);
+            }
+            Ok(n) => n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(EchoError::Io(format!("stream read failed: {e}"))),
+        };
+        if !started {
+            started = true;
+            deadline = clamp(Instant::now() + frame_timeout);
+        }
+        if body_len.is_some() {
+            payload.extend_from_slice(&chunk[..n]);
+        } else {
+            len_buf[have..have + n].copy_from_slice(&chunk[..n]);
+            have += n;
+            if have == 4 {
+                let len = usize::try_from(u32::from_be_bytes(len_buf)).unwrap_or(usize::MAX);
+                if len > max_len {
+                    return Err(EchoError::Protocol(format!(
+                        "incoming frame length {len} exceeds maximum {max_len}"
+                    )));
+                }
+                body_len = Some(len);
+            }
+        }
+    }
+}
+
 fn handle_connection(
     mut stream: TcpStream,
     state: &EchoSharedState,
     peer_tag: &[u8],
 ) -> Result<(), EchoError> {
-    let _ = stream.set_read_timeout(Some(state.io_timeout));
+    let accepted_at = Instant::now();
     let _ = stream.set_write_timeout(Some(state.io_timeout));
-    let mut session_claims: Option<IdentityClaims> = None;
-    let mut last_activity = Instant::now();
+    let mut conn = ConnSession::default();
 
-    match state.security {
+    let mut channel = match state.security {
         TransportSecurity::FermataChannel => {
-            let Some(msg1) = read_length_prefixed(&mut stream)? else {
+            // The whole handshake shares one deadline counted from accept.
+            let handshake_deadline = accepted_at + state.handshake_timeout;
+            let read_handshake_msg = |stream: &mut TcpStream| {
+                read_frame_bounded(
+                    stream,
+                    MAX_HANDSHAKE_FRAME_LEN,
+                    handshake_deadline,
+                    state.handshake_timeout,
+                    Some(handshake_deadline),
+                )
+            };
+            let Some(msg1) = read_handshake_msg(&mut stream)? else {
                 return Ok(());
             };
             let (responder, msg2) =
                 ChannelResponder::accept(&state.node_identity, ECHO_CHANNEL_PROLOGUE, &msg1, None)?;
             write_length_prefixed(&mut stream, &msg2)?;
-            let Some(msg3) = read_length_prefixed(&mut stream)? else {
+            let Some(msg3) = read_handshake_msg(&mut stream)? else {
                 return Ok(());
             };
-            let mut session = responder.finish(&msg3)?;
-            last_activity = Instant::now();
+            Some(responder.finish(&msg3)?)
+        }
+        TransportSecurity::PlaintextDev => None,
+    };
 
-            while let Some(enc_req) = read_length_prefixed(&mut stream)? {
-                if last_activity.elapsed() > state.idle_timeout {
-                    return Ok(());
-                }
-                let plain_req = session.open_frame(&enc_req)?;
-                let resp =
-                    dispatch_echo_bytes(state, &mut session_claims, Some(peer_tag), &plain_req);
-                let plain_resp = resp.encode()?;
-                let enc_resp = session.seal_frame(&plain_resp)?;
-                write_length_prefixed(&mut stream, &enc_resp)?;
-                last_activity = Instant::now();
+    // Idle time is measured from the last complete request, not from the last byte received.
+    let mut last_complete = Instant::now();
+    while let Some(req_frame) = read_frame_bounded(
+        &mut stream,
+        MAX_WIRE_FRAME_LEN,
+        last_complete + state.idle_timeout,
+        state.frame_timeout,
+        None,
+    )? {
+        let resp_frame = match channel.as_mut() {
+            Some(session) => {
+                let plain_req = session.open_frame(&req_frame)?;
+                let resp = dispatch_echo_bytes(state, &mut conn, Some(peer_tag), &plain_req);
+                session.seal_frame(&resp.encode()?)?
             }
-        }
-        TransportSecurity::PlaintextDev => {
-            while let Some(plain_req) = read_length_prefixed(&mut stream)? {
-                if last_activity.elapsed() > state.idle_timeout {
-                    return Ok(());
-                }
-                let resp =
-                    dispatch_echo_bytes(state, &mut session_claims, Some(peer_tag), &plain_req);
-                let plain_resp = resp.encode()?;
-                write_length_prefixed(&mut stream, &plain_resp)?;
-                last_activity = Instant::now();
-            }
-        }
+            None => dispatch_echo_bytes(state, &mut conn, Some(peer_tag), &req_frame).encode()?,
+        };
+        write_length_prefixed(&mut stream, &resp_frame)?;
+        last_complete = Instant::now();
     }
     Ok(())
 }
@@ -777,89 +919,111 @@ fn authorize_octave(
     Ok(Some(claims.clone()))
 }
 
-/// Authorizes a blind registration request according to `state.registration_policy`.
-///
-/// Returns `Ok(true)` when `OpenIsolatedOpus` authorizes creating a brand-new `Opus` + `Octave`,
-/// or `Ok(false)` when authorized via a valid invite token or authenticated session in the target
-/// `(opus_id, octave_id)`.
+/// What authorized a blind registration request.
+enum RegistrationGrant {
+    /// Session authorization is disabled (local relay-only harness).
+    Unchecked,
+    /// A live invite (identified by its hash) bound to the requested `(opus_id, octave_id)`.
+    Invite([u8; 32]),
+    /// A member of the target `Octave`, freshly logged in on this connection.
+    Member,
+    /// Open self-signup into an `Opus` and `Octave` that do not exist yet.
+    NewOpus,
+}
+
+/// Authorizes a blind registration request according to the server's registration settings.
+/// Never writes anything: invites are only consumed when a registration commits.
 fn authorize_registration(
     state: &EchoSharedState,
-    session_claims: Option<&IdentityClaims>,
+    conn: &ConnSession,
     invite_token: Option<&[u8; 32]>,
     opus_id: OpusId,
     octave_id: OctaveId,
     now_ms: u64,
-    consume_invite: bool,
-) -> Result<bool, String> {
+) -> Result<RegistrationGrant, String> {
     if !state.require_session_auth {
-        return Ok(false);
+        return Ok(RegistrationGrant::Unchecked);
     }
     if let Some(tok) = invite_token {
+        let hash = EchoRelayStore::hash_invite(tok);
         if state
-            .reg_gate
-            .verify_invite(tok, opus_id, octave_id, now_ms, consume_invite)?
+            .relay
+            .invite_is_live(&hash, opus_id, octave_id, now_ms)
+            .map_err(|e| e.to_string())?
         {
-            return Ok(false);
+            return Ok(RegistrationGrant::Invite(hash));
         }
         return Err(
             "unauthorized: invalid, expired, or wrong-scope registration invite".to_owned(),
         );
     }
-    if authorize_octave(state, session_claims, opus_id, octave_id).is_ok() {
-        return Ok(false);
+    if state.allow_member_registration
+        && let Ok(Some(claims)) = authorize_octave(state, conn.claims.as_ref(), opus_id, octave_id)
+        && conn.has_fresh_login(claims.user_id, now_ms)
+    {
+        return Ok(RegistrationGrant::Member);
     }
     match state.registration_policy {
-        RegistrationPolicy::InviteOnly => Err(
-            "unauthorized: registration requires an invite token or authenticated session"
-                .to_owned(),
-        ),
+        RegistrationPolicy::InviteOnly => {
+            Err("unauthorized: registration requires an invite token".to_owned())
+        }
         RegistrationPolicy::OpenIsolatedOpus => {
-            if consume_invite {
-                let pending_ok = state
-                    .reg_gate
-                    .pending_open_opuses
-                    .lock()
-                    .map_err(|_| "pending open opus lock poisoned".to_owned())
-                    .map(|mut map| {
-                        map.retain(|_, (_, exp)| *exp > now_ms);
-                        match map.get(&opus_id).copied() {
-                            Some((oct, exp)) if oct == octave_id && exp > now_ms => {
-                                map.remove(&opus_id);
-                                true
-                            }
-                            _ => false,
-                        }
-                    })?;
-                if pending_ok {
-                    return Ok(false);
-                }
-            }
-            let exists = state
-                .clef
-                .store()
+            let store = state.clef.store();
+            let taken = store
                 .get_opus(opus_id)
                 .map_err(|e| e.to_string())?
-                .is_some();
-            if exists {
+                .is_some()
+                || store
+                    .get_octave(octave_id)
+                    .map_err(|e| e.to_string())?
+                    .is_some();
+            if taken {
                 Err(
                     "unauthorized: open registration cannot join an existing Opus without an invite"
                         .to_owned(),
                 )
             } else {
-                if !consume_invite {
-                    let mut map = state
-                        .reg_gate
-                        .pending_open_opuses
-                        .lock()
-                        .map_err(|_| "pending open opus lock poisoned".to_owned())?;
-                    map.retain(|_, (_, exp)| *exp > now_ms);
-                    if map.len() >= MAX_ACTIVE_INVITES {
-                        return Err("too many pending open registrations".to_owned());
-                    }
-                    map.insert(opus_id, (octave_id, now_ms.saturating_add(120_000)));
-                }
-                Ok(true)
+                Ok(RegistrationGrant::NewOpus)
             }
+        }
+    }
+}
+
+/// Commits a registration under `grant`. Workspace rows a founding registration needs are
+/// created (never updated) in the same transaction as the user, and an invite is consumed in
+/// that transaction too, so a registration that fails leaves the invite usable.
+fn commit_registration(
+    state: &EchoSharedState,
+    grant: &RegistrationGrant,
+    payload: &BlindRegistrationPayload,
+    now_ms: u64,
+) -> Result<(), ClefError> {
+    let (opus_id, octave_id) = (payload.user.opus_id, payload.user.octave_id);
+    match grant {
+        RegistrationGrant::Unchecked | RegistrationGrant::Member => {
+            state.clef.commit_blind_registration(payload)
+        }
+        RegistrationGrant::Invite(hash) => {
+            let (new_opus, new_octave) = state.clef.plan_founding_registration(payload, now_ms)?;
+            state.clef.store().create_registration_with(
+                new_opus.as_ref(),
+                new_octave.as_ref(),
+                &payload.user,
+                &payload.credential,
+                |tx| EchoRelayStore::consume_invite_in_tx(tx, hash, opus_id, octave_id, now_ms),
+            )
+        }
+        RegistrationGrant::NewOpus => {
+            let (new_opus, new_octave) = state.clef.plan_founding_registration(payload, now_ms)?;
+            if new_opus.is_none() || new_octave.is_none() {
+                return Err(ClefError::Unauthorized);
+            }
+            state.clef.store().create_registration(
+                new_opus.as_ref(),
+                new_octave.as_ref(),
+                &payload.user,
+                &payload.credential,
+            )
         }
     }
 }
@@ -892,9 +1056,10 @@ fn handle_sync_request(
     sync_req: &SyncWireRequest,
 ) -> EchoResponse {
     let (opus_id, octave_id) = extract_sync_scope(sync_req);
-    if let Err(msg) = authorize_octave(state, session_claims, opus_id, octave_id) {
-        return EchoResponse::Error(msg);
-    }
+    let session_user = match authorize_octave(state, session_claims, opus_id, octave_id) {
+        Ok(claims) => claims.map(|c| c.user_id),
+        Err(msg) => return EchoResponse::Error(msg),
+    };
     if let SyncWireRequest::PushOps { ops, .. } = sync_req
         && ops
             .iter()
@@ -904,7 +1069,39 @@ fn handle_sync_request(
             "unauthorized: op envelope opus/octave does not match push scope".to_owned(),
         );
     }
-    let sync_resp = dispatch_sync_request(state.relay.as_ref(), sync_req);
+    // Pushes and purges go to the relay directly so it knows which session user is acting.
+    let sync_resp = match sync_req {
+        SyncWireRequest::PushOps { ops, .. } => {
+            match state
+                .relay
+                .push_ops_as(opus_id, octave_id, ops, session_user)
+            {
+                Ok(acks) => SyncWireResponse::PushOpsAck { acks },
+                Err(err) => SyncWireResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
+        SyncWireRequest::PurgeRecordOps {
+            record_id,
+            keep_op_id,
+            ..
+        } => match state.relay.purge_record_ops_as(
+            opus_id,
+            octave_id,
+            *record_id,
+            *keep_op_id,
+            session_user,
+        ) {
+            Ok(purged) => SyncWireResponse::PurgeRecordOpsAck {
+                purged: u64::try_from(purged).unwrap_or(u64::MAX),
+            },
+            Err(err) => SyncWireResponse::Error {
+                message: err.to_string(),
+            },
+        },
+        _ => dispatch_sync_request(state.relay.as_ref(), sync_req),
+    };
     match (sync_req, &sync_resp) {
         (
             SyncWireRequest::PushOps {
@@ -953,7 +1150,7 @@ fn handle_watch_octave(
 #[allow(clippy::too_many_lines)]
 fn dispatch_echo_bytes(
     state: &EchoSharedState,
-    session_claims: &mut Option<IdentityClaims>,
+    conn: &mut ConnSession,
     peer_tag: Option<&[u8]>,
     req_bytes: &[u8],
 ) -> EchoResponse {
@@ -973,15 +1170,13 @@ fn dispatch_echo_bytes(
         EchoRequest::AuthenticateSession { token } => {
             match state.clef.verify_session_token(&token, server_now_ms) {
                 Ok(()) => {
-                    *session_claims = Some(token.claims);
+                    conn.set_resumed(token.claims);
                     EchoResponse::OkEmpty
                 }
                 Err(e) => EchoResponse::Error(e.to_string()),
             }
         }
-        EchoRequest::Sync(sync_req) => {
-            handle_sync_request(state, session_claims.as_ref(), &sync_req)
-        }
+        EchoRequest::Sync(sync_req) => handle_sync_request(state, conn.claims.as_ref(), &sync_req),
         EchoRequest::WatchOctave {
             opus_id,
             octave_id,
@@ -989,7 +1184,7 @@ fn dispatch_echo_bytes(
             after_presence_version,
             timeout_ms,
         } => {
-            if let Err(msg) = authorize_octave(state, session_claims.as_ref(), opus_id, octave_id) {
+            if let Err(msg) = authorize_octave(state, conn.claims.as_ref(), opus_id, octave_id) {
                 return EchoResponse::Error(msg);
             }
             handle_watch_octave(
@@ -1006,7 +1201,7 @@ fn dispatch_echo_bytes(
             octave_id,
             device_id,
         } => {
-            if let Err(msg) = authorize_octave(state, session_claims.as_ref(), opus_id, octave_id) {
+            if let Err(msg) = authorize_octave(state, conn.claims.as_ref(), opus_id, octave_id) {
                 return EchoResponse::Error(msg);
             }
             match state
@@ -1037,7 +1232,7 @@ fn dispatch_echo_bytes(
                 .finish_password_login_for_client(&proof, peer_tag, server_now_ms)
             {
                 Ok(session) => {
-                    *session_claims = Some(session.token.claims.clone());
+                    conn.set_login(session.token.claims.clone(), server_now_ms);
                     EchoResponse::AuthenticatedSession(session)
                 }
                 Err(e) => EchoResponse::Error(e.to_string()),
@@ -1052,34 +1247,28 @@ fn dispatch_echo_bytes(
             {
                 return EchoResponse::Error(msg);
             }
-            let auto_create_opus = match authorize_registration(
+            let grant = match authorize_registration(
                 state,
-                session_claims.as_ref(),
+                conn,
                 invite_token.as_ref(),
                 start_req.opus_id,
                 start_req.octave_id,
                 server_now_ms,
-                false,
             ) {
-                Ok(create_new) => create_new,
+                Ok(grant) => grant,
                 Err(msg) => return EchoResponse::Error(msg),
             };
-            if auto_create_opus {
-                let _ = state.clef.store().save_opus(&OpusRecord {
-                    opus_id: start_req.opus_id,
-                    authority_verifying_key: state.clef.authority_verifying_key(),
-                    encrypted_metadata: Vec::new(),
-                    created_at_ms: server_now_ms,
-                });
-                let _ = state.clef.store().save_octave(&OctaveRecord {
-                    octave_id: start_req.octave_id,
-                    opus_id: start_req.opus_id,
-                    escrow_public_key: None,
-                    encrypted_metadata: Vec::new(),
-                    created_at_ms: server_now_ms,
-                });
-            }
-            match state.clef.begin_blind_registration(&start_req) {
+            // Begin persists nothing and answers the same way whether or not the username is
+            // taken; workspace rows a founding registration needs are created when it commits.
+            let started = match grant {
+                RegistrationGrant::Unchecked | RegistrationGrant::Member => {
+                    state.clef.begin_blind_registration(&start_req)
+                }
+                RegistrationGrant::Invite(_) | RegistrationGrant::NewOpus => {
+                    state.clef.begin_blind_registration_unscoped(&start_req)
+                }
+            };
+            match started {
                 Ok(resp) => EchoResponse::BlindRegistrationStart(resp),
                 Err(e) => EchoResponse::Error(e.to_string()),
             }
@@ -1093,42 +1282,44 @@ fn dispatch_echo_bytes(
             {
                 return EchoResponse::Error(msg);
             }
-            let auto_create_opus = match authorize_registration(
+            let grant = match authorize_registration(
                 state,
-                session_claims.as_ref(),
+                conn,
                 invite_token.as_ref(),
                 payload.user.opus_id,
                 payload.user.octave_id,
                 server_now_ms,
-                true,
             ) {
-                Ok(create_new) => create_new,
+                Ok(grant) => grant,
                 Err(msg) => return EchoResponse::Error(msg),
             };
-            if auto_create_opus {
-                let _ = state.clef.store().save_opus(&OpusRecord {
-                    opus_id: payload.user.opus_id,
-                    authority_verifying_key: state.clef.authority_verifying_key(),
-                    encrypted_metadata: Vec::new(),
-                    created_at_ms: server_now_ms,
-                });
-                let _ = state.clef.store().save_octave(&OctaveRecord {
-                    octave_id: payload.user.octave_id,
-                    opus_id: payload.user.opus_id,
-                    escrow_public_key: None,
-                    encrypted_metadata: Vec::new(),
-                    created_at_ms: server_now_ms,
-                });
-            }
-            match state.clef.commit_blind_registration(&payload) {
-                Ok(()) => EchoResponse::OkEmpty,
-                Err(e) => EchoResponse::Error(e.to_string()),
+            if commit_registration(state, &grant, &payload, server_now_ms).is_ok() {
+                EchoResponse::OkEmpty
+            } else {
+                // One generic answer for every failure (a taken username included). A failed
+                // commit leaves the invite usable but is charged to it, so one invite only
+                // buys a few attempts.
+                if let RegistrationGrant::Invite(hash) = &grant {
+                    let _ = state.relay.charge_invite_failure(hash);
+                }
+                EchoResponse::Error(REGISTRATION_FAILED_MSG.to_owned())
             }
         }
         EchoRequest::RegisterPasskey {
             session_token,
             passkey,
         } => {
+            // A bearer token alone (which other local apps may hold) cannot add credentials:
+            // the account owner must have just logged in on this very connection.
+            if state.require_session_auth
+                && !conn.has_fresh_login(session_token.claims.user_id, server_now_ms)
+            {
+                return EchoResponse::Error(
+                    "unauthorized: registering a passkey requires a login on this connection \
+                     within the last 5 minutes"
+                        .to_owned(),
+                );
+            }
             match state
                 .clef
                 .register_passkey_authenticated(&session_token, &passkey, server_now_ms)
@@ -1152,22 +1343,19 @@ fn dispatch_echo_bytes(
                 .finish_passkey_login_for_client(&assertion, peer_tag, server_now_ms)
             {
                 Ok(session) => {
-                    *session_claims = Some(session.token.claims.clone());
+                    conn.set_login(session.token.claims.clone(), server_now_ms);
                     EchoResponse::AuthenticatedSession(session)
                 }
                 Err(e) => EchoResponse::Error(e.to_string()),
             }
         }
         EchoRequest::CommitGroupCreate { group, event } => {
-            let claims = match authorize_octave(
-                state,
-                session_claims.as_ref(),
-                group.opus_id,
-                group.octave_id,
-            ) {
-                Ok(c) => c,
-                Err(msg) => return EchoResponse::Error(msg),
-            };
+            let claims =
+                match authorize_octave(state, conn.claims.as_ref(), group.opus_id, group.octave_id)
+                {
+                    Ok(c) => c,
+                    Err(msg) => return EchoResponse::Error(msg),
+                };
             if let Some(c) = claims {
                 if c.user_id != event.actor_user_id {
                     return EchoResponse::Error(
@@ -1196,15 +1384,12 @@ fn dispatch_echo_bytes(
                 Ok(None) => return EchoResponse::Error("group not found".to_owned()),
                 Err(e) => return EchoResponse::Error(e.to_string()),
             };
-            let claims = match authorize_octave(
-                state,
-                session_claims.as_ref(),
-                group.opus_id,
-                group.octave_id,
-            ) {
-                Ok(c) => c,
-                Err(msg) => return EchoResponse::Error(msg),
-            };
+            let claims =
+                match authorize_octave(state, conn.claims.as_ref(), group.opus_id, group.octave_id)
+                {
+                    Ok(c) => c,
+                    Err(msg) => return EchoResponse::Error(msg),
+                };
             if let Some(c) = claims
                 && c.user_id != event.actor_user_id
             {
@@ -1223,12 +1408,9 @@ fn dispatch_echo_bytes(
                 Ok(None) => return EchoResponse::Error("group not found".to_owned()),
                 Err(e) => return EchoResponse::Error(e.to_string()),
             };
-            if let Err(msg) = authorize_octave(
-                state,
-                session_claims.as_ref(),
-                group.opus_id,
-                group.octave_id,
-            ) {
+            if let Err(msg) =
+                authorize_octave(state, conn.claims.as_ref(), group.opus_id, group.octave_id)
+            {
                 return EchoResponse::Error(msg);
             }
             match state.clef.verify_group_roster(group_id) {
@@ -1277,7 +1459,6 @@ pub struct EchoServer {
     clef: Arc<ClefService<SqliteClefStore>>,
     relay: Arc<EchoRelayStore>,
     watch_hub: Arc<OctaveWatchHub>,
-    reg_gate: Arc<RegistrationGate>,
     clock: EchoClockFn,
     shutdown: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
@@ -1303,21 +1484,35 @@ impl EchoServer {
             max_connections: DEFAULT_MAX_ECHO_CONNECTIONS,
             max_connections_per_ip: DEFAULT_MAX_CONNECTIONS_PER_IP,
             idle_timeout: Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
+            handshake_timeout: Duration::from_secs(DEFAULT_HANDSHAKE_TIMEOUT_SECS),
+            frame_timeout: Duration::from_secs(DEFAULT_FRAME_TIMEOUT_SECS),
             registration_policy: RegistrationPolicy::InviteOnly,
+            allow_member_registration: false,
         }
     }
 
     /// Mints a single-use 256-bit blind-registration invite token bound strictly to
     /// `(opus_id, octave_id)` with lifetime `ttl_ms`.
+    ///
+    /// Only the token's hash is stored, in the relay database, so invites survive a restart. An
+    /// invite for an `Opus` or `Octave` that does not exist yet creates it when the invited
+    /// registration commits, which is how the first user of a new deployment is bootstrapped.
     pub fn issue_registration_invite(
         &self,
         opus_id: OpusId,
         octave_id: OctaveId,
         ttl_ms: u64,
     ) -> Result<[u8; 32], EchoError> {
-        let now_ms = (self.clock)();
-        self.reg_gate
-            .issue_invite(opus_id, octave_id, now_ms, ttl_ms)
+        self.relay
+            .mint_registration_invite(opus_id, octave_id, (self.clock)(), ttl_ms)
+    }
+
+    /// Returns `true` once the accept loop thread has ended. Outside a shutdown that means the
+    /// server stopped accepting connections and should be restarted.
+    pub fn accept_loop_finished(&self) -> bool {
+        self.accept_thread
+            .as_ref()
+            .is_none_or(JoinHandle::is_finished)
     }
 
     /// Returns the actual bound TCP [`SocketAddr`].

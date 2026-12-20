@@ -11,8 +11,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use cantus_cadence::{
-    CadenceError, EncryptedBlobChunk, EncryptedOpEnvelope, EncryptedPresenceFrame, OpId,
-    SyncTransport, SyncWireRequest, SyncWireResponse, read_length_prefixed, write_length_prefixed,
+    CadenceError, EncryptedBlobChunk, EncryptedOpEnvelope, EncryptedPresenceFrame,
+    MAX_HANDSHAKE_FRAME_LEN, OpId, SyncTransport, SyncWireRequest, SyncWireResponse,
+    read_length_prefixed, read_length_prefixed_limited, write_length_prefixed,
 };
 use cantus_clef::{
     AuthenticatedSession, BlindRegistrationPayload, BlindRegistrationStartRequest,
@@ -125,9 +126,10 @@ impl EchoClientBuilder {
                 let (init, msg1) =
                     ChannelInitiator::start(id, ECHO_CHANNEL_PROLOGUE, self.expected_server_key)?;
                 write_length_prefixed(&mut stream, &msg1)?;
-                let msg2 = read_length_prefixed(&mut stream)?.ok_or_else(|| {
-                    EchoError::Io("echo closed connection during handshake".to_owned())
-                })?;
+                let msg2 = read_length_prefixed_limited(&mut stream, MAX_HANDSHAKE_FRAME_LEN)?
+                    .ok_or_else(|| {
+                        EchoError::Io("echo closed connection during handshake".to_owned())
+                    })?;
                 let (msg3, sess) = init.finish(&msg2)?;
                 write_length_prefixed(&mut stream, &msg3)?;
                 Some(sess)

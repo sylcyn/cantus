@@ -67,9 +67,12 @@ fn live_tcp_echo_blind_auth_sync_presence_blobs_and_zero_plaintext_on_disk() -> 
     assert_eq!(clef_migs[0].status, MigrationStatus::Applied);
     assert_eq!(clef_migs[1].status, MigrationStatus::Applied);
     assert_eq!(clef_migs[2].status, MigrationStatus::Applied);
-    assert_eq!(echo_migs.len(), 2);
-    assert_eq!(echo_migs[0].status, MigrationStatus::Applied);
-    assert_eq!(echo_migs[1].status, MigrationStatus::Applied);
+    assert_eq!(echo_migs.len(), 4);
+    assert!(
+        echo_migs
+            .iter()
+            .all(|m| m.status == MigrationStatus::Applied)
+    );
 
     // Bootstrap Opus/Octave & register Alice on the echo's Clef service.
     let opus = OpusId::DEFAULT;
@@ -318,6 +321,7 @@ fn echo_restart_with_toml_config_and_sealed_keys_preserves_identities_and_tokens
         allow_plaintext_dev: false,
         password_policy: PasswordPolicyPreset::Standard,
         registration_policy: cantus_echo::RegistrationPolicy::InviteOnly,
+        ..EchoConfig::default()
     };
     std::fs::write(&toml_path, cfg.to_toml_string()).map_err(|e| EchoError::Io(e.to_string()))?;
 
@@ -830,6 +834,7 @@ fn live_echo_watcher_delivers_non_blocking_push_events_and_stops_cleanly() -> Re
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 #[test]
 fn echo_client_requires_pinned_key_by_default_and_passkey_rpc_enforces_auth_and_uniqueness()
 -> Result<(), EchoError> {
@@ -886,10 +891,14 @@ fn echo_client_requires_pinned_key_by_default_and_passkey_rpc_enforces_auth_and_
         t0 + 1,
     )?;
 
+    let alice_client = EchoClient::builder()
+        .connect_to(echo.local_addr())
+        .expect_server_key(echo.node_verifying_key())
+        .connect()?;
     let (pa, ke1_a) = PendingPasswordLogin::start(b"Pinned!Alice99#Ok")?;
-    let ch_a = client.begin_password_login(opus, &alice_name, &ke1_a)?;
+    let ch_a = alice_client.begin_password_login(opus, &alice_name, &ke1_a)?;
     let (alice_proof, _) = pa.finish_with_floor(&ch_a, None, FAST_ARGON2)?;
-    let sess_a = client.finish_password_login(&alice_proof)?;
+    let sess_a = alice_client.finish_password_login(&alice_proof)?;
 
     let (pb, ke1_b) = PendingPasswordLogin::start(b"Pinned!Bob88#Ok")?;
     let ch_b = client.begin_password_login(opus, &bob_name, &ke1_b)?;
@@ -913,10 +922,31 @@ fn echo_client_requires_pinned_key_by_default_and_passkey_rpc_enforces_auth_and_
             .is_err()
     );
 
-    // Alice registers cleanly with her own token, then a duplicate credential_id fails!
-    client.register_passkey(&sess_a.token, &alice_passkey)?;
+    // Alice's bearer token alone is not enough to add a credential: a connection that merely
+    // resumed her session (as any local app holding the token could) is refused, and so is
+    // Bob's connection presenting her token.
+    let resumed = EchoClient::builder()
+        .connect_to(echo.local_addr())
+        .expect_server_key(echo.node_verifying_key())
+        .connect()?;
+    resumed.authenticate_session(&sess_a.token)?;
+    assert!(
+        resumed
+            .register_passkey(&sess_a.token, &alice_passkey)
+            .is_err()
+    );
     assert!(
         client
+            .register_passkey(&sess_a.token, &alice_passkey)
+            .is_err()
+    );
+    assert_eq!(echo.clef().list_passkeys(reg_a.user_id)?.len(), 0);
+
+    // Alice registers cleanly on the connection she logged in on, then a duplicate
+    // credential_id fails!
+    alice_client.register_passkey(&sess_a.token, &alice_passkey)?;
+    assert!(
+        alice_client
             .register_passkey(&sess_a.token, &alice_passkey)
             .is_err()
     );
@@ -928,6 +958,8 @@ fn echo_client_requires_pinned_key_by_default_and_passkey_rpc_enforces_auth_and_
     };
     assert!(client.register_passkey(&sess_b.token, &hijack).is_err());
 
+    drop(resumed);
+    drop(alice_client);
     drop(client);
     echo.shutdown();
     Ok(())
@@ -1261,11 +1293,12 @@ fn echo_budgets_unauthenticated_login_begins_per_peer_for_password_and_passkey()
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 #[test]
 fn echo_enforces_open_isolated_opus_shred_anchor_purge_and_write_once_blobs()
 -> Result<(), EchoError> {
     use cantus_cadence::SyncTransport;
-    use cantus_clef::PasswordPolicy;
+    use cantus_clef::{ClefStore, PasswordPolicy};
 
     let mut echo = EchoServer::builder()
         .bind("127.0.0.1:0")
@@ -1324,6 +1357,31 @@ fn echo_enforces_open_isolated_opus_shred_anchor_purge_and_write_once_blobs()
     let (proof, _) = pending.finish_with_floor(&ch, None, FAST_ARGON2)?;
     let _sess = client.finish_password_login(&proof)?;
 
+    // Being a logged-in member is not an invitation: Alice cannot add users to her Octave.
+    let carol_name = Username::parse("member_carol")?;
+    assert!(
+        client
+            .register_blind_user_opaque_with_floor(
+                &RegisterUserRequest {
+                    opus_id: opus_a,
+                    octave_id: oct_a,
+                    username: carol_name.clone(),
+                    password: "Member!Carol99#Ok".to_owned(),
+                    profile: UserProfile::new(&carol_name),
+                },
+                &PasswordPolicy::standard(),
+                FAST_ARGON2,
+                t0 + 15,
+            )
+            .is_err()
+    );
+    assert!(
+        echo.clef()
+            .store()
+            .find_user_by_lookup_hash(opus_a, &carol_name.lookup_hash(opus_a))?
+            .is_none()
+    );
+
     let key = EpochKey::generate(1)?;
     let mut eng = CadenceEngine::new(
         MemoryCadenceStore::new(),
@@ -1349,8 +1407,9 @@ fn echo_enforces_open_isolated_opus_shred_anchor_purge_and_write_once_blobs()
             .is_err()
     );
 
-    // 4. Write-once blob chunks: overwriting an existing chunk_hash is ignored!
-    let chunk_hash = [0xABu8; 32];
+    // 4. Content-addressed blob chunks: the relay stores a chunk only under the hash of its
+    //    bytes, so nothing else can be planted under (or over) an existing chunk_hash.
+    let chunk_hash = cantus_fermata::blake3_hash(b"original-ciphertext");
     let first_chunk = cantus_cadence::EncryptedBlobChunk {
         chunk_hash,
         opus_id: opus_a,
@@ -1363,14 +1422,401 @@ fn echo_enforces_open_isolated_opus_shred_anchor_purge_and_write_once_blobs()
         octave_id: oct_a,
         fermata_envelope: b"forged-overwrite".to_vec(),
     };
+    let planted_chunk = cantus_cadence::EncryptedBlobChunk {
+        chunk_hash: [0xABu8; 32],
+        opus_id: opus_a,
+        octave_id: oct_a,
+        fermata_envelope: b"junk-under-a-chosen-hash".to_vec(),
+    };
+    assert!(client.put_blob_chunk(&planted_chunk).is_err());
+    assert!(
+        client
+            .fetch_blob_chunk(opus_a, oct_a, &[0xABu8; 32])?
+            .is_none()
+    );
     client.put_blob_chunk(&first_chunk)?;
-    client.put_blob_chunk(&overwrite_chunk)?;
+    client.put_blob_chunk(&first_chunk)?;
+    assert!(client.put_blob_chunk(&overwrite_chunk).is_err());
     let fetched = client
         .fetch_blob_chunk(opus_a, oct_a, &chunk_hash)?
         .ok_or_else(|| EchoError::Protocol("missing blob chunk".to_owned()))?;
     assert_eq!(fetched.fermata_envelope, b"original-ciphertext");
 
     drop(client);
+    echo.shutdown();
+    Ok(())
+}
+
+fn connect(echo: &EchoServer) -> Result<EchoClient, EchoError> {
+    EchoClient::builder()
+        .connect_to(echo.local_addr())
+        .expect_server_key(echo.node_verifying_key())
+        .connect()
+}
+
+fn register_via(
+    client: &EchoClient,
+    opus: OpusId,
+    octave: OctaveId,
+    name: &str,
+    password: &str,
+    invite: Option<[u8; 32]>,
+    now_ms: u64,
+) -> Result<cantus_clef::RegisteredUser, EchoError> {
+    let username = Username::parse(name)?;
+    client.register_blind_user_opaque_with_options(
+        &RegisterUserRequest {
+            opus_id: opus,
+            octave_id: octave,
+            username: username.clone(),
+            password: password.to_owned(),
+            profile: UserProfile::new(&username),
+        },
+        &cantus_clef::PasswordPolicy::standard(),
+        FAST_ARGON2,
+        invite,
+        now_ms,
+    )
+}
+
+fn login_via(
+    client: &EchoClient,
+    opus: OpusId,
+    name: &str,
+    password: &str,
+) -> Result<cantus_clef::AuthenticatedSession, EchoError> {
+    let (pending, ke1) = PendingPasswordLogin::start(password.as_bytes())?;
+    let ch = client.begin_password_login(opus, &Username::parse(name)?, &ke1)?;
+    let (proof, _) = pending.finish_with_floor(&ch, None, FAST_ARGON2)?;
+    client.finish_password_login(&proof)
+}
+
+#[test]
+fn open_registration_cannot_touch_an_existing_octave_and_begin_persists_nothing()
+-> Result<(), EchoError> {
+    use cantus_clef::ClefStore;
+    use cantus_fermata::HybridKeyPair;
+
+    let mut echo = EchoServer::builder()
+        .bind("127.0.0.1:0")
+        .with_sqlite_in_memory()
+        .with_argon2_params(FAST_ARGON2)
+        .with_registration_policy(cantus_echo::RegistrationPolicy::OpenIsolatedOpus)
+        .start()?;
+    let t0: u64 = 1_770_100_000_000;
+    let clef = echo.clef();
+    let escrow = HybridKeyPair::generate()?;
+    let victim_opus = clef.create_opus(Vec::new(), t0)?;
+    let victim_octave = clef.create_octave(
+        victim_opus.opus_id,
+        Some(escrow.public_key().clone()),
+        b"victim-metadata".to_vec(),
+        t0,
+    )?;
+
+    // An unauthenticated stranger names a fresh random Opus but the victim's Octave.
+    let client = connect(&echo)?;
+    let attacker_opus = OpusId::from_bytes(random_array::<16>()?);
+    assert!(
+        register_via(
+            &client,
+            attacker_opus,
+            victim_octave.octave_id,
+            "octave_thief",
+            "Octave!Thief99#Ok",
+            None,
+            t0 + 1,
+        )
+        .is_err()
+    );
+    let stored = clef
+        .store()
+        .get_octave(victim_octave.octave_id)?
+        .ok_or_else(|| EchoError::Protocol("victim octave vanished".to_owned()))?;
+    assert_eq!(stored.opus_id, victim_opus.opus_id);
+    assert_eq!(stored.escrow_public_key, victim_octave.escrow_public_key);
+    assert_eq!(stored.encrypted_metadata, b"victim-metadata".to_vec());
+    assert!(clef.store().get_opus(attacker_opus)?.is_none());
+
+    // A legitimate begin for a brand-new Opus writes no rows; they appear when it commits.
+    let new_opus = OpusId::from_bytes(random_array::<16>()?);
+    let new_octave = OctaveId::from_bytes(random_array::<16>()?);
+    let username = Username::parse("open_founder")?;
+    let req = RegisterUserRequest {
+        opus_id: new_opus,
+        octave_id: new_octave,
+        username: username.clone(),
+        password: "Open!Founder99#Ok".to_owned(),
+        profile: UserProfile::new(&username),
+    };
+    let (state, start) = cantus_clef::OpaqueRegistrationClient::start(
+        &req,
+        &cantus_clef::PasswordPolicy::standard(),
+    )?;
+    let resp = client.begin_blind_registration(&start)?;
+    assert!(clef.store().get_opus(new_opus)?.is_none());
+    assert!(clef.store().get_octave(new_octave)?.is_none());
+    let (payload, _) = state.finish_with_floor(&resp, FAST_ARGON2, t0 + 2)?;
+    client.finish_blind_registration(&payload)?;
+    assert!(clef.store().get_opus(new_opus)?.is_some());
+    assert!(clef.store().get_octave(new_octave)?.is_some());
+
+    drop(client);
+    echo.shutdown();
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn invites_persist_bootstrap_a_workspace_survive_failed_attempts_and_hide_usernames()
+-> Result<(), EchoError> {
+    use cantus_clef::{ClefStore, SqliteClefStore};
+    use cantus_echo::EchoRelayStore;
+
+    let db_path = std::env::temp_dir().join(format!(
+        "cantus_echo_invites_{}_{}.db",
+        std::process::id(),
+        u64::from_be_bytes(random_array::<8>()?)
+    ));
+    let _guard = TempDbGuard(db_path.clone());
+    let opus = OpusId::from_bytes(random_array::<16>()?);
+    let octave = OctaveId::from_bytes(random_array::<16>()?);
+    let t0: u64 = 1_770_200_000_000;
+
+    // Invites are minted before a restart and by a second process sharing the database file
+    // (what `cantus-echo mint-invite` does); the workspace does not exist yet.
+    let mut first = EchoServer::builder()
+        .bind("127.0.0.1:0")
+        .with_sqlite_file(db_path.clone())
+        .with_argon2_params(FAST_ARGON2)
+        .with_clock(move || t0)
+        .start()?;
+    let founder_invite = first.issue_registration_invite(opus, octave, 600_000)?;
+    let expired_invite = first.issue_registration_invite(opus, octave, 1_000)?;
+    first.shutdown();
+    drop(first);
+
+    let mut echo = EchoServer::builder()
+        .bind("127.0.0.1:0")
+        .with_sqlite_file(db_path.clone())
+        .with_argon2_params(FAST_ARGON2)
+        .with_clock(move || t0 + 5_000)
+        .start()?;
+    let cli_conn = EchoRelayStore::open_file_connection(&db_path)?;
+    let cli_relay = EchoRelayStore::attach(&SqliteClefStore::from_shared(cli_conn)?)?;
+    let second_invite = cli_relay.mint_registration_invite(opus, octave, t0 + 5_000, 600_000)?;
+    drop(cli_relay);
+
+    let client = connect(&echo)?;
+    assert!(
+        register_via(
+            &client,
+            opus,
+            octave,
+            "late",
+            "Late!Comer99#Okay",
+            Some(expired_invite),
+            t0
+        )
+        .is_err()
+    );
+    assert!(echo.clef().store().get_opus(opus)?.is_none());
+
+    // The first invite founds the Opus and Octave together with its user.
+    let founder_pw = "Invite!Founder99#Ok";
+    register_via(
+        &client,
+        opus,
+        octave,
+        "inv_founder",
+        founder_pw,
+        Some(founder_invite),
+        t0,
+    )?;
+    assert!(echo.clef().store().get_octave(octave)?.is_some());
+    assert!(
+        register_via(
+            &client,
+            opus,
+            octave,
+            "replay",
+            "Replay!Invite99#Ok",
+            Some(founder_invite),
+            t0
+        )
+        .is_err()
+    );
+
+    // A taken username looks like any other begin, fails only at finish with a generic
+    // error, and does not burn the invite: the same invite then registers a free name.
+    let taken = Username::parse("inv_founder")?;
+    let taken_req = RegisterUserRequest {
+        opus_id: opus,
+        octave_id: octave,
+        username: taken.clone(),
+        password: "Second!Founder99#Ok".to_owned(),
+        profile: UserProfile::new(&taken),
+    };
+    let (state, start) = cantus_clef::OpaqueRegistrationClient::start(
+        &taken_req,
+        &cantus_clef::PasswordPolicy::standard(),
+    )?;
+    let resp = client.begin_blind_registration_with_invite(&start, Some(second_invite))?;
+    assert_eq!(resp.opus_id, opus);
+    let (payload, _) = state.finish_with_floor(&resp, FAST_ARGON2, t0)?;
+    let err = client
+        .finish_blind_registration_with_invite(&payload, Some(second_invite))
+        .err()
+        .map_or_else(String::new, |e| e.to_string());
+    assert!(err.contains("registration could not be completed"), "{err}");
+    assert!(!err.contains("exists"), "{err}");
+    register_via(
+        &client,
+        opus,
+        octave,
+        "inv_second",
+        "Second!Member99#Ok",
+        Some(second_invite),
+        t0,
+    )?;
+    login_via(&client, opus, "inv_second", "Second!Member99#Ok")?;
+
+    drop(client);
+    echo.shutdown();
+    Ok(())
+}
+
+#[test]
+fn slow_or_oversized_peers_are_cut_off_and_idle_connections_close() -> Result<(), EchoError> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Instant;
+
+    let mut echo = EchoServer::builder()
+        .bind("127.0.0.1:0")
+        .with_sqlite_in_memory()
+        .with_argon2_params(FAST_ARGON2)
+        .with_io_timeout(Duration::from_secs(5))
+        .with_handshake_timeout(Duration::from_millis(600))
+        .with_idle_timeout(Duration::from_millis(700))
+        .start()?;
+    let io_err = |e: std::io::Error| EchoError::Io(e.to_string());
+    // `true` once the server has closed the connection (EOF or reset) within `wait`.
+    let closed_within = |stream: &mut TcpStream, wait: Duration| -> Result<bool, EchoError> {
+        stream.set_read_timeout(Some(wait)).map_err(io_err)?;
+        let mut buf = [0u8; 16];
+        Ok(match stream.read(&mut buf) {
+            Ok(n) => n == 0,
+            Err(e) => !matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ),
+        })
+    };
+
+    // One byte every 150 ms keeps resetting a per-read timeout, but not the handshake deadline.
+    let mut trickle = TcpStream::connect(echo.local_addr()).map_err(io_err)?;
+    let started = Instant::now();
+    let mut cut_off = false;
+    while started.elapsed() < Duration::from_secs(4) {
+        if trickle.write_all(&[0u8]).is_err()
+            || closed_within(&mut trickle, Duration::from_millis(150))?
+        {
+            cut_off = true;
+            break;
+        }
+    }
+    assert!(cut_off, "trickling peer still connected after 4s");
+    assert!(started.elapsed() < Duration::from_secs(3));
+
+    // A pre-handshake length prefix above the handshake cap is refused at once.
+    let mut greedy = TcpStream::connect(echo.local_addr()).map_err(io_err)?;
+    greedy
+        .write_all(&(8u32 * 1024 * 1024).to_be_bytes())
+        .map_err(io_err)?;
+    assert!(closed_within(&mut greedy, Duration::from_millis(400))?);
+
+    // After the handshake, a connection that completes no request is closed at the idle timeout.
+    let client = connect(&echo)?;
+    client.server_info()?;
+    std::thread::sleep(Duration::from_millis(1_500));
+    assert!(client.server_info().is_err());
+
+    // The listener is unaffected and still serves new connections.
+    assert!(!echo.accept_loop_finished());
+    connect(&echo)?.server_info()?;
+    echo.shutdown();
+    Ok(())
+}
+
+#[test]
+fn purge_is_only_honoured_for_the_member_who_pushed_the_shred() -> Result<(), EchoError> {
+    use cantus_cadence::{EncryptedOpEnvelope, OpId, SyncTransport};
+
+    let mut echo = EchoServer::builder()
+        .bind("127.0.0.1:0")
+        .with_sqlite_in_memory()
+        .with_argon2_params(FAST_ARGON2)
+        .start()?;
+    let opus = OpusId::DEFAULT;
+    let octave = OctaveId::DEFAULT;
+    let t0: u64 = 1_770_300_000_000;
+    echo.clef().bootstrap_default_workspace(t0)?;
+    for (name, pw) in [
+        ("purge_alice", "Purge!Alice99#Ok"),
+        ("purge_bob", "Purge!Bobby88#Ok"),
+    ] {
+        echo.clef()
+            .register_user(&RegisterUserRequest::new(Username::parse(name)?, pw), t0)?;
+    }
+    let alice = connect(&echo)?;
+    login_via(&alice, opus, "purge_alice", "Purge!Alice99#Ok")?;
+    let bob = connect(&echo)?;
+    login_via(&bob, opus, "purge_bob", "Purge!Bobby88#Ok")?;
+
+    let key = EpochKey::generate(1)?;
+    let rec = RecordId::from_bytes([0x51; 16]);
+    let mut eng = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        opus,
+        octave,
+        DeviceId::from_bytes([0x52; 16]),
+        t0,
+    );
+    let history = eng.set_field(
+        rec,
+        "notes",
+        "body",
+        FieldValue::Text("history".to_owned()),
+        ConflictPolicy::LastWriteWins,
+        &key,
+        t0 + 10,
+    )?;
+    eng.sync_with(&alice, "echo", &key, t0 + 20)?;
+
+    // Alice pushes an op flagged as a shred for the record.
+    let shred = EncryptedOpEnvelope {
+        op_id: OpId::from_bytes([0x53; 16]),
+        is_shred: true,
+        server_seq: None,
+        fermata_envelope: b"opaque-shred-envelope".to_vec(),
+        ..history
+    };
+    alice.push_ops(opus, octave, std::slice::from_ref(&shred))?;
+    assert_eq!(echo.relay().pull_ops(opus, octave, 0, 100)?.len(), 2);
+
+    // Another member of the Octave cannot use her shred to purge the record's history...
+    assert!(
+        bob.purge_record_ops(opus, octave, rec, shred.op_id)
+            .is_err()
+    );
+    assert_eq!(echo.relay().pull_ops(opus, octave, 0, 100)?.len(), 2);
+    // ...while the member who pushed it can.
+    assert_eq!(alice.purge_record_ops(opus, octave, rec, shred.op_id)?, 1);
+    assert_eq!(echo.relay().pull_ops(opus, octave, 0, 100)?.len(), 1);
+
+    drop(alice);
+    drop(bob);
     echo.shutdown();
     Ok(())
 }

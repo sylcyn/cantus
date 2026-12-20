@@ -1,5 +1,6 @@
 //! Storage-agnostic persistence port (`ClefStore`) implemented by `memory`, `sqlite`, and future `postgres` adapters.
 
+use cantus_fermata::Argon2Params;
 use cantus_tonic::{GroupId, OctaveId, OpusId, UserId};
 
 use crate::domain::auth::{
@@ -16,6 +17,9 @@ pub const MAX_CHALLENGES_PER_USER_CLIENT: usize = 16;
 pub const MAX_CHALLENGES_PER_CLIENT: usize = 64;
 /// Maximum live login challenges per challenge table across all users.
 pub const MAX_CHALLENGES_TOTAL: usize = 16_384;
+/// Maximum live login challenges one client tag may hold once a challenge table is more than
+/// half full; a tag already holding more is refused until its own challenges expire or are used.
+pub const MAX_CHALLENGES_PER_CLIENT_UNDER_PRESSURE: usize = 8;
 
 /// Domain-oriented persistence port for `cantus-clef`.
 ///
@@ -25,13 +29,22 @@ pub const MAX_CHALLENGES_TOTAL: usize = 16_384;
 pub trait ClefStore {
     /// Inserts or updates an `Opus` record.
     fn save_opus(&self, opus: &OpusRecord) -> Result<(), ClefError>;
+    /// Inserts a new `Opus` record, failing with [`ClefError::AlreadyExists`] instead of touching
+    /// an existing one.
+    fn create_opus(&self, opus: &OpusRecord) -> Result<(), ClefError>;
     /// Retrieves an `Opus` by ID.
     fn get_opus(&self, opus_id: OpusId) -> Result<Option<OpusRecord>, ClefError>;
     /// Lists all `Opus` records in this store.
     fn list_opuses(&self) -> Result<Vec<OpusRecord>, ClefError>;
 
-    /// Inserts or updates an `Octave` record.
+    /// Inserts an `Octave` record, or updates the escrow key and metadata of an existing one
+    /// that belongs to the same `Opus`. An `Octave` never moves between Opuses: saving an existing
+    /// `octave_id` under a different `opus_id` fails with [`ClefError::AlreadyExists`] and leaves
+    /// the stored record untouched.
     fn save_octave(&self, octave: &OctaveRecord) -> Result<(), ClefError>;
+    /// Inserts a new `Octave` record, failing with [`ClefError::AlreadyExists`] instead of
+    /// touching an existing one.
+    fn create_octave(&self, octave: &OctaveRecord) -> Result<(), ClefError>;
     /// Retrieves an `Octave` by ID.
     fn get_octave(&self, octave_id: OctaveId) -> Result<Option<OctaveRecord>, ClefError>;
     /// Lists all `Octave` records belonging to `opus_id`.
@@ -40,6 +53,16 @@ pub trait ClefStore {
     /// Atomically persists a new [`UserRecord`] alongside its initial [`PasswordCredentialRecord`].
     fn create_user_with_password(
         &self,
+        user: &UserRecord,
+        cred: &PasswordCredentialRecord,
+    ) -> Result<(), ClefError>;
+    /// Atomically creates the given new `Opus` and/or `Octave` (create-only, never updating an
+    /// existing row) together with a new user and its password credential. Nothing is persisted
+    /// if any insert conflicts ([`ClefError::AlreadyExists`]).
+    fn create_registration(
+        &self,
+        new_opus: Option<&OpusRecord>,
+        new_octave: Option<&OctaveRecord>,
         user: &UserRecord,
         cred: &PasswordCredentialRecord,
     ) -> Result<(), ClefError>;
@@ -62,15 +85,25 @@ pub trait ClefStore {
     ) -> Result<Option<PasswordCredentialRecord>, ClefError>;
     /// Atomically replaces a user's password credential (used after password rotation or recovery).
     fn update_password_credential(&self, cred: &PasswordCredentialRecord) -> Result<(), ClefError>;
+    /// Returns every distinct `Argon2id` parameter set stored on a password credential with the
+    /// number of credentials using it, ordered by `(memory_kib, iterations, lanes)`.
+    fn count_password_argon2_params(&self) -> Result<Vec<(Argon2Params, u64)>, ClefError>;
 
     /// Persists or updates a user's TOTP credential record.
     fn save_totp_credential(&self, totp: &TotpCredentialRecord) -> Result<(), ClefError>;
+    /// Atomically stores a pending (not yet enabled) TOTP enrollment, replacing an earlier pending
+    /// one. Fails with [`ClefError::AlreadyExists`] when the user already has an enabled factor.
+    fn enroll_totp_credential(&self, totp: &TotpCredentialRecord) -> Result<(), ClefError>;
     /// Retrieves a user's TOTP credential record.
     fn get_totp_credential(
         &self,
         user_id: UserId,
     ) -> Result<Option<TotpCredentialRecord>, ClefError>;
-    /// Updates the highest verified TOTP time step for replay prevention.
+    /// Atomically advances the highest verified TOTP time step for replay prevention.
+    ///
+    /// The step only ever moves forward: when the stored step is already `>= step` nothing is
+    /// written and [`ClefError::TotpReplayDetected`] is returned, so two concurrent logins cannot
+    /// both consume one code.
     fn update_totp_last_step(&self, user_id: UserId, step: u64) -> Result<(), ClefError>;
     /// Deletes a user's TOTP credential and all associated single-use recovery code hashes.
     fn delete_totp_credential(&self, user_id: UserId) -> Result<bool, ClefError>;
@@ -127,8 +160,14 @@ pub trait ClefStore {
     /// * at most [`MAX_CHALLENGES_PER_USER_CLIENT`] live challenges per `(user_id,
     ///   client_tag_hash)`; beyond that the oldest challenge *of that same pair* is evicted, so a
     ///   client can only ever displace its own challenges (`None` is its own scope);
-    /// * at most [`MAX_CHALLENGES_TOTAL`] live challenges overall; beyond that the save is refused
-    ///   with [`ClefError::RateLimited`] rather than evicting another user's live challenge.
+    /// * at most [`MAX_CHALLENGES_PER_CLIENT`] live challenges per client tag, evicting that tag's
+    ///   own oldest challenge beyond it;
+    /// * once the table is more than half full, a client tag (`None` counts as one tag) already
+    ///   holding more than [`MAX_CHALLENGES_PER_CLIENT_UNDER_PRESSURE`] live challenges is refused
+    ///   with [`ClefError::RateLimited`];
+    /// * at most [`MAX_CHALLENGES_TOTAL`] live challenges overall; beyond that the oldest
+    ///   challenge of the client tag holding the most is evicted to make room, so a flood
+    ///   displaces its own challenges instead of denying every other client.
     fn save_opaque_challenge(
         &self,
         challenge: &StoredOpaqueChallenge,

@@ -18,7 +18,8 @@ use crate::domain::entities::{GroupRecord, OctaveRecord, OpusRecord, UserRecord}
 use crate::domain::roster::SignedRosterEvent;
 use crate::error::ClefError;
 use crate::ports::store::{
-    ClefStore, MAX_CHALLENGES_PER_CLIENT, MAX_CHALLENGES_PER_USER_CLIENT, MAX_CHALLENGES_TOTAL,
+    ClefStore, MAX_CHALLENGES_PER_CLIENT, MAX_CHALLENGES_PER_CLIENT_UNDER_PRESSURE,
+    MAX_CHALLENGES_PER_USER_CLIENT, MAX_CHALLENGES_TOTAL,
 };
 
 /// Shared handle to a SQLite [`Connection`] reusable across `cantus-clef`, `cantus-cadence`,
@@ -32,7 +33,14 @@ pub struct SqliteClefStore {
 
 impl SqliteClefStore {
     /// Opens or creates a persistent SQLite database at `path` and runs embedded migrations.
+    ///
+    /// A database file that does not exist yet is created with owner-only OS permissions.
     pub fn open_file(path: impl AsRef<Path>) -> Result<Self, ClefError> {
+        let path = path.as_ref();
+        if !path.exists() {
+            cantus_tonic::os_security::write_owner_only_file(path, &[])
+                .map_err(|e| ClefError::Storage(format!("create database file failed: {e}")))?;
+        }
         let mut conn = Connection::open(path).map_err(|e| ClefError::Storage(e.to_string()))?;
         enable_secure_delete(&conn)?;
         migrations::run_migrations(&mut conn)?;
@@ -127,6 +135,34 @@ impl SqliteClefStore {
         Ok(c1 + c2)
     }
 
+    /// Same as [`ClefStore::create_registration`], additionally running `also` inside the same
+    /// SQLite transaction after the inserts. If `also` fails nothing is persisted, so a caller
+    /// sharing this connection can consume its own single-use rows (e.g. an invite) exactly when
+    /// the registration commits.
+    pub fn create_registration_with<F>(
+        &self,
+        new_opus: Option<&OpusRecord>,
+        new_octave: Option<&OctaveRecord>,
+        user: &UserRecord,
+        cred: &PasswordCredentialRecord,
+        also: F,
+    ) -> Result<(), ClefError>
+    where
+        F: FnOnce(&rusqlite::Transaction<'_>) -> Result<(), ClefError>,
+    {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(map_sql_err)?;
+        if let Some(opus) = new_opus {
+            insert_opus(&tx, opus)?;
+        }
+        if let Some(octave) = new_octave {
+            insert_octave(&tx, octave)?;
+        }
+        insert_user_with_password(&tx, user, cred)?;
+        also(&tx)?;
+        tx.commit().map_err(map_sql_err)
+    }
+
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, ClefError> {
         self.conn
             .lock()
@@ -179,8 +215,9 @@ fn u32_from_i64(v: i64) -> Result<u32, ClefError> {
 
 /// Applies the [`ClefStore::save_opaque_challenge`] bounds to challenge `table` (a fixed
 /// internal table name, never caller input) inside `tx` before an insert: purges expired rows,
-/// evicts only `(user_id, client_tag_hash)`'s own oldest rows at the per-pair cap, and refuses the
-/// insert at the global cap instead of evicting another user's live challenge.
+/// evicts only `(user_id, client_tag_hash)`'s own oldest rows at the per-pair cap, refuses a
+/// client tag holding too many rows once the table is over half full, and at the global cap
+/// evicts the oldest row of the client tag holding the most rows.
 fn make_challenge_room(
     tx: &rusqlite::Transaction<'_>,
     table: &'static str,
@@ -253,9 +290,133 @@ fn make_challenge_room(
             row.get(0)
         })
         .map_err(map_sql_err)?;
-    if total_count >= max_total {
-        return Err(ClefError::RateLimited);
+    if total_count > max_total / 2 {
+        let max_under_pressure =
+            i64::try_from(MAX_CHALLENGES_PER_CLIENT_UNDER_PRESSURE).unwrap_or(i64::MAX);
+        let own_count: i64 = tx
+            .query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE client_tag_hash IS ?1"),
+                params![client],
+                |row| row.get(0),
+            )
+            .map_err(map_sql_err)?;
+        if own_count > max_under_pressure {
+            return Err(ClefError::RateLimited);
+        }
     }
+    if total_count >= max_total {
+        // Make room by evicting the oldest row of the client tag holding the most rows.
+        let evicted = tx
+            .execute(
+                &format!(
+                    "DELETE FROM {table}
+                     WHERE rowid IN (
+                         SELECT rowid FROM {table}
+                         WHERE client_tag_hash IS (
+                             SELECT client_tag_hash FROM {table}
+                             GROUP BY client_tag_hash
+                             ORDER BY COUNT(*) DESC, client_tag_hash LIMIT 1
+                         )
+                         ORDER BY expires_at_ms ASC LIMIT 1
+                     )"
+                ),
+                [],
+            )
+            .map_err(map_sql_err)?;
+        if evicted == 0 {
+            return Err(ClefError::RateLimited);
+        }
+    }
+    Ok(())
+}
+
+fn insert_opus(conn: &Connection, opus: &OpusRecord) -> Result<(), ClefError> {
+    conn.execute(
+        "INSERT INTO clef_opuses (opus_id, authority_verifying_key, encrypted_metadata, created_at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            opus.opus_id.as_bytes().as_slice(),
+            opus.authority_verifying_key.as_bytes().as_slice(),
+            opus.encrypted_metadata.as_slice(),
+            u64_to_i64(opus.created_at_ms),
+        ],
+    )
+    .map_err(map_sql_err)?;
+    Ok(())
+}
+
+fn insert_octave(conn: &Connection, octave: &OctaveRecord) -> Result<(), ClefError> {
+    let escrow_x = octave
+        .escrow_public_key
+        .as_ref()
+        .map(|pk| pk.x25519_bytes().as_slice());
+    let escrow_m = octave
+        .escrow_public_key
+        .as_ref()
+        .map(HybridPublicKey::mlkem_bytes);
+    conn.execute(
+        "INSERT INTO clef_octaves (octave_id, opus_id, escrow_x25519_pk, escrow_mlkem_ek, encrypted_metadata, created_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            octave.octave_id.as_bytes().as_slice(),
+            octave.opus_id.as_bytes().as_slice(),
+            escrow_x,
+            escrow_m,
+            octave.encrypted_metadata.as_slice(),
+            u64_to_i64(octave.created_at_ms),
+        ],
+    )
+    .map_err(map_sql_err)?;
+    Ok(())
+}
+
+fn insert_user_with_password(
+    tx: &rusqlite::Transaction<'_>,
+    user: &UserRecord,
+    cred: &PasswordCredentialRecord,
+) -> Result<(), ClefError> {
+    tx.execute(
+        "INSERT INTO clef_users (
+            user_id, opus_id, octave_id, username_lookup_hash,
+            enc_x25519_pk, enc_mlkem_ek, signing_verifying_key,
+            encrypted_profile, recovery_wrapped_umk, disabled, min_token_issued_at_ms, created_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            user.user_id.as_bytes().as_slice(),
+            user.opus_id.as_bytes().as_slice(),
+            user.octave_id.as_bytes().as_slice(),
+            user.username_lookup_hash.as_slice(),
+            user.encryption_public_key.x25519_bytes().as_slice(),
+            user.encryption_public_key.mlkem_bytes(),
+            user.signing_verifying_key.as_bytes().as_slice(),
+            user.encrypted_profile.as_slice(),
+            user.recovery_wrapped_umk.as_slice(),
+            i64::from(user.disabled),
+            u64_to_i64(user.min_token_issued_at_ms),
+            u64_to_i64(user.created_at_ms),
+        ],
+    )
+    .map_err(map_sql_err)?;
+
+    let opaque_bytes = cred.opaque_record.to_bytes();
+    tx.execute(
+        "INSERT INTO clef_password_credentials (
+            user_id, pw_salt, argon2_memory_kib, argon2_iterations, argon2_lanes,
+            auth_verifying_key, encrypted_umk, credential_version, opaque_record
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            cred.user_id.as_bytes().as_slice(),
+            [0u8; 16].as_slice(),
+            i64::from(cred.argon2_params.memory_kib),
+            i64::from(cred.argon2_params.iterations),
+            i64::from(cred.argon2_params.lanes),
+            [0u8; 32].as_slice(),
+            cred.encrypted_umk.as_slice(),
+            u64_to_i64(cred.credential_version),
+            opaque_bytes.as_slice(),
+        ],
+    )
+    .map_err(map_sql_err)?;
     Ok(())
 }
 
@@ -330,6 +491,10 @@ impl ClefStore for SqliteClefStore {
         Ok(())
     }
 
+    fn create_opus(&self, opus: &OpusRecord) -> Result<(), ClefError> {
+        insert_opus(&*self.lock_conn()?, opus)
+    }
+
     fn get_opus(&self, opus_id: OpusId) -> Result<Option<OpusRecord>, ClefError> {
         let conn = self.lock_conn()?;
         let row_opt = conn
@@ -402,13 +567,14 @@ impl ClefStore for SqliteClefStore {
             .escrow_public_key
             .as_ref()
             .map(HybridPublicKey::mlkem_bytes);
-        conn.execute(
+        let changed = conn.execute(
             "INSERT INTO clef_octaves (octave_id, opus_id, escrow_x25519_pk, escrow_mlkem_ek, encrypted_metadata, created_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(octave_id) DO UPDATE SET
                escrow_x25519_pk = excluded.escrow_x25519_pk,
                escrow_mlkem_ek = excluded.escrow_mlkem_ek,
-               encrypted_metadata = excluded.encrypted_metadata",
+               encrypted_metadata = excluded.encrypted_metadata
+             WHERE clef_octaves.opus_id = excluded.opus_id",
             params![
                 octave.octave_id.as_bytes().as_slice(),
                 octave.opus_id.as_bytes().as_slice(),
@@ -419,7 +585,14 @@ impl ClefStore for SqliteClefStore {
             ],
         )
         .map_err(map_sql_err)?;
+        if changed == 0 {
+            return Err(ClefError::AlreadyExists);
+        }
         Ok(())
+    }
+
+    fn create_octave(&self, octave: &OctaveRecord) -> Result<(), ClefError> {
+        insert_octave(&*self.lock_conn()?, octave)
     }
 
     fn get_octave(&self, octave_id: OctaveId) -> Result<Option<OctaveRecord>, ClefError> {
@@ -462,54 +635,17 @@ impl ClefStore for SqliteClefStore {
         user: &UserRecord,
         cred: &PasswordCredentialRecord,
     ) -> Result<(), ClefError> {
-        let mut conn = self.lock_conn()?;
-        let tx = conn.transaction().map_err(map_sql_err)?;
+        self.create_registration(None, None, user, cred)
+    }
 
-        tx.execute(
-            "INSERT INTO clef_users (
-                user_id, opus_id, octave_id, username_lookup_hash,
-                enc_x25519_pk, enc_mlkem_ek, signing_verifying_key,
-                encrypted_profile, recovery_wrapped_umk, disabled, min_token_issued_at_ms, created_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![
-                user.user_id.as_bytes().as_slice(),
-                user.opus_id.as_bytes().as_slice(),
-                user.octave_id.as_bytes().as_slice(),
-                user.username_lookup_hash.as_slice(),
-                user.encryption_public_key.x25519_bytes().as_slice(),
-                user.encryption_public_key.mlkem_bytes(),
-                user.signing_verifying_key.as_bytes().as_slice(),
-                user.encrypted_profile.as_slice(),
-                user.recovery_wrapped_umk.as_slice(),
-                i64::from(user.disabled),
-                u64_to_i64(user.min_token_issued_at_ms),
-                u64_to_i64(user.created_at_ms),
-            ],
-        )
-        .map_err(map_sql_err)?;
-
-        let opaque_bytes = cred.opaque_record.to_bytes();
-        tx.execute(
-            "INSERT INTO clef_password_credentials (
-                user_id, pw_salt, argon2_memory_kib, argon2_iterations, argon2_lanes,
-                auth_verifying_key, encrypted_umk, credential_version, opaque_record
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                cred.user_id.as_bytes().as_slice(),
-                [0u8; 16].as_slice(),
-                i64::from(cred.argon2_params.memory_kib),
-                i64::from(cred.argon2_params.iterations),
-                i64::from(cred.argon2_params.lanes),
-                [0u8; 32].as_slice(),
-                cred.encrypted_umk.as_slice(),
-                u64_to_i64(cred.credential_version),
-                opaque_bytes.as_slice(),
-            ],
-        )
-        .map_err(map_sql_err)?;
-
-        tx.commit().map_err(map_sql_err)?;
-        Ok(())
+    fn create_registration(
+        &self,
+        new_opus: Option<&OpusRecord>,
+        new_octave: Option<&OctaveRecord>,
+        user: &UserRecord,
+        cred: &PasswordCredentialRecord,
+    ) -> Result<(), ClefError> {
+        self.create_registration_with(new_opus, new_octave, user, cred, |_| Ok(()))
     }
 
     fn update_user(&self, user: &UserRecord) -> Result<(), ClefError> {
@@ -661,6 +797,65 @@ impl ClefStore for SqliteClefStore {
         Ok(())
     }
 
+    fn count_password_argon2_params(&self) -> Result<Vec<(Argon2Params, u64)>, ClefError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT argon2_memory_kib, argon2_iterations, argon2_lanes, COUNT(*)
+                 FROM clef_password_credentials
+                 GROUP BY argon2_memory_kib, argon2_iterations, argon2_lanes
+                 ORDER BY argon2_memory_kib, argon2_iterations, argon2_lanes",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(map_sql_err)?;
+        let mut out = Vec::new();
+        for item in rows {
+            let (mem, iter, lanes, count) = item.map_err(map_sql_err)?;
+            out.push((
+                Argon2Params {
+                    memory_kib: u32_from_i64(mem)?,
+                    iterations: u32_from_i64(iter)?,
+                    lanes: u32_from_i64(lanes)?,
+                },
+                i64_to_u64(count),
+            ));
+        }
+        Ok(out)
+    }
+
+    fn enroll_totp_credential(&self, totp: &TotpCredentialRecord) -> Result<(), ClefError> {
+        let conn = self.lock_conn()?;
+        let changed = conn
+            .execute(
+                "INSERT INTO clef_totp_credentials (user_id, encrypted_secret, last_used_step, enabled)
+                 VALUES (?1, ?2, ?3, 0)
+                 ON CONFLICT(user_id) DO UPDATE SET
+                   encrypted_secret = excluded.encrypted_secret,
+                   last_used_step = excluded.last_used_step,
+                   enabled = 0
+                 WHERE clef_totp_credentials.enabled = 0",
+                params![
+                    totp.user_id.as_bytes().as_slice(),
+                    totp.encrypted_secret.as_slice(),
+                    totp.last_used_step.map(u64_to_i64),
+                ],
+            )
+            .map_err(map_sql_err)?;
+        if changed == 0 {
+            return Err(ClefError::AlreadyExists);
+        }
+        Ok(())
+    }
+
     fn save_totp_credential(&self, totp: &TotpCredentialRecord) -> Result<(), ClefError> {
         let conn = self.lock_conn()?;
         conn.execute(
@@ -715,17 +910,30 @@ impl ClefStore for SqliteClefStore {
     }
 
     fn update_totp_last_step(&self, user_id: UserId, step: u64) -> Result<(), ClefError> {
-        let conn = self.lock_conn()?;
-        let changed = conn
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(map_sql_err)?;
+        let changed = tx
             .execute(
-                "UPDATE clef_totp_credentials SET last_used_step = ?2 WHERE user_id = ?1",
+                "UPDATE clef_totp_credentials SET last_used_step = ?2
+                 WHERE user_id = ?1 AND (last_used_step IS NULL OR last_used_step < ?2)",
                 params![user_id.as_bytes().as_slice(), u64_to_i64(step)],
             )
             .map_err(map_sql_err)?;
         if changed == 0 {
-            return Err(ClefError::NotFound);
+            let exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM clef_totp_credentials WHERE user_id = ?1)",
+                    params![user_id.as_bytes().as_slice()],
+                    |row| row.get(0),
+                )
+                .map_err(map_sql_err)?;
+            return Err(if exists {
+                ClefError::TotpReplayDetected
+            } else {
+                ClefError::NotFound
+            });
         }
-        Ok(())
+        tx.commit().map_err(map_sql_err)
     }
 
     fn delete_totp_credential(&self, user_id: UserId) -> Result<bool, ClefError> {

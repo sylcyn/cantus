@@ -128,6 +128,7 @@ fn main() -> Result<(), EchoError> {
         allow_plaintext_dev: false,
         password_policy: PasswordPolicyPreset::Standard,
         registration_policy: cantus_echo::RegistrationPolicy::InviteOnly,
+        ..EchoConfig::default()
     };
     std::fs::write(&toml_path, cfg.to_toml_string()).map_err(|e| EchoError::Io(e.to_string()))?;
     let loaded_cfg = EchoConfig::from_toml_file(&toml_path)?;

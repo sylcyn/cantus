@@ -4,6 +4,7 @@
 //! channel pinning), `authority_verifying_key` (for offline `IdentityToken` verification), and
 //! `totp_seal_key` across server restarts—optionally sealed at rest with `Argon2id` + `Fermata`.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use cantus_clef::PasswordPolicy;
@@ -178,16 +179,16 @@ impl EchoKeyBundle {
     }
 
     /// Loads an existing passphrase-sealed key file from `path`, or generates and persists one
-    /// if `path` does not exist yet.
+    /// if `path` does not exist yet. An existing file must be readable by its owner only.
     pub fn load_or_create_sealed(
         path: &Path,
         passphrase: &[u8],
         params: Argon2Params,
     ) -> Result<Self, EchoError> {
-        if path.exists() {
-            let bytes = std::fs::read(path)
-                .map_err(|e| EchoError::Io(format!("read key file failed: {e}")))?;
-            Self::unseal_with_passphrase(&bytes, passphrase)
+        if let Some(mut bytes) = read_owner_only_key_file(path)? {
+            let bundle = Self::unseal_with_passphrase(&bytes, passphrase);
+            zeroize_slice(&mut bytes);
+            bundle
         } else {
             let bundle = Self::generate()?;
             let sealed = bundle.seal_with_passphrase(passphrase, params)?;
@@ -197,11 +198,10 @@ impl EchoKeyBundle {
     }
 
     /// Loads an existing unattended local key file from `path`, or generates and persists one
-    /// (mode `0600` on Unix) if `path` does not exist yet.
+    /// (mode `0600` on Unix) if `path` does not exist yet. An existing file is refused unless
+    /// it is readable by its owner only.
     pub fn load_or_create_unsealed(path: &Path) -> Result<Self, EchoError> {
-        if path.exists() {
-            let mut bytes = std::fs::read(path)
-                .map_err(|e| EchoError::Io(format!("read key file failed: {e}")))?;
+        if let Some(mut bytes) = read_owner_only_key_file(path)? {
             let bundle = Self::from_canonical_bytes(&bytes);
             zeroize_slice(&mut bytes);
             bundle
@@ -221,6 +221,98 @@ fn write_restricted_file(path: &Path, bytes: &[u8]) -> Result<(), EchoError> {
         .map_err(|e| EchoError::Io(format!("write key file failed: {e}")))
 }
 
+/// Opens the key file once and returns its bytes, or `None` when it does not exist. The file is
+/// refused unless only its owner can access it.
+fn read_owner_only_key_file(path: &Path) -> Result<Option<Vec<u8>>, EchoError> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(EchoError::Io(format!("open key file failed: {e}"))),
+    };
+    check_key_file_is_owner_only(path, &file)?;
+    let mut bytes = Vec::new();
+    if let Err(e) = file.read_to_end(&mut bytes) {
+        zeroize_slice(&mut bytes);
+        return Err(EchoError::Io(format!("read key file failed: {e}")));
+    }
+    Ok(Some(bytes))
+}
+
+/// Checks the permission bits of the already-open file, so the check and the read see the same
+/// file.
+#[cfg(unix)]
+fn check_key_file_is_owner_only(path: &Path, file: &std::fs::File) -> Result<(), EchoError> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = file
+        .metadata()
+        .map_err(|e| EchoError::Io(format!("stat key file failed: {e}")))?
+        .permissions()
+        .mode();
+    if mode & 0o077 != 0 {
+        return Err(EchoError::Config(format!(
+            "key file {} is accessible to other users (mode {:o}); restrict it to its owner (0600)",
+            path.display(),
+            mode & 0o777
+        )));
+    }
+    Ok(())
+}
+
+/// Requires a protected DACL whose every entry names the current user, and that user as owner.
+#[cfg(windows)]
+fn check_key_file_is_owner_only(path: &Path, _file: &std::fs::File) -> Result<(), EchoError> {
+    let sid = cantus_tonic::os_security::windows::current_user_sid_string()
+        .map_err(|e| EchoError::Io(format!("read current user SID failed: {e}")))?;
+    // SDDL abbreviates the built-in service accounts.
+    let sid = match sid.as_str() {
+        "S-1-5-18" => "SY".to_owned(),
+        "S-1-5-19" => "LS".to_owned(),
+        "S-1-5-20" => "NS".to_owned(),
+        _ => sid,
+    };
+    let sddl = cantus_tonic::os_security::windows::read_file_dacl_sddl(path)
+        .map_err(|e| EchoError::Io(format!("read key file ACL failed: {e}")))?;
+    if key_file_sddl_is_owner_only(&sddl, &sid) {
+        Ok(())
+    } else {
+        Err(EchoError::Config(format!(
+            "key file {} is not restricted to its owner; remove inherited and non-owner \
+             permissions",
+            path.display()
+        )))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn check_key_file_is_owner_only(_path: &Path, _file: &std::fs::File) -> Result<(), EchoError> {
+    Ok(())
+}
+
+/// `true` when `sddl` is owned by `sid` and carries a protected DACL with at least one entry,
+/// all of them allow-entries for `sid`.
+#[cfg(any(windows, test))]
+fn key_file_sddl_is_owner_only(sddl: &str, sid: &str) -> bool {
+    let Some((head, dacl)) = sddl.split_once("D:") else {
+        return false;
+    };
+    if !head.contains(&format!("O:{sid}")) {
+        return false;
+    }
+    let Some(first_ace) = dacl.find('(') else {
+        return false;
+    };
+    if !dacl[..first_ace].contains('P') {
+        return false;
+    }
+    let dacl_end = dacl.find("S:").unwrap_or(dacl.len());
+    let suffix = format!(";{sid}");
+    dacl[first_ace..dacl_end]
+        .split(')')
+        .map(|ace| ace.trim_start_matches('('))
+        .filter(|ace| !ace.is_empty())
+        .all(|ace| ace.starts_with("A;") && ace.ends_with(&suffix))
+}
+
 /// Password policy preset selectable in `cantus-echo.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PasswordPolicyPreset {
@@ -233,8 +325,8 @@ pub enum PasswordPolicyPreset {
 /// Registration admission policy for Mode 3 network blind registration RPCs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegistrationPolicy {
-    /// Default hardened policy: registration requires either a single-use admin-issued invite
-    /// token bound to `(opus_id, octave_id)` or an authenticated echo session in that scope.
+    /// Default hardened policy: registration requires a single-use admin-issued invite token
+    /// bound to `(opus_id, octave_id)` (mint one with `cantus-echo mint-invite`).
     InviteOnly,
     /// Explicit opt-in for public self-signup (`registration_policy = "open"`): rate-limited per
     /// peer and restricted to brand-new `OpusId`s (never lets strangers join an existing `Opus`).
@@ -268,6 +360,15 @@ pub struct EchoConfig {
     pub password_policy: PasswordPolicyPreset,
     /// Blind registration admission policy (`"invite_only"` default, or `"open"` for isolated new Opuses).
     pub registration_policy: RegistrationPolicy,
+    /// Lets a freshly logged-in member register further users into their own `Octave` without
+    /// an invite (`false` by default).
+    pub allow_member_registration: bool,
+    /// Maximum concurrent connections per peer IPv4 address / IPv6 `/64`.
+    pub max_connections_per_ip: usize,
+    /// Total seconds a new connection has to complete the channel handshake.
+    pub handshake_timeout_secs: u64,
+    /// Seconds a connection may stay open without completing a request.
+    pub idle_timeout_secs: u64,
 }
 
 impl Default for EchoConfig {
@@ -280,6 +381,10 @@ impl Default for EchoConfig {
             allow_plaintext_dev: false,
             password_policy: PasswordPolicyPreset::Standard,
             registration_policy: RegistrationPolicy::InviteOnly,
+            allow_member_registration: false,
+            max_connections_per_ip: 16,
+            handshake_timeout_secs: 10,
+            idle_timeout_secs: 5 * 60,
         }
     }
 }
@@ -312,10 +417,18 @@ impl EchoConfig {
              io_timeout_secs = {}\n\
              allow_plaintext_dev = {}\n\
              password_policy = \"{policy_str}\"\n\
-             registration_policy = \"{reg_str}\"\n",
+             registration_policy = \"{reg_str}\"\n\
+             allow_member_registration = {}\n\
+             max_connections_per_ip = {}\n\
+             handshake_timeout_secs = {}\n\
+             idle_timeout_secs = {}\n",
             escape_toml_str(&self.bind),
             self.io_timeout_secs,
-            self.allow_plaintext_dev
+            self.allow_plaintext_dev,
+            self.allow_member_registration,
+            self.max_connections_per_ip,
+            self.handshake_timeout_secs,
+            self.idle_timeout_secs
         )
     }
 
@@ -375,25 +488,21 @@ impl EchoConfig {
                         Some(PathBuf::from(s))
                     };
                 }
-                "io_timeout_secs" => {
-                    cfg.io_timeout_secs = val.parse::<u64>().map_err(|_| {
-                        EchoError::Config(format!(
-                            "line {}: invalid integer for io_timeout_secs",
-                            line_idx + 1
-                        ))
-                    })?;
+                "io_timeout_secs" => cfg.io_timeout_secs = parse_toml_int(key, val, line_idx + 1)?,
+                "handshake_timeout_secs" => {
+                    cfg.handshake_timeout_secs = parse_toml_int(key, val, line_idx + 1)?;
+                }
+                "idle_timeout_secs" => {
+                    cfg.idle_timeout_secs = parse_toml_int(key, val, line_idx + 1)?;
+                }
+                "max_connections_per_ip" => {
+                    cfg.max_connections_per_ip = parse_toml_int(key, val, line_idx + 1)?;
                 }
                 "allow_plaintext_dev" => {
-                    cfg.allow_plaintext_dev = match val {
-                        "true" => true,
-                        "false" => false,
-                        _ => {
-                            return Err(EchoError::Config(format!(
-                                "line {}: expected boolean for allow_plaintext_dev",
-                                line_idx + 1
-                            )));
-                        }
-                    };
+                    cfg.allow_plaintext_dev = parse_toml_bool(key, val, line_idx + 1)?;
+                }
+                "allow_member_registration" => {
+                    cfg.allow_member_registration = parse_toml_bool(key, val, line_idx + 1)?;
                 }
                 "password_policy" => {
                     cfg.password_policy = match parse_toml_string(val, line_idx + 1)?.as_str() {
@@ -449,6 +558,25 @@ fn strip_toml_comment(line: &str) -> &str {
     line
 }
 
+fn parse_toml_int<T: std::str::FromStr>(
+    key: &str,
+    raw: &str,
+    line_no: usize,
+) -> Result<T, EchoError> {
+    raw.parse::<T>()
+        .map_err(|_| EchoError::Config(format!("line {line_no}: invalid integer for {key}")))
+}
+
+fn parse_toml_bool(key: &str, raw: &str, line_no: usize) -> Result<bool, EchoError> {
+    match raw {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(EchoError::Config(format!(
+            "line {line_no}: expected boolean for {key}"
+        ))),
+    }
+}
+
 fn parse_toml_string(raw: &str, line_no: usize) -> Result<String, EchoError> {
     if !(raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2) {
         return Err(EchoError::Config(format!(
@@ -496,9 +624,24 @@ mod tests {
             allow_plaintext_dev: false,
             password_policy: PasswordPolicyPreset::Enterprise,
             registration_policy: RegistrationPolicy::InviteOnly,
+            allow_member_registration: true,
+            max_connections_per_ip: 4,
+            handshake_timeout_secs: 3,
+            idle_timeout_secs: 90,
         };
         let toml = cfg.to_toml_string();
         assert_eq!(EchoConfig::from_toml_str(&toml)?, cfg);
+        // Connection limits keep their defaults when a config file does not mention them.
+        let minimal = EchoConfig::from_toml_str("[echo]\nbind = \"127.0.0.1:1\"\n")?;
+        assert_eq!(
+            (
+                minimal.max_connections_per_ip,
+                minimal.handshake_timeout_secs,
+                minimal.idle_timeout_secs,
+                minimal.allow_member_registration,
+            ),
+            (16, 10, 300, false)
+        );
 
         let fast = Argon2Params {
             memory_kib: 1_024,
@@ -557,6 +700,53 @@ mod tests {
             );
         }
         let _ = std::fs::remove_file(&key_path);
+        Ok(())
+    }
+
+    #[test]
+    fn key_file_acl_check_requires_a_protected_owner_only_dacl() {
+        let sid = "S-1-5-21-1-2-3-1001";
+        assert!(key_file_sddl_is_owner_only(
+            &format!("O:{sid}G:{sid}D:P(A;;FA;;;{sid})"),
+            sid
+        ));
+        // Unprotected (inheriting) DACL, extra trustees, foreign owner, deny/empty DACLs.
+        for bad in [
+            format!("O:{sid}D:(A;;FA;;;{sid})"),
+            format!("O:{sid}D:P(A;;FA;;;{sid})(A;;FR;;;WD)"),
+            format!("O:{sid}D:PAI(A;;FA;;;{sid})(A;ID;FR;;;BU)"),
+            format!("O:S-1-5-32-544D:P(A;;FA;;;{sid})"),
+            format!("O:{sid}D:P"),
+            format!("O:{sid}"),
+        ] {
+            assert!(!key_file_sddl_is_owner_only(&bad, sid), "accepted {bad}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_file_readable_by_others_is_refused() -> Result<(), EchoError> {
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let key_path = std::env::temp_dir()
+                .join(format!("cantus_echo_perm_test_{}.keys", std::process::id()));
+            let _ = std::fs::remove_file(&key_path);
+            let created = EchoKeyBundle::load_or_create_unsealed(&key_path)?;
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644))
+                .map_err(|e| EchoError::Io(e.to_string()))?;
+            assert!(matches!(
+                EchoKeyBundle::load_or_create_unsealed(&key_path),
+                Err(EchoError::Config(_))
+            ));
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| EchoError::Io(e.to_string()))?;
+            let reloaded = EchoKeyBundle::load_or_create_unsealed(&key_path)?;
+            assert_eq!(
+                created.node_identity.verifying_key(),
+                reloaded.node_identity.verifying_key()
+            );
+            let _ = std::fs::remove_file(&key_path);
+        }
         Ok(())
     }
 }

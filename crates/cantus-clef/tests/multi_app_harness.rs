@@ -1424,8 +1424,8 @@ fn clef_sqlite_challenge_tables_work_matched_and_bounded() -> Result<(), ClefErr
     svc.begin_passkey_login(&cred_id, t0 + 300_000)?;
     assert_eq!(count("clef_login_challenges")?, 1);
 
-    // Global cap: with the table full of other users' live challenges a new begin is refused
-    // instead of evicting any of them.
+    // Global cap: the table is filled by one (untagged) flood. That tag is refused more
+    // challenges, while a different client still gets one by displacing the flood's oldest row.
     {
         let conn = shared_conn
             .lock()
@@ -1446,5 +1446,282 @@ fn clef_sqlite_challenge_tables_work_matched_and_bounded() -> Result<(), ClefErr
         Err(ClefError::RateLimited)
     );
     assert_eq!(count("clef_opaque_challenges")?, 16_384);
+    let (_p, ke1) = PendingPasswordLogin::start(b"irrelevant")?;
+    let other_client = svc.begin_login_by_lookup_hash_for_client(
+        OpusId::DEFAULT,
+        &ghost_hash,
+        &ke1,
+        Some(b"198.51.100.7"),
+        t0 + 400_000,
+    )?;
+    assert_eq!(count("clef_opaque_challenges")?, 16_384);
+    assert_eq!(
+        svc.finish_password_login(&forged_proof(other_client.challenge_id), t0 + 400_001),
+        Err(ClefError::AuthenticationFailed)
+    );
+    Ok(())
+}
+
+fn run_workspace_integrity_suite<S: ClefStore>(svc: &ClefService<S>) -> Result<(), ClefError> {
+    let t0: u64 = 1_771_000_000_000;
+    let escrow = HybridKeyPair::generate()?;
+    let victim_opus = svc.create_opus(b"victim".to_vec(), t0)?;
+    let victim_octave = svc.create_octave(
+        victim_opus.opus_id,
+        Some(escrow.public_key().clone()),
+        b"victim-octave".to_vec(),
+        t0,
+    )?;
+    let other_opus = svc.create_opus(Vec::new(), t0)?;
+
+    // An existing Octave is never rewritten through another Opus, by upsert or by create.
+    let hijack = cantus_clef::OctaveRecord {
+        octave_id: victim_octave.octave_id,
+        opus_id: other_opus.opus_id,
+        escrow_public_key: None,
+        encrypted_metadata: Vec::new(),
+        created_at_ms: t0 + 1,
+    };
+    assert_eq!(
+        svc.store().save_octave(&hijack),
+        Err(ClefError::AlreadyExists)
+    );
+    assert_eq!(
+        svc.store().create_octave(&hijack),
+        Err(ClefError::AlreadyExists)
+    );
+    assert_eq!(
+        svc.store().create_opus(&victim_opus),
+        Err(ClefError::AlreadyExists)
+    );
+
+    // A founding registration aimed at the victim's Octave under a fresh Opus is refused and
+    // persists nothing; begin neither needs nor creates workspace rows.
+    let fresh_opus = OpusId::from_bytes(random_array::<16>()?);
+    let req = RegisterUserRequest::new(Username::parse("founder")?, "Wsp!Create99#Okay")
+        .in_opus(fresh_opus)
+        .in_octave(victim_octave.octave_id);
+    let (client, start) =
+        cantus_clef::OpaqueRegistrationClient::start(&req, &PasswordPolicy::enterprise())?;
+    let resp = svc.begin_blind_registration_unscoped(&start)?;
+    let (payload, _) = client.finish_with_floor(&resp, FAST_ARGON2, t0)?;
+    assert_eq!(
+        svc.commit_founding_registration(&payload, t0),
+        Err(ClefError::NotFound)
+    );
+    assert!(svc.store().get_opus(fresh_opus)?.is_none());
+    let stored = svc
+        .store()
+        .get_octave(victim_octave.octave_id)?
+        .ok_or(ClefError::NotFound)?;
+    assert_eq!(stored.opus_id, victim_opus.opus_id);
+    assert_eq!(stored.escrow_public_key, victim_octave.escrow_public_key);
+    assert_eq!(stored.encrypted_metadata, b"victim-octave".to_vec());
+
+    // The same registration into brand-new ids creates Opus, Octave and user together.
+    let fresh_octave = OctaveId::from_bytes(random_array::<16>()?);
+    let req = RegisterUserRequest::new(Username::parse("founder")?, "Wsp!Create99#Okay")
+        .in_opus(fresh_opus)
+        .in_octave(fresh_octave);
+    let (client, start) =
+        cantus_clef::OpaqueRegistrationClient::start(&req, &PasswordPolicy::enterprise())?;
+    assert_eq!(
+        svc.begin_blind_registration(&start).err(),
+        Some(ClefError::NotFound)
+    );
+    let resp = svc.begin_blind_registration_unscoped(&start)?;
+    assert!(svc.store().get_opus(fresh_opus)?.is_none());
+    let (payload, _) = client.finish_with_floor(&resp, FAST_ARGON2, t0)?;
+    svc.commit_founding_registration(&payload, t0)?;
+    assert!(svc.store().get_opus(fresh_opus)?.is_some());
+    assert!(svc.store().get_user(payload.user.user_id)?.is_some());
+
+    // Begin does not reveal that a username is taken; only the commit fails.
+    let taken = RegisterUserRequest::new(Username::parse("founder")?, "Another!Pass99#Ok")
+        .in_opus(fresh_opus)
+        .in_octave(fresh_octave);
+    let (client, start) =
+        cantus_clef::OpaqueRegistrationClient::start(&taken, &PasswordPolicy::enterprise())?;
+    let resp = svc.begin_blind_registration(&start)?;
+    let (payload, _) = client.finish_with_floor(&resp, FAST_ARGON2, t0)?;
+    assert_eq!(
+        svc.commit_blind_registration(&payload),
+        Err(ClefError::AlreadyExists)
+    );
+    Ok(())
+}
+
+#[test]
+fn workspace_rows_are_create_only_and_begin_registration_hides_usernames() -> Result<(), ClefError>
+{
+    run_workspace_integrity_suite(&build_service(MemoryClefStore::new())?)?;
+    #[cfg(feature = "sqlite")]
+    run_workspace_integrity_suite(&build_service(
+        cantus_clef::SqliteClefStore::open_in_memory()?,
+    )?)?;
+    Ok(())
+}
+
+fn run_totp_atomicity_suite<S: ClefStore>(svc: &ClefService<S>) -> Result<(), ClefError> {
+    let t0: u64 = 1_772_000_000_000;
+    let user = svc.register_user(
+        &RegisterUserRequest::new(Username::parse("totp_atomic")?, "Totp!Atomic99#Ok"),
+        t0,
+    )?;
+    let secret = svc.enroll_totp(user.user_id)?;
+    svc.confirm_totp(
+        user.user_id,
+        secret.generate_code(t0 / 1_000, TotpConfig::default()),
+        t0 / 1_000,
+    )?;
+    let enabled = svc
+        .store()
+        .get_totp_credential(user.user_id)?
+        .ok_or(ClefError::NotFound)?;
+
+    // A pending enrollment can never replace an enabled factor, whatever the caller read before.
+    let mut pending = enabled.clone();
+    pending.enabled = false;
+    pending.last_used_step = None;
+    assert_eq!(
+        svc.store().enroll_totp_credential(&pending),
+        Err(ClefError::AlreadyExists)
+    );
+    assert_eq!(
+        svc.enroll_totp(user.user_id).err(),
+        Some(ClefError::AlreadyExists)
+    );
+    assert_eq!(
+        svc.store().get_totp_credential(user.user_id)?,
+        Some(enabled.clone())
+    );
+
+    // The used step only moves forward: a second writer of the same step is refused.
+    let step = enabled.last_used_step.ok_or(ClefError::NotFound)? + 5;
+    svc.store().update_totp_last_step(user.user_id, step)?;
+    assert_eq!(
+        svc.store().update_totp_last_step(user.user_id, step),
+        Err(ClefError::TotpReplayDetected)
+    );
+    assert_eq!(
+        svc.store().update_totp_last_step(user.user_id, step - 1),
+        Err(ClefError::TotpReplayDetected)
+    );
+    Ok(())
+}
+
+#[test]
+fn totp_enrollment_and_step_updates_are_atomic() -> Result<(), ClefError> {
+    run_totp_atomicity_suite(&build_service(MemoryClefStore::new())?)?;
+    #[cfg(feature = "sqlite")]
+    run_totp_atomicity_suite(&build_service(
+        cantus_clef::SqliteClefStore::open_in_memory()?,
+    )?)?;
+    Ok(())
+}
+
+#[test]
+fn unknown_passkey_credential_gets_an_indistinguishable_challenge() -> Result<(), ClefError> {
+    let svc = build_service(MemoryClefStore::new())?;
+    let t0: u64 = 1_773_000_000_000;
+    let first =
+        svc.begin_passkey_login_for_client(b"no-such-credential", Some(b"192.0.2.1"), t0)?;
+    let second =
+        svc.begin_passkey_login_for_client(b"no-such-credential", Some(b"192.0.2.1"), t0 + 1)?;
+    assert_eq!(first.user_id, second.user_id);
+    assert_eq!(first.opus_id, OpusId::DEFAULT);
+    assert_ne!(first.challenge_id, second.challenge_id);
+    let other = svc.begin_passkey_login(b"another-missing-credential", t0)?;
+    assert_ne!(other.user_id, first.user_id);
+
+    // The fake challenge can never be finished.
+    let kp = SigningKeyPair::generate()?;
+    let transcript = build_passkey_transcript("cantus.local", &first, &[7u8; 32], 2)?;
+    assert_eq!(
+        svc.finish_passkey_login(
+            &PasskeyAssertion {
+                challenge_id: first.challenge_id,
+                credential_id: b"no-such-credential".to_vec(),
+                client_nonce: [7u8; 32],
+                sign_count: 2,
+                signature: kp.sign(&transcript)?,
+            },
+            t0 + 2,
+        )
+        .err(),
+        Some(ClefError::PasskeyInvalid)
+    );
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn fake_login_reports_argon2_params_of_stored_credentials() -> Result<(), ClefError> {
+    let stored_params = FAST_ARGON2;
+    let new_default = Argon2Params {
+        memory_kib: 2_048,
+        iterations: 1,
+        lanes: 1,
+    };
+    let t0: u64 = 1_774_000_000_000;
+    let registrar = build_service(cantus_clef::SqliteClefStore::open_in_memory()?)?;
+    registrar.register_user(
+        &RegisterUserRequest::new(Username::parse("argon_real")?, "Argon!Real99#Ok"),
+        t0,
+    )?;
+
+    // The same database served after the operator raised the default parameters.
+    let svc = ClefService::new(
+        cantus_clef::SqliteClefStore::from_shared(registrar.store().shared_connection())?,
+        SigningKeyPair::generate()?,
+        EpochKey::generate(1)?,
+    )
+    .with_argon2_params(new_default);
+    let (_p, ke1) = PendingPasswordLogin::start(b"irrelevant")?;
+    let real_hash = Username::parse("argon_real")?.lookup_hash(OpusId::DEFAULT);
+    let real = svc.begin_login_by_lookup_hash(OpusId::DEFAULT, &real_hash, &ke1, t0)?;
+    assert_eq!(real.ke2.argon2_params, stored_params);
+    for name in ["argon_ghost_a", "argon_ghost_b", "argon_ghost_c"] {
+        let ghost_hash = Username::parse(name)?.lookup_hash(OpusId::DEFAULT);
+        let fake = svc.begin_login_by_lookup_hash(OpusId::DEFAULT, &ghost_hash, &ke1, t0)?;
+        assert_eq!(fake.ke2.argon2_params, stored_params);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn sqlite_database_file_is_created_owner_only() -> Result<(), ClefError> {
+    let path = std::env::temp_dir().join(format!(
+        "cantus_clef_owner_only_{}_{}.db",
+        std::process::id(),
+        u64::from_be_bytes(random_array::<8>()?)
+    ));
+    let _ = std::fs::remove_file(&path);
+    drop(cantus_clef::SqliteClefStore::open_file(&path)?);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path)
+            .map_err(|e| ClefError::Storage(e.to_string()))?
+            .permissions()
+            .mode();
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "database file mode {mode:o} is not owner-only"
+        );
+    }
+    #[cfg(windows)]
+    {
+        let sddl = cantus_tonic::os_security::windows::read_file_dacl_sddl(&path)
+            .map_err(|e| ClefError::Storage(e.to_string()))?;
+        assert!(sddl.contains("D:P"), "expected protected DACL: {sddl}");
+        assert!(
+            !sddl.contains(";WD)") && !sddl.contains(";AU)") && !sddl.contains(";BU)"),
+            "unexpected non-owner ACE: {sddl}"
+        );
+    }
+    let _ = std::fs::remove_file(&path);
     Ok(())
 }

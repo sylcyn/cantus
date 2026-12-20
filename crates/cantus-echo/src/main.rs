@@ -1,9 +1,10 @@
 //! `cantus-echo` CLI — Standalone blind identity node and encrypted sync relay executable.
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cantus_clef::adapters::migrations::{MIGRATION_COMPONENT, MIGRATIONS};
 use cantus_clef::adapters::sqlite::migrations::inspect_component_migrations;
@@ -12,6 +13,9 @@ use cantus_echo::{
     EchoServer,
 };
 use cantus_fermata::Argon2Params;
+use cantus_tonic::{OctaveId, OpusId};
+
+const DEFAULT_INVITE_TTL_SECS: u64 = 24 * 60 * 60;
 
 fn print_usage() {
     let info = cantus_tonic::version_info();
@@ -21,6 +25,7 @@ fn print_usage() {
            cantus-echo --version | -V\n  \
            cantus-echo init-config [--out cantus-echo.toml]\n  \
            cantus-echo serve [--config <toml>] [--bind 127.0.0.1:7443] [--db <path>] [--keys <path>] [--key-passphrase-env <VAR>] [--allow-plaintext-dev]\n  \
+           cantus-echo mint-invite --db <path> [--opus <hex>] [--octave <hex>] [--ttl-secs 86400]\n  \
            cantus-echo migrate-status --db <path>"
     );
 }
@@ -145,8 +150,72 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     );
     let handle = server.shutdown_handle();
     while !handle.is_triggered() {
+        if server.accept_loop_finished() {
+            return Err("accept loop terminated unexpectedly".to_owned());
+        }
         thread::sleep(Duration::from_millis(250));
     }
+    Ok(())
+}
+
+/// Mints a single-use registration invite straight into the echo database and prints it once.
+/// A running server sharing that database accepts it immediately; an invite for an `Opus` or
+/// `Octave` that does not exist yet creates it when the invited user registers.
+fn cmd_mint_invite(args: &[String]) -> Result<(), String> {
+    let mut db_path: Option<PathBuf> = None;
+    let mut opus_id = OpusId::DEFAULT;
+    let mut octave_id = OctaveId::DEFAULT;
+    let mut ttl_secs = DEFAULT_INVITE_TTL_SECS;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--db" => {
+                db_path = Some(PathBuf::from(next_flag_value(args, i, "--db")?));
+                i += 2;
+            }
+            "--opus" => {
+                opus_id = OpusId::from_hex(&next_flag_value(args, i, "--opus")?)
+                    .map_err(|_| "--opus expects 32 hex characters".to_owned())?;
+                i += 2;
+            }
+            "--octave" => {
+                octave_id = OctaveId::from_hex(&next_flag_value(args, i, "--octave")?)
+                    .map_err(|_| "--octave expects 32 hex characters".to_owned())?;
+                i += 2;
+            }
+            "--ttl-secs" => {
+                ttl_secs = next_flag_value(args, i, "--ttl-secs")?
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|secs| *secs > 0)
+                    .ok_or_else(|| "--ttl-secs expects a positive integer".to_owned())?;
+                i += 2;
+            }
+            other => return Err(format!("unknown flag for mint-invite: {other}")),
+        }
+    }
+    let path = db_path.ok_or_else(|| "mint-invite requires --db <path>".to_owned())?;
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .ok_or_else(|| "system clock is before the Unix epoch".to_owned())?;
+
+    let shared = EchoRelayStore::open_file_connection(&path).map_err(|e| e.to_string())?;
+    let clef_store =
+        cantus_clef::SqliteClefStore::from_shared(shared).map_err(|e| e.to_string())?;
+    let relay = EchoRelayStore::attach(&clef_store).map_err(|e| e.to_string())?;
+    let token = relay
+        .mint_registration_invite(opus_id, octave_id, now_ms, ttl_secs.saturating_mul(1_000))
+        .map_err(|e| e.to_string())?;
+    let mut token_hex = String::with_capacity(token.len() * 2);
+    for byte in token {
+        let _ = write!(token_hex, "{byte:02x}");
+    }
+    println!("{token_hex}");
+    eprintln!(
+        "single-use invite for opus {opus_id} octave {octave_id}, valid {ttl_secs}s; it is not stored and cannot be shown again"
+    );
     Ok(())
 }
 
@@ -195,6 +264,7 @@ fn main() -> ExitCode {
     let result = match args[0].as_str() {
         "init-config" => cmd_init_config(&args[1..]),
         "serve" => cmd_serve(&args[1..]),
+        "mint-invite" => cmd_mint_invite(&args[1..]),
         "migrate-status" => cmd_migrate_status(&args[1..]),
         other => Err(format!("unknown command '{other}' (run with --help)")),
     };
