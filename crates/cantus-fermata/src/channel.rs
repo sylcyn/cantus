@@ -195,11 +195,11 @@ impl ChannelInitiator {
         let t_pre_id = mix_transcript(&self.transcript, b"msg2.hdr", &header_enc.finish())?;
 
         let hs_mat_s2c = combine_key_material(&ee_secret, &t_pre_id);
-        let mut k_s2c = prim::kdf_derive_key(CTX_HS_S2C_KEY, hs_mat_s2c.as_slice());
+        let k_s2c = prim::WipeOnDrop(prim::kdf_derive_key(CTX_HS_S2C_KEY, hs_mat_s2c.as_slice()));
         let n_s2c = derive_nonce24(CTX_HS_S2C_NONCE, hs_mat_s2c.as_slice());
-        let plain_server_id = prim::aead_open(&k_s2c, &n_s2c, &t_pre_id, enc_server_id)
+        let plain_server_id = prim::aead_open(&k_s2c.0, &n_s2c, &t_pre_id, enc_server_id)
             .map_err(|_| FermataError::HandshakeFailed)?;
-        zeroize_slice(&mut k_s2c);
+        drop(k_s2c);
 
         let (server_pk_bytes, server_sig) = decode_identity_payload(&plain_server_id)?;
         let server_vk = VerifyingKey::from_bytes(server_pk_bytes);
@@ -222,10 +222,10 @@ impl ChannelInitiator {
         let client_id_plain = encode_identity_payload(client_vk.as_bytes(), &client_sig);
 
         let hs_mat_c2s = combine_key_material(&ee_secret, &t_after_msg2);
-        let mut k_c2s = prim::kdf_derive_key(CTX_HS_C2S_KEY, hs_mat_c2s.as_slice());
+        let k_c2s = prim::WipeOnDrop(prim::kdf_derive_key(CTX_HS_C2S_KEY, hs_mat_c2s.as_slice()));
         let n_c2s = derive_nonce24(CTX_HS_C2S_NONCE, hs_mat_c2s.as_slice());
-        let enc_client_id = prim::aead_seal(&k_c2s, &n_c2s, &t_after_msg2, &client_id_plain)?;
-        zeroize_slice(&mut k_c2s);
+        let enc_client_id = prim::aead_seal(&k_c2s.0, &n_c2s, &t_after_msg2, &client_id_plain)?;
+        drop(k_c2s);
 
         let mut msg3_enc = WireEncoder::new();
         msg3_enc.write_bytes(&enc_client_id)?;
@@ -285,10 +285,10 @@ impl ChannelResponder {
         let server_id_plain = encode_identity_payload(server_vk.as_bytes(), &server_sig);
 
         let hs_mat_s2c = combine_key_material(&ee_secret, &t_pre_id);
-        let mut k_s2c = prim::kdf_derive_key(CTX_HS_S2C_KEY, hs_mat_s2c.as_slice());
+        let k_s2c = prim::WipeOnDrop(prim::kdf_derive_key(CTX_HS_S2C_KEY, hs_mat_s2c.as_slice()));
         let n_s2c = derive_nonce24(CTX_HS_S2C_NONCE, hs_mat_s2c.as_slice());
-        let enc_server_id = prim::aead_seal(&k_s2c, &n_s2c, &t_pre_id, &server_id_plain)?;
-        zeroize_slice(&mut k_s2c);
+        let enc_server_id = prim::aead_seal(&k_s2c.0, &n_s2c, &t_pre_id, &server_id_plain)?;
+        drop(k_s2c);
 
         let t_after_msg2 = mix_transcript(&t_pre_id, b"msg2.body", &enc_server_id)?;
 
@@ -319,12 +319,12 @@ impl ChannelResponder {
         dec.finish().map_err(|_| FermataError::HandshakeFailed)?;
 
         let hs_mat_c2s = combine_key_material(&self.ee_secret, &self.transcript_after_msg2);
-        let mut k_c2s = prim::kdf_derive_key(CTX_HS_C2S_KEY, hs_mat_c2s.as_slice());
+        let k_c2s = prim::WipeOnDrop(prim::kdf_derive_key(CTX_HS_C2S_KEY, hs_mat_c2s.as_slice()));
         let n_c2s = derive_nonce24(CTX_HS_C2S_NONCE, hs_mat_c2s.as_slice());
         let plain_client_id =
-            prim::aead_open(&k_c2s, &n_c2s, &self.transcript_after_msg2, enc_client_id)
+            prim::aead_open(&k_c2s.0, &n_c2s, &self.transcript_after_msg2, enc_client_id)
                 .map_err(|_| FermataError::HandshakeFailed)?;
-        zeroize_slice(&mut k_c2s);
+        drop(k_c2s);
 
         let (client_pk_bytes, client_sig) = decode_identity_payload(&plain_client_id)?;
         let client_vk = VerifyingKey::from_bytes(client_pk_bytes);

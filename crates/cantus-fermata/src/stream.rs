@@ -471,6 +471,9 @@ impl StreamSession {
     /// Joins an existing `Stream` group from a signed [`StreamCommit`] using `own_leaf`'s hybrid
     /// PQ private keypair, `own_signing_key`, and an out-of-band `pinned_admin_key` (preventing
     /// forged self-signed genesis/welcome commits).
+    ///
+    /// Accepts any `Opus`/`Octave`/group and any epoch the admin signed. Callers that know which
+    /// group they are joining should use [`Self::join_from_commit_expecting`].
     pub fn join_from_commit(
         commit: &StreamCommit,
         own_leaf: u32,
@@ -478,6 +481,41 @@ impl StreamSession {
         own_signing_key: &SigningKeyPair,
         pinned_admin_key: &VerifyingKey,
     ) -> Result<Self, FermataError> {
+        Self::join_from_commit_expecting(
+            commit,
+            own_leaf,
+            own_encryption_keypair,
+            own_signing_key,
+            pinned_admin_key,
+            None,
+            0,
+        )
+    }
+
+    /// Joins like [`Self::join_from_commit`], additionally rejecting the commit with
+    /// [`FermataError::InvalidEnvelope`] when `expected_context` is `Some((opus_id, octave_id,
+    /// group_id))` and differs from the commit's, or when the commit's epoch is below `min_epoch`
+    /// (so an old welcome for another group or a superseded epoch from the same admin cannot be
+    /// replayed to the joiner).
+    pub fn join_from_commit_expecting(
+        commit: &StreamCommit,
+        own_leaf: u32,
+        own_encryption_keypair: &HybridKeyPair,
+        own_signing_key: &SigningKeyPair,
+        pinned_admin_key: &VerifyingKey,
+        expected_context: Option<(OpusId, OctaveId, [u8; 16])>,
+        min_epoch: u32,
+    ) -> Result<Self, FermataError> {
+        if let Some((opus_id, octave_id, group_id)) = expected_context
+            && (commit.opus_id != opus_id
+                || commit.octave_id != octave_id
+                || commit.group_id != group_id)
+        {
+            return Err(FermataError::InvalidEnvelope);
+        }
+        if commit.new_epoch < min_epoch {
+            return Err(FermataError::InvalidEnvelope);
+        }
         validate_commit_roster_and_grants(commit)?;
         // Verify commit signature directly against the out-of-band pinned admin key (never trust
         // the commit's own self-asserted roster as a trust root!).
@@ -1127,6 +1165,34 @@ mod tests {
         )?;
         assert_eq!(alice_sess.epoch(), 1);
         assert_eq!(bob_sess.epoch(), 1);
+
+        // Joining with an expectation accepts the matching context and rejects a different
+        // group, a different Opus, or a commit older than the required epoch.
+        let join_expecting = |context, min_epoch| {
+            StreamSession::join_from_commit_expecting(
+                &genesis,
+                1,
+                &bob_enc,
+                &bob_sig,
+                &alice_sig.verifying_key(),
+                context,
+                min_epoch,
+            )
+            .map(|s| s.epoch())
+        };
+        assert_eq!(join_expecting(Some((opus, octave, group_id)), 1), Ok(1));
+        assert_eq!(
+            join_expecting(Some((opus, octave, [0x43u8; 16])), 1),
+            Err(FermataError::InvalidEnvelope)
+        );
+        assert_eq!(
+            join_expecting(Some((OpusId::from_bytes([7u8; 16]), octave, group_id)), 1),
+            Err(FermataError::InvalidEnvelope)
+        );
+        assert_eq!(
+            join_expecting(Some((opus, octave, group_id)), 2),
+            Err(FermataError::InvalidEnvelope)
+        );
 
         // Joining with a wrong pinned admin key MUST fail closed!
         assert_eq!(

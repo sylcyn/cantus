@@ -40,6 +40,16 @@ pub const MLKEM768_CT_LEN: usize = 1088;
 
 const HYBRID_KEM_CONTEXT: &str = "cantus.fermata.v1.hybrid-kem.x25519-mlkem768-blake3";
 
+/// Fixed-size key buffer wiped with volatile writes when dropped, so early `?` returns and
+/// unwinding cannot leave key bytes behind on the stack.
+pub(crate) struct WipeOnDrop<const N: usize>(pub(crate) [u8; N]);
+
+impl<const N: usize> Drop for WipeOnDrop<N> {
+    fn drop(&mut self) {
+        zeroize_slice(&mut self.0);
+    }
+}
+
 /// Tunable parameters for `Argon2id` password key derivation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Argon2Params {
@@ -220,19 +230,21 @@ pub fn ed25519_keygen() -> Result<(SecretBytes, [u8; ED25519_KEY_LEN]), FermataE
 
 /// Derives the `Ed25519` public key from a 32-byte seed.
 pub fn ed25519_public_from_seed(seed: &[u8]) -> Result<[u8; ED25519_KEY_LEN], FermataError> {
-    let seed_arr: [u8; ED25519_KEY_LEN] = seed
-        .try_into()
-        .map_err(|_| FermataError::InvalidKeyMaterial)?;
-    let kp = ed25519_compact::KeyPair::from_seed(ed25519_compact::Seed::new(seed_arr));
+    let seed_arr = WipeOnDrop::<ED25519_KEY_LEN>(
+        seed.try_into()
+            .map_err(|_| FermataError::InvalidKeyMaterial)?,
+    );
+    let kp = ed25519_compact::KeyPair::from_seed(ed25519_compact::Seed::new(seed_arr.0));
     Ok(*kp.pk)
 }
 
 /// Produces a deterministic `Ed25519` signature over `message`.
 pub fn ed25519_sign(seed: &[u8], message: &[u8]) -> Result<[u8; ED25519_SIG_LEN], FermataError> {
-    let seed_arr: [u8; ED25519_KEY_LEN] = seed
-        .try_into()
-        .map_err(|_| FermataError::InvalidKeyMaterial)?;
-    let kp = ed25519_compact::KeyPair::from_seed(ed25519_compact::Seed::new(seed_arr));
+    let seed_arr = WipeOnDrop::<ED25519_KEY_LEN>(
+        seed.try_into()
+            .map_err(|_| FermataError::InvalidKeyMaterial)?,
+    );
+    let kp = ed25519_compact::KeyPair::from_seed(ed25519_compact::Seed::new(seed_arr.0));
     let sig = kp.sk.sign(message, None);
     Ok(*sig)
 }
@@ -557,6 +569,17 @@ pub fn oprf_unblind(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn wipe_on_drop_zeroes_the_buffer_in_place() {
+        let mut slot = core::mem::ManuallyDrop::new(WipeOnDrop([0xA5u8; 32]));
+        assert_eq!(slot.0, [0xA5u8; 32]);
+        // SAFETY: `slot` is a live value that is dropped exactly once here and only read (as plain
+        // bytes, which stay valid after `drop`) afterwards.
+        unsafe { core::mem::ManuallyDrop::drop(&mut slot) };
+        assert_eq!(slot.0, [0u8; 32]);
+    }
 
     #[test]
     fn argon2_params_enforce_anti_dos_and_production_floor() {

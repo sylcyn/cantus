@@ -112,7 +112,7 @@ impl UserMasterKey {
         enc.write_bytes(self.secret.as_slice())?;
         let mut material = enc.finish();
 
-        let derived = prim::kdf_derive_key(APP_KEY_CONTEXT, &material);
+        let derived = prim::WipeOnDrop(prim::kdf_derive_key(APP_KEY_CONTEXT, &material));
         let id_digest = prim::kdf_derive_key(APP_KEY_ID_CONTEXT, &material);
         cantus_tonic::secret::zeroize_slice(&mut material);
 
@@ -123,7 +123,7 @@ impl UserMasterKey {
             key_id,
             opus_id,
             octave_id,
-            secret: SecretBytes::from_vec(derived.to_vec()),
+            secret: SecretBytes::from_vec(derived.0.to_vec()),
         })
     }
 }

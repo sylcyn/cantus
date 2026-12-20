@@ -107,13 +107,13 @@ impl VaultEnvelope {
         }
 
         let dek = RecordDek::generate()?;
-        let mut dek_raw = dek.raw_key()?;
+        let dek_raw = prim::WipeOnDrop(dek.raw_key()?);
 
         let mut slots = Vec::with_capacity(recipients.len());
         for recipient in recipients {
             match recipient {
                 VaultRecipient::Epoch(epoch_key) => {
-                    let mut kek = epoch_key.raw_key()?;
+                    let kek = prim::WipeOnDrop(epoch_key.raw_key()?);
                     let nonce = prim::random_array::<AEAD_NONCE_LEN>()?;
                     let wrap_aad = build_wrap_aad(
                         ctx,
@@ -121,8 +121,8 @@ impl VaultEnvelope {
                         epoch_key.key_id(),
                         epoch_key.epoch(),
                     );
-                    let ct = prim::aead_seal(&kek, &nonce, &wrap_aad, &dek_raw);
-                    zeroize_slice(&mut kek);
+                    let ct = prim::aead_seal(&kek.0, &nonce, &wrap_aad, &dek_raw.0);
+                    drop(kek);
                     slots.push(WrappedSlot::SymmetricEpoch {
                         key_id: epoch_key.key_id(),
                         epoch: epoch_key.epoch(),
@@ -135,16 +135,18 @@ impl VaultEnvelope {
                         recipient_pk.x25519_bytes(),
                         recipient_pk.mlkem_bytes(),
                     )?;
-                    let mut kek: [u8; 32] = encap
-                        .shared_secret
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| FermataError::InvalidKeyMaterial)?;
+                    let kek = prim::WipeOnDrop::<32>(
+                        encap
+                            .shared_secret
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| FermataError::InvalidKeyMaterial)?,
+                    );
                     let nonce = prim::random_array::<AEAD_NONCE_LEN>()?;
                     let wrap_aad =
                         build_wrap_aad(ctx, WRAP_KIND_HYBRID_PQ, recipient_pk.key_id(), 0);
-                    let ct = prim::aead_seal(&kek, &nonce, &wrap_aad, &dek_raw);
-                    zeroize_slice(&mut kek);
+                    let ct = prim::aead_seal(&kek.0, &nonce, &wrap_aad, &dek_raw.0);
+                    drop(kek);
                     slots.push(WrappedSlot::HybridPq {
                         recipient_key_id: recipient_pk.key_id(),
                         ephemeral_x25519_pk: encap.ephemeral_x25519_pk,
@@ -166,10 +168,10 @@ impl VaultEnvelope {
         let mut padded_pt = padding::pad(plaintext, padding_profile)?;
         let payload_nonce = prim::random_array::<AEAD_NONCE_LEN>()?;
         let payload_aad = build_payload_aad(&header_bytes, ctx);
-        let payload_ct = prim::aead_seal(&dek_raw, &payload_nonce, &payload_aad, &padded_pt);
+        let payload_ct = prim::aead_seal(&dek_raw.0, &payload_nonce, &payload_aad, &padded_pt);
 
         zeroize_slice(&mut padded_pt);
-        zeroize_slice(&mut dek_raw);
+        drop(dek_raw);
         let payload_ct = payload_ct?;
 
         let mut frame = WireEncoder::with_capacity(header_bytes.len() + payload_ct.len() + 64);

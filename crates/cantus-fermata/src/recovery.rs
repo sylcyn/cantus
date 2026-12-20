@@ -34,25 +34,39 @@ pub struct RecoveryKit {
 impl RecoveryKit {
     /// Generates a new 256-bit Personal Recovery Kit from the OS CSPRNG.
     pub fn generate() -> Result<Self, FermataError> {
-        let raw = prim::random_array::<RECOVERY_RAW_BYTES>()?;
+        let raw = prim::WipeOnDrop(prim::random_array::<RECOVERY_RAW_BYTES>()?);
         Ok(Self {
-            secret: SecretBytes::from_vec(raw.to_vec()),
+            secret: SecretBytes::from_vec(raw.0.to_vec()),
         })
     }
 
     /// Formats the recovery kit as a printable hyphenated Crockford Base32 string with checksum.
     ///
     /// Example grouping: `XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXX`.
+    ///
+    /// The returned `String` is an ordinary heap allocation that is not wiped when dropped. Prefer
+    /// [`Self::to_printable_secret`] unless the text is handed straight to the user.
     pub fn to_printable(&self) -> String {
-        let mut payload = [0u8; RECOVERY_TOTAL_BYTES];
-        payload[..RECOVERY_RAW_BYTES].copy_from_slice(self.secret.as_slice());
+        String::from_utf8_lossy(self.to_printable_secret().as_slice()).into_owned()
+    }
+
+    /// Formats the recovery kit like [`Self::to_printable`], returning the ASCII text in a
+    /// [`SecretBytes`] buffer that is wiped on drop (including on early returns and unwinding).
+    pub fn to_printable_secret(&self) -> SecretBytes {
+        let mut payload = prim::WipeOnDrop([0u8; RECOVERY_TOTAL_BYTES]);
+        payload.0[..RECOVERY_RAW_BYTES].copy_from_slice(self.secret.as_slice());
         let checksum = recovery_checksum(self.secret.as_slice());
-        payload[RECOVERY_RAW_BYTES..].copy_from_slice(&checksum);
+        payload.0[RECOVERY_RAW_BYTES..].copy_from_slice(&checksum);
 
-        let encoded = encode_crockford_base32(&payload);
-        zeroize_slice(&mut payload);
-
-        format_hyphenated_groups(&encoded, RECOVERY_GROUP_LEN)
+        let encoded = SecretBytes::from_vec(encode_crockford_base32(&payload.0).into_bytes());
+        let mut grouped = Vec::with_capacity(encoded.len() + encoded.len() / RECOVERY_GROUP_LEN);
+        for (i, &ch) in encoded.as_slice().iter().enumerate() {
+            if i > 0 && i % RECOVERY_GROUP_LEN == 0 {
+                grouped.push(b'-');
+            }
+            grouped.push(ch);
+        }
+        SecretBytes::from_vec(grouped)
     }
 
     /// Parses and checksum-verifies a printable Crockford Base32 recovery kit string.
@@ -429,7 +443,9 @@ fn decode_crockford_char(b: u8) -> Option<u8> {
 }
 
 fn decode_crockford_base32(input: &str) -> Result<Vec<u8>, FermataError> {
-    let mut out = Vec::with_capacity(RECOVERY_TOTAL_BYTES);
+    // One byte beyond a valid kit so over-long input is rejected by the callers' length check
+    // without `out` ever reallocating (which would strand an unwiped copy of the decoded prefix).
+    let mut out = Vec::with_capacity(RECOVERY_TOTAL_BYTES + 1);
     let mut buffer: u32 = 0;
     let mut bits: u32 = 0;
 
@@ -437,11 +453,18 @@ fn decode_crockford_base32(input: &str) -> Result<Vec<u8>, FermataError> {
         if b == b'-' || b.is_ascii_whitespace() {
             continue;
         }
-        let val = decode_crockford_char(b).ok_or(FermataError::InvalidRecoveryKit)?;
+        let Some(val) = decode_crockford_char(b) else {
+            zeroize_slice(&mut out);
+            return Err(FermataError::InvalidRecoveryKit);
+        };
         buffer = (buffer << 5) | u32::from(val);
         bits += 5;
         if bits >= 8 {
             bits -= 8;
+            if out.len() == out.capacity() {
+                zeroize_slice(&mut out);
+                return Err(FermataError::InvalidRecoveryKit);
+            }
             out.push(((buffer >> bits) & 0xff) as u8);
         }
     }
@@ -453,4 +476,52 @@ fn decode_crockford_base32(input: &str) -> Result<Vec<u8>, FermataError> {
     }
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn printable_secret_matches_printable_and_round_trips() -> Result<(), FermataError> {
+        let kit = RecoveryKit::generate()?;
+        let secret_text = kit.to_printable_secret();
+        let text = kit.to_printable();
+        assert_eq!(secret_text.as_slice(), text.as_bytes());
+        assert_eq!(text.len(), 68);
+        assert_eq!(text.split('-').count(), 14);
+        let restored = RecoveryKit::from_printable(&text)?;
+        assert_eq!(restored.to_printable(), text);
+        Ok(())
+    }
+
+    #[test]
+    fn decode_rejects_bad_characters_and_over_long_input_without_growing() {
+        let kit_text = RecoveryKit::generate().map(|k| k.to_printable());
+        let Ok(text) = kit_text else {
+            return;
+        };
+        // A bad character after a valid prefix is rejected.
+        let mut bad = text.clone();
+        bad.push('!');
+        assert_eq!(
+            decode_crockford_base32(&bad),
+            Err(FermataError::InvalidRecoveryKit)
+        );
+        // Input that would decode to more bytes than a kit holds is rejected before the output
+        // buffer could reallocate.
+        let long = format!("{text}{text}");
+        assert_eq!(
+            decode_crockford_base32(&long),
+            Err(FermataError::InvalidRecoveryKit)
+        );
+        assert_eq!(
+            RecoveryKit::from_printable(&long).err(),
+            Some(FermataError::InvalidRecoveryKit)
+        );
+        assert_eq!(
+            decode_crockford_base32(&text).map(|v| v.len()),
+            Ok(RECOVERY_TOTAL_BYTES)
+        );
+    }
 }
