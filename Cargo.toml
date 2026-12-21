@@ -20,12 +20,12 @@ repository = "https://github.com/sylcyn/syl-cantus-rs"
 publish = false
 
 [workspace.dependencies]
-cantus-tonic = { path = "crates/cantus-tonic" }
-cantus-fermata = { path = "crates/cantus-fermata" }
-cantus-clef = { path = "crates/cantus-clef" }
-cantus-keysig = { path = "crates/cantus-keysig" }
-cantus-cadence = { path = "crates/cantus-cadence" }
-cantus-echo = { path = "crates/cantus-echo" }
+cantus-tonic = { path = "crates/cantus-tonic", version = "1.3.0" }
+cantus-fermata = { path = "crates/cantus-fermata", version = "1.3.0" }
+cantus-clef = { path = "crates/cantus-clef", version = "1.3.0" }
+cantus-keysig = { path = "crates/cantus-keysig", version = "1.3.0" }
+cantus-cadence = { path = "crates/cantus-cadence", version = "1.3.0" }
+cantus-echo = { path = "crates/cantus-echo", version = "1.3.0" }
 
 # Layer 0 cryptographic primitives (strictly isolated inside cantus-fermata::prim)
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
