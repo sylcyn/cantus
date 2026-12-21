@@ -1008,6 +1008,14 @@ fn authorize_registration(
             Err("unauthorized: registration requires an invite token".to_owned())
         }
         RegistrationPolicy::OpenIsolatedOpus => {
+            // The default workspace is reserved for the operator: `mint-invite` targets it unless
+            // told otherwise, so a self-registered founder must never own it.
+            if opus_id == OpusId::DEFAULT || octave_id == OctaveId::DEFAULT {
+                return Err(
+                    "unauthorized: open registration cannot use the default Opus or Octave"
+                        .to_owned(),
+                );
+            }
             let store = state.clef.store();
             let taken = store
                 .get_opus(opus_id)

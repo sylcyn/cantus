@@ -2031,3 +2031,51 @@ fn serve_refuses_a_persistent_database_without_a_key_file() -> Result<(), EchoEr
     assert!(line.contains("listening on"), "unexpected output: {line}");
     Ok(())
 }
+
+#[test]
+fn open_registration_never_claims_the_default_workspace() -> Result<(), EchoError> {
+    use cantus_clef::{ClefStore, PasswordPolicy};
+
+    let mut echo = EchoServer::builder()
+        .bind("127.0.0.1:0")
+        .with_sqlite_in_memory()
+        .with_argon2_params(FAST_ARGON2)
+        .with_registration_policy(cantus_echo::RegistrationPolicy::OpenIsolatedOpus)
+        .start()?;
+    let client = EchoClient::builder()
+        .connect_to(echo.local_addr())
+        .expect_server_key(echo.node_verifying_key())
+        .connect()?;
+    let t0: u64 = 1_769_500_000_000;
+    let fresh_opus = OpusId::from_bytes([0xa1; 16]);
+    let fresh_octave = OctaveId::from_bytes([0xa2; 16]);
+    let name = Username::parse("default_squatter")?;
+    let register = |opus_id: OpusId, octave_id: OctaveId| {
+        client.register_blind_user_opaque_with_floor(
+            &RegisterUserRequest {
+                opus_id,
+                octave_id,
+                username: name.clone(),
+                password: "Squatter!Pass99#Ok".to_owned(),
+                profile: UserProfile::new(&name),
+            },
+            &PasswordPolicy::standard(),
+            FAST_ARGON2,
+            t0,
+        )
+    };
+
+    // Operator invites target the default workspace, so a stranger must not found it.
+    assert!(register(OpusId::DEFAULT, OctaveId::DEFAULT).is_err());
+    assert!(register(OpusId::DEFAULT, fresh_octave).is_err());
+    assert!(register(fresh_opus, OctaveId::DEFAULT).is_err());
+    assert!(echo.clef().store().get_opus(OpusId::DEFAULT)?.is_none());
+    assert!(echo.clef().store().get_octave(OctaveId::DEFAULT)?.is_none());
+
+    // A fresh, non-default workspace is still open to self-signup.
+    register(fresh_opus, fresh_octave)?;
+    assert!(echo.clef().store().get_opus(fresh_opus)?.is_some());
+    drop(client);
+    echo.shutdown();
+    Ok(())
+}

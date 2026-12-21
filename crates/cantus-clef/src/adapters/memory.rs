@@ -427,14 +427,17 @@ impl ClefStore for MemoryClefStore {
         &self,
         credential_id: &[u8],
         new_count: u32,
-    ) -> Result<(), ClefError> {
+    ) -> Result<bool, ClefError> {
         let mut s = self.write_state()?;
         let rec = s
             .passkeys
             .get_mut(credential_id)
             .ok_or(ClefError::NotFound)?;
+        if new_count <= rec.sign_count {
+            return Ok(false);
+        }
         rec.sign_count = new_count;
-        Ok(())
+        Ok(true)
     }
 
     fn delete_passkey(&self, user_id: UserId, credential_id: &[u8]) -> Result<bool, ClefError> {

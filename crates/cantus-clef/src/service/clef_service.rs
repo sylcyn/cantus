@@ -1445,7 +1445,7 @@ impl<S: ClefStore> ClefService<S> {
         code: u32,
         unix_secs: u64,
         backup_code_count: usize,
-    ) -> Result<Vec<String>, ClefError> {
+    ) -> Result<Vec<SecretBytes>, ClefError> {
         self.confirm_totp(user_id, code, unix_secs)?;
         self.generate_totp_recovery_codes(user_id, backup_code_count)
     }
@@ -1453,12 +1453,13 @@ impl<S: ClefStore> ClefService<S> {
     /// Generates `count` (clamped to `1..=32`) fresh single-use 28-character hyphenated TOTP
     /// recovery codes (`XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`), replacing any prior unused codes.
     ///
-    /// Only keyed `BLAKE3` hashes are persisted; the plaintext strings are returned once for display.
+    /// Only keyed `BLAKE3` hashes are persisted; the codes are returned once for display as
+    /// zeroizing UTF-8 buffers, so drop them as soon as they have been shown.
     pub fn generate_totp_recovery_codes(
         &self,
         user_id: UserId,
         count: usize,
-    ) -> Result<Vec<String>, ClefError> {
+    ) -> Result<Vec<SecretBytes>, ClefError> {
         if self.store.get_user(user_id)?.is_none() {
             return Err(ClefError::NotFound);
         }
@@ -1468,7 +1469,7 @@ impl<S: ClefStore> ClefService<S> {
         for _ in 0..n {
             let code = RecoveryCode::generate()?;
             hashes.push(self.totp_recovery_code_hash(user_id, &code)?);
-            printable.push(code.to_printable());
+            printable.push(code.to_printable_secret());
         }
         self.store.replace_totp_recovery_codes(user_id, &hashes)?;
         Ok(printable)
@@ -1859,10 +1860,17 @@ impl<S: ClefStore> ClefService<S> {
             return Err(ClefError::PasskeyInvalid);
         }
 
+        // A concurrent login may have stored a higher counter since the check above.
+        if !self
+            .store
+            .update_passkey_sign_count(&passkey.credential_id, assertion.sign_count)?
+        {
+            self.rate_limiter
+                .record_user_and_client_failure(challenge.user_id, client_tag, now_ms);
+            return Err(ClefError::PasskeyInvalid);
+        }
         self.rate_limiter
             .reset_user_or_pair(challenge.user_id, client_tag);
-        self.store
-            .update_passkey_sign_count(&passkey.credential_id, assertion.sign_count)?;
         let token = self.issue_identity_token(&user, now_ms)?;
 
         Ok(AuthenticatedSession {

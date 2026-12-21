@@ -362,6 +362,8 @@ pub enum RegistrationPolicy {
     InviteOnly,
     /// Explicit opt-in for public self-signup (`registration_policy = "open"`): rate-limited per
     /// peer and restricted to brand-new `OpusId`s (never lets strangers join an existing `Opus`).
+    /// The default `Opus` and `Octave` are reserved for the operator and are always refused, so
+    /// self-registering clients must pick fresh random IDs.
     OpenIsolatedOpus,
 }
 

@@ -690,8 +690,11 @@ fn run_day2_lifecycle_suite<S: ClefStore>(svc: &ClefService<S>) -> Result<(), Cl
     // 5. Enroll & confirm TOTP with 28-char hyphenated recovery codes!
     let totp_secret = svc.enroll_totp(reg.user_id)?;
     let live_code = totp_secret.generate_code(t0 / 1_000, cantus_clef::TotpConfig::default());
-    let recovery_codes =
-        svc.confirm_totp_with_recovery_codes(reg.user_id, live_code, t0 / 1_000, 4)?;
+    let recovery_codes: Vec<String> = svc
+        .confirm_totp_with_recovery_codes(reg.user_id, live_code, t0 / 1_000, 4)?
+        .iter()
+        .map(|rc| String::from_utf8_lossy(rc.as_slice()).into_owned())
+        .collect();
     assert_eq!(recovery_codes.len(), 4);
     assert_eq!(svc.remaining_totp_recovery_codes(reg.user_id)?, 4);
     for rc in &recovery_codes {
@@ -1886,5 +1889,51 @@ fn group_rosters_only_admit_users_of_the_groups_own_octave() -> Result<(), ClefE
         Err(ClefError::RosterChainInvalid)
     ));
     assert_eq!(svc.store().list_user_groups(victim.user_id)?.len(), 0);
+    Ok(())
+}
+
+fn run_passkey_sign_count_only_rises<S: ClefStore>(svc: &ClefService<S>) -> Result<(), ClefError> {
+    let t0: u64 = 1_774_000_000_000;
+    let name = Username::parse("sign_count_user")?;
+    let user = svc.register_user(&RegisterUserRequest::new(name, "Counter!Pass99#Ok"), t0)?;
+    let cred_id = b"pk-sign-count".to_vec();
+    svc.register_passkey(&PasskeyCredentialRecord {
+        credential_id: cred_id.clone(),
+        user_id: user.user_id,
+        rp_id: "cantus.local".to_owned(),
+        public_key: SigningKeyPair::generate()?.verifying_key(),
+        sign_count: 1,
+        prf_wrapped_umk: None,
+        created_at_ms: t0,
+    })?;
+    let stored = |svc: &ClefService<S>| -> Result<u32, ClefError> {
+        Ok(svc
+            .store()
+            .get_passkey(&cred_id)?
+            .ok_or(ClefError::NotFound)?
+            .sign_count)
+    };
+
+    // Two logins validated against count 1 finish out of order: 10 first, then 6.
+    assert!(svc.store().update_passkey_sign_count(&cred_id, 10)?);
+    assert!(!svc.store().update_passkey_sign_count(&cred_id, 6)?);
+    assert!(!svc.store().update_passkey_sign_count(&cred_id, 10)?);
+    assert_eq!(stored(svc)?, 10);
+    assert!(svc.store().update_passkey_sign_count(&cred_id, 11)?);
+    assert_eq!(stored(svc)?, 11);
+    assert!(matches!(
+        svc.store().update_passkey_sign_count(b"pk-missing", 5),
+        Err(ClefError::NotFound)
+    ));
+    Ok(())
+}
+
+#[test]
+fn passkey_sign_count_never_moves_backwards_memory_and_sqlite() -> Result<(), ClefError> {
+    run_passkey_sign_count_only_rises(&build_service(MemoryClefStore::new())?)?;
+    #[cfg(feature = "sqlite")]
+    run_passkey_sign_count_only_rises(&build_service(
+        cantus_clef::SqliteClefStore::open_in_memory()?,
+    )?)?;
     Ok(())
 }

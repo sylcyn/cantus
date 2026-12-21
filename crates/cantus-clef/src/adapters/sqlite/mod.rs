@@ -1136,18 +1136,30 @@ impl ClefStore for SqliteClefStore {
         &self,
         credential_id: &[u8],
         new_count: u32,
-    ) -> Result<(), ClefError> {
+    ) -> Result<bool, ClefError> {
         let conn = self.lock_conn()?;
         let changed = conn
             .execute(
-                "UPDATE clef_passkey_credentials SET sign_count = ?2 WHERE credential_id = ?1",
+                "UPDATE clef_passkey_credentials SET sign_count = ?2
+                 WHERE credential_id = ?1 AND sign_count < ?2",
                 params![credential_id, i64::from(new_count)],
             )
             .map_err(map_sql_err)?;
-        if changed == 0 {
-            return Err(ClefError::NotFound);
+        if changed > 0 {
+            return Ok(true);
         }
-        Ok(())
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM clef_passkey_credentials WHERE credential_id = ?1)",
+                params![credential_id],
+                |row| row.get(0),
+            )
+            .map_err(map_sql_err)?;
+        if exists {
+            Ok(false)
+        } else {
+            Err(ClefError::NotFound)
+        }
     }
 
     fn delete_passkey(&self, user_id: UserId, credential_id: &[u8]) -> Result<bool, ClefError> {

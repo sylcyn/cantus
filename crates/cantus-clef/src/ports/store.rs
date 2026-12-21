@@ -134,12 +134,16 @@ pub trait ClefStore {
         &self,
         user_id: UserId,
     ) -> Result<Vec<PasskeyCredentialRecord>, ClefError>;
-    /// Updates the monotonic signature counter for a Passkey credential.
+    /// Raises the monotonic signature counter for a Passkey credential to `new_count`.
+    ///
+    /// The check and the write are one atomic step: returns `Ok(false)` and leaves the stored
+    /// counter unchanged when it is already `>= new_count` (for example, after a concurrent login
+    /// stored a higher value), and `Err(ClefError::NotFound)` when the credential does not exist.
     fn update_passkey_sign_count(
         &self,
         credential_id: &[u8],
         new_count: u32,
-    ) -> Result<(), ClefError>;
+    ) -> Result<bool, ClefError>;
     /// Removes a Passkey credential owned by `user_id`, returning `true` if deleted.
     fn delete_passkey(&self, user_id: UserId, credential_id: &[u8]) -> Result<bool, ClefError>;
 
