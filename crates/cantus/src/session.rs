@@ -1,0 +1,121 @@
+use crate::{Config, ConflictPolicy, Error, FieldValue, RecordId, UserId, app::Grant};
+use cantus_cadence::{CadenceEngine, MemoryCadenceStore, RecordState};
+use std::{
+    cell::{Cell, RefCell},
+    fmt,
+};
+
+pub(crate) enum Records<'a> {
+    Memory(&'a RefCell<CadenceEngine<MemoryCadenceStore>>),
+    #[cfg(feature = "sqlite")]
+    Sqlite(&'a RefCell<CadenceEngine<cantus_cadence::SqliteCadenceStore>>),
+}
+
+/// An authenticated local grant. Dropping it releases its application key.
+pub struct Session<'a> {
+    config: &'a Config,
+    grant: Grant,
+    records: Records<'a>,
+    expired: Cell<bool>,
+}
+
+impl fmt::Debug for Session<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Session([REDACTED])")
+    }
+}
+
+// M5 will resolve logical names here for both reads and writes.
+fn resolve(field: &str) -> Result<&str, Error> {
+    if field.trim().is_empty() {
+        Err(Error::InvalidField)
+    } else {
+        Ok(field)
+    }
+}
+
+impl<'a> Session<'a> {
+    pub(crate) fn new(config: &'a Config, grant: Grant, records: Records<'a>) -> Self {
+        Self {
+            config,
+            grant,
+            records,
+            expired: Cell::new(false),
+        }
+    }
+    fn now(&self) -> Result<u64, Error> {
+        let now = (self.config.clock)()?;
+        if self.expired.get() || now >= self.grant.expires {
+            self.expired.set(true);
+            return Err(Error::Expired);
+        }
+        Ok(now)
+    }
+    /// Return the identity of a live session.
+    pub fn user_id(&self) -> Result<UserId, Error> {
+        self.now()?;
+        Ok(self.grant.user)
+    }
+    /// Absolute expiry in Unix milliseconds.
+    #[must_use]
+    pub const fn expires_at_ms(&self) -> u64 {
+        self.grant.expires
+    }
+    /// Read a field from an active record in this workspace.
+    pub fn field(&self, id: RecordId, field: &str) -> Result<Option<FieldValue>, Error> {
+        self.now()?;
+        let name = resolve(field)?;
+        let row: Option<RecordState> = match &self.records {
+            Records::Memory(engine) => engine.borrow().get_record(id, &self.grant.key)?,
+            #[cfg(feature = "sqlite")]
+            Records::Sqlite(engine) => engine.borrow().get_record(id, &self.grant.key)?,
+        };
+        Ok(row
+            .filter(|r| !r.is_trashed())
+            .and_then(|mut r| r.fields.remove(name))
+            .map(|cell| cell.value))
+    }
+    /// Commit one scalar change through Cadence with explicit conflict semantics.
+    pub fn set_field(
+        &mut self,
+        id: RecordId,
+        collection: &str,
+        field: &str,
+        value: FieldValue,
+        policy: ConflictPolicy,
+    ) -> Result<(), Error> {
+        let now = self.now()?;
+        let name = resolve(field)?;
+        match &mut self.records {
+            Records::Memory(engine) => engine.borrow_mut().set_field(
+                id,
+                collection,
+                name,
+                value,
+                policy,
+                &self.grant.key,
+                now,
+            )?,
+            #[cfg(feature = "sqlite")]
+            Records::Sqlite(engine) => engine.borrow_mut().set_field(
+                id,
+                collection,
+                name,
+                value,
+                policy,
+                &self.grant.key,
+                now,
+            )?,
+        };
+        Ok(())
+    }
+    /// Consume the grant. This cannot revoke previously returned data.
+    ///
+    /// ```compile_fail,E0382
+    /// fn cannot_reuse(session: cantus::Session<'_>) {
+    ///     session.lock();
+    ///     let _ = session.user_id();
+    /// }
+    /// ```
+    pub fn lock(self) {}
+}

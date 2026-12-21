@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/cantus",
     "crates/cantus-tonic",
     "crates/cantus-fermata",
     "crates/cantus-clef",

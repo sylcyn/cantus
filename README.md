@@ -10,6 +10,15 @@ Use a new database and key files. Earlier previews are incompatible. See the [in
 
 ## Try it locally
 
+The nightly [local facade example](crates/cantus/examples/local_workspace.rs) saves an encrypted field, locks the single-user session and reopens the workspace.
+
+```sh
+cargo run --locked -p cantus --example local_workspace
+cargo run --locked -p cantus --features sqlite --example local_workspace -- path/to/new.db
+```
+
+Use a fresh path for each run on a local filesystem that supports hard links. The local password protects the embedded authority. M1 has no password recovery. During rapid development, use fresh stores between versions.
+
 Use Rust 1.100.1 or newer. The first example merges concurrent edits from two simulated devices in memory. The second demonstrates typed records and queries. Neither requires a running server.
 
 ```sh
@@ -21,6 +30,7 @@ cargo run --locked -p cantus-cadence --example typed_entities_and_queries
 
 | Crate | Purpose |
 | --- | --- |
+| [Cantus](crates/cantus) | Nightly local application facade, in memory or with SQLite |
 | [Tonic](crates/cantus-tonic) | Typed IDs, logical clocks, codecs, secret storage and migrations |
 | [Fermata](crates/cantus-fermata) | Encryption, recovery, password protocols and authenticated channels |
 | [Clef](crates/cantus-clef) | Local, shared-device and remote identity, sessions and app grants |

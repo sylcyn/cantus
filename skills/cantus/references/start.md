@@ -1,6 +1,12 @@
 # Start a Cantus app
 
-Choose the identity boundary before configuring storage. Check [Clef features](../../../crates/cantus-clef/Cargo.toml) in the selected checkout.
+For a single-user app on nightly, start with the [local facade](../../../crates/cantus/examples/local_workspace.rs). Set a stable nonzero device ID. Use `create` once, `open` on later launches and `login` for each session. Never fall back to creation after a failed open. Memory retains data only while a store handle lives. Enable `cantus/sqlite` for persistence and start each development version with fresh data.
+
+~~~sh
+cargo run --locked -p cantus --example local_workspace
+~~~
+
+For direct crate use or 1.4, choose the identity boundary before configuring storage. Check [Clef features](../../../crates/cantus-clef/Cargo.toml) in the selected checkout.
 
 - **One app.** Follow the memory or SQLite path in the [Clef harness](../../../crates/cantus-clef/tests/multi_app_harness.rs). Keep registration separate from login. Reopen the same store with the same identity material.
 - **Several local apps.** Follow the [IPC example](../../../crates/cantus-clef/examples/mode2_multi_app_ipc.rs). Give each app its own scoped descriptor. Keep the controller with the broker owner. Unsandboxed processes under the same OS account share a trust boundary.

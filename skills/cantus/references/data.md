@@ -20,4 +20,4 @@ For recovery, distinguish restoring an archive from recovering an identity. Conf
 cargo run --locked -p cantus-cadence --example search_backup_and_gfs
 ~~~
 
-For a mapping change, add a fixture written with the earlier mapping. Edit an unrelated field, reopen and compare the retained values. For sync, check both replicas after reconnection. For backups, restore into a fresh store before relying on the archive.
+For a mapping change, edit an unrelated field and reopen with the same build to compare retained values. Only test older versions when the application requires it. For sync, check both replicas after reconnection. For backups, restore into a fresh store before relying on the archive.

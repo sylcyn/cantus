@@ -1,0 +1,91 @@
+use cantus_cadence::CadenceError;
+use cantus_clef::ClefError;
+use cantus_fermata::FermataError;
+use std::fmt;
+
+/// Failure at a local application boundary.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// Invalid namespace, workspace or device.
+    InvalidScope,
+    /// Expected a persisted workspace.
+    MissingStore,
+    /// The requested destination is occupied.
+    AlreadyProvisioned,
+    /// The configured scope differs from the stored scope.
+    ScopeMismatch,
+    /// No supported application metadata. Use the original reader.
+    UnsupportedLayout,
+    /// The selected storage adapter was not compiled.
+    UnsupportedFeature,
+    /// Invalid local login or failed unlock.
+    AuthenticationFailed,
+    /// The session has reached its expiry.
+    Expired,
+    /// A field name must be nonempty.
+    InvalidField,
+    /// The host clock cannot provide a valid timestamp.
+    Clock,
+    /// Identity provisioning or verification failed.
+    Identity(ClefError),
+    /// A local record operation failed.
+    Data(CadenceError),
+    /// Key generation or sealing failed.
+    Protection(FermataError),
+    /// File access failed.
+    Io(std::io::Error),
+    #[cfg(feature = "sqlite")]
+    /// Database operation failed.
+    Sqlite(rusqlite::Error),
+}
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidScope => "invalid workspace scope",
+            Self::MissingStore => "workspace does not exist",
+            Self::AlreadyProvisioned => "workspace destination already exists",
+            Self::ScopeMismatch => "workspace scope mismatch",
+            Self::UnsupportedLayout => "unsupported workspace layout",
+            Self::UnsupportedFeature => "storage adapter unavailable",
+            Self::AuthenticationFailed => "authentication failed",
+            Self::Expired => "session expired",
+            Self::InvalidField => "invalid field name",
+            Self::Clock => "invalid clock",
+            Self::Identity(_) => "identity operation failed",
+            Self::Data(_) => "record operation failed",
+            Self::Protection(_) => "key operation failed",
+            Self::Io(_) => "workspace file operation failed",
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(_) => "database operation failed",
+        })
+    }
+}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Identity(e) => Some(e),
+            Self::Data(e) => Some(e),
+            Self::Protection(e) => Some(e),
+            Self::Io(e) => Some(e),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+macro_rules! from_error {
+    ($e:ty,$kind:ident) => {
+        impl From<$e> for Error {
+            fn from(e: $e) -> Self {
+                Self::$kind(e)
+            }
+        }
+    };
+}
+from_error!(ClefError, Identity);
+from_error!(CadenceError, Data);
+from_error!(FermataError, Protection);
+from_error!(std::io::Error, Io);
+#[cfg(feature = "sqlite")]
+from_error!(rusqlite::Error, Sqlite);

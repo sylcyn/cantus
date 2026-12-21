@@ -1,0 +1,159 @@
+use crate::{App, DeviceId, Error, OctaveId, OpusId, app::MemoryStore};
+use cantus_clef::Username;
+use cantus_tonic::SecretBytes;
+use std::{
+    fmt,
+    path::PathBuf,
+    rc::Rc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+/// Local username and password. Consumed by provisioning or login.
+pub struct Credentials {
+    pub(crate) user: Username,
+    pub(crate) password: SecretBytes,
+}
+impl Credentials {
+    /// Move the supplied password into redacted, zeroizing storage.
+    pub fn new(user: &str, password: impl Into<String>) -> Result<Self, Error> {
+        let password = SecretBytes::from_vec(password.into().into_bytes());
+        Ok(Self {
+            user: Username::parse(user)?,
+            password,
+        })
+    }
+}
+impl fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Credentials([REDACTED])")
+    }
+}
+/// Storage configured for an application.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum Storage {
+    /// Ephemeral, retained while a store handle lives.
+    Memory,
+    /// Persistent single-file workspace.
+    Sqlite,
+}
+/// Adapter availability, independent of login and permissions.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct Capabilities {
+    /// Currently selected adapter.
+    pub storage: Storage,
+    /// Whether SQLite support was compiled.
+    pub sqlite_available: bool,
+}
+/// Entry point for local applications.
+pub struct Cantus;
+impl Cantus {
+    /// Start a private in-memory workspace in the default organisation and tenant.
+    /// Select a stable device ID before creating or opening it.
+    pub fn local(namespace: impl Into<String>) -> Config {
+        Config {
+            namespace: namespace.into(),
+            opus: OpusId::DEFAULT,
+            octave: OctaveId::DEFAULT,
+            device: DeviceId::from_bytes([0; 16]),
+            adapter: Adapter::Memory(MemoryStore::default()),
+            clock: Rc::new(|| {
+                let elapsed = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|_| Error::Clock)?;
+                u64::try_from(elapsed.as_millis()).map_err(|_| Error::Clock)
+            }),
+        }
+    }
+}
+#[derive(Clone)]
+pub(crate) enum Adapter {
+    Memory(MemoryStore),
+    Sqlite(PathBuf),
+}
+/// Local scope and adapter selection. Cloning retains the same memory store.
+#[must_use]
+#[derive(Clone)]
+pub struct Config {
+    pub(crate) namespace: String,
+    pub(crate) opus: OpusId,
+    pub(crate) octave: OctaveId,
+    pub(crate) device: DeviceId,
+    pub(crate) adapter: Adapter,
+    pub(crate) clock: Rc<dyn Fn() -> Result<u64, Error>>,
+}
+impl Config {
+    /// Select an existing or new SQLite path. Requires the `sqlite` feature at use.
+    pub fn sqlite(mut self, path: impl Into<PathBuf>) -> Self {
+        self.adapter = Adapter::Sqlite(path.into());
+        self
+    }
+    /// Select an explicit in-memory store. Reuse its handle to reopen.
+    pub fn memory(mut self, store: MemoryStore) -> Self {
+        self.adapter = Adapter::Memory(store);
+        self
+    }
+    /// Select a workspace.
+    pub const fn workspace(mut self, opus: OpusId, octave: OctaveId) -> Self {
+        self.opus = opus;
+        self.octave = octave;
+        self
+    }
+    /// Set the persistent device identity.
+    pub const fn device(mut self, id: DeviceId) -> Self {
+        self.device = id;
+        self
+    }
+    /// Supply a trusted Unix millisecond clock, e.g. for deterministic tests.
+    pub fn with_clock(mut self, clock: impl Fn() -> u64 + 'static) -> Self {
+        self.clock = Rc::new(move || Ok(clock()));
+        self
+    }
+    /// Inspect adapter selection even if it is unsupported.
+    pub const fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            storage: match self.adapter {
+                Adapter::Memory(_) => Storage::Memory,
+                Adapter::Sqlite(_) => Storage::Sqlite,
+            },
+            sqlite_available: cfg!(feature = "sqlite"),
+        }
+    }
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        if self.device.is_nil()
+            || self.opus.is_nil()
+            || self.octave.is_nil()
+            || self.namespace.len() > 255
+            || self.namespace.split('.').any(|part| {
+                part.is_empty()
+                    || !part
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            })
+        {
+            return Err(Error::InvalidScope);
+        }
+        if let Adapter::Sqlite(path) = &self.adapter {
+            if !cfg!(feature = "sqlite") {
+                return Err(Error::UnsupportedFeature);
+            }
+            if path.file_name().is_none() || path.as_os_str() == ":memory:" {
+                return Err(Error::InvalidScope);
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn scope(&self) -> String {
+        format!(
+            "{}:{}:{}:{}",
+            self.namespace, self.opus, self.octave, self.device
+        )
+    }
+    /// Provision a new single-user store. Never replaces a previous store.
+    pub fn create(&self, registration: Credentials) -> Result<App, Error> {
+        App::load(self.clone(), Some(registration))
+    }
+    /// Open a provisioned workspace without registering or logging in.
+    pub fn open(&self) -> Result<App, Error> {
+        App::load(self.clone(), None)
+    }
+}

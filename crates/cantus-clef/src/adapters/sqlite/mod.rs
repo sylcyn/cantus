@@ -27,6 +27,8 @@ use crate::ports::store::{
 pub type SharedSqliteConnection = Arc<Mutex<Connection>>;
 
 /// SQLite-backed implementation of [`ClefStore`] (Mode 1 Embedded & Mode 3 single-node server).
+/// Clones share the same connection and do not rerun migrations.
+#[derive(Clone)]
 pub struct SqliteClefStore {
     conn: SharedSqliteConnection,
 }
