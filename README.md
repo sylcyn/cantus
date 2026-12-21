@@ -6,7 +6,7 @@ A zero-knowledge, local-first identity, encryption, policy, audit, and synchroni
 
 * **Hostile-Cloud Security:** Assumes cloud hosts, hypervisors, VMs, and networks can be inspected at any time. All user data, metadata, and keys stay client-side; servers operate strictly as blind encrypted relays, and passwords are protected against both wire eavesdropping and offline database-dump cracking via `OPAQUE` (modeled on RFC 9807 over `BLAKE3` with client-enforced `Argon2Params::MIN_PRODUCTION` defaults).
 * **Offline-First & Multi-App Ready:** Works standalone with embedded SQLite, across multiple apps on one device via a per-app isolated local IPC daemon, over direct offline LAN P2P, or through a self-hosted `cantus-echo` node.
-* **Zero Bloat & Sans-I/O Core:** Core libraries are pure synchronous state machines with zero async runtime, ORM, or serialization-framework bloat and **0 duplicate crate versions**, producing a single unified native FFI binary for `.NET`, Python, Go, Java, and TypeScript.
+* **Zero Bloat & Sans-I/O Core:** Core libraries are pure synchronous state machines with zero async runtime, ORM, or serialization-framework bloat and **0 duplicate crate versions**, producing a single unified native and WebAssembly C-ABI binary (`cantus-ffi`) for host languages to load.
 * **Fluent Ergonomics & Pure-Rust Migrations:** Dialect-aware `MigrationSpec`s (`cantus-tonic::migration`), shared SQLite handles (`SharedSqliteConnection`), global soft-delete filtering (`RecordFilter`), and fluent builders across server, transport, logging, and federation components.
 
 ## Domain Model
@@ -28,18 +28,13 @@ Single-`Opus` and single-`Octave` workspaces are assumed by default (`OpusId::DE
 | `cantus-ffi` | Unified native (`cantus_ffi.dll` / `.so` / `.dylib`) and WebAssembly (`cantus_ffi.wasm`) C-ABI binary trapping secrets behind opaque `u64` handles in an `Arc`-backed `RwLock<BTreeMap>` arena (releasing the global lock before crypto/I/O, with fail-closed poisoned stateful handles), live revocation-checked `cantus_clef_verify_token`, passphrase-sealed persistent Clef key bundle (`cantus_clef_open_sqlite_sealed`), invite-based Echo registration (`cantus_echo_client_register_user_with_invite`), full-capacity buffer zeroing, opt-in `fast-test-kdf` feature gate (OFF by default, reported in the version string when compiled in), and secure defaults across `Fermata`, `Clef`, `Keysig`, `Cadence`, Mode 2 IPC, and `EchoServer`/`EchoClient`, with `include/cantus.h`. |
 | `cantus-echo` | Standalone executable and library (`EchoServer::builder()`, `EchoClient::builder()`, `EchoConfig`, `EchoKeyBundle`) hosting persistent keys (optional passphrase sealing + unsealed startup warning), zero-dependency `cantus-echo.toml` configuration, invite-only default blind registration (`RegistrationPolicy::InviteOnly` with single-use invites from `cantus-echo mint-invite` or `issue_registration_invite`, `OpenIsolatedOpus` opt-in for new Opuses only, and opt-in `allow_member_registration`), server-clock-enforced `"cantus-echo"` audience-checked blind Mode 3 `Clef` OPAQUE/Passkey/verified-by-default-roster RPCs with per-IP connection caps, idle deadlines, and peer-IP throttling, live `WatchOctave` push wake-ups, bounded ephemeral presence queues, and persistent SQLite `Cadence` relay (`PRAGMA secure_delete = ON`, hash-verified write-once blobs, and shred-anchor verified `PurgeRecordOps` limited to the member who pushed the shred) over `cantus-fermata::channel`. |
 
-## Multi-Language Bindings
+## Toolchain & Language Bindings
 
-All five host-language bindings load the single `cantus-ffi` native or WebAssembly binary. A handle's key material is wiped when the handle is closed or disposed (`SafeHandle`/`IDisposable` in .NET, context managers in Python, `Close()` in Go, `AutoCloseable` in Java, `dispose()` in TypeScript); each binding also has a finalizer safety net for handles that were never closed, which runs whenever the runtime's garbage collector gets to it. See [`bindings/README.md`](bindings/README.md) for how each binding locates the native library:
-
-| Language | Path | Verified Toolchain (Manifest Minimum) |
+| Language | Path | Verified Toolchain |
 | :--- | :--- | :--- |
 | **Rust** | `crates/*` | `rustc 1.100.1+` (Edition 2024) |
-| **.NET** | `bindings/dotnet/Cantus` | `.NET 11` (`net11.0`) |
-| **Python** | `bindings/python/cantus` | `Python 3.15` (`>=3.11`, `ctypes`) |
-| **Go** | `bindings/go` | `Go 1.27` (`go 1.24+`, Windows cgo-free + Linux/macOS cgo) |
-| **Java** | `bindings/java/cantus` | `OpenJDK 25 LTS` (FFM API) |
-| **TypeScript** | `bindings/typescript` | `TypeScript 7` / `Node 26 LTS` (`node >=22`, live `cantus_ffi.wasm`) |
+
+Host-language bindings are not part of this repository yet: they will be designed once the Rust crates settle. Until then, `cantus-ffi` and its header `crates/cantus-ffi/include/cantus.h` are the integration point for other languages.
 
 ## Standalone Echo CLI
 

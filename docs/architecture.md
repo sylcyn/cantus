@@ -2,7 +2,7 @@
 
 **Category:** Zero-knowledge, local-first identity, encryption, policy, audit, and sync foundation for sovereign applications.  
 **Primary Repository:** `syl-cantus-rs` (Rust Cargo Workspace)  
-**Package Prefix:** `cantus-*` (Rust) · `Cantus` (.NET) · `cantus` (Python / Go) · `@cantus/sdk` (TypeScript) · `dev.cantus:cantus` (Java)
+**Package Prefix:** `cantus-*` (Rust)
 
 ---
 
@@ -46,21 +46,15 @@ All core libraries live in **one Cargo Workspace monorepo** (`syl-cantus-rs`) to
 syl-cantus-rs/
 ├── Cargo.toml                  # Workspace root & shared dependency versions
 ├── deny.toml                   # Strict dependency & license budget gate (Apache-2.0)
-├── crates/
-│   ├── cantus-tonic/            # Zero-dep IDs, HLC clock, canonical codec, SecretBytes, migrations
-│   ├── cantus-fermata/         # E2EE Vault (0x01) + PQ Stream (0x02), OPAQUE, channel, RecoveryKit
-│   ├── cantus-clef/            # 3-mode identity (Embedded / Per-App IPC / Network) + federation
-│   ├── cantus-keysig/          # Strictly optional offline in-memory RBAC / ABAC / ReBAC engine
-│   ├── cantus-cadence/         # Offline-first Field + Text CRDT sync, queries, archives, lan-p2p
-│   ├── cantus-score/           # Strictly optional tamper-evident encrypted audit log & retention
-│   ├── cantus-ffi/             # Unified thin C-ABI facade (cantus_ffi.dll/.so/.dylib/.wasm)
-│   └── cantus-echo/          # Standalone binary & library: Clef Auth Node + Blind Cadence Relay
-└── bindings/
-    ├── dotnet/Cantus/          # .NET 11 P/Invoke + SafeHandle wrappers
-    ├── python/cantus/          # Python 3.15 ctypes package
-    ├── go/                     # Go 1.27 module (cgo-free Windows + cgo Unix)
-    ├── java/cantus/            # OpenJDK 25 LTS FFM API bindings
-    └── typescript/             # TypeScript 7 / Node 26 LTS live WebAssembly SDK
+└── crates/
+    ├── cantus-tonic/            # Zero-dep IDs, HLC clock, canonical codec, SecretBytes, migrations
+    ├── cantus-fermata/         # E2EE Vault (0x01) + PQ Stream (0x02), OPAQUE, channel, RecoveryKit
+    ├── cantus-clef/            # 3-mode identity (Embedded / Per-App IPC / Network) + federation
+    ├── cantus-keysig/          # Strictly optional offline in-memory RBAC / ABAC / ReBAC engine
+    ├── cantus-cadence/         # Offline-first Field + Text CRDT sync, queries, archives, lan-p2p
+    ├── cantus-score/           # Strictly optional tamper-evident encrypted audit log & retention
+    ├── cantus-ffi/             # Unified thin C-ABI facade (cantus_ffi.dll/.so/.dylib/.wasm)
+    └── cantus-echo/          # Standalone binary & library: Clef Auth Node + Blind Cadence Relay
 ```
 
 ### Sans-I/O Core Rule
@@ -128,16 +122,15 @@ Core state machines (`cantus-tonic`, `cantus-fermata`, `cantus-clef`, `cantus-ke
 * **Relay Integrity:** `PurgeRecordOps` is honoured only for the member who pushed the shred-flagged op it names (the relay stays blind, so any member of the `Octave` can still push a shred), and a blob chunk is stored only if its `BLAKE3` hash matches the hash it is filed under.
 * Shared SQLite connection (`_cantus_migrations` across `"cantus-clef"` and `"cantus-echo"`) with fail-closed `PRAGMA secure_delete = ON`; relay schema migration 3 adds persisted registration invites and migration 4 records which user pushed each op.
 
-### 4.8 `cantus-ffi` — Unified Secure C-ABI & Multi-Language Bindings
+### 4.8 `cantus-ffi` — Unified Secure C-ABI
 * Single shared library (`cantus_ffi.dll` / `.so` / `.dylib` / `cantus_ffi.wasm`) trapping all secret keys inside Rust zeroizing memory (with opt-in `os-mlock` page locking) behind opaque `u64` handles stored in an `Arc`-backed `RwLock<BTreeMap>` arena (releasing the global map lock before Argon2id, network I/O, IPC, or CRDT work; the global map recovers from lock poisoning while stateful `StreamSession`/`CadenceEngine`/`PolicyEngine` handles fail closed until freed), live revocation-checked `cantus_clef_verify_token`, pre-work output-pointer validation, `isize::MAX` slice guards, and full-capacity (`0..cap`) buffer zeroization.
 * **Secure by Default:** `cantus_echo_start_in_memory` enforces authenticated sessions by default (exposing blind OPAQUE register, login, and token-auth C APIs), `cantus_ipc_server_start_unlocked` enforces per-app isolation by default (`cantus_ipc_server_issue_app_descriptor` + `cantus_ipc_server_revoke_app_token`), `fast_test_kdf != 0` is rejected in production builds unless compiled with the opt-in Cargo feature `fast-test-kdf`, `cantus_version_info_string` appends ` [fast-test-kdf]` in (and only in) a build compiled with that feature so a deployment can detect a test build, and the persistent Clef store reloads its `<db_path>.keys` sidecar bundle (authority signing key, TOTP sealing key, `OPAQUE` setup) across restarts: `cantus_clef_open_sqlite_sealed` keeps the sidecar encrypted under a passphrase (`Argon2id` + `Fermata` Vault envelope), while `cantus_clef_open_sqlite` writes it in plaintext protected only by owner-only file permissions.
 * **Relay Calls:** `cantus_echo_client_register_user_with_invite` presents a registration invite (`cantus_echo_client_register_user` presents none), and `cantus_echo_issue_registration_invite` mints one on an in-process server. `cantus_cadence_sync_with_relay` / `cantus_cadence_sync_with_echo` repeat the sync while the engine reports more ops pending (at most 64 rounds) and return the summed counts.
-* **Host Bindings:** All four native host bindings (.NET, Python, Go, Java) require 32-byte server verifying keys for `EchoClient` pinning, wipe temporary managed secret copies, and expose controller descriptors one-shot (`TakeControllerDescriptor`); the TypeScript WASM binding covers `Fermata`, `Clef`, `Keysig`, and `Cadence` directly in-process. Handles are released (and the key material behind them wiped) on `Dispose`/`close`/`Close`/`dispose`; every binding also has a finalizer safety net (`SafeHandle`, `__del__`, `runtime.SetFinalizer`, `java.lang.ref.Cleaner`, `FinalizationRegistry`) for handles that were never closed, with no guarantee about when it runs.
-* **Native Library Loading:** .NET, Python, Java, and Go on Windows load the library at run time only from an absolute path, never by bare name, so the OS search order (current directory, `PATH`, `LD_LIBRARY_PATH`) is not consulted: .NET probes `<base dir>/` then `<base dir>/runtimes/<rid>/native/`, Python the package directory, Java the class-path root (or the jar's directory), and Go on Windows the executable's directory; a missing library is an error. The `CANTUS_NATIVE_LIB` environment variable is a development override for those four loaders: it must be an absolute path (a relative value is rejected, not resolved), and because whoever controls it chooses the code that is loaded it should not be set in production. Go on Linux/macOS links through cgo at build time instead (`target/release` searched before `target/debug`; add `CGO_LDFLAGS=-L<dir>` for an installed copy) and relies on the platform's dynamic loader at run time.
+* **Host Bindings:** Language bindings are not in this repository yet; they will be designed once the Rust crates settle. Host code integrates through `include/cantus.h`.
 
 ---
 
-## 5. Storage & Multi-Language Packaging Strategy
+## 5. Storage & Packaging Strategy
 
 * **Storage Traits (No Heavy ORM):** Domain traits (`ClefStore`, `CadenceStore`) backed by pure-Rust dialect-aware migrations (`cantus-tonic::migration::MigrationBuilder`, rendering both SQLite and PostgreSQL DDL), component-namespaced history (`_cantus_migrations(component, version)`), and strict crate table prefixes (`clef_*`, `cadence_*`, `echo_*`, `score_*`). **SQLite** is verified today; the **PostgreSQL** runtime adapter is reserved post-v1.
 * **Single Unified Native & WASM Binary (`cantus-ffi`):** One shared library (`cantus_ffi.dll` / `.so` / `.dylib` / `cantus_ffi.wasm`) keeps all secret keys trapped inside Rust behind opaque `u64` handles with zero runtime duplication.
@@ -146,7 +139,7 @@ Core state machines (`cantus-tonic`, `cantus-fermata`, `cantus-clef`, `cantus-ke
 
 ## 6. Release & Hardening Milestones
 
-1. **v0.1 – v0.4 (Completed):** Core workspace (`cantus-tonic`, `cantus-fermata`, `cantus-clef`, `cantus-keysig`, `cantus-cadence`), pure-Rust migrations, unified `cantus-ffi` C-ABI binary, and bindings for `.NET`, Python, Go, Java, and TypeScript.
+1. **v0.1 – v0.4 (Completed):** Core workspace (`cantus-tonic`, `cantus-fermata`, `cantus-clef`, `cantus-keysig`, `cantus-cadence`), pure-Rust migrations, unified `cantus-ffi` C-ABI binary, and bindings for `.NET`, Python, Go, Java, and TypeScript (since withdrawn from the repository until their design is settled).
 2. **v1.0 – v1.1 (Completed):** `cantus-fermata::channel` Noise transport, `Stream` (`0x02`) Hybrid PQ ratcheting sessions, live `cantus-echo` TCP server/client + `WatchOctave`, `lan-p2p` blinded discovery & sync, Mode 2 cross-process OS IPC, `federation` (OIDC/SAML/SCIM), and live WASM TypeScript SDK.
 3. **v1.2 – v1.3 (Completed):** Typed `cantus_entity!` collections, fluent queries, `UnitOfWork`, full-text search, `OctaveArchive` + `GfsRetentionPolicy`, `cantus-score` tamper-evident audit logging, Apache-2.0 licensing, and standalone CLI examples.
 4. **v1.4 Security & Architecture Hardening (Current `nightly`):**

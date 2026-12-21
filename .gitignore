@@ -26,21 +26,8 @@
 !/crates/**/include/
 !/crates/**/include/*.h
 
-# Multi-language bindings (purposeful source & manifest files only)
-!/bindings/
-!/bindings/**/
-!/bindings/**/*.md
-!/bindings/dotnet/**/*.csproj
-!/bindings/dotnet/**/*.cs
-!/bindings/python/**/*.py
-!/bindings/python/pyproject.toml
-!/bindings/go/**/go.mod
-!/bindings/go/**/*.go
-!/bindings/java/**/*.java
-!/bindings/typescript/**/package.json
-!/bindings/typescript/**/tsconfig.json
-!/bindings/typescript/**/*.ts
-!/bindings/typescript/**/*.mjs
+# Multi-language bindings are kept out of the repository until their design is settled;
+# a local bindings/ folder stays ignored.
 
 # Hard-exclude build/runtime outputs anywhere in the tree
 target/
