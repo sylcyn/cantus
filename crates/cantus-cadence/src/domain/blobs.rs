@@ -78,7 +78,7 @@ impl BlobManifest {
             .try_into()
             .map_err(|_| CadenceError::InvalidOperation)?;
         let count = dec.enter_array()? as usize;
-        let mut chunk_hashes = Vec::with_capacity(count);
+        let mut chunk_hashes = Vec::with_capacity(count.min(1_024));
         for _ in 0..count {
             let h: [u8; 32] = dec
                 .read_bytes()?

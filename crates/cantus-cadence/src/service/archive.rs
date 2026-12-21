@@ -750,7 +750,7 @@ fn parse_and_verify_outer(bytes: &[u8]) -> Result<(ArchiveHeader, Vec<Vec<u8>>),
     let frame_count = dec.read_u64()?;
 
     let arr_len = dec.enter_array()? as usize;
-    let mut frames = Vec::with_capacity(arr_len);
+    let mut frames = Vec::with_capacity(arr_len.min(1_024));
     for _ in 0..arr_len {
         frames.push(dec.read_bytes()?.to_vec());
     }

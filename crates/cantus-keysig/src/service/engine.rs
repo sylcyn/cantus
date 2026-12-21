@@ -450,7 +450,7 @@ fn encode_role_set(enc: &mut WireEncoder, set: &BTreeSet<String>) -> Result<(), 
 
 fn decode_role_set(dec: &mut WireDecoder<'_>) -> Result<Vec<String>, KeysigError> {
     let count = dec.enter_array()? as usize;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(count.min(1_024));
     for _ in 0..count {
         out.push(dec.read_str()?.to_owned());
     }

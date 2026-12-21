@@ -880,7 +880,7 @@ impl EchoResponse {
             }
             RESP_GROUP_ROSTER => {
                 let count = dec.enter_array()? as usize;
-                let mut events = Vec::with_capacity(count);
+                let mut events = Vec::with_capacity(count.min(1_024));
                 for _ in 0..count {
                     events.push(SignedRosterEvent::from_bytes(dec.read_bytes()?)?);
                 }

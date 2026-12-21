@@ -298,7 +298,7 @@ impl PolicyStatement {
         let resource_types = decode_str_vec(dec)?;
 
         let cond_count = dec.enter_array()? as usize;
-        let mut conditions = Vec::with_capacity(cond_count);
+        let mut conditions = Vec::with_capacity(cond_count.min(1_024));
         for _ in 0..cond_count {
             let cond = match dec.read_u8()? {
                 COND_OPUS_EQ => Condition::OpusMatchesResource,
@@ -352,7 +352,7 @@ fn encode_str_vec(enc: &mut WireEncoder, items: &[String]) -> Result<(), KeysigE
 
 fn decode_str_vec(dec: &mut WireDecoder<'_>) -> Result<Vec<String>, KeysigError> {
     let count = dec.enter_array()? as usize;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(count.min(1_024));
     for _ in 0..count {
         out.push(dec.read_str()?.to_owned());
     }

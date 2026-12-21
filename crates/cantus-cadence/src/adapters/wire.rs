@@ -408,7 +408,7 @@ impl SyncWireRequest {
                 let opus_id = OpusId::from_bytes(dec.read_id16()?);
                 let octave_id = OctaveId::from_bytes(dec.read_id16()?);
                 let count = dec.enter_array()? as usize;
-                let mut ops = Vec::with_capacity(count);
+                let mut ops = Vec::with_capacity(count.min(1_024));
                 for _ in 0..count {
                     ops.push(decode_op_envelope(&mut dec)?);
                 }
@@ -528,7 +528,7 @@ impl SyncWireResponse {
         let resp = match dec.read_u8()? {
             RESP_PUSH_OPS_ACK => {
                 let count = dec.enter_array()? as usize;
-                let mut acks = Vec::with_capacity(count);
+                let mut acks = Vec::with_capacity(count.min(1_024));
                 for _ in 0..count {
                     let op_id = OpId::from_bytes(dec.read_id16()?);
                     let seq = dec.read_u64()?;
@@ -539,7 +539,7 @@ impl SyncWireResponse {
             }
             RESP_PULL_OPS_DATA => {
                 let count = dec.enter_array()? as usize;
-                let mut ops = Vec::with_capacity(count);
+                let mut ops = Vec::with_capacity(count.min(1_024));
                 for _ in 0..count {
                     ops.push(decode_op_envelope(&mut dec)?);
                 }
@@ -549,7 +549,7 @@ impl SyncWireResponse {
             RESP_OK_EMPTY => Self::OkEmpty,
             RESP_POLL_PRESENCE_DATA => {
                 let count = dec.enter_array()? as usize;
-                let mut frames = Vec::with_capacity(count);
+                let mut frames = Vec::with_capacity(count.min(1_024));
                 for _ in 0..count {
                     frames.push(decode_presence_frame(&mut dec)?);
                 }
