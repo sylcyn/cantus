@@ -44,8 +44,8 @@ pub use recovery::{
     wrap_master_key_with_password_with_floor,
 };
 pub use stream::{
-    DEFAULT_MAX_SKIP, StreamCommit, StreamCommitKind, StreamEnvelopeHeader, StreamMember,
-    StreamSession, WrappedStreamSecret,
+    DEFAULT_MAX_SKIP, STREAM_MESSAGE_VERSION, StreamCommit, StreamCommitKind, StreamEnvelopeHeader,
+    StreamMember, StreamSession, WrappedStreamSecret,
 };
 
 /// Fills `dest` with cryptographically secure random bytes from the OS CSPRNG.
