@@ -18,8 +18,9 @@ use crate::sinks::AuditSink;
 /// Queue saturation behavior for [`AsyncAuditSink`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum BackpressurePolicy {
-    /// Compliance-safe default: blocks the caller until queue space opens so zero audit entries
-    /// are ever silently dropped.
+    /// Waits for queue space or reports a disconnected worker. Successful enqueueing
+    /// leaves delivery pending. Check [`AsyncAuditSink::flush`] for worker errors and
+    /// use the underlying sink's durability guarantees when acknowledging an event.
     #[default]
     Block,
     /// Non-blocking burst mode: drops newly arriving entries when full and increments

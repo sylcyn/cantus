@@ -1,7 +1,7 @@
-//! `cantus-keysig` — Strictly optional offline authorization policy engine (RBAC / ABAC / `ReBAC`).
+//! `cantus-keysig` — Offline authorization policy engine (RBAC / ABAC / `ReBAC`).
 //!
-//! Depends solely on `cantus-tonic` so simple applications using `Clef` group membership checks
-//! never compile or ship a policy engine unless they opt in.
+//! Direct `cantus-clef` users can omit Keysig. `cantus-ffi` always depends on it.
+//! Applications choose where to evaluate policies and enforce the resulting decisions.
 
 pub mod domain;
 pub mod error;

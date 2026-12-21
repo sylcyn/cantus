@@ -64,7 +64,7 @@ pub enum RecipientSlotSummary {
 pub struct EnvelopeHeader {
     /// Format version byte.
     pub version: u8,
-    /// Cryptographic operating mode (`Vault` or reserved `Stream`).
+    /// Operating mode. The Vault reader accepts only `Vault`.
     pub mode: EnvelopeMode,
     /// Cipher suite identifier.
     pub cipher_suite: CipherSuite,

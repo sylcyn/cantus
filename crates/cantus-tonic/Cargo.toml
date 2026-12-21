@@ -10,7 +10,7 @@ publish.workspace = true
 
 [features]
 default = []
-# Locks SecretBytes RAM pages against OS swap/hibernation using VirtualLock (Windows) or mlock (Unix).
+# Attempts to pin SecretBytes pages. Check SecretBytes::is_memory_locked for the result.
 os-mlock = []
 
 [dependencies]

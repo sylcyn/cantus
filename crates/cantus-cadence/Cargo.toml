@@ -22,7 +22,7 @@ text-crdt = []
 sqlite = ["dep:rusqlite"]
 # Reserved feature flag for post-v1 PostgreSQL adapter.
 postgres = []
-# Reserved feature flag for Phase 5 blinded mDNS + mutual Noise LAN P2P transport.
+# Enables LAN discovery and peer transport APIs. Echo selects this feature.
 lan-p2p = []
 
 [[example]]

@@ -204,9 +204,10 @@ mod os_lock {
 /// * Memory is overwritten with zeroes via volatile writes on `Drop`.
 /// * `Debug` and `Display` always emit `[REDACTED]` to prevent accidental log leaks.
 /// * Equality uses constant-time comparison (`ct_eq`).
-/// * When compiled with the `os-mlock` feature on Windows or Unix, pins underlying RAM pages
-///   with `VirtualLock` / `mlock` (unlocked strictly *after* zeroization on drop). Pages shared
-///   with other live `SecretBytes` stay locked until the last of them is dropped.
+///
+/// On Windows and Unix, `os-mlock` attempts to pin pages with `VirtualLock` or `mlock`.
+/// The OS can decline. Check [`Self::is_memory_locked`] for each buffer. Locked pages are
+/// released after zeroization once the last buffer sharing them is dropped.
 pub struct SecretBytes {
     inner: Box<[u8]>,
     locked: bool,

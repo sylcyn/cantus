@@ -20,7 +20,7 @@ ml-kem = { workspace = true }
 
 [features]
 default = []
-# Reserved feature flag for future RFC 9420 MLS streaming envelopes.
+# Reserved flag with no current effect. StreamSession is available by default.
 stream = []
 
 [lints]

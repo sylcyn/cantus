@@ -18,7 +18,7 @@ default = []
 sqlite = ["dep:rusqlite"]
 # Reserved feature flag for post-v1 PostgreSQL adapter.
 postgres = []
-# Reserved feature flag for Phase 5 SAML 2.0 / OIDC / SCIM 2.0 federation bridge.
+# Enables the optional SAML 2.0, OIDC and SCIM 2.0 federation APIs.
 federation = []
 
 [[example]]

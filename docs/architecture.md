@@ -1,6 +1,7 @@
 # Cantus Architecture Blueprint (`syl-cantus-rs`)
 
-**Category:** Zero-knowledge, local-first identity, encryption, policy, audit, and sync foundation for sovereign applications.  
+Cantus provides local-first identity, encryption, policy, audit and sync. Clients encrypt record contents before syncing. Echo holds service keys and authentication state and sees routing metadata, including workspace, device and record identifiers, timestamps, sizes, sequence numbers and shred flags.
+
 **Primary Repository:** `syl-cantus-rs` (Rust Cargo Workspace)  
 **Package Prefix:** `cantus-*` (Rust)
 
@@ -50,7 +51,7 @@ syl-cantus-rs/
     ├── cantus-tonic/            # Zero-dep IDs, HLC clock, canonical codec, SecretBytes, migrations
     ├── cantus-fermata/         # E2EE Vault (0x01) + PQ Stream (0x02), OPAQUE, channel, RecoveryKit
     ├── cantus-clef/            # 3-mode identity (Embedded / Per-App IPC / Network) + federation
-    ├── cantus-keysig/          # Strictly optional offline in-memory RBAC / ABAC / ReBAC engine
+    ├── cantus-keysig/          # Offline in-memory RBAC / ABAC / ReBAC engine
     ├── cantus-cadence/         # Offline-first Field + Text CRDT sync, queries, archives, lan-p2p
     ├── cantus-score/           # Strictly optional tamper-evident encrypted audit log & retention
     ├── cantus-ffi/             # Unified thin C-ABI facade (cantus_ffi.dll/.so/.dylib/.wasm)
@@ -66,7 +67,7 @@ Core state machines (`cantus-tonic`, `cantus-fermata`, `cantus-clef`, `cantus-ke
 
 ### 4.1 `cantus-tonic` — Foundations & Hardened Memory
 * **Identifiers:** Strictly typed 128-bit IDs (`OpusId`, `OctaveId`, `GroupId`, `UserId`, `DeviceId`, `RecordId`).
-* **Secure Memory (`SecretBytes`) & OS File Security (`os_security`):** Volatile zeroization on `Drop`, constant-time equality (`ct_eq`), redacted `Debug`/`Display` (`[REDACTED]`), opt-in OS memory locking (`os-mlock` feature via `mlock` / `VirtualLock`), and atomic symlink-safe owner-only file writes (`write_owner_only_file`: `0700` parent dirs + unique `O_CREAT | O_EXCL` `0600` temp file + fsync + atomic rename + parent-dir fsync on Unix; `CREATE_NEW | FILE_FLAG_OPEN_REPARSE_POINT` with explicit `O:<USER_SID>` owner + Protected SID DACL + `FlushFileBuffers` + `MoveFileExW` on Windows; fail-closed `ErrorKind::Unsupported` on other targets).
+* **Secure Memory (`SecretBytes`) & OS File Security (`os_security`):** Volatile zeroization on `Drop`, constant-time equality (`ct_eq`), redacted `Debug`/`Display` (`[REDACTED]`), best-effort page locking (`os-mlock` via `mlock` / `VirtualLock`, checked per buffer with `SecretBytes::is_memory_locked`), and atomic symlink-safe owner-only file writes (`write_owner_only_file`: `0700` parent dirs + unique `O_CREAT | O_EXCL` `0600` temp file + fsync + atomic rename + parent-dir fsync on Unix; `CREATE_NEW | FILE_FLAG_OPEN_REPARSE_POINT` with explicit `O:<USER_SID>` owner + Protected SID DACL + `FlushFileBuffers` + `MoveFileExW` on Windows; fail-closed `ErrorKind::Unsupported` on other targets).
 * **Canonical Wire Codec:** Deterministic, length-prefixed binary encoder/decoder with strict size and recursion depth limits. All cryptographic signing and hashing operate exclusively on canonical binary bytes—never JSON.
 * **Hybrid Logical Clock (`Hlc`):** Combines bounded physical time, monotonic logical counter, and `DeviceId` tie-breaker to prevent client clock skew from breaking sync order.
 * **Pure-Rust Migrations & Filters:** Dialect-aware `MigrationBuilder` / `MigrationSpec` (rendering both SQLite and PostgreSQL DDL with checksum verification and `down()` rollback) plus `RecordFilter` (`Active`, `Trashed`, `All`) and 4-part compile-time `VersionInfo`.
@@ -90,7 +91,7 @@ Core state machines (`cantus-tonic`, `cantus-fermata`, `cantus-clef`, `cantus-ke
 * **Optional Federation (`federation` feature):** Zero-dependency OIDC (PKCE + `EdDSA` JWT), SAML 2.0 (with assertion replay cache), and SCIM 2.0 provisioning gateway.
 
 ### 4.4 `cantus-keysig` — Optional Offline Policy Engine
-* Depends **only** on `cantus-tonic`. Simple apps skip `cantus-keysig` and rely directly on `IdentityToken.in_group(...)`.
+* Depends **only** on `cantus-tonic`. Direct Clef users can omit Keysig. The FFI crate always depends on Keysig. Applications must explicitly evaluate policies and enforce decisions.
 * Evaluates `(IdentityToken, Action, Resource, Context)` locally and in-memory using dynamic RBAC, ABAC, and cycle-safe ReBAC rules with explicit-deny precedence. Applications synchronizing policies across devices are responsible for signing and distributing policy snapshots inside encrypted envelopes.
 * **Fail-closed policy management:** `add_policy` (and `try_add_policy`, the builder, and snapshot decoding) rejects a statement whose id is already in use (`DuplicatePolicyId`) or that lists no actions or no resource types (`InvalidPolicy`; match-all is the explicit `"*"`), leaving the engine unchanged. `replace_policy` is the only way to replace a stored statement. Through the C ABI a duplicate id returns `InvalidArgument`.
 
@@ -124,7 +125,7 @@ Core state machines (`cantus-tonic`, `cantus-fermata`, `cantus-clef`, `cantus-ke
 * Shared SQLite connection (`_cantus_migrations` across `"cantus-clef"` and `"cantus-echo"`) with fail-closed `PRAGMA secure_delete = ON`; the initial relay schema stores registration invites, uploader IDs for operations and blob chunks, and a running storage total per user.
 
 ### 4.8 `cantus-ffi` — Unified Secure C-ABI
-* Single shared library (`cantus_ffi.dll` / `.so` / `.dylib` / `cantus_ffi.wasm`) keeping long-lived secret keys inside Rust zeroizing memory (with opt-in `os-mlock` page locking, reference-counted per page) behind opaque `u64` handles, while values the caller asks for (decrypted plaintext, recovery kits, IPC controller descriptors) are copied out into caller-freed buffers that `cantus_buffer_free` zeroes. On native targets a panic is caught and reported; on WASM a panic traps and the instance must be discarded. Handles are stored in an `Arc`-backed `RwLock<BTreeMap>` arena (releasing the global map lock before Argon2id, network I/O, IPC, or CRDT work; the global map recovers from lock poisoning while stateful `StreamSession`/`CadenceEngine`/`PolicyEngine` handles fail closed until freed), live revocation-checked `cantus_clef_verify_token`, pre-work output-pointer validation, `isize::MAX` slice guards, and full-capacity (`0..cap`) buffer zeroization.
+* Single shared library (`cantus_ffi.dll` / `.so` / `.dylib` / `cantus_ffi.wasm`) keeping long-lived secret keys inside Rust zeroizing memory (with optional best-effort `os-mlock` locking, reference-counted per page) behind opaque `u64` handles, while values the caller asks for (decrypted plaintext, recovery kits, IPC controller descriptors) are copied out into caller-freed buffers that `cantus_buffer_free` zeroes. On native targets a panic is caught and reported; on WASM a panic traps and the instance must be discarded. Handles are stored in an `Arc`-backed `RwLock<BTreeMap>` arena (releasing the global map lock before Argon2id, network I/O, IPC, or CRDT work; the global map recovers from lock poisoning while stateful `StreamSession`/`CadenceEngine`/`PolicyEngine` handles fail closed until freed), live revocation-checked `cantus_clef_verify_token`, pre-work output-pointer validation, `isize::MAX` slice guards, and full-capacity (`0..cap`) buffer zeroization.
 * **Secure by Default:** `cantus_echo_start_in_memory` enforces authenticated sessions by default (exposing blind OPAQUE register, login, and token-auth C APIs), `cantus_ipc_server_start_unlocked` enforces per-app isolation by default (`cantus_ipc_server_issue_app_descriptor` + `cantus_ipc_server_revoke_app_token`), `fast_test_kdf != 0` is rejected in production builds unless compiled with the opt-in Cargo feature `fast-test-kdf`, `cantus_version_info_string` appends ` [fast-test-kdf]` in (and only in) a build compiled with that feature so a deployment can detect a test build, and the persistent Clef store reloads its `<db_path>.keys` sidecar bundle (authority signing key, TOTP sealing key, `OPAQUE` setup) across restarts: `cantus_clef_open_sqlite_sealed` keeps the sidecar encrypted under a passphrase (`Argon2id` + `Fermata` Vault envelope), while `cantus_clef_open_sqlite` writes it in plaintext protected only by owner-only file permissions.
 * **Relay Calls:** `cantus_echo_client_register_user_with_invite` presents a registration invite (`cantus_echo_client_register_user` presents none), and `cantus_echo_issue_registration_invite` mints one on an in-process server. `cantus_cadence_sync_with_relay` / `cantus_cadence_sync_with_echo` repeat the sync while the engine reports more ops pending (at most 64 rounds) and return the summed counts.
 * **Host Bindings:** Language bindings are not in this repository yet; they will be designed once the Rust crates settle. Host code integrates through [cantus.h](../crates/cantus-ffi/include/cantus.h).
@@ -178,7 +179,18 @@ Clef, Cadence, Echo and Score each start with one component-scoped SQLite migrat
 
 ### Targets and build profiles
 
-Windows x86-64 and Linux x86-64 are the native verification targets. Use `cargo build --release --locked -p cantus-echo -p cantus-ffi` for default native artefacts. Record the commit, compiler, features and SHA-256 of each binary. Verify that the FFI version string has no `[fast-test-kdf]` marker. All-feature builds are for testing only. Page locking is opt-in via `cantus-ffi/os-mlock`.
+Windows x86-64 and Linux x86-64 are the native verification targets. Use `cargo build --release --locked -p cantus-echo -p cantus-ffi` for default native artefacts. Record the commit, compiler, features and SHA-256 of each binary. Verify that the FFI version string has no `[fast-test-kdf]` marker. All-feature builds are for testing only. `cantus-ffi/os-mlock` requests page locking for Rust secret buffers. OS limits apply and caller buffers are excluded.
+
+For release verification, run the [default and all-feature suites](../README.md#verify), then exercise the optional APIs with optimized code and the production FFI settings. Confirm `production_ffi_rejects_fast_test_kdf_and_null_out_pointers` passes in both the default and optimized runs.
+
+```sh
+cargo test --release --locked --workspace --features "cantus-clef/federation,cantus-fermata/stream,cantus-score/sqlite,cantus-ffi/os-mlock" --no-fail-fast
+```
+
+- Fermata exposes `StreamSession` by default. The reserved `stream` flag has no effect. The Vault reader rejects Stream messages.
+- Standalone Cadence defaults to `text-crdt`. Echo enables `sqlite` and `lan-p2p` for Cadence, including in native workspace builds. Enabling LAN support does not start a listener.
+- Clef federation is opt-in. The test suite uses fixtures. No external provider profile has been verified in this review.
+- Score's default asynchronous queue waits for space. Check `flush()` for worker errors and establish sink durability and external checkpoint storage separately.
 
 The experimental `wasm32-unknown-unknown` target provides the in-memory subset. SQLite open functions, TCP Echo and local IPC are native-only. The host supplies `env.cantus_host_random` and uses `cantus_wasm_alloc` and `cantus_wasm_dealloc` for staging. Release library-owned outputs with `cantus_buffer_free`. Discard a trapped instance. A Node smoke test does not establish browser support.
 

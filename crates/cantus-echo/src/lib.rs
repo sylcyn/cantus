@@ -1,4 +1,7 @@
-//! `cantus-echo` — Standalone zero-knowledge `Clef` identity node and blind `Cadence` relay.
+//! `cantus-echo` — Standalone `Clef` identity node and encrypted `Cadence` relay.
+//!
+//! Clients encrypt record contents. Echo holds service keys and authentication state and sees
+//! workspace, device and record identifiers, timestamps, sizes, sequence numbers and shred flags.
 //!
 //! Uses fluent builders ([`EchoServer::builder`] and [`EchoClient::builder`])
 //! over standard `std::net` TCP streams encrypted by `cantus-fermata::channel` with zero external

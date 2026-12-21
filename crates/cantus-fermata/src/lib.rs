@@ -7,7 +7,9 @@
 //! * [`keys`] — Strongly-typed keys (`UserMasterKey`, per-app `AppKey`, versioned `EpochKey`,
 //!   per-record `RecordDek`, `SigningKeyPair`, and hybrid `X25519 + ML-KEM-768` `HybridKeyPair`).
 //! * [`envelope`] — Canonical `Fermata` binary `Vault` envelope with AAD context binding,
-//!   bucket padding, and multi-recipient wrapping (plus a reserved `Stream` mode header byte).
+//!   bucket padding, and multi-recipient wrapping. The Vault reader rejects Stream messages.
+//! * [`stream`] provides [`StreamSession`] even with the `stream` feature disabled.
+//!   The Cantus format makes no claim of MLS (RFC 9420) interoperability.
 //! * [`recovery`] — Checksummed Crockford Base32 Personal Recovery Kits and `Argon2id` password wrapping.
 
 pub mod channel;
@@ -91,7 +93,7 @@ pub const ENVELOPE_VERSION: u8 = 1;
 pub enum EnvelopeMode {
     /// Persistent vault mode using versioned Epoch Keys and per-record DEKs.
     Vault = 0x01,
-    /// Reserved streaming/ratcheting mode for future MLS (RFC 9420) messaging support.
+    /// Group messages handled by [`StreamSession`].
     Stream = 0x02,
 }
 

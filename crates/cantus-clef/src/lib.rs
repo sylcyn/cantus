@@ -8,7 +8,8 @@
 //! * [`adapters`] — Concrete adapters (`MemoryClefStore`, `LocalIdentityBroker`, and optional
 //!   feature-gated `SqliteClefStore` with pure-Rust dialect migrations).
 //! * `federation` *(optional feature)* — Zero-dependency OIDC (PKCE + `EdDSA` JWT), SAML 2.0,
-//!   and SCIM 2.0 provisioning gateway.
+//!   and SCIM 2.0 provisioning gateway. Tests use local fixtures. Verify interoperability
+//!   with your identity provider before deployment.
 
 pub mod adapters;
 pub mod domain;

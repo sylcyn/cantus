@@ -5,7 +5,8 @@
  * handles. Values the caller asks for (decrypted plaintext, recovery kits,
  * IPC controller descriptors) are copied out into CantusBuffers that the
  * caller must release via cantus_buffer_free(), which zeroes them first.
- * Page locking of Rust-held secrets is opt-in via the `os-mlock` Cargo feature.
+ * The `os-mlock` feature attempts to pin Rust secret pages within OS limits.
+ * Returned buffers and host copies are outside that protection.
  *
  * On native targets a Rust panic is caught and reported as
  * CANTUS_INTERNAL_PANIC. On WebAssembly a panic traps instead: discard the

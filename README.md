@@ -54,12 +54,13 @@ cargo run --locked -p cantus-echo -- serve --config cantus-echo.toml --key-passp
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo test --locked --workspace --no-fail-fast
 cargo test --locked --workspace --all-features --no-fail-fast
 cargo audit --file Cargo.lock
 cargo deny --all-features check
 ```
 
-Live tests require TCP and UDP loopback plus local IPC. All-feature builds enable the test-only FFI setting `fast-test-kdf`. Exclude it from release builds.
+Live tests require TCP and UDP loopback plus local IPC. The default suite verifies that the FFI rejects test-only password settings. The all-feature suite enables `fast-test-kdf` and skips that check. Run both suites and [verify release builds separately](docs/architecture.md#targets-and-build-profiles).
 
 ## License
 

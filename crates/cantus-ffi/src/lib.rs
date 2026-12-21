@@ -2,8 +2,8 @@
 //!
 //! Long-lived keys stay inside Rust zeroizing memory behind opaque numeric handles. Values the
 //! caller asks for (decrypted plaintext, recovery kits, IPC controller descriptors) are copied out
-//! into caller-freed buffers that `cantus_buffer_free` zeroes. Page locking of Rust-held secrets is
-//! opt-in via the `os-mlock` feature.
+//! into caller-freed buffers that `cantus_buffer_free` zeroes. The `os-mlock` feature attempts to pin
+//! Rust secret pages within OS limits. It does not cover buffers returned to callers.
 
 pub mod arena;
 pub mod c_api;
