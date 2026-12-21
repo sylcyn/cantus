@@ -468,7 +468,9 @@ pub trait CantusEntity: Sized {
 /// `[collab]` UTF-8 strings backed by `TextCrdt`, and `[collab_crdt]` raw [`TextCrdt`] fields.
 ///
 /// # Example
-/// ```ignore
+/// ```
+/// use cantus_cadence::{RecordId, cantus_entity};
+///
 /// struct TodoItem {
 ///     id: RecordId,
 ///     title: String,
