@@ -9,7 +9,7 @@ use cantus_tonic::{Hlc, RecordId};
 use crate::domain::entity::{CantusEntity, EntityFieldWrite, EntityWriter, IntoFieldValue};
 use crate::domain::ops::{EncryptedOpEnvelope, SyncOp, SyncOpKind};
 use crate::domain::record::{ConflictPolicy, FieldValue, RecordState};
-use crate::domain::text_crdt::TextCrdt;
+use crate::domain::text_crdt::{TextCrdt, TextOp};
 use crate::error::CadenceError;
 use crate::ports::store::CadenceStore;
 use crate::service::engine::{
@@ -330,15 +330,20 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
     }
 
     /// Returns what the entity being saved held when it was loaded (or saved earlier in this
-    /// batch): of the record's remembered versions, the one closest to `writes`.
+    /// batch): of the record's remembered versions, the one closest to `writes`. The flag is set
+    /// when no version is known because the record's versions were forgotten for the cap, so
+    /// the entity may be an old handle. A save that is not an entity save has no baseline.
     fn entity_baseline(
         &self,
         record_id: RecordId,
         writes: &[EntityFieldWrite],
-        staged_updates: &BaselineUpdates,
-    ) -> BTreeMap<String, FieldValue> {
+        staged_updates: Option<&BaselineUpdates>,
+    ) -> (BTreeMap<String, FieldValue>, bool) {
+        let Some(staged_updates) = staged_updates else {
+            return (BTreeMap::new(), false);
+        };
         if let Some(staged) = staged_updates.get(&record_id) {
-            return staged.clone();
+            return (staged.clone(), false);
         }
         self.engine
             .entity_baseline(record_id, |version| {
@@ -359,7 +364,15 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
                     })
                     .fold(0usize, usize::saturating_add)
             })
-            .unwrap_or_default()
+            .map_or_else(
+                || {
+                    (
+                        BTreeMap::new(),
+                        self.engine.entity_baseline_evicted(record_id),
+                    )
+                },
+                |baseline| (baseline, false),
+            )
     }
 
     fn stage_field_writes(
@@ -375,9 +388,8 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
         if existing_opt.as_ref().is_some_and(RecordState::is_shredded) {
             return Err(CadenceError::RecordShredded);
         }
-        let baseline = baselines.as_deref().map_or_else(BTreeMap::new, |updates| {
-            self.entity_baseline(record_id, writes, updates)
-        });
+        let (baseline, baseline_evicted) =
+            self.entity_baseline(record_id, writes, baselines.as_deref());
         if let Some(updates) = baselines.as_deref_mut() {
             // Later writes in this batch overlay the version this save started from.
             updates.entry(record_id).or_insert_with(|| baseline.clone());
@@ -448,6 +460,7 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
                         field,
                         text,
                         baseline_crdt,
+                        baseline_evicted,
                         &mut state_opt,
                         envelopes,
                     )? {
@@ -484,7 +497,9 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
     ///
     /// With a `baseline` (the text the entity was loaded with) the edit is diffed
     /// baseline -> `text` and those ops are applied on top of the stored state, so text merged
-    /// from other devices since the load is kept.
+    /// from other devices since the load is kept. With `keep_stored` (an entity whose remembered
+    /// versions were forgotten, so its baseline is unknown) the edit only adds text: the caller
+    /// may never have seen some of the stored text, so none of it is deleted.
     #[allow(clippy::too_many_arguments)]
     fn stage_collab_field_write(
         &mut self,
@@ -493,6 +508,7 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
         field: &str,
         text: &str,
         baseline: Option<&TextCrdt>,
+        keep_stored: bool,
         state_opt: &mut Option<RecordState>,
         envelopes: &mut Vec<EncryptedOpEnvelope>,
     ) -> Result<Option<(Hlc, TextCrdt)>, CadenceError> {
@@ -505,10 +521,10 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
             })
             .transpose()?;
         // Diff from what the caller last saw when known, else from what is stored now.
-        let mut held = match (baseline, existing) {
-            (Some(base), Some(_)) => base.clone(),
-            (_, Some(current)) => current.clone(),
-            (_, None) => TextCrdt::new(),
+        let (mut held, insert_only) = match (baseline, existing) {
+            (Some(base), Some(_)) => (base.clone(), false),
+            (_, Some(current)) => (current.clone(), keep_stored),
+            (_, None) => (TextCrdt::new(), false),
         };
         if held.render_string() == text {
             return Ok(None);
@@ -518,7 +534,13 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
         // Bounded hierarchical (char -> line -> word) Myers LCS diff preserves untouched RGA
         // CharIds so distant edits (even alongside a large paste) in a single whole-entity save
         // still merge cleanly with concurrent remote edits in the unchanged regions.
-        let text_ops = held.diff_to_ops(text, hlc);
+        let mut text_ops = held.diff_to_ops(text, hlc);
+        if insert_only {
+            text_ops.retain(|op| matches!(op, TextOp::Insert { .. }));
+            if text_ops.is_empty() {
+                return Ok(None);
+            }
+        }
         let state = state_opt.get_or_insert_with(|| {
             RecordState::new(
                 self.engine.opus_id(),

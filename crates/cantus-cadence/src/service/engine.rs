@@ -1,7 +1,7 @@
 //! `CadenceEngine`: offline-first field & collaborative text CRDT mutations, two-stage soft-delete
 //! / crypto-shred lifecycle, blind delta sync, ephemeral presence, and lazy chunked attachments.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 
 use cantus_fermata::{
@@ -34,6 +34,12 @@ use crate::service::unit_of_work::{SaveSummary, UnitOfWork};
 
 const SNAPSHOT_AAD_VERSION: u64 = 0x534e_4150; // "SNAP"
 const DEFAULT_PULL_BATCH_LIMIT: usize = 512;
+/// At most this many records keep remembered entity versions; remembering one more forgets the
+/// versions of the least recently remembered record.
+const MAX_REMEMBERED_ENTITY_RECORDS: usize = 4_096;
+/// At most this many ids of records whose entity versions were forgotten for the cap are kept
+/// (16 bytes each), so a save from an old handle of such a record still keeps stored text.
+const MAX_EVICTED_ENTITY_RECORDS: usize = 65_536;
 const MAX_PUSH_BATCH_OPS: usize = 512;
 /// Maximum approximate encoded payload bytes per `push_ops` batch (8 MiB, well below the 16 MiB
 /// wire frame limit so large offline backlogs or archive imports sync cleanly in chunks).
@@ -185,7 +191,20 @@ pub struct CadenceEngine<S: CadenceStore> {
     /// The last few field-value sets of each record handed to the app as a typed entity (or
     /// saved from one), oldest first, so an entity save only writes what the caller changed
     /// since the version it was loaded from, even when a newer version was loaded meanwhile.
-    entity_baselines: Mutex<BTreeMap<RecordId, Vec<BTreeMap<String, FieldValue>>>>,
+    entity_baselines: Mutex<EntityBaselines>,
+}
+
+/// Remembered entity versions, for at most [`MAX_REMEMBERED_ENTITY_RECORDS`] records.
+#[derive(Default)]
+struct EntityBaselines {
+    /// Increasing stamp of the latest remember.
+    clock: u64,
+    /// Each record's versions (oldest first) and the stamp of its latest remember.
+    records: BTreeMap<RecordId, (u64, Vec<BTreeMap<String, FieldValue>>)>,
+    /// Remembered records by the stamp of their latest remember, least recent first.
+    by_stamp: BTreeMap<u64, RecordId>,
+    /// Records whose versions were forgotten for the cap, oldest first.
+    evicted: VecDeque<RecordId>,
 }
 
 impl<S: CadenceStore> CadenceEngine<S> {
@@ -217,7 +236,7 @@ impl<S: CadenceStore> CadenceEngine<S> {
             push_errors: Vec::new(),
             purge_attempts: BTreeMap::new(),
             last_purge_errors: Vec::new(),
-            entity_baselines: Mutex::new(BTreeMap::new()),
+            entity_baselines: Mutex::new(EntityBaselines::default()),
         }
     }
 
@@ -543,7 +562,9 @@ impl<S: CadenceStore> CadenceEngine<S> {
     ) -> Option<BTreeMap<String, FieldValue>> {
         let baselines = self.entity_baselines.lock().ok()?;
         baselines
+            .records
             .get(&record_id)?
+            .1
             .iter()
             .rev()
             .min_by_key(|fields| distance(fields))
@@ -559,8 +580,24 @@ impl<S: CadenceStore> CadenceEngine<S> {
         fields: BTreeMap<String, FieldValue>,
     ) {
         const MAX_VERSIONS_PER_RECORD: usize = 8;
-        if let Ok(mut baselines) = self.entity_baselines.lock() {
-            let versions = baselines.entry(record_id).or_default();
+        if let Ok(mut guard) = self.entity_baselines.lock() {
+            let baselines = &mut *guard;
+            baselines.clock += 1;
+            let stamp = baselines.clock;
+            if let Some((previous, _)) = baselines.records.get(&record_id) {
+                baselines.by_stamp.remove(previous);
+            } else if baselines.records.len() >= MAX_REMEMBERED_ENTITY_RECORDS
+                && let Some((_, oldest)) = baselines.by_stamp.pop_first()
+            {
+                baselines.records.remove(&oldest);
+                if baselines.evicted.len() >= MAX_EVICTED_ENTITY_RECORDS {
+                    baselines.evicted.pop_front();
+                }
+                baselines.evicted.push_back(oldest);
+            }
+            baselines.by_stamp.insert(stamp, record_id);
+            let (last_remembered, versions) = baselines.records.entry(record_id).or_default();
+            *last_remembered = stamp;
             versions.retain(|v| *v != fields);
             if versions.len() >= MAX_VERSIONS_PER_RECORD {
                 versions.remove(0);
@@ -569,10 +606,21 @@ impl<S: CadenceStore> CadenceEngine<S> {
         }
     }
 
+    /// Returns `true` when `record_id` has no remembered version because its versions were
+    /// forgotten for the cap, rather than because it was never loaded.
+    pub(crate) fn entity_baseline_evicted(&self, record_id: RecordId) -> bool {
+        self.entity_baselines.lock().is_ok_and(|baselines| {
+            !baselines.records.contains_key(&record_id) && baselines.evicted.contains(&record_id)
+        })
+    }
+
     pub(crate) fn forget_entity_baselines(&self, record_ids: &[RecordId]) {
-        if let Ok(mut baselines) = self.entity_baselines.lock() {
+        if let Ok(mut guard) = self.entity_baselines.lock() {
+            let baselines = &mut *guard;
             for id in record_ids {
-                baselines.remove(id);
+                if let Some((stamp, _)) = baselines.records.remove(id) {
+                    baselines.by_stamp.remove(&stamp);
+                }
             }
         }
     }
@@ -2042,4 +2090,94 @@ pub(crate) fn decode_snapshot_row(
     let state = RecordState::from_canonical_bytes(&pt);
     cantus_tonic::secret::zeroize_slice(&mut pt);
     state
+}
+
+#[cfg(test)]
+mod tests {
+    use cantus_fermata::EpochKey;
+
+    use super::*;
+    use crate::adapters::memory::MemoryCadenceStore;
+
+    struct Note {
+        id: RecordId,
+        body: String,
+    }
+
+    crate::cantus_entity! {
+        Note, collection = "notes", id = id {
+            body: String [collab],
+        }
+    }
+
+    fn engine() -> CadenceEngine<MemoryCadenceStore> {
+        CadenceEngine::new(
+            MemoryCadenceStore::new(),
+            OpusId::DEFAULT,
+            OctaveId::DEFAULT,
+            DeviceId::from_bytes([0x71; 16]),
+            1_770_000_000_000,
+        )
+    }
+
+    fn other_record(n: usize) -> RecordId {
+        let mut bytes = [0xee; 16];
+        let n = n.to_le_bytes();
+        bytes[..n.len()].copy_from_slice(&n);
+        RecordId::from_bytes(bytes)
+    }
+
+    #[test]
+    fn remembered_entity_versions_are_capped_and_evict_the_least_recent_record() {
+        let engine = engine();
+        for n in 0..MAX_REMEMBERED_ENTITY_RECORDS {
+            engine.remember_entity_baseline(other_record(n), BTreeMap::new());
+        }
+        // Loading the first record again makes the second one the least recently remembered.
+        engine.remember_entity_baseline(other_record(0), BTreeMap::new());
+        engine
+            .remember_entity_baseline(other_record(MAX_REMEMBERED_ENTITY_RECORDS), BTreeMap::new());
+
+        let remembered = engine
+            .entity_baselines
+            .lock()
+            .map_or(0, |baselines| baselines.records.len());
+        assert_eq!(remembered, MAX_REMEMBERED_ENTITY_RECORDS);
+        assert!(engine.entity_baseline(other_record(0), |_| 0).is_some());
+        assert!(engine.entity_baseline(other_record(1), |_| 0).is_none());
+        assert!(engine.entity_baseline_evicted(other_record(1)));
+        assert!(!engine.entity_baseline_evicted(other_record(2)));
+    }
+
+    #[test]
+    fn save_of_an_evicted_entity_handle_keeps_text_added_since_it_was_loaded()
+    -> Result<(), CadenceError> {
+        let mut engine = engine();
+        let key = EpochKey::generate(1)?;
+        let t0 = 1_770_000_000_000;
+        let id = RecordId::from_bytes([0x72; 16]);
+        let created = Note {
+            id,
+            body: "hello".to_owned(),
+        };
+        let _ = engine.save_entity(&created, &key, t0 + 1)?;
+        let mut stale: Note = engine.get_entity(id, &key)?.ok_or(CadenceError::NotFound)?;
+        let _ = engine.insert_text(id, "notes", "body", 5, " world", &key, t0 + 2)?;
+
+        // Loading enough other records forgets the versions `stale` was loaded with.
+        for n in 0..MAX_REMEMBERED_ENTITY_RECORDS {
+            engine.remember_entity_baseline(other_record(n), BTreeMap::new());
+        }
+        assert!(engine.entity_baseline_evicted(id));
+
+        stale.body = "hello!".to_owned();
+        let _ = engine.save_entity(&stale, &key, t0 + 3)?;
+        let saved = engine.get_record(id, &key)?.ok_or(CadenceError::NotFound)?;
+        let Some(FieldValue::CollaborativeText(body)) = saved.fields.get("body").map(|c| &c.value)
+        else {
+            return Err(CadenceError::FieldTypeMismatch);
+        };
+        assert_eq!(body.render_string(), "hello! world");
+        Ok(())
+    }
 }
