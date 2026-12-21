@@ -1,4 +1,9 @@
-# Cantus (`syl-cantus-rs`)
+# Cantus
+
+Research preview. Not maintained and not accepting contributions.
+
+> [!WARNING]
+> Cantus is not security audited, so it should not be used for deployment or verification of untrusted or malicious code.
 
 A zero-knowledge, local-first identity, encryption, policy, audit, and synchronization toolkit for sovereign applications.
 
