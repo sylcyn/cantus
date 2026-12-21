@@ -49,7 +49,29 @@ pub const ECHO_MIGRATIONS: &[MigrationSpec] = &[
         up: up_m0004,
         down: Some(down_m0004),
     },
+    MigrationSpec {
+        version: 5,
+        name: "m0005_user_storage_quota",
+        up: up_m0005,
+        down: Some(down_m0005),
+    },
 ];
+
+fn up_m0005(m: &mut MigrationBuilder) {
+    m.add_column("echo_blobs", "pusher_user_id", ColumnType::Blob, |c| {
+        c.nullable();
+    });
+    m.create_table("echo_user_storage", |t| {
+        t.blob("user_id").not_null();
+        t.int64("stored_bytes").not_null().default_int(0);
+        t.primary_key(&["user_id"]);
+    });
+}
+
+fn down_m0005(m: &mut MigrationBuilder) {
+    m.drop_table("echo_user_storage");
+    m.drop_column("echo_blobs", "pusher_user_id");
+}
 
 fn up_m0003(m: &mut MigrationBuilder) {
     m.create_table("echo_registration_invites", |t| {
@@ -149,6 +171,12 @@ const MAX_ACTIVE_INVITES: i64 = 4_096;
 /// Failed registration commits one invite survives before it is revoked.
 const MAX_INVITE_FAILED_ATTEMPTS: i64 = 5;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default most bytes of ops and blob chunks one user may have stored on the relay (1 GiB).
+pub const DEFAULT_USER_STORAGE_QUOTA_BYTES: u64 = 1 << 30;
+/// Bytes charged for every stored op or blob chunk on top of its envelope (ids, sequence
+/// numbers and index entries), so a flood of empty envelopes is not free.
+const STORED_ROW_OVERHEAD_BYTES: i64 = 128;
+const STORAGE_QUOTA_EXCEEDED_MSG: &str = "storage quota exceeded";
 
 struct PresenceDevice {
     last_seen: Instant,
@@ -267,6 +295,7 @@ fn presence_room_mut(
 pub struct EchoRelayStore {
     conn: SharedSqliteConnection,
     presence: RwLock<PresenceRooms>,
+    user_quota_bytes: u64,
 }
 
 impl EchoRelayStore {
@@ -291,7 +320,21 @@ impl EchoRelayStore {
         Ok(Self {
             conn: shared,
             presence: RwLock::new(BTreeMap::new()),
+            user_quota_bytes: DEFAULT_USER_STORAGE_QUOTA_BYTES,
         })
+    }
+
+    /// Sets the most bytes of ops and blob chunks one user may have stored (defaults to
+    /// [`DEFAULT_USER_STORAGE_QUOTA_BYTES`]).
+    ///
+    /// Only pushes made by an authenticated user ([`Self::push_ops_as`] and
+    /// [`Self::put_blob_chunk_as`] with a user) are charged: each stored op or chunk counts its
+    /// envelope plus a fixed per-row overhead, and a purge credits the bytes back to whoever
+    /// pushed the purged ops. A request that would exceed the quota fails and stores nothing.
+    #[must_use]
+    pub fn with_user_storage_quota(mut self, max_bytes: u64) -> Self {
+        self.user_quota_bytes = max_bytes;
+        self
     }
 
     /// Inspects `cantus-echo` migration status without mutating the database.
@@ -578,9 +621,65 @@ fn to_arr<const N: usize>(bytes: &[u8]) -> Result<[u8; N], CadenceError> {
         .map_err(|_| CadenceError::Storage(format!("invalid {N}-byte column length")))
 }
 
+/// Bytes charged against a user's quota for storing one envelope of `envelope_len` bytes.
+fn stored_row_charge(envelope_len: usize) -> i64 {
+    i64::try_from(envelope_len)
+        .unwrap_or(i64::MAX)
+        .saturating_add(STORED_ROW_OVERHEAD_BYTES)
+}
+
+/// Returns the bytes charged to `user_id`. A user without a running total yet (data stored
+/// before quotas existed) has it computed once from the rows recorded as theirs.
+fn user_stored_bytes(conn: &Connection, user_id: &[u8]) -> Result<i64, CadenceError> {
+    let err =
+        |e: rusqlite::Error| CadenceError::Storage(format!("storage usage lookup failed: {e}"));
+    let total: Option<i64> = conn
+        .query_row(
+            "SELECT stored_bytes FROM echo_user_storage WHERE user_id = ?1",
+            params![user_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(err)?;
+    if let Some(total) = total {
+        return Ok(total);
+    }
+    let mut total = 0i64;
+    for table in ["echo_durable_ops", "echo_blobs"] {
+        let bytes: i64 = conn
+            .query_row(
+                &format!(
+                    "SELECT COALESCE(SUM(length(fermata_envelope) + ?2), 0) FROM {table}
+                     WHERE pusher_user_id = ?1"
+                ),
+                params![user_id, STORED_ROW_OVERHEAD_BYTES],
+                |r| r.get(0),
+            )
+            .map_err(err)?;
+        total = total.saturating_add(bytes);
+    }
+    Ok(total)
+}
+
+fn set_user_stored_bytes(
+    conn: &Connection,
+    user_id: &[u8],
+    total: i64,
+) -> Result<(), CadenceError> {
+    conn.execute(
+        "INSERT INTO echo_user_storage (user_id, stored_bytes) VALUES (?1, ?2)
+         ON CONFLICT(user_id) DO UPDATE SET stored_bytes = excluded.stored_bytes",
+        params![user_id, total.max(0)],
+    )
+    .map_err(|e| CadenceError::Storage(format!("storage usage update failed: {e}")))?;
+    Ok(())
+}
+
 impl EchoRelayStore {
     /// Stores `ops` like [`SyncTransport::push_ops`], recording `pusher` (the authenticated
-    /// session user, when there is one) on every newly stored op.
+    /// session user, when there is one) on every newly stored op and charging the new ops to
+    /// `pusher`'s storage quota (see [`Self::with_user_storage_quota`]). If the quota would be
+    /// exceeded nothing from this request is stored.
     pub fn push_ops_as(
         &self,
         opus_id: OpusId,
@@ -595,6 +694,10 @@ impl EchoRelayStore {
         let tx = conn
             .transaction()
             .map_err(|e| CadenceError::Storage(format!("begin tx failed: {e}")))?;
+        let mut usage = match pusher {
+            Some(user_id) => Some((user_id, user_stored_bytes(&tx, user_id.as_bytes())?)),
+            None => None,
+        };
 
         let mut acks = Vec::with_capacity(ops.len());
         for op in ops {
@@ -619,6 +722,13 @@ impl EchoRelayStore {
             if let Some(seq_i64) = existing_seq {
                 acks.push((op.op_id, seq_i64.cast_unsigned()));
                 continue;
+            }
+            if let Some((_, stored)) = usage.as_mut() {
+                *stored = stored.saturating_add(stored_row_charge(op.fermata_envelope.len()));
+                if stored.cast_unsigned() > self.user_quota_bytes {
+                    // Dropping the transaction rolls back every op of this request.
+                    return Err(CadenceError::Storage(STORAGE_QUOTA_EXCEEDED_MSG.to_owned()));
+                }
             }
 
             let current_seq: i64 = tx
@@ -667,6 +777,9 @@ impl EchoRelayStore {
             .map_err(|e| CadenceError::Storage(format!("insert op failed: {e}")))?;
 
             acks.push((op.op_id, assigned));
+        }
+        if let Some((user_id, stored)) = usage {
+            set_user_stored_bytes(&tx, user_id.as_bytes(), stored)?;
         }
 
         tx.commit()
@@ -723,6 +836,34 @@ impl EchoRelayStore {
         {
             return Err(CadenceError::InvalidOperation);
         }
+        // Credit the purged bytes back to whoever pushed them.
+        let freed: Vec<(Vec<u8>, i64)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT pusher_user_id, SUM(length(fermata_envelope) + ?5)
+                     FROM echo_durable_ops
+                     WHERE opus_id = ?1 AND octave_id = ?2 AND record_id = ?3 AND server_seq < ?4
+                       AND pusher_user_id IS NOT NULL
+                     GROUP BY pusher_user_id",
+                )
+                .map_err(|e| CadenceError::Storage(format!("prepare purge usage failed: {e}")))?;
+            stmt.query_map(
+                params![
+                    opus_id.as_bytes().as_slice(),
+                    octave_id.as_bytes().as_slice(),
+                    record_id.as_bytes().as_slice(),
+                    keep_seq,
+                    STORED_ROW_OVERHEAD_BYTES,
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .and_then(Iterator::collect)
+            .map_err(|e| CadenceError::Storage(format!("purge usage lookup failed: {e}")))?
+        };
+        for (user_id, bytes) in freed {
+            let stored = user_stored_bytes(&tx, &user_id)?;
+            set_user_stored_bytes(&tx, &user_id, stored.saturating_sub(bytes))?;
+        }
         let deleted = tx
             .execute(
                 "DELETE FROM echo_durable_ops
@@ -738,6 +879,61 @@ impl EchoRelayStore {
         tx.commit()
             .map_err(|e| CadenceError::Storage(format!("commit purge tx failed: {e}")))?;
         Ok(deleted)
+    }
+}
+
+impl EchoRelayStore {
+    /// Stores `chunk` like [`SyncTransport::put_blob_chunk`], recording `pusher` (the
+    /// authenticated session user, when there is one) and charging a newly stored chunk to
+    /// `pusher`'s storage quota (see [`Self::with_user_storage_quota`]).
+    pub fn put_blob_chunk_as(
+        &self,
+        chunk: &EncryptedBlobChunk,
+        pusher: Option<UserId>,
+    ) -> Result<(), CadenceError> {
+        // Chunks are content-addressed: the claimed hash must be the hash of the envelope.
+        if !cantus_tonic::ct_eq(&blake3_hash(&chunk.fermata_envelope), &chunk.chunk_hash) {
+            return Err(CadenceError::InvalidOperation);
+        }
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| CadenceError::Storage("SQLite lock poisoned".to_owned()))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| CadenceError::Storage(format!("begin blob tx failed: {e}")))?;
+        let stored = match pusher {
+            Some(user_id) => Some(user_stored_bytes(&tx, user_id.as_bytes())?),
+            None => None,
+        };
+        // Content-addressed blob chunks are write-once so an existing hash cannot be overwritten.
+        let inserted = tx
+            .execute(
+                "INSERT OR IGNORE INTO echo_blobs
+                 (opus_id, octave_id, chunk_hash, fermata_envelope, pusher_user_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    chunk.opus_id.as_bytes().as_slice(),
+                    chunk.octave_id.as_bytes().as_slice(),
+                    chunk.chunk_hash.as_slice(),
+                    chunk.fermata_envelope.as_slice(),
+                    pusher.as_ref().map(|u| u.as_bytes().as_slice()),
+                ],
+            )
+            .map_err(|e| CadenceError::Storage(format!("put_blob_chunk failed: {e}")))?;
+        if let (Some(user_id), Some(stored)) = (pusher, stored)
+            && inserted == 1
+        {
+            let total = stored.saturating_add(stored_row_charge(chunk.fermata_envelope.len()));
+            if total.cast_unsigned() > self.user_quota_bytes {
+                // Dropping the transaction rolls the chunk back.
+                return Err(CadenceError::Storage(STORAGE_QUOTA_EXCEEDED_MSG.to_owned()));
+            }
+            set_user_stored_bytes(&tx, user_id.as_bytes(), total)?;
+        }
+        tx.commit()
+            .map_err(|e| CadenceError::Storage(format!("commit put_blob_chunk failed: {e}")))?;
+        Ok(())
     }
 }
 
@@ -834,27 +1030,7 @@ impl SyncTransport for EchoRelayStore {
     }
 
     fn put_blob_chunk(&self, chunk: &EncryptedBlobChunk) -> Result<(), CadenceError> {
-        // Chunks are content-addressed: the claimed hash must be the hash of the envelope.
-        if !cantus_tonic::ct_eq(&blake3_hash(&chunk.fermata_envelope), &chunk.chunk_hash) {
-            return Err(CadenceError::InvalidOperation);
-        }
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| CadenceError::Storage("SQLite lock poisoned".to_owned()))?;
-        // Content-addressed blob chunks are write-once so an existing hash cannot be overwritten.
-        conn.execute(
-            "INSERT OR IGNORE INTO echo_blobs (opus_id, octave_id, chunk_hash, fermata_envelope)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![
-                chunk.opus_id.as_bytes().as_slice(),
-                chunk.octave_id.as_bytes().as_slice(),
-                chunk.chunk_hash.as_slice(),
-                chunk.fermata_envelope.as_slice(),
-            ],
-        )
-        .map_err(|e| CadenceError::Storage(format!("put_blob_chunk failed: {e}")))?;
-        Ok(())
+        self.put_blob_chunk_as(chunk, None)
     }
 
     fn fetch_blob_chunk(

@@ -67,7 +67,7 @@ fn live_tcp_echo_blind_auth_sync_presence_blobs_and_zero_plaintext_on_disk() -> 
     assert_eq!(clef_migs[0].status, MigrationStatus::Applied);
     assert_eq!(clef_migs[1].status, MigrationStatus::Applied);
     assert_eq!(clef_migs[2].status, MigrationStatus::Applied);
-    assert_eq!(echo_migs.len(), 4);
+    assert_eq!(echo_migs.len(), 5);
     assert!(
         echo_migs
             .iter()
@@ -1818,5 +1818,216 @@ fn purge_is_only_honoured_for_the_member_who_pushed_the_shred() -> Result<(), Ec
     drop(alice);
     drop(bob);
     echo.shutdown();
+    Ok(())
+}
+
+#[test]
+fn unauthenticated_connections_close_at_the_auth_deadline_however_active() -> Result<(), EchoError>
+{
+    use std::time::Instant;
+
+    let mut echo = EchoServer::builder()
+        .bind("127.0.0.1:0")
+        .with_sqlite_in_memory()
+        .with_argon2_params(FAST_ARGON2)
+        .with_auth_timeout(Duration::from_millis(1_500))
+        .start()?;
+    let t0: u64 = 1_770_400_000_000;
+    echo.clef().bootstrap_default_workspace(t0)?;
+    echo.clef().register_user(
+        &RegisterUserRequest::new(Username::parse("slot_member")?, "Slot!Member99#Ok"),
+        t0,
+    )?;
+    let pinger = connect(&echo)?;
+    let member = connect(&echo)?;
+    login_via(&member, OpusId::DEFAULT, "slot_member", "Slot!Member99#Ok")?;
+
+    // A connection that never authenticates is closed at the deadline although it keeps
+    // sending requests well inside the idle timeout...
+    let started = Instant::now();
+    let mut cut_off_after = None;
+    while started.elapsed() < Duration::from_secs(5) {
+        if pinger.server_info().is_err() {
+            cut_off_after = Some(started.elapsed());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let cut_off_after = cut_off_after.ok_or_else(|| {
+        EchoError::Protocol("unauthenticated connection still open after 5s".to_owned())
+    })?;
+    assert!(cut_off_after < Duration::from_secs(3));
+
+    // ...while a logged-in connection opened at the same time stays open.
+    member.server_info()?;
+    std::thread::sleep(Duration::from_millis(500));
+    member.server_info()?;
+    drop(member);
+    echo.shutdown();
+    Ok(())
+}
+
+#[test]
+fn per_user_storage_quota_refuses_whole_requests_and_purges_credit_it_back() -> Result<(), EchoError>
+{
+    use cantus_cadence::{EncryptedBlobChunk, EncryptedOpEnvelope, OpId, SyncTransport};
+
+    let mut echo = EchoServer::builder()
+        .bind("127.0.0.1:0")
+        .with_sqlite_in_memory()
+        .with_argon2_params(FAST_ARGON2)
+        .with_user_storage_quota(4_096)
+        .start()?;
+    let opus = OpusId::DEFAULT;
+    let octave = OctaveId::DEFAULT;
+    let t0: u64 = 1_770_500_000_000;
+    echo.clef().bootstrap_default_workspace(t0)?;
+    echo.clef().register_user(
+        &RegisterUserRequest::new(Username::parse("quota_alice")?, "Quota!Alice99#Ok"),
+        t0,
+    )?;
+    let alice = connect(&echo)?;
+    login_via(&alice, opus, "quota_alice", "Quota!Alice99#Ok")?;
+
+    let key = EpochKey::generate(1)?;
+    let rec = RecordId::from_bytes([0x61; 16]);
+    let mut eng = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        opus,
+        octave,
+        DeviceId::from_bytes([0x62; 16]),
+        t0,
+    );
+    let base = eng.set_field(
+        rec,
+        "notes",
+        "body",
+        FieldValue::Text("base".to_owned()),
+        ConflictPolicy::LastWriteWins,
+        &key,
+        t0 + 10,
+    )?;
+    let op = |id: u8, len: usize, is_shred: bool| EncryptedOpEnvelope {
+        op_id: OpId::from_bytes([id; 16]),
+        is_shred,
+        server_seq: None,
+        fermata_envelope: vec![id; len],
+        ..base.clone()
+    };
+    let chunk = |fill: u8, len: usize| {
+        let fermata_envelope = vec![fill; len];
+        EncryptedBlobChunk {
+            chunk_hash: cantus_fermata::blake3_hash(&fermata_envelope),
+            opus_id: opus,
+            octave_id: octave,
+            fermata_envelope,
+        }
+    };
+    let stored_ops = || {
+        echo.relay()
+            .pull_ops(opus, octave, 0, 100)
+            .map(|ops| ops.len())
+    };
+
+    // Every op or chunk costs its envelope plus 128 bytes: 2,628 of the 4,096 are used here.
+    alice.push_ops(opus, octave, &[op(1, 2_500, false)])?;
+    assert_eq!(stored_ops()?, 1);
+    // A request that would exceed the quota stores nothing, not even its ops that would fit.
+    assert!(
+        alice
+            .push_ops(opus, octave, &[op(2, 100, false), op(3, 2_000, false)])
+            .is_err()
+    );
+    assert_eq!(stored_ops()?, 1);
+    // Blob chunks count against the same quota.
+    let too_big = chunk(4, 1_500);
+    assert!(alice.put_blob_chunk(&too_big).is_err());
+    assert!(
+        alice
+            .fetch_blob_chunk(opus, octave, &too_big.chunk_hash)?
+            .is_none()
+    );
+    alice.put_blob_chunk(&chunk(5, 1_000))?;
+    // Re-sending stored data is not charged again.
+    alice.push_ops(opus, octave, &[op(1, 2_500, false)])?;
+    alice.put_blob_chunk(&chunk(5, 1_000))?;
+
+    // Purging a record's history gives its bytes back.
+    let shred = op(6, 10, true);
+    alice.push_ops(opus, octave, std::slice::from_ref(&shred))?;
+    assert!(
+        alice
+            .push_ops(opus, octave, &[op(7, 2_000, false)])
+            .is_err()
+    );
+    assert_eq!(alice.purge_record_ops(opus, octave, rec, shred.op_id)?, 1);
+    alice.push_ops(opus, octave, &[op(7, 2_000, false)])?;
+    assert_eq!(stored_ops()?, 2);
+
+    drop(alice);
+    echo.shutdown();
+    Ok(())
+}
+
+#[test]
+fn serve_refuses_a_persistent_database_without_a_key_file() -> Result<(), EchoError> {
+    use std::io::{BufRead, BufReader, Read};
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    let io_err = |e: std::io::Error| EchoError::Io(e.to_string());
+    let suffix = u64::from_be_bytes(random_array::<8>()?);
+    let db_path = std::env::temp_dir().join(format!("cantus_no_keys_{suffix:016x}.db"));
+    let _guard = TempDbGuard(db_path.clone());
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cantus-echo"))
+        .args(["serve", "--bind", "127.0.0.1:0", "--db"])
+        .arg(&db_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(io_err)?;
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(io_err)? {
+            break Some(status);
+        }
+        if started.elapsed() > Duration::from_secs(10) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let status = status.ok_or_else(|| {
+        EchoError::Protocol("serve kept running on a database without a key file".to_owned())
+    })?;
+    assert!(!status.success());
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        pipe.read_to_string(&mut stderr).map_err(io_err)?;
+    }
+    assert!(
+        stderr.contains("--keys"),
+        "unexpected error output: {stderr}"
+    );
+    assert!(!db_path.exists());
+
+    // An in-memory database still starts without a key file.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cantus-echo"))
+        .args(["serve", "--bind", "127.0.0.1:0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(io_err)?;
+    let mut line = String::new();
+    let read = child
+        .stdout
+        .take()
+        .map(|out| BufReader::new(out).read_line(&mut line));
+    let _ = child.kill();
+    let _ = child.wait();
+    read.transpose().map_err(io_err)?;
+    assert!(line.contains("listening on"), "unexpected output: {line}");
     Ok(())
 }

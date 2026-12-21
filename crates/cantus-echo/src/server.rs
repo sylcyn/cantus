@@ -31,7 +31,7 @@ use crate::error::EchoError;
 use crate::protocol::{
     EchoRequest, EchoResponse, EchoServerInfo, OctaveWatchEvent, TransportSecurity,
 };
-use crate::storage::EchoRelayStore;
+use crate::storage::{DEFAULT_USER_STORAGE_QUOTA_BYTES, EchoRelayStore};
 
 /// Handshake prologue separating `cantus-echo` connections from LAN P2P or other channels.
 pub const ECHO_CHANNEL_PROLOGUE: &[u8] = b"cantus.echo.v1";
@@ -43,6 +43,7 @@ const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 16;
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 5 * 60;
 const DEFAULT_HANDSHAKE_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_FRAME_TIMEOUT_SECS: u64 = 30;
+const DEFAULT_AUTH_TIMEOUT_SECS: u64 = 60;
 /// Largest frame accepted before the channel handshake completes (handshake messages are a few
 /// KiB), so an unauthenticated peer cannot make the server buffer a full-size frame.
 const MAX_HANDSHAKE_FRAME_LEN: usize = 64 * 1024;
@@ -263,6 +264,8 @@ pub struct EchoServerBuilder {
     idle_timeout: Duration,
     handshake_timeout: Duration,
     frame_timeout: Duration,
+    auth_timeout: Duration,
+    user_storage_quota: u64,
     registration_policy: RegistrationPolicy,
     allow_member_registration: bool,
 }
@@ -354,6 +357,8 @@ impl EchoServerBuilder {
         self.max_connections_per_ip = config.max_connections_per_ip.max(1);
         self.handshake_timeout = Duration::from_secs(config.handshake_timeout_secs.max(1));
         self.idle_timeout = Duration::from_secs(config.idle_timeout_secs.max(1));
+        self.auth_timeout = Duration::from_secs(config.auth_timeout_secs.max(1));
+        self.user_storage_quota = config.max_stored_bytes_per_user;
         self
     }
 
@@ -457,6 +462,26 @@ impl EchoServerBuilder {
         self
     }
 
+    /// Configures how long a connection has, once its handshake completes, to log in or resume a
+    /// session (defaults to 60 seconds). A connection still unauthenticated by then is closed
+    /// however active it is, so idle-looking traffic such as `ServerInfo` requests cannot hold
+    /// connection slots. Authenticated connections are limited by the idle timeout only. Not
+    /// applied when session authorization is disabled
+    /// ([`Self::allow_unauthenticated_relay_dev`]).
+    #[must_use]
+    pub const fn with_auth_timeout(mut self, timeout: Duration) -> Self {
+        self.auth_timeout = timeout;
+        self
+    }
+
+    /// Configures the most bytes of ops and blob chunks one user may have stored on the relay
+    /// (defaults to 1 GiB). A push that would exceed it fails and stores nothing.
+    #[must_use]
+    pub const fn with_user_storage_quota(mut self, max_bytes: u64) -> Self {
+        self.user_storage_quota = max_bytes;
+        self
+    }
+
     /// Lets an authenticated member register further users into their own `Octave` without an
     /// invite (`false` by default, so invites are the only way into an existing `Octave`). Even
     /// when enabled, the member must have logged in on the same connection within the last
@@ -486,7 +511,9 @@ impl EchoServerBuilder {
         };
 
         let clef_store = SqliteClefStore::from_shared(Arc::clone(&shared_conn))?;
-        let relay = Arc::new(EchoRelayStore::attach(&clef_store)?);
+        let relay = Arc::new(
+            EchoRelayStore::attach(&clef_store)?.with_user_storage_quota(self.user_storage_quota),
+        );
 
         let node_identity = match self.node_identity {
             Some(kp) => kp,
@@ -534,6 +561,7 @@ impl EchoServerBuilder {
             idle_timeout: self.idle_timeout,
             handshake_timeout: self.handshake_timeout,
             frame_timeout: self.frame_timeout,
+            auth_timeout: self.auth_timeout,
         });
 
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -686,6 +714,7 @@ struct EchoSharedState {
     idle_timeout: Duration,
     handshake_timeout: Duration,
     frame_timeout: Duration,
+    auth_timeout: Duration,
 }
 
 /// Derives the per-connection client tag that `ClefService` rate limits on from the TCP peer IP.
@@ -861,13 +890,24 @@ fn handle_connection(
 
     // Idle time is measured from the last complete request, not from the last byte received.
     let mut last_complete = Instant::now();
-    while let Some(req_frame) = read_frame_bounded(
-        &mut stream,
-        MAX_WIRE_FRAME_LEN,
-        last_complete + state.idle_timeout,
-        state.frame_timeout,
-        None,
-    )? {
+    // Until it authenticates, a connection is also closed at a fixed deadline however active it
+    // is, so cheap requests cannot hold connection slots indefinitely.
+    let auth_deadline = state
+        .require_session_auth
+        .then(|| last_complete + state.auth_timeout);
+    loop {
+        let unauthenticated_deadline = auth_deadline.filter(|_| conn.claims.is_none());
+        let idle_deadline = last_complete + state.idle_timeout;
+        let Some(req_frame) = read_frame_bounded(
+            &mut stream,
+            MAX_WIRE_FRAME_LEN,
+            unauthenticated_deadline.map_or(idle_deadline, |d| d.min(idle_deadline)),
+            state.frame_timeout,
+            unauthenticated_deadline,
+        )?
+        else {
+            break;
+        };
         let resp_frame = match channel.as_mut() {
             Some(session) => {
                 let plain_req = session.open_frame(&req_frame)?;
@@ -1069,7 +1109,8 @@ fn handle_sync_request(
             "unauthorized: op envelope opus/octave does not match push scope".to_owned(),
         );
     }
-    // Pushes and purges go to the relay directly so it knows which session user is acting.
+    // Pushes, blob uploads and purges go to the relay directly so it knows which session user
+    // is acting.
     let sync_resp = match sync_req {
         SyncWireRequest::PushOps { ops, .. } => {
             match state
@@ -1077,6 +1118,14 @@ fn handle_sync_request(
                 .push_ops_as(opus_id, octave_id, ops, session_user)
             {
                 Ok(acks) => SyncWireResponse::PushOpsAck { acks },
+                Err(err) => SyncWireResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
+        SyncWireRequest::PutBlobChunk { chunk } => {
+            match state.relay.put_blob_chunk_as(chunk, session_user) {
+                Ok(()) => SyncWireResponse::OkEmpty,
                 Err(err) => SyncWireResponse::Error {
                     message: err.to_string(),
                 },
@@ -1486,6 +1535,8 @@ impl EchoServer {
             idle_timeout: Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
             handshake_timeout: Duration::from_secs(DEFAULT_HANDSHAKE_TIMEOUT_SECS),
             frame_timeout: Duration::from_secs(DEFAULT_FRAME_TIMEOUT_SECS),
+            auth_timeout: Duration::from_secs(DEFAULT_AUTH_TIMEOUT_SECS),
+            user_storage_quota: DEFAULT_USER_STORAGE_QUOTA_BYTES,
             registration_policy: RegistrationPolicy::InviteOnly,
             allow_member_registration: false,
         }

@@ -69,6 +69,15 @@ const ACCOUNT_LOCKOUT_WINDOWS: u64 = 5;
 /// the default 2-minute challenge TTL), so filling the global challenge table needs hundreds of
 /// distinct clients. Deployments where every user shares one tag (reverse proxy / NAT) share it.
 const MAX_LOGIN_BEGINS_PER_CLIENT_WINDOW: u32 = 60;
+// Second-factor (TOTP code or recovery code) failures are counted per account in their own
+// bucket, whatever client tag they come from. Reaching this step already requires the password,
+// so the threshold is low and lockouts escalate (15 minutes, doubling per further failure, up to
+// a day), which keeps guessing a 6-digit code to a few attempts per day. The cost is that
+// someone who knows the password can lock the owner's second-factor step; the owner should then
+// change the password.
+const MAX_SECOND_FACTOR_FAILURES: u32 = 5;
+const SECOND_FACTOR_WINDOW_MS: u64 = 15 * 60 * 1_000;
+const MAX_SECOND_FACTOR_LOCKOUT_MS: u64 = 24 * 60 * 60 * 1_000;
 const TOTP_RECOVERY_CODE_CTX: &[u8] = b"cantus.clef.v1.totp-recovery-code\0";
 
 #[derive(Debug, Clone, Copy)]
@@ -261,14 +270,19 @@ struct AuthRateLimiter {
     account_buckets: RateBucketMap,
     /// Per-client login-begin budget (see `MAX_LOGIN_BEGINS_PER_CLIENT_WINDOW`).
     begin_budget: RateBucketMap,
+    /// Per-account second-factor failures across all clients (see `MAX_SECOND_FACTOR_FAILURES`).
+    second_factor_buckets: RateBucketMap,
 }
 
 impl AuthRateLimiter {
     const fn new(max_failures: u32, window_ms: u64) -> Self {
-        let begin_budget = if max_failures == 0 {
-            0
+        let (begin_budget, second_factor_failures) = if max_failures == 0 {
+            (0, 0)
         } else {
-            MAX_LOGIN_BEGINS_PER_CLIENT_WINDOW
+            (
+                MAX_LOGIN_BEGINS_PER_CLIENT_WINDOW,
+                MAX_SECOND_FACTOR_FAILURES,
+            )
         };
         let account_lockout_ms = window_ms.saturating_mul(ACCOUNT_LOCKOUT_WINDOWS);
         Self {
@@ -291,7 +305,32 @@ impl AuthRateLimiter {
                 account_lockout_ms,
             ),
             begin_budget: RateBucketMap::new(begin_budget, window_ms, window_ms, window_ms),
+            second_factor_buckets: RateBucketMap::new(
+                second_factor_failures,
+                SECOND_FACTOR_WINDOW_MS,
+                SECOND_FACTOR_WINDOW_MS,
+                MAX_SECOND_FACTOR_LOCKOUT_MS,
+            ),
         }
+    }
+
+    fn check_second_factor_allowed(&self, user_id: UserId, now_ms: u64) -> Result<(), ClefError> {
+        self.second_factor_buckets
+            .check_allowed(Self::user_key(user_id), now_ms)
+    }
+
+    /// Counts a failed TOTP or recovery code like any failed login, and in the per-account
+    /// second-factor bucket. That bucket is deliberately never reset by a successful login, so
+    /// the owner logging in does not refund an attacker's guesses.
+    fn record_second_factor_failure(
+        &self,
+        user_id: UserId,
+        client_tag: Option<&[u8]>,
+        now_ms: u64,
+    ) {
+        self.record_user_and_client_failure(user_id, client_tag, now_ms);
+        self.second_factor_buckets
+            .record_failure(Self::user_key(user_id), now_ms);
     }
 
     fn user_key(user_id: UserId) -> [u8; 32] {
@@ -776,6 +815,12 @@ impl<S: ClefStore> ClefService<S> {
     /// per-client threshold (`4x`) and the aggregate per-account ceiling across all clients
     /// (`10x`, flat lockout of 5 windows) are derived from it, and each client tag may issue at
     /// most 60 unauthenticated login begins per window.
+    ///
+    /// Failed TOTP or recovery codes are also limited per account, whatever client they come
+    /// from: 5 failures within 15 minutes lock the second-factor step for 15 minutes, doubling
+    /// with each further failure up to 24 hours. This limit does not depend on `window_ms` and is
+    /// disabled only together with the rest (`max_failures == 0`). Anyone who knows the password
+    /// can trigger it and so lock the owner's second-factor step.
     #[must_use]
     pub fn with_auth_rate_limit(mut self, max_failures: u32, window_ms: u64) -> Self {
         self.rate_limiter = AuthRateLimiter::new(max_failures, window_ms);
@@ -1269,9 +1314,13 @@ impl<S: ClefStore> ClefService<S> {
             .ok_or(ClefError::AuthenticationFailed)?;
 
         // Enforce TOTP MFA (or single-use hyphenated TOTP recovery code) if enabled on this user.
+        // Second-factor failures are limited per account across all clients (see
+        // `MAX_SECOND_FACTOR_FAILURES`).
         if let Some(totp_rec) = self.store.get_totp_credential(user.user_id)?
             && totp_rec.enabled
         {
+            self.rate_limiter
+                .check_second_factor_allowed(user.user_id, now_ms)?;
             if let Some(code) = proof.totp_code {
                 let secret = self.unseal_totp_secret(&user, &totp_rec)?;
                 let matched_step = match secret.verify_code(
@@ -1282,8 +1331,8 @@ impl<S: ClefStore> ClefService<S> {
                 ) {
                     Ok(step) => step,
                     Err(e) => {
-                        self.rate_limiter.record_user_and_client_failure(
-                            stored.user_id,
+                        self.rate_limiter.record_second_factor_failure(
+                            user.user_id,
                             client_tag,
                             now_ms,
                         );
@@ -1294,8 +1343,8 @@ impl<S: ClefStore> ClefService<S> {
                     .update_totp_last_step(user.user_id, matched_step)?;
             } else if let Some(ref raw_recovery_code) = proof.totp_recovery_code {
                 let Ok(parsed) = RecoveryCode::from_printable(raw_recovery_code) else {
-                    self.rate_limiter.record_user_and_client_failure(
-                        stored.user_id,
+                    self.rate_limiter.record_second_factor_failure(
+                        user.user_id,
                         client_tag,
                         now_ms,
                     );
@@ -1306,8 +1355,8 @@ impl<S: ClefStore> ClefService<S> {
                     .store
                     .consume_totp_recovery_code(user.user_id, &code_hash)?
                 {
-                    self.rate_limiter.record_user_and_client_failure(
-                        stored.user_id,
+                    self.rate_limiter.record_second_factor_failure(
+                        user.user_id,
                         client_tag,
                         now_ms,
                     );

@@ -17,6 +17,7 @@ use cantus_tonic::secret::zeroize_slice;
 use cantus_tonic::{OctaveId, OpusId, RecordId, SecretBytes};
 
 use crate::error::EchoError;
+use crate::storage::DEFAULT_USER_STORAGE_QUOTA_BYTES;
 
 const KEY_BUNDLE_MAGIC: &[u8; 4] = b"CNKB";
 const KEY_BUNDLE_VERSION_V1: u8 = 1;
@@ -147,7 +148,22 @@ impl EchoKeyBundle {
     }
 
     /// Unseals a passphrase-protected key bundle produced by [`Self::seal_with_passphrase`].
+    ///
+    /// The file must have been sealed with `Argon2id` parameters at least as strong as
+    /// [`Argon2Params::MIN_PRODUCTION`], so a key file sealed with fast test parameters is
+    /// refused. Use [`Self::unseal_with_passphrase_with_floor`] to accept weaker parameters.
     pub fn unseal_with_passphrase(sealed: &[u8], passphrase: &[u8]) -> Result<Self, EchoError> {
+        Self::unseal_with_passphrase_with_floor(sealed, passphrase, Argon2Params::MIN_PRODUCTION)
+    }
+
+    /// Like [`Self::unseal_with_passphrase`], but refuses only files sealed with `Argon2id`
+    /// parameters below `min_params`. Passing parameters below
+    /// [`Argon2Params::MIN_PRODUCTION`] is meant for tests only.
+    pub fn unseal_with_passphrase_with_floor(
+        sealed: &[u8],
+        passphrase: &[u8],
+        min_params: Argon2Params,
+    ) -> Result<Self, EchoError> {
         let mut dec = WireDecoder::new(sealed);
         if dec.read_bytes()? != SEALED_BUNDLE_MAGIC || dec.read_u8()? != SEALED_BUNDLE_VERSION {
             return Err(EchoError::Config("invalid sealed echo key file".to_owned()));
@@ -163,6 +179,13 @@ impl EchoKeyBundle {
         };
         let env = dec.read_bytes()?;
         dec.finish()?;
+        if params.meets_floor(min_params).is_err() {
+            return Err(EchoError::Config(
+                "echo key file is sealed with Argon2id parameters below the required minimum or \
+                 out of range (key files sealed by test builds are refused)"
+                    .to_owned(),
+            ));
+        }
 
         let kek_raw = derive_password_key(passphrase, &salt, params)?;
         let kek = EpochKey::from_bytes(KeyId::from_bytes(salt), 1, kek_raw)?;
@@ -179,14 +202,23 @@ impl EchoKeyBundle {
     }
 
     /// Loads an existing passphrase-sealed key file from `path`, or generates and persists one
-    /// if `path` does not exist yet. An existing file must be readable by its owner only.
+    /// sealed with `params` if `path` does not exist yet. An existing file must be readable by
+    /// its owner only, and sealed with `Argon2id` parameters at least as strong as
+    /// [`Argon2Params::MIN_PRODUCTION`]; only where `params` itself is weaker (tests) is the
+    /// floor lowered to `params`.
     pub fn load_or_create_sealed(
         path: &Path,
         passphrase: &[u8],
         params: Argon2Params,
     ) -> Result<Self, EchoError> {
         if let Some(mut bytes) = read_owner_only_key_file(path)? {
-            let bundle = Self::unseal_with_passphrase(&bytes, passphrase);
+            let production = Argon2Params::MIN_PRODUCTION;
+            let floor = Argon2Params {
+                memory_kib: params.memory_kib.min(production.memory_kib),
+                iterations: params.iterations.min(production.iterations),
+                lanes: params.lanes.min(production.lanes),
+            };
+            let bundle = Self::unseal_with_passphrase_with_floor(&bytes, passphrase, floor);
             zeroize_slice(&mut bytes);
             bundle
         } else {
@@ -350,7 +382,8 @@ pub struct EchoConfig {
     pub bind: String,
     /// Optional path to the persistent SQLite database (`None` = in-memory).
     pub db_path: Option<PathBuf>,
-    /// Optional path to the persistent echo key bundle (`None` = ephemeral keys).
+    /// Optional path to the persistent echo key bundle (`None` = ephemeral keys). `cantus-echo
+    /// serve` refuses to start with a `db_path` but no key file.
     pub key_file: Option<PathBuf>,
     /// Per-connection socket I/O timeout in seconds.
     pub io_timeout_secs: u64,
@@ -369,6 +402,11 @@ pub struct EchoConfig {
     pub handshake_timeout_secs: u64,
     /// Seconds a connection may stay open without completing a request.
     pub idle_timeout_secs: u64,
+    /// Seconds a connection has, after its handshake, to log in or resume a session before it
+    /// is closed however active it is.
+    pub auth_timeout_secs: u64,
+    /// Most bytes of ops and blob chunks one user may have stored on the relay.
+    pub max_stored_bytes_per_user: u64,
 }
 
 impl Default for EchoConfig {
@@ -385,6 +423,8 @@ impl Default for EchoConfig {
             max_connections_per_ip: 16,
             handshake_timeout_secs: 10,
             idle_timeout_secs: 5 * 60,
+            auth_timeout_secs: 60,
+            max_stored_bytes_per_user: DEFAULT_USER_STORAGE_QUOTA_BYTES,
         }
     }
 }
@@ -421,14 +461,18 @@ impl EchoConfig {
              allow_member_registration = {}\n\
              max_connections_per_ip = {}\n\
              handshake_timeout_secs = {}\n\
-             idle_timeout_secs = {}\n",
+             idle_timeout_secs = {}\n\
+             auth_timeout_secs = {}\n\
+             max_stored_bytes_per_user = {}\n",
             escape_toml_str(&self.bind),
             self.io_timeout_secs,
             self.allow_plaintext_dev,
             self.allow_member_registration,
             self.max_connections_per_ip,
             self.handshake_timeout_secs,
-            self.idle_timeout_secs
+            self.idle_timeout_secs,
+            self.auth_timeout_secs,
+            self.max_stored_bytes_per_user
         )
     }
 
@@ -440,6 +484,7 @@ impl EchoConfig {
     }
 
     /// Parses a `cantus-echo.toml` document string.
+    #[allow(clippy::too_many_lines)]
     pub fn from_toml_str(input: &str) -> Result<Self, EchoError> {
         let mut cfg = Self {
             db_path: None,
@@ -494,6 +539,12 @@ impl EchoConfig {
                 }
                 "idle_timeout_secs" => {
                     cfg.idle_timeout_secs = parse_toml_int(key, val, line_idx + 1)?;
+                }
+                "auth_timeout_secs" => {
+                    cfg.auth_timeout_secs = parse_toml_int(key, val, line_idx + 1)?;
+                }
+                "max_stored_bytes_per_user" => {
+                    cfg.max_stored_bytes_per_user = parse_toml_int(key, val, line_idx + 1)?;
                 }
                 "max_connections_per_ip" => {
                     cfg.max_connections_per_ip = parse_toml_int(key, val, line_idx + 1)?;
@@ -628,6 +679,8 @@ mod tests {
             max_connections_per_ip: 4,
             handshake_timeout_secs: 3,
             idle_timeout_secs: 90,
+            auth_timeout_secs: 20,
+            max_stored_bytes_per_user: 1_000_000,
         };
         let toml = cfg.to_toml_string();
         assert_eq!(EchoConfig::from_toml_str(&toml)?, cfg);
@@ -639,8 +692,10 @@ mod tests {
                 minimal.handshake_timeout_secs,
                 minimal.idle_timeout_secs,
                 minimal.allow_member_registration,
+                minimal.auth_timeout_secs,
+                minimal.max_stored_bytes_per_user,
             ),
-            (16, 10, 300, false)
+            (16, 10, 300, false, 60, 1 << 30)
         );
 
         let fast = Argon2Params {
@@ -650,7 +705,11 @@ mod tests {
         };
         let bundle = EchoKeyBundle::generate()?;
         let sealed = bundle.seal_with_passphrase(b"echo-admin-passphrase", fast)?;
-        let restored = EchoKeyBundle::unseal_with_passphrase(&sealed, b"echo-admin-passphrase")?;
+        let restored = EchoKeyBundle::unseal_with_passphrase_with_floor(
+            &sealed,
+            b"echo-admin-passphrase",
+            fast,
+        )?;
         assert_eq!(
             restored.node_identity.verifying_key(),
             bundle.node_identity.verifying_key()
@@ -668,7 +727,9 @@ mod tests {
             bundle.opaque_setup.server_public_key()
         );
         // Wrong passphrase fails closed.
-        assert!(EchoKeyBundle::unseal_with_passphrase(&sealed, b"wrong-pass").is_err());
+        assert!(
+            EchoKeyBundle::unseal_with_passphrase_with_floor(&sealed, b"wrong-pass", fast).is_err()
+        );
 
         // Persistent key file enforces atomic owner-only OS permissions on disk!
         let key_path =
@@ -700,6 +761,38 @@ mod tests {
             );
         }
         let _ = std::fs::remove_file(&key_path);
+        Ok(())
+    }
+
+    #[test]
+    fn key_file_sealed_with_test_parameters_is_refused_by_production_loads() -> Result<(), EchoError>
+    {
+        let fast = Argon2Params {
+            memory_kib: 1_024,
+            iterations: 1,
+            lanes: 1,
+        };
+        let pass = b"echo-admin-passphrase";
+        let sealed = EchoKeyBundle::generate()?.seal_with_passphrase(pass, fast)?;
+        assert!(matches!(
+            EchoKeyBundle::unseal_with_passphrase(&sealed, pass),
+            Err(EchoError::Config(_))
+        ));
+        EchoKeyBundle::unseal_with_passphrase_with_floor(&sealed, pass, fast)?;
+
+        // A key file written by a test build is refused when loaded with production parameters.
+        let key_path = std::env::temp_dir().join(format!(
+            "cantus_echo_weak_kdf_test_{}.keys",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&key_path);
+        EchoKeyBundle::load_or_create_sealed(&key_path, pass, fast)?;
+        let production_load =
+            EchoKeyBundle::load_or_create_sealed(&key_path, pass, Argon2Params::INTERACTIVE);
+        let test_load = EchoKeyBundle::load_or_create_sealed(&key_path, pass, fast);
+        let _ = std::fs::remove_file(&key_path);
+        assert!(matches!(production_load, Err(EchoError::Config(_))));
+        test_load?;
         Ok(())
     }
 

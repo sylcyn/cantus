@@ -55,6 +55,20 @@ fn cmd_init_config(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Without a key file the authority key, TOTP seal key and `OPAQUE` setup are regenerated on
+/// every start, which would silently break every login stored in a persistent database.
+fn require_key_file_for_persistent_db(cfg: &EchoConfig) -> Result<(), String> {
+    if let (Some(db), None) = (&cfg.db_path, &cfg.key_file) {
+        return Err(format!(
+            "the persistent database {} needs a persistent key file: pass --keys <path> (or set \
+             key_file in the config); without one every password, TOTP and recovery code login \
+             stops working after a restart",
+            db.display()
+        ));
+    }
+    Ok(())
+}
+
 fn cmd_serve(args: &[String]) -> Result<(), String> {
     let mut config_path: Option<PathBuf> = None;
     let mut bind_override: Option<String> = None;
@@ -116,6 +130,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     if let Some(plain) = allow_plaintext_dev {
         cfg.allow_plaintext_dev = plain;
     }
+    require_key_file_for_persistent_db(&cfg)?;
 
     let mut builder = EchoServer::builder().with_config(&cfg);
     if let Some(ref key_path) = cfg.key_file {

@@ -1620,6 +1620,90 @@ fn totp_enrollment_and_step_updates_are_atomic() -> Result<(), ClefError> {
     Ok(())
 }
 
+/// One password login from `ip` offering `code` as the TOTP code. The outer error is a failure
+/// before the second factor is checked; the inner result is the login outcome.
+fn totp_login_attempt<S: ClefStore>(
+    svc: &ClefService<S>,
+    lookup_hash: &[u8; 32],
+    password: &str,
+    ip: &[u8],
+    code: u32,
+    now_ms: u64,
+) -> Result<Result<(), ClefError>, ClefError> {
+    let (pending, ke1) = PendingPasswordLogin::start(password.as_bytes())?;
+    let ch = svc.begin_login_by_lookup_hash_for_client(
+        OpusId::DEFAULT,
+        lookup_hash,
+        &ke1,
+        Some(ip),
+        now_ms,
+    )?;
+    let (proof, _) = pending.finish_with_floor(&ch, Some(code), FAST_ARGON2)?;
+    Ok(svc
+        .finish_password_login_for_client(&proof, Some(ip), now_ms + 1)
+        .map(|_| ()))
+}
+
+#[test]
+fn second_factor_failures_lock_the_account_with_escalation_across_client_tags()
+-> Result<(), ClefError> {
+    const MINUTE_MS: u64 = 60_000;
+    let svc = build_service(MemoryClefStore::new())?;
+    let t0: u64 = 1_773_000_000_000;
+    let password = "Totp!Brute99#Ok";
+    let name = Username::parse("totp_brute")?;
+    let user = svc.register_user(&RegisterUserRequest::new(name.clone(), password), t0)?;
+    let secret = svc.enroll_totp(user.user_id)?;
+    let config = TotpConfig::default();
+    svc.confirm_totp(
+        user.user_id,
+        secret.generate_code(t0 / 1_000, config),
+        t0 / 1_000,
+    )?;
+    let lookup_hash = name.lookup_hash(OpusId::DEFAULT);
+    let right_code = |now_ms: u64| secret.generate_code(now_ms / 1_000, config);
+    // A code that no time step around `now_ms` produces.
+    let wrong_code = |now_ms: u64| {
+        let near: Vec<u32> = (0..9u64)
+            .map(|i| secret.generate_code(now_ms / 1_000 + i * 30 - 120, config))
+            .collect();
+        (0..10u32)
+            .find(|c| !near.contains(c))
+            .ok_or(ClefError::NotFound)
+    };
+    let attempt = |n: u64, code: u32, now_ms: u64| {
+        totp_login_attempt(&svc, &lookup_hash, password, &client_ip(n), code, now_ms)
+    };
+
+    // Five wrong codes, each from a different client, lock the second-factor step...
+    let t1 = t0 + MINUTE_MS;
+    for n in 1..=5 {
+        assert_eq!(
+            attempt(n, wrong_code(t1)?, t1)?,
+            Err(ClefError::InvalidTotpCode)
+        );
+    }
+    // ...for every client, even with the right code, and for longer than 5 minutes.
+    assert_eq!(attempt(6, right_code(t1), t1)?, Err(ClefError::RateLimited));
+    let t2 = t1 + 6 * MINUTE_MS;
+    assert_eq!(attempt(7, right_code(t2), t2)?, Err(ClefError::RateLimited));
+
+    // Once the lockout ends, a single further failure from yet another client locks again, for
+    // twice as long.
+    let t3 = t1 + 16 * MINUTE_MS;
+    assert_eq!(
+        attempt(8, wrong_code(t3)?, t3)?,
+        Err(ClefError::InvalidTotpCode)
+    );
+    let t4 = t3 + 29 * MINUTE_MS;
+    assert_eq!(attempt(9, right_code(t4), t4)?, Err(ClefError::RateLimited));
+
+    // After that lockout the owner logs in normally.
+    let t5 = t3 + 31 * MINUTE_MS;
+    assert_eq!(attempt(10, right_code(t5), t5)?, Ok(()));
+    Ok(())
+}
+
 #[test]
 fn unknown_passkey_credential_gets_an_indistinguishable_challenge() -> Result<(), ClefError> {
     let svc = build_service(MemoryClefStore::new())?;
