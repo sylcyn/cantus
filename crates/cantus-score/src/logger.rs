@@ -19,6 +19,8 @@ use crate::trace::{AuditTrace, AuditTraceBuilder, TraceContext, bound_trace_even
 struct StoredHead {
     tip: (u64, [u8; 32]),
     checkpoint_tip: (u64, [u8; 32]),
+    /// Timestamp of the newest stored entry (`0` when no entry is left in hot storage).
+    tip_timestamp_ms: u64,
 }
 
 /// Reads the head of `store` and verifies it before a logger continues the chain from it: the
@@ -59,6 +61,7 @@ fn verified_stored_head<H: HotAuditStore>(
         return Ok(StoredHead {
             tip: checkpoint_tip,
             checkpoint_tip,
+            tip_timestamp_ms: 0,
         });
     };
     verify_entry(last)?;
@@ -73,6 +76,7 @@ fn verified_stored_head<H: HotAuditStore>(
         return Ok(StoredHead {
             tip: checkpoint_tip,
             checkpoint_tip,
+            tip_timestamp_ms: last.timestamp_ms,
         });
     }
     let predecessor = match newest.get(1) {
@@ -91,6 +95,7 @@ fn verified_stored_head<H: HotAuditStore>(
     Ok(StoredHead {
         tip: (last.seq, last.entry_hash),
         checkpoint_tip,
+        tip_timestamp_ms: last.timestamp_ms,
     })
 }
 
@@ -111,7 +116,8 @@ pub struct ScoreLoggerBuilder {
     #[cfg(not(target_arch = "wasm32"))]
     async_sinks: Vec<Arc<AsyncAuditSink>>,
     retention: RetentionPolicy,
-    initial_tip: (u64, [u8; 32]),
+    /// `(seq, entry_hash, timestamp_ms)` of the entry the chain continues from.
+    initial_tip: (u64, [u8; 32], u64),
     trusted_signers: Vec<VerifyingKey>,
 }
 
@@ -194,7 +200,7 @@ impl ScoreLoggerBuilder {
         let head = verified_stored_head(store, self.opus_id, self.octave_id, |kid| {
             self.resolve_key(kid)
         })?;
-        self.initial_tip = head.tip;
+        self.initial_tip = (head.tip.0, head.tip.1, head.tip_timestamp_ms);
         Ok(self)
     }
 
@@ -252,7 +258,7 @@ impl ScoreLoggerBuilder {
                 expected.seq
             )));
         }
-        self.initial_tip = head.tip;
+        self.initial_tip = (head.tip.0, head.tip.1, head.tip_timestamp_ms);
         Ok(self)
     }
 
@@ -302,7 +308,8 @@ pub struct ScoreLogger {
     #[cfg(not(target_arch = "wasm32"))]
     async_sinks: Vec<Arc<AsyncAuditSink>>,
     retention: RetentionPolicy,
-    tip: Mutex<(u64, [u8; 32])>,
+    /// `(seq, entry_hash, timestamp_ms)` of the newest entry in the chain.
+    tip: Mutex<(u64, [u8; 32], u64)>,
     trusted_signers: Vec<VerifyingKey>,
 }
 
@@ -323,7 +330,7 @@ impl ScoreLogger {
             #[cfg(not(target_arch = "wasm32"))]
             async_sinks: Vec::new(),
             retention: RetentionPolicy::default(),
-            initial_tip: (0, [0u8; 32]),
+            initial_tip: (0, [0u8; 32], 0),
             trusted_signers: Vec::new(),
         }
     }
@@ -369,6 +376,11 @@ impl ScoreLogger {
     /// Logs an [`AuditEvent`] signed by the logger's default authority key, fanning out to all sinks.
     ///
     /// Returns `Ok(None)` when `event.severity < minimum_severity`.
+    ///
+    /// Recorded timestamps never decrease along the chain: when `now_ms` is earlier than the
+    /// previous entry's timestamp (for example after the system clock was set back), the entry
+    /// records the previous entry's timestamp instead. After resuming from a store whose entries
+    /// have all been compacted into cold bundles, the first new entry uses `now_ms` as given.
     pub fn log(
         &self,
         event: &AuditEvent,
@@ -512,12 +524,15 @@ impl ScoreLogger {
             .map_err(|_| ScoreError::Storage("logger tip lock poisoned".to_owned()))?;
         let next_seq = tip_guard.0.saturating_add(1);
         let prev_hash = tip_guard.1;
+        // Timestamps never decrease along the chain, so a clock set back cannot place an entry
+        // before its predecessor (retention orders and expires the archive by these timestamps).
+        let timestamp_ms = now_ms.max(tip_guard.2);
 
         let entry = SignedAuditEntry::create(
             next_seq,
             self.opus_id,
             self.octave_id,
-            now_ms,
+            timestamp_ms,
             prev_hash,
             event,
             self.encrypt_key.as_ref(),
@@ -542,7 +557,7 @@ impl ScoreLogger {
         // Advance the chain tip whenever zero sinks exist or at least one sink accepted `entry`
         // so subsequent events never fork or collide on `entry.seq` after a partial fan-out error.
         if self.sinks.is_empty() || succeeded_sinks > 0 {
-            *tip_guard = (entry.seq, entry.entry_hash);
+            *tip_guard = (entry.seq, entry.entry_hash, entry.timestamp_ms);
         }
         drop(tip_guard);
         if let Some(err) = first_err {

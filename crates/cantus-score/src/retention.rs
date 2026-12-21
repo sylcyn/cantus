@@ -1,6 +1,8 @@
 //! Tiered retention & compaction policy (`Hot -> Weekly/Monthly Cold Bundles -> Hard Expiry`
 //! plus opt-in signed range thinning) for `cantus-score`.
 
+use std::collections::BTreeMap;
+
 use cantus_fermata::{KeyId, SigningKeyPair, VerifyingKey};
 use cantus_tonic::secret::ct_eq;
 use cantus_tonic::{OctaveId, OpusId};
@@ -253,6 +255,7 @@ pub fn execute_retention_with_keys<H: HotAuditStore, C: ColdBundleStore>(
     report.rejected_bundles = loaded.rejected;
     report.unreadable_bundles = loaded.unreadable;
     let mut bundles = loaded.bundles;
+    bundles.sort_by_key(|b| b.from_seq);
 
     // 1. Collect contiguous prefix of hot entries strictly older than `min_hot_age_days`.
     //    Verify the hot chain against the existing checkpoint BEFORE bundling or signing a new
@@ -338,10 +341,12 @@ pub fn execute_retention_with_keys<H: HotAuditStore, C: ColdBundleStore>(
 
     // 2. Hard expiry: only verified bundles are considered, and their age is read from the
     //    signed entries, so nothing is deleted on the strength of an unauthenticated header.
+    //    Only the oldest part of the archive expires: expiry stops at the first bundle that is
+    //    still within retention, so out-of-order timestamps can never open a gap mid-chain.
     let expiry_cutoff = now_ms.saturating_sub(u64::from(policy.max_retention_days) * MS_PER_DAY);
     let mut surviving = Vec::new();
     for b in bundles {
-        if b.newest_timestamp_ms() < expiry_cutoff {
+        if surviving.is_empty() && b.newest_timestamp_ms() < expiry_cutoff {
             cold.delete_bundle(b.bundle_hash)?;
             report.expired_bundles += 1;
         } else {
@@ -351,12 +356,21 @@ pub fn execute_retention_with_keys<H: HotAuditStore, C: ColdBundleStore>(
 
     // 3. Opt-in signed thinning: thin alternate aged cold bundles while preserving signed
     //    `PrunedRangeSummary` attestations so chain verifiers distinguish policy thinning from tampering.
+    //    Bundles are grouped by their first entry's timestamp into fixed cells of two windows;
+    //    the window of each cell's first bundle in chain order is kept and other windows in that
+    //    cell are thinned.
+    //    The choice depends only on the bundles' own timestamps, so repeating a run with the
+    //    same policy never thins further.
     let mut remaining = Vec::with_capacity(surviving.len());
     let thin = policy.allow_signed_range_thinning && surviving.len() >= 3;
     let thin_cutoff =
         now_ms.saturating_sub(u64::from(policy.min_hot_age_days.saturating_mul(2)) * MS_PER_DAY);
-    for (idx, b) in surviving.into_iter().enumerate() {
-        if thin && idx % 2 == 1 && b.newest_timestamp_ms() < thin_cutoff {
+    let mut kept_window_per_cell = BTreeMap::new();
+    for b in surviving {
+        let start_ms = b.entries.first().map_or(0, |e| e.timestamp_ms);
+        let window = start_ms / window_ms;
+        let kept_window = *kept_window_per_cell.entry(window / 2).or_insert(window);
+        if thin && window != kept_window && b.newest_timestamp_ms() < thin_cutoff {
             let summary = PrunedRangeSummary::from_bundle_with(&b, now_ms, signer, resolve)?;
             hot.save_pruned_summary(&summary)?;
             cold.delete_bundle(b.bundle_hash)?;

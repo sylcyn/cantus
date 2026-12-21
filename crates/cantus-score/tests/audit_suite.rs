@@ -1982,3 +1982,116 @@ fn trace_context_has_a_fixed_validated_byte_encoding() -> Result<(), ScoreError>
     assert!(nil.to_bytes().is_err());
     Ok(())
 }
+
+#[test]
+fn logged_timestamps_never_go_backwards_after_a_clock_reset() -> Result<(), ScoreError> {
+    let opus = OpusId::DEFAULT;
+    let octave = OctaveId::DEFAULT;
+    let hot = Arc::new(MemoryAuditSink::new());
+    let logger = ScoreLogger::builder(opus, octave, seeded_signer(5)?)
+        .allow_plaintext_opt_in()
+        .write_to(Arc::clone(&hot) as Arc<dyn AuditSink>)
+        .build()?;
+    let _ = logger.info("before.reset", 100 * DAY_MS)?;
+    let reset = logger
+        .info("after.reset", 1_000)?
+        .ok_or(ScoreError::InvalidEncoding)?;
+    assert_eq!(reset.timestamp_ms, 100 * DAY_MS);
+    let later = logger
+        .info("clock.fixed", 101 * DAY_MS)?
+        .ok_or(ScoreError::InvalidEncoding)?;
+    assert_eq!(later.timestamp_ms, 101 * DAY_MS);
+
+    // A resumed logger continues from the stored entry's timestamp.
+    let resumed = ScoreLogger::builder(opus, octave, seeded_signer(5)?)
+        .allow_plaintext_opt_in()
+        .write_to(Arc::clone(&hot) as Arc<dyn AuditSink>)
+        .resume_from(hot.as_ref())?
+        .build()?;
+    let after_resume = resumed
+        .info("after.resume", 2_000)?
+        .ok_or(ScoreError::InvalidEncoding)?;
+    assert_eq!(after_resume.timestamp_ms, 101 * DAY_MS);
+
+    let vk = logger.verifying_key();
+    let entries = hot.list_entries(opus, octave)?;
+    let tip = verify_audit_chain(&entries, None, &[], |kid| {
+        (kid == vk.key_id()).then_some(vk)
+    })?;
+    assert_eq!(tip.tip_seq, 4);
+    Ok(())
+}
+
+#[test]
+fn hard_expiry_only_removes_the_oldest_part_of_the_archive() -> Result<(), ScoreError> {
+    let opus = OpusId::DEFAULT;
+    let octave = OctaveId::DEFAULT;
+    let signer = seeded_signer(6)?;
+    let hot = MemoryAuditSink::new();
+    let cold = MemoryColdBundleStore::new();
+    // Entries 3 and 4 were recorded while the clock read 1970, so they form their own window.
+    for entry in plain_chain(
+        &signer,
+        &[
+            100 * DAY_MS,
+            100 * DAY_MS + 1,
+            1_000,
+            2_000,
+            101 * DAY_MS,
+            101 * DAY_MS + 1,
+        ],
+    )? {
+        hot.write_entry(&entry)?;
+    }
+    let report = cantus_score::execute_retention(
+        daily_policy(30),
+        opus,
+        octave,
+        &hot,
+        &cold,
+        &signer,
+        110 * DAY_MS,
+    )?;
+    assert_eq!(report.created_bundles, 3);
+    assert_eq!(report.expired_bundles, 0);
+    assert_eq!(report.cold_continuity_error, None);
+    assert_eq!(cold.list_bundles(opus, octave)?.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn repeated_signed_thinning_with_the_same_policy_removes_nothing_more() -> Result<(), ScoreError> {
+    let opus = OpusId::DEFAULT;
+    let octave = OctaveId::DEFAULT;
+    let signer = seeded_signer(7)?;
+    let policy = RetentionPolicy::builder()
+        .min_hot_age_days(1)
+        .bundle_window_days(1)
+        .max_retention_days(365)
+        .allow_signed_range_thinning(true)
+        .build();
+    let hot = MemoryAuditSink::new();
+    let cold = MemoryColdBundleStore::new();
+    let days: Vec<u64> = (1..=20).map(|day| day * DAY_MS).collect();
+    for entry in plain_chain(&signer, &days)? {
+        hot.write_entry(&entry)?;
+    }
+    let run = |day: u64| {
+        cantus_score::execute_retention(policy, opus, octave, &hot, &cold, &signer, day * DAY_MS)
+    };
+
+    let first = run(30)?;
+    assert_eq!(first.created_bundles, 20);
+    assert_ne!(first.thinned_bundles, 0);
+    assert_eq!(first.cold_continuity_error, None);
+    let kept = cold.list_bundles(opus, octave)?.len();
+    assert_eq!(kept + first.thinned_bundles, 20);
+
+    for day in 31..36 {
+        let again = run(day)?;
+        assert_eq!(again.thinned_bundles, 0);
+        assert_eq!(again.cold_continuity_error, None);
+        assert_eq!(cold.list_bundles(opus, octave)?.len(), kept);
+    }
+    Ok(())
+}
