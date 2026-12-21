@@ -1,2 +1,10 @@
 [target.wasm32-unknown-unknown]
 rustflags = ['--cfg', 'getrandom_backend="custom"']
+
+# Link the C runtime statically so cantus_ffi.dll and cantus-echo.exe never look up
+# VCRUNTIME140.dll through the DLL search order (current directory, PATH).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
