@@ -8,7 +8,7 @@
 //!   [`SyncTransport`] with **zero broker or internet connectivity**.
 
 use std::collections::BTreeSet;
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -328,6 +328,9 @@ impl LanPeerNodeBuilder {
         }
         let listener = TcpListener::bind(&self.bind_addr)
             .map_err(|e| CadenceError::Transport(format!("LanPeerNode bind failed: {e}")))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| CadenceError::Transport(e.to_string()))?;
         let local_addr = listener
             .local_addr()
             .map_err(|e| CadenceError::Transport(format!("local_addr failed: {e}")))?;
@@ -345,13 +348,27 @@ impl LanPeerNodeBuilder {
         let thread_hub = Arc::clone(&hub);
         let thread_shutdown = Arc::clone(&shutdown);
         let accept_thread = thread::spawn(move || {
-            for incoming in listener.incoming() {
+            // Shutdown must work even when the OS denies loopback connections.
+            while !thread_shutdown.load(Ordering::Acquire) {
+                let stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(e) => {
+                        let delay = if e.kind() == std::io::ErrorKind::WouldBlock {
+                            10
+                        } else {
+                            50
+                        };
+                        thread::park_timeout(Duration::from_millis(delay));
+                        continue;
+                    }
+                };
                 if thread_shutdown.load(Ordering::Acquire) {
                     break;
                 }
-                let Ok(stream) = incoming else {
+                // Accepted sockets can inherit nonblocking mode on Windows.
+                if stream.set_nonblocking(false).is_err() {
                     continue;
-                };
+                }
                 if active_conns.fetch_add(1, Ordering::AcqRel) >= max_conns {
                     active_conns.fetch_sub(1, Ordering::AcqRel);
                     drop(stream);
@@ -475,15 +492,9 @@ impl LanPeerNode {
 
     /// Gracefully stops the listener thread.
     pub fn shutdown(&mut self) {
-        if !self.shutdown.swap(true, Ordering::AcqRel) {
-            let wake_ip = match self.local_addr.ip() {
-                IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-                other => other,
-            };
-            let _ = TcpStream::connect(SocketAddr::new(wake_ip, self.local_addr.port()));
-        }
+        self.shutdown.store(true, Ordering::Release);
         if let Some(handle) = self.accept_thread.take() {
+            handle.thread().unpark();
             let _ = handle.join();
         }
     }

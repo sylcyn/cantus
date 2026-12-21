@@ -13,6 +13,25 @@ use cantus_cadence::{
 use cantus_fermata::{EpochKey, SigningKeyPair};
 use cantus_tonic::UserId;
 
+#[test]
+fn idle_lan_shutdown_does_not_require_a_client() -> Result<(), CadenceError> {
+    let identity = SigningKeyPair::generate()?;
+    let mut node = LanPeerNode::builder(OpusId::DEFAULT, OctaveId::DEFAULT, identity)
+        .bind("127.0.0.1:0")
+        .allow_peer(SigningKeyPair::generate()?.verifying_key())
+        .start()?;
+    std::thread::sleep(Duration::from_millis(30));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        node.shutdown();
+        node.shutdown();
+        let _ = tx.send(());
+    });
+    assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
+    assert!(worker.join().is_ok());
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 #[test]
 fn offline_lan_blinded_discovery_and_direct_p2p_sync_without_broker() -> Result<(), CadenceError> {

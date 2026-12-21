@@ -30,6 +30,22 @@ const FAST_ARGON2: Argon2Params = Argon2Params {
 
 struct TempDbGuard(std::path::PathBuf);
 
+#[test]
+fn idle_echo_shutdown_does_not_require_a_client() -> Result<(), EchoError> {
+    let mut server = EchoServer::builder().start()?;
+    let shutdown = server.shutdown_handle();
+    std::thread::sleep(Duration::from_millis(30));
+    shutdown.trigger();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !server.accept_loop_finished() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(server.accept_loop_finished());
+    server.shutdown();
+    server.shutdown();
+    Ok(())
+}
+
 impl Drop for TempDbGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
@@ -103,10 +119,14 @@ fn live_tcp_echo_blind_auth_sync_presence_blobs_and_zero_plaintext_on_disk() -> 
         .connect_to(echo.local_addr())
         .expect_server_key(wrong_key)
         .connect();
-    assert!(matches!(
-        mitm_attempt,
-        Err(EchoError::Fermata(FermataError::HandshakeFailed))
-    ));
+    assert!(
+        matches!(
+            mitm_attempt,
+            Err(EchoError::Fermata(FermataError::HandshakeFailed))
+        ),
+        "expected a pinned-key handshake failure, got {:?}",
+        mitm_attempt.err()
+    );
 
     // 3. Connect two live client devices over mutually authenticated FermataChannel TCP.
     let laptop_client = EchoClient::builder()

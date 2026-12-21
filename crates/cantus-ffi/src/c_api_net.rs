@@ -606,6 +606,12 @@ mod tests {
         out
     }
 
+    fn connection_error() -> String {
+        let mut error = CantusBuffer::empty();
+        assert_eq!(crate::c_api::cantus_last_error(&raw mut error), 0);
+        String::from_utf8_lossy(&take_buf(error)).into_owned()
+    }
+
     #[test]
     fn c_abi_live_tcp_echo_sync_works_end_to_end() {
         // Open self-registration refuses the default workspace, so use a fresh one.
@@ -641,7 +647,9 @@ mod tests {
                 node_vk.as_ptr(),
                 &raw mut client_a,
             ),
-            0
+            0,
+            "Echo connect failed: {}",
+            connection_error()
         );
         let mut client_b: CantusHandle = 0;
         assert_eq!(
@@ -964,7 +972,9 @@ mod tests {
         let (mut ctrl_cli, mut todo_cli, mut contacts_cli) = (0u64, 0u64, 0u64);
         assert_eq!(
             cantus_ipc_client_connect(ctrl_desc.as_ptr(), ctrl_desc.len(), &raw mut ctrl_cli),
-            0
+            0,
+            "IPC connect failed: {}",
+            connection_error()
         );
         assert_eq!(
             cantus_ipc_client_connect(todo_desc.as_ptr(), todo_desc.len(), &raw mut todo_cli),

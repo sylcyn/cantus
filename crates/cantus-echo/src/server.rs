@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -539,6 +539,9 @@ impl EchoServerBuilder {
 
         let listener = TcpListener::bind(&self.bind_addr)
             .map_err(|e| EchoError::Io(format!("failed to bind {}: {e}", self.bind_addr)))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| EchoError::Io(e.to_string()))?;
         let local_addr = listener
             .local_addr()
             .map_err(|e| EchoError::Io(format!("local_addr failed: {e}")))?;
@@ -576,15 +579,27 @@ impl EchoServerBuilder {
         let accept_thread = thread::Builder::new()
             .name("cantus-echo-accept".to_owned())
             .spawn(move || {
-                for incoming in listener.incoming() {
+                // Shutdown must work even when the OS denies loopback connections.
+                while !loop_shutdown.load(Ordering::Acquire) {
+                    let stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(e) => {
+                            let delay = if e.kind() == std::io::ErrorKind::WouldBlock {
+                                10
+                            } else {
+                                50
+                            };
+                            thread::park_timeout(Duration::from_millis(delay));
+                            continue;
+                        }
+                    };
                     if loop_shutdown.load(Ordering::Acquire) {
                         break;
                     }
-                    let Ok(stream) = incoming else {
-                        // E.g. out of file descriptors: back off instead of spinning.
-                        thread::sleep(Duration::from_millis(50));
+                    // Accepted sockets can inherit nonblocking mode on Windows.
+                    if stream.set_nonblocking(false).is_err() {
                         continue;
-                    };
+                    }
                     if active_conns.fetch_add(1, Ordering::AcqRel) >= max_conns {
                         active_conns.fetch_sub(1, Ordering::AcqRel);
                         drop(stream);
@@ -1481,23 +1496,19 @@ fn dispatch_echo_bytes(
 /// Cloneable handle allowing external threads or OS signal hooks to trigger graceful shutdown.
 #[derive(Clone)]
 pub struct EchoShutdownHandle {
-    local_addr: SocketAddr,
+    accept_thread: Option<thread::Thread>,
     shutdown: Arc<AtomicBool>,
     watch_hub: Arc<OctaveWatchHub>,
 }
 
 impl EchoShutdownHandle {
-    /// Signals the echo accept loop to exit cleanly and wakes the listening socket and any
+    /// Signals the echo accept loop to exit cleanly and wakes the listener thread and any
     /// waiting `WatchOctave` clients.
     pub fn trigger(&self) {
         self.watch_hub.close();
-        if !self.shutdown.swap(true, Ordering::AcqRel) {
-            let wake_ip = match self.local_addr.ip() {
-                IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-                IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
-                other => other,
-            };
-            let _ = TcpStream::connect(SocketAddr::new(wake_ip, self.local_addr.port()));
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(thread) = &self.accept_thread {
+            thread.unpark();
         }
     }
 
@@ -1616,7 +1627,7 @@ impl EchoServer {
     /// Returns a cloneable [`EchoShutdownHandle`] for triggering graceful shutdown asynchronously.
     pub fn shutdown_handle(&self) -> EchoShutdownHandle {
         EchoShutdownHandle {
-            local_addr: self.local_addr,
+            accept_thread: self.accept_thread.as_ref().map(|h| h.thread().clone()),
             shutdown: Arc::clone(&self.shutdown),
             watch_hub: Arc::clone(&self.watch_hub),
         }
