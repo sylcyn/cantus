@@ -19,16 +19,18 @@ static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn sibling_temp_path(target: &Path, attempt: u32) -> PathBuf {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let stem = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("cantus");
     let pid = std::process::id();
     let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
-    parent.join(format!(".{stem}.cantus-tmp-{pid}-{seq}-{nanos}-{attempt}"))
+    // Do not repeat a potentially long bundle name in the temporary component.
+    // Keep the sibling distinct even if the caller uses this naming scheme.
+    let mut tmp = parent.join(format!(".cantus-tmp-{pid}-{seq}-{nanos}-{attempt}"));
+    if tmp == target {
+        tmp.set_extension("tmp");
+    }
+    tmp
 }
 
 /// Atomically writes `bytes` to `path` with strict owner-only OS permissions:
@@ -655,6 +657,20 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_destination_keeps_a_short_sibling_name() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("cantus-path-{}", std::process::id()));
+        let path = dir.join("x".repeat(110));
+        let tmp = sibling_temp_path(&path, 0);
+        assert_eq!(path.parent(), tmp.parent());
+        assert!(tmp.as_os_str().len() < path.as_os_str().len());
+        write_owner_only_file(&path, b"one")?;
+        write_owner_only_file(&path, b"two")?;
+        assert_eq!(std::fs::read(&path)?, b"two");
+        std::fs::remove_file(path)?;
+        std::fs::remove_dir(dir)
+    }
 
     #[test]
     fn write_owner_only_file_creates_and_enforces_strict_owner_permissions() -> io::Result<()> {
