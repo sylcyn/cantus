@@ -182,9 +182,10 @@ pub struct CadenceEngine<S: CadenceStore> {
     push_errors: Vec<QuarantinedOp>,
     purge_attempts: BTreeMap<RecordId, PurgeBackoff>,
     last_purge_errors: Vec<(RecordId, String)>,
-    /// Field values of each record as last handed to the app as a typed entity (or last saved
-    /// from one), so an entity save only writes what the caller changed since then.
-    entity_baselines: Mutex<BTreeMap<RecordId, BTreeMap<String, FieldValue>>>,
+    /// The last few field-value sets of each record handed to the app as a typed entity (or
+    /// saved from one), oldest first, so an entity save only writes what the caller changed
+    /// since the version it was loaded from, even when a newer version was loaded meanwhile.
+    entity_baselines: Mutex<BTreeMap<RecordId, Vec<BTreeMap<String, FieldValue>>>>,
 }
 
 impl<S: CadenceStore> CadenceEngine<S> {
@@ -297,6 +298,67 @@ impl<S: CadenceStore> CadenceEngine<S> {
                 remote_cutoff_seq,
             },
         );
+    }
+
+    /// Returns the stored re-pull position for `cursor_key` (`0` = none), first rewinding
+    /// `cursor` to it and clearing it when the keyring changed since it was recorded.
+    fn rewind_for_new_keys(
+        &self,
+        cursor_key: &str,
+        keyring: u64,
+        cursor: &mut u64,
+    ) -> Result<u64, CadenceError> {
+        let refetch_from = self
+            .store
+            .get_sync_cursor(&format!("{cursor_key}#refetch"))?;
+        if refetch_from == 0
+            || self
+                .store
+                .get_sync_cursor(&format!("{cursor_key}#refetch-keys"))?
+                == keyring
+        {
+            return Ok(refetch_from);
+        }
+        *cursor = (*cursor).min(refetch_from - 1);
+        self.set_refetch_mark(cursor_key, keyring, 0)?;
+        Ok(0)
+    }
+
+    /// Records `seq` as the relay position to pull again from once the keyring is no longer
+    /// `keyring` (`seq == 0` clears it).
+    fn set_refetch_mark(
+        &self,
+        cursor_key: &str,
+        keyring: u64,
+        seq: u64,
+    ) -> Result<(), CadenceError> {
+        self.store.set_sync_cursor(
+            &format!("{cursor_key}#refetch-keys"),
+            self.opus_id,
+            self.octave_id,
+            keyring,
+        )?;
+        self.store.set_sync_cursor(
+            &format!("{cursor_key}#refetch"),
+            self.opus_id,
+            self.octave_id,
+            seq,
+        )
+    }
+
+    /// Identifies the set of keys (and protocol versions) able to open remote ops: when it
+    /// changes, ops deferred under the old set may now open.
+    fn keyring_fingerprint(&self, epoch_key: &EpochKey) -> u64 {
+        let mut ids = Vec::with_capacity(32 + 16 * (self.historical_keys.len() + 1));
+        ids.extend_from_slice(env!("CARGO_PKG_VERSION").as_bytes());
+        ids.extend_from_slice(epoch_key.key_id().as_bytes());
+        for id in self.historical_keys.keys() {
+            ids.extend_from_slice(id.as_bytes());
+        }
+        let digest = cantus_fermata::blake3_hash(&ids);
+        let mut out = [0u8; 8];
+        out.copy_from_slice(&digest[..8]);
+        u64::from_le_bytes(out)
     }
 
     /// Returns the `KeyId`s of all registered historical epoch keys in this engine's keyring.
@@ -459,32 +521,44 @@ impl<S: CadenceStore> CadenceEngine<S> {
         let fields = rec
             .fields
             .iter()
-            .map(|(name, cell)| (name.clone(), cell.value.clone()));
-        self.update_entity_baseline(rec.record_id, fields, true);
+            .map(|(name, cell)| (name.clone(), cell.value.clone()))
+            .collect();
+        self.remember_entity_baseline(rec.record_id, fields);
         Ok(entity)
     }
 
-    /// Returns the field values of `record_id` as last loaded or saved as a typed entity.
+    /// Returns the remembered version of `record_id` with the lowest `distance` to what the
+    /// caller is saving (the newest on a tie): the version that caller most plausibly loaded.
     pub(crate) fn entity_baseline(
         &self,
         record_id: RecordId,
+        distance: impl Fn(&BTreeMap<String, FieldValue>) -> usize,
     ) -> Option<BTreeMap<String, FieldValue>> {
-        self.entity_baselines.lock().ok()?.get(&record_id).cloned()
+        let baselines = self.entity_baselines.lock().ok()?;
+        baselines
+            .get(&record_id)?
+            .iter()
+            .rev()
+            .min_by_key(|fields| distance(fields))
+            .cloned()
     }
 
-    /// Merges `fields` into the baseline of `record_id` (`replace` discards the previous one).
-    pub(crate) fn update_entity_baseline(
+    /// Records `fields` as the newest loaded version of `record_id`.
+    // ponytail: fixed window; a handle older than the last few loads of its record falls back
+    // to the closest remembered version.
+    pub(crate) fn remember_entity_baseline(
         &self,
         record_id: RecordId,
-        fields: impl IntoIterator<Item = (String, FieldValue)>,
-        replace: bool,
+        fields: BTreeMap<String, FieldValue>,
     ) {
+        const MAX_VERSIONS_PER_RECORD: usize = 8;
         if let Ok(mut baselines) = self.entity_baselines.lock() {
-            let entry = baselines.entry(record_id).or_default();
-            if replace {
-                entry.clear();
+            let versions = baselines.entry(record_id).or_default();
+            versions.retain(|v| *v != fields);
+            if versions.len() >= MAX_VERSIONS_PER_RECORD {
+                versions.remove(0);
             }
-            entry.extend(fields);
+            versions.push(fields);
         }
     }
 
@@ -1226,6 +1300,10 @@ impl<S: CadenceStore> CadenceEngine<S> {
         //    failures of this device (storage, transport) propagate. The cursor never advances
         //    past an op that was neither applied, rejected, nor durably quarantined.
         let mut cursor = self.store.get_sync_cursor(cursor_key)?;
+        // Ops nobody can open yet sit in a bounded, evictable quarantine. Their earliest relay
+        // position is also kept, so any evicted one is pulled again once the keys change.
+        let keyring = self.keyring_fingerprint(epoch_key);
+        let mut refetch_from = self.rewind_for_new_keys(cursor_key, keyring, &mut cursor)?;
         let mut applied_remote_ops = self.retry_quarantined_ops(epoch_key, now_ms)?;
         let failed_quarantine_retries = self.quarantine_retry_errors.len();
         let mut quarantined_ops = 0usize;
@@ -1263,6 +1341,13 @@ impl<S: CadenceStore> CadenceEngine<S> {
                             self.record_rejected_op(&env, err.to_string());
                         }
                         RemoteOpVerdict::Quarantine { evictable } => {
+                            if let Some(seq) = env.server_seq.filter(|&seq| {
+                                evictable && seq > 0 && (refetch_from == 0 || seq < refetch_from)
+                            }) {
+                                // Durable before the cursor can move past this op.
+                                self.set_refetch_mark(cursor_key, keyring, seq)?;
+                                refetch_from = seq;
+                            }
                             if !self.record_quarantined_op(&env, &err, evictable, now_ms)? {
                                 // Quarantine is at capacity: stop BEFORE this op so it is pulled
                                 // again once the app frees space, instead of silently losing it.

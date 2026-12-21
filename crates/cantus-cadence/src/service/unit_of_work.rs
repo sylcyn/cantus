@@ -231,7 +231,7 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
         // an `Err` here would restore `pending` and make a retry emit duplicate ops.
         self.engine.prune_in_memory_quarantine_for_records(&purges);
         for (record_id, fields) in baselines {
-            self.engine.update_entity_baseline(record_id, fields, false);
+            self.engine.remember_entity_baseline(record_id, fields);
         }
         self.engine.forget_entity_baselines(&purges);
 
@@ -327,18 +327,37 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
         }
     }
 
-    /// Returns what the entity for `record_id` held when it was last loaded or saved, including
-    /// saves staged earlier in this batch.
+    /// Returns what the entity being saved held when it was loaded (or saved earlier in this
+    /// batch): of the record's remembered versions, the one closest to `writes`.
     fn entity_baseline(
         &self,
         record_id: RecordId,
+        writes: &[EntityFieldWrite],
         staged_updates: &BaselineUpdates,
     ) -> BTreeMap<String, FieldValue> {
-        let mut baseline = self.engine.entity_baseline(record_id).unwrap_or_default();
-        if let Some(updates) = staged_updates.get(&record_id) {
-            baseline.extend(updates.iter().map(|(k, v)| (k.clone(), v.clone())));
+        if let Some(staged) = staged_updates.get(&record_id) {
+            return staged.clone();
         }
-        baseline
+        self.engine
+            .entity_baseline(record_id, |version| {
+                writes
+                    .iter()
+                    .map(|write| match write {
+                        EntityFieldWrite::Scalar { field, value, .. } => {
+                            usize::from(version.get(field) != Some(value))
+                        }
+                        EntityFieldWrite::CollaborativeText { field, text } => {
+                            match version.get(field) {
+                                Some(FieldValue::CollaborativeText(crdt)) => {
+                                    text_distance(&crdt.render_string(), text)
+                                }
+                                _ => text.chars().count(),
+                            }
+                        }
+                    })
+                    .fold(0usize, usize::saturating_add)
+            })
+            .unwrap_or_default()
     }
 
     fn stage_field_writes(
@@ -355,8 +374,12 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
             return Err(CadenceError::RecordShredded);
         }
         let baseline = baselines.as_deref().map_or_else(BTreeMap::new, |updates| {
-            self.entity_baseline(record_id, updates)
+            self.entity_baseline(record_id, writes, updates)
         });
+        if let Some(updates) = baselines.as_deref_mut() {
+            // Later writes in this batch overlay the version this save started from.
+            updates.entry(record_id).or_insert_with(|| baseline.clone());
+        }
 
         let mut state_opt = existing_opt;
         let mut last_hlc: Option<Hlc> = None;
@@ -602,4 +625,18 @@ fn merge_staged_record(
             },
         );
     }
+}
+
+/// Characters outside the common prefix and suffix of `a` and `b`: a cheap stand-in for edit
+/// distance when picking which loaded version an edited text came from.
+fn text_distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let suffix = a[prefix..]
+        .iter()
+        .rev()
+        .zip(b[prefix..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    a.len() + b.len() - 2 * (prefix + suffix)
 }

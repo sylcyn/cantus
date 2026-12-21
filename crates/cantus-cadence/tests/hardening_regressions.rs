@@ -750,7 +750,9 @@ fn persisted_quarantine_recovers_after_key_rotation_clock_catchup_and_sqlite_res
 
     assert_eq!(receiver.persisted_quarantined_ops()?.len(), 2);
 
-    // 1. Supply rotated EpochKey v2 during sync -> automatically recovers `env_v2`!
+    // 1. Supply rotated EpochKey v2 (keeping v1 as history) during sync -> automatically
+    //    recovers `env_v2`! The keyring change also re-pulls from the earliest unopenable op.
+    receiver.add_historical_key(clone_epoch_key(&key_v1)?);
     let sum_v2 = receiver.sync_with(&relay, "relay", &key_v2, t0 + 50)?;
     assert_eq!(sum_v2.applied_remote_ops, 1);
     assert_eq!(receiver.persisted_quarantined_ops()?.len(), 1);
@@ -3175,6 +3177,68 @@ fn unknown_key_flood_cannot_fill_the_quarantine_or_stop_sync() -> Result<(), Cad
     Ok(())
 }
 
+#[test]
+fn ops_evicted_while_waiting_for_a_rotated_key_are_pulled_again_once_it_arrives()
+-> Result<(), CadenceError> {
+    let opus = OpusId::from_bytes([0x47; 16]);
+    let octave = OctaveId::from_bytes([0x48; 16]);
+    let t0: u64 = 1_770_550_000_000;
+    let old_key = EpochKey::generate(1)?;
+    let new_key = EpochKey::generate(2)?;
+    let relay = BlindRelayHub::new();
+    let peer = DeviceId::from_bytes([0x49; 16]);
+    let mut receiver = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        opus,
+        octave,
+        DeviceId::from_bytes([0x4a; 16]),
+        t0,
+    );
+
+    // A peer already rotated and wrote more ops than the evictable quarantine holds.
+    let backlog = u16::try_from(cantus_cadence::MAX_UNAUTHENTICATED_QUARANTINE + 88)
+        .map_err(|_| CadenceError::InvalidOperation)?;
+    let mut batch = Vec::new();
+    for i in 0..backlog {
+        let mut id = [0x4bu8; 16];
+        id[..2].copy_from_slice(&i.to_be_bytes());
+        let hlc = Hlc::new(t0 + u64::from(i), peer);
+        batch.push(
+            title_op(opus, octave, RecordId::from_bytes(id), hlc, "rotated")
+                .seal(&new_key, PaddingProfile::Exact)?,
+        );
+    }
+    let _ = relay.push_ops(opus, octave, &batch)?;
+
+    let first = receiver.sync_with(&relay, "relay", &old_key, t0 + 10_000)?;
+    assert_eq!(first.applied_remote_ops, 0);
+    assert_eq!(
+        receiver.persisted_quarantined_ops()?.len(),
+        cantus_cadence::MAX_UNAUTHENTICATED_QUARANTINE
+    );
+
+    // The new key arrives: every op applies, including the ones evicted from quarantine.
+    receiver.add_historical_key(clone_epoch_key(&old_key)?);
+    let second = receiver.sync_with(&relay, "relay", &new_key, t0 + 20_000)?;
+    assert_eq!(second.applied_remote_ops, usize::from(backlog));
+    assert_eq!(receiver.persisted_quarantined_ops()?.len(), 0);
+    for i in 0..backlog {
+        let mut id = [0x4bu8; 16];
+        id[..2].copy_from_slice(&i.to_be_bytes());
+        assert!(
+            receiver
+                .get_record(RecordId::from_bytes(id), &new_key)?
+                .is_some()
+        );
+    }
+
+    // Nothing is pulled again while the keys stay the same.
+    let third = receiver.sync_with(&relay, "relay", &new_key, t0 + 30_000)?;
+    assert_eq!(third.applied_remote_ops, 0);
+    assert_eq!(third.new_cursor, u64::from(backlog));
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TrackedNote {
     id: RecordId,
@@ -3189,6 +3253,72 @@ cantus_entity! {
         status: String,
         body: String [collab],
     }
+}
+
+#[test]
+fn stale_entity_save_keeps_remote_edits_even_after_the_record_was_read_again()
+-> Result<(), CadenceError> {
+    let opus = OpusId::from_bytes([0x56; 16]);
+    let octave = OctaveId::from_bytes([0x57; 16]);
+    let t0: u64 = 1_770_650_000_000;
+    let key = EpochKey::generate(1)?;
+    let relay = BlindRelayHub::new();
+    let mut laptop = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        opus,
+        octave,
+        DeviceId::from_bytes([0x58; 16]),
+        t0,
+    );
+    let mut phone = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        opus,
+        octave,
+        DeviceId::from_bytes([0x59; 16]),
+        t0,
+    );
+    let id = RecordId::from_bytes([0x5a; 16]);
+    let created = TrackedNote {
+        id,
+        title: "Draft".to_owned(),
+        status: "open".to_owned(),
+        body: "hello".to_owned(),
+    };
+    let _ = laptop.save_entity(&created, &key, t0 + 1)?;
+    let _ = laptop.sync_with(&relay, "relay", &key, t0 + 2)?;
+    let _ = phone.sync_with(&relay, "relay", &key, t0 + 3)?;
+
+    // Handle A is loaded, the phone's edits arrive, then the record is read again (as a list
+    // or search would) while A is still open.
+    let mut stale: TrackedNote = laptop.get_entity(id, &key)?.ok_or(CadenceError::NotFound)?;
+    let _ = phone.insert_text(id, "tracked_notes", "body", 5, " world", &key, t0 + 10)?;
+    let _ = phone.set_field(
+        id,
+        "tracked_notes",
+        "status",
+        text_field("done"),
+        ConflictPolicy::LastWriteWins,
+        &key,
+        t0 + 11,
+    )?;
+    let _ = phone.sync_with(&relay, "relay", &key, t0 + 12)?;
+    let _ = laptop.sync_with(&relay, "relay", &key, t0 + 13)?;
+    let fresh: TrackedNote = laptop.get_entity(id, &key)?.ok_or(CadenceError::NotFound)?;
+    assert_eq!(
+        (fresh.body.as_str(), fresh.status.as_str()),
+        ("hello world", "done")
+    );
+
+    // Saving A must neither delete " world" nor revert `status`.
+    stale.body = "hello!".to_owned();
+    let _ = laptop.save_entity(&stale, &key, t0 + 20)?;
+    let saved = laptop.get_record(id, &key)?.ok_or(CadenceError::NotFound)?;
+    let FieldValue::CollaborativeText(body) = &saved.fields["body"].value else {
+        return Err(CadenceError::FieldTypeMismatch);
+    };
+    assert_eq!(body.render_string(), "hello! world");
+    assert_eq!(saved.fields["status"].value, text_field("done"));
+    Ok(())
 }
 
 #[test]
