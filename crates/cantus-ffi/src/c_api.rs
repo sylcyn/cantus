@@ -1,4 +1,9 @@
-//! Panic-safe `extern "C"` ABI boundary for `.NET`, Python, Go, Java 22+ FFM, and Node/TypeScript.
+//! `extern "C"` ABI boundary for `.NET`, Python, Go, Java 22+ FFM, and Node/TypeScript.
+//!
+//! On native targets every entry point catches a Rust panic and reports it as
+//! [`CantusStatus::InternalPanic`]. On `wasm32-unknown-unknown` panics abort, so a panic traps the
+//! WebAssembly instance instead: the host must discard that instance, because a locked handle or
+//! an unwiped copy of a secret may remain in its linear memory.
 
 #![allow(unsafe_code)]
 
@@ -32,7 +37,8 @@ pub enum CantusStatus {
     DecryptionFailed = 4,
     /// Requested key slot or entity was not found.
     NotFound = 5,
-    /// Unexpected internal panic was caught at the FFI boundary.
+    /// Unexpected internal panic was caught at the FFI boundary (native targets only; on
+    /// WebAssembly a panic traps the instance instead).
     InternalPanic = 99,
 }
 

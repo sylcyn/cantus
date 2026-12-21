@@ -70,8 +70,9 @@ fn write_bytes32(out: *mut u8, bytes: &[u8; 32]) -> Result<(), (CantusStatus, St
 
 /// Starts an in-memory encrypted TCP [`EchoServer`] bound to `bind_ptr` (e.g., `"127.0.0.1:0"`)
 /// with session authentication enabled by default and open self-registration into an `Opus`
-/// that does not exist yet. Registering a further user into an existing `Octave` needs an invite
-/// from [`cantus_echo_issue_registration_invite`].
+/// that does not exist yet. The default `Opus` and `Octave` (`OpusId::DEFAULT` /
+/// `OctaveId::DEFAULT`) are never open: only an invite can create them. Registering a further
+/// user into an existing `Octave` needs an invite from [`cantus_echo_issue_registration_invite`].
 ///
 /// Writes the opaque server handle into `out_echo_handle`, the bound TCP socket address UTF-8
 /// string into `out_addr_utf8`, and the server's 32-byte `Ed25519` transport key into
@@ -607,8 +608,10 @@ mod tests {
 
     #[test]
     fn c_abi_live_tcp_echo_sync_works_end_to_end() {
-        let opus = *OpusId::DEFAULT.as_bytes();
-        let octave = *OctaveId::DEFAULT.as_bytes();
+        // Open self-registration refuses the default workspace, so use a fresh one.
+        let opus = [0x31u8; 16];
+        let octave = [0x32u8; 16];
+        let alice_name = b"ffi_echo_alice";
         let rec = [0x44u8; 16];
         let dev_a = [0xA1u8; 16];
         let dev_b = [0xB2u8; 16];
@@ -722,8 +725,8 @@ mod tests {
                 client_a,
                 opus.as_ptr(),
                 octave.as_ptr(),
-                b"ffi_echo_alice".as_ptr(),
-                16,
+                alice_name.as_ptr(),
+                alice_name.len(),
                 b"Strong!Pass99#Broker".as_ptr(),
                 20,
                 t0,
@@ -741,8 +744,8 @@ mod tests {
             cantus_echo_client_login_password(
                 client_a,
                 opus.as_ptr(),
-                b"ffi_echo_alice".as_ptr(),
-                16,
+                alice_name.as_ptr(),
+                alice_name.len(),
                 b"Strong!Pass99#Broker".as_ptr(),
                 20,
                 -1,

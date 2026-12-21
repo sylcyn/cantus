@@ -1,9 +1,16 @@
 /*
  * Cantus Unified Native C-ABI Header (`cantus-ffi`)
  *
- * All cryptographic secrets remain trapped inside Rust zeroizing memory
- * (with opt-in os-mlock page locking) behind opaque uint64_t handles. Every
- * CantusBuffer returned by this library must be released via cantus_buffer_free().
+ * Long-lived keys stay inside Rust zeroizing memory behind opaque uint64_t
+ * handles. Values the caller asks for (decrypted plaintext, recovery kits,
+ * IPC controller descriptors) are copied out into CantusBuffers that the
+ * caller must release via cantus_buffer_free(), which zeroes them first.
+ * Page locking of Rust-held secrets is opt-in via the `os-mlock` Cargo feature.
+ *
+ * On native targets a Rust panic is caught and reported as
+ * CANTUS_INTERNAL_PANIC. On WebAssembly a panic traps instead: discard the
+ * instance, since a locked handle or an unwiped copy of a secret may remain
+ * in its memory.
  */
 
 #ifndef CANTUS_H

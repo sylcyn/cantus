@@ -1,6 +1,9 @@
 //! `cantus-ffi` — Unified native binary boundary for `.NET`, TypeScript, Python, Go, and Java 22+ FFM.
 //!
-//! All secret key material remains inside Rust zeroizing memory behind opaque numeric handles.
+//! Long-lived keys stay inside Rust zeroizing memory behind opaque numeric handles. Values the
+//! caller asks for (decrypted plaintext, recovery kits, IPC controller descriptors) are copied out
+//! into caller-freed buffers that `cantus_buffer_free` zeroes. Page locking of Rust-held secrets is
+//! opt-in via the `os-mlock` feature.
 
 pub mod arena;
 pub mod c_api;

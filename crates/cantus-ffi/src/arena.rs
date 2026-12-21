@@ -1,14 +1,15 @@
-//! Thread-safe opaque handle arena keeping all secret keys and stateful engines strictly
-//! inside Rust memory.
+//! Thread-safe opaque handle arena keeping long-lived secret keys and stateful engines inside
+//! Rust memory.
 //!
 //! Every arena slot stores an `Arc<...>` so lookups clone the reference under a brief read lock
 //! and drop the global arena lock **before** executing Argon2id, network I/O, IPC, or CRDT work.
-//! The global map lock recovers from poisoning so a caught panic in one FFI call never wedges or
-//! loses unrelated handles, and [`remove`] always works. The per-object locks of stateful
-//! handles (`StreamSession`, `CadenceEngine`, `PolicyEngine`) instead fail closed: once a panic
-//! has unwound through a call on such a handle, its ratchet, store or policy set may be
-//! half-updated, so every later call on it returns an error until the handle is freed and
-//! recreated.
+//! On native targets the global map lock recovers from poisoning so a caught panic in one FFI
+//! call never wedges or loses unrelated handles, and [`remove`] always works. The per-object
+//! locks of stateful handles (`StreamSession`, `CadenceEngine`, `PolicyEngine`) instead fail
+//! closed: once a panic has unwound through a call on such a handle, its ratchet, store or policy
+//! set may be half-updated, so every later call on it returns an error until the handle is freed
+//! and recreated. On WebAssembly panics do not unwind: a panic traps the instance, which must be
+//! discarded along with every handle in it.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
