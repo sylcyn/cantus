@@ -3,7 +3,7 @@
 //! * [`OctaveArchive`] — Framed AEAD streaming `.cantus` binary archive (independent
 //!   frames bound to `(archive_id, frame_seq)` + `EndOfArchive` sentinel + blind `BLAKE3`
 //!   bit-rot integrity verification without decryption keys).
-//! * [`export_records_json`] — Zero-dependency RFC 8259 UTF-8 JSON escape hatch (100% no lock-in).
+//! * [`CadenceEngine::export_octave_json`](crate::CadenceEngine::export_octave_json) exports records as UTF-8 JSON.
 //! * [`GfsRetentionPolicy`] — Sans-I/O Grandfather–Father–Son backup retention planner with a
 //!   minimum hold floor.
 

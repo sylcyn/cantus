@@ -77,9 +77,9 @@ impl Argon2Params {
         lanes: 1,
     };
 
-    /// Absolute safety floor enforced by [`pwhash_argon2id`] (1 MiB memory).
+    /// Minimum memory accepted by [`Self::validate_bounds`] (1 MiB).
     pub const MIN_SAFE_MEMORY_KIB: u32 = 1_024;
-    /// Absolute safety ceiling enforced by [`pwhash_argon2id`] (512 MiB memory) to block OOM `DoS`.
+    /// Maximum memory accepted by [`Self::validate_bounds`] (512 MiB).
     pub const MAX_SAFE_MEMORY_KIB: u32 = 524_288;
     /// Maximum permitted iteration count to block CPU-exhaustion `DoS` from untrusted servers/blobs.
     pub const MAX_SAFE_ITERATIONS: u32 = 32;

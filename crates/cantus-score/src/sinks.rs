@@ -17,7 +17,11 @@ pub trait AuditSink: Send + Sync {
     fn write_entry(&self, entry: &SignedAuditEntry) -> Result<(), ScoreError>;
 }
 
-/// Hot queryable & compactable audit store port implemented by [`MemoryAuditSink`] and [`SqliteAuditSink`].
+/// Queryable, compactable audit storage implemented by [`MemoryAuditSink`].
+#[cfg_attr(
+    feature = "sqlite",
+    doc = "The `sqlite` feature also provides [`crate::SqliteAuditSink`]."
+)]
 pub trait HotAuditStore: AuditSink {
     /// Returns the latest `(seq, entry_hash)` tip for `(opus_id, octave_id)` (`(0, [0; 32])` if empty).
     fn latest_tip(

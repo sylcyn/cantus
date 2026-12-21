@@ -344,7 +344,8 @@ impl<'a, S: CadenceStore> RecordQuery<'a, S> {
         self
     }
 
-    /// Filters records where `field == value` (uses $O(1)$ [`LocalFieldIndex`] when registered).
+    /// Filters records where `field == value`, using the local equality index if registered
+    /// with [`CadenceEngine::index_field`](crate::CadenceEngine::index_field).
     #[must_use]
     pub fn where_eq(mut self, field: &str, value: impl IntoFieldValue) -> Self {
         self.predicates.push(FieldPredicate::Eq(
@@ -805,7 +806,8 @@ impl<'a, S: CadenceStore, T: CantusEntity> TypedQuery<'a, S, T> {
         self
     }
 
-    /// Filters where `field == value` (uses $O(1)$ [`LocalFieldIndex`] when registered).
+    /// Filters records where `field == value`, using the local equality index if registered
+    /// with [`CadenceEngine::index_field`](crate::CadenceEngine::index_field).
     #[must_use]
     pub fn where_eq(mut self, field: &str, value: impl IntoFieldValue) -> Self {
         self.inner = self.inner.where_eq(field, value);

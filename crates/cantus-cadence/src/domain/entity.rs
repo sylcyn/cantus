@@ -1,5 +1,5 @@
 //! Typed entity mapping (`CantusEntity`), `FieldValue` conversions, and the zero-dependency
-//! [`cantus_entity!`] declarative macro for strongly-typed collection ergonomics.
+//! [`cantus_entity!`](crate::cantus_entity!) declarative macro for strongly-typed collection ergonomics.
 
 use cantus_tonic::{DeviceId, GroupId, OctaveId, OpusId, RecordId, UserId};
 
@@ -445,7 +445,7 @@ impl<'a> EntityReader<'a> {
 
 /// Strongly-typed domain entity mapped cleanly onto encrypted `Cadence` CRDT records.
 ///
-/// Implement manually or via the zero-dependency [`cantus_entity!`] macro.
+/// Implement manually or via the [`cantus_entity!`](crate::cantus_entity!) macro.
 pub trait CantusEntity: Sized {
     /// Logical collection name inside `Cadence` (e.g., `"todos"`, `"contacts"`).
     const COLLECTION: &'static str;
