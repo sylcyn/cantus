@@ -35,6 +35,8 @@ pub const MAX_TRACE_ATTRS_PER_EVENT: usize = 32;
 pub const MAX_TRACE_FAILURE_REASON_BYTES: usize = 512;
 /// Maximum byte length of a failure code passed to [`AuditTrace::fail_with_code`].
 pub const MAX_TRACE_FAILURE_CODE_BYTES: usize = 64;
+/// Maximum byte length of the target kind and of the target id on an event carrying a trace id.
+pub const MAX_TRACE_TARGET_BYTES: usize = 256;
 
 const TRUNCATION_MARKER: &str = "...[truncated]";
 const ROOT_SPAN_DOMAIN: &[u8] = b"cantus.score.v1.root-span\0";
@@ -51,8 +53,9 @@ fn truncate_with_marker(value: &str, max_bytes: usize) -> String {
     format!("{}{TRUNCATION_MARKER}", &value[..cut])
 }
 
-/// Applies the trace size limits to an event carrying a trace id: an over-long action or
-/// attribute key, or too many attributes, is rejected; over-long attribute values are truncated.
+/// Applies the trace size limits to an event carrying a trace id: an over-long action, target
+/// kind, target id or attribute key, or too many attributes, is rejected; over-long attribute
+/// values are truncated.
 pub(crate) fn bound_trace_event(event: &AuditEvent) -> Result<AuditEvent, ScoreError> {
     let max_action = MAX_TRACE_NAME_BYTES
         + event
@@ -61,6 +64,15 @@ pub(crate) fn bound_trace_event(event: &AuditEvent) -> Result<AuditEvent, ScoreE
     if event.action.len() > max_action {
         return Err(ScoreError::Config(format!(
             "traced event action exceeds {MAX_TRACE_NAME_BYTES} bytes"
+        )));
+    }
+    if [&event.target_kind, &event.target_id]
+        .into_iter()
+        .flatten()
+        .any(|t| t.len() > MAX_TRACE_TARGET_BYTES)
+    {
+        return Err(ScoreError::Config(format!(
+            "traced event target exceeds {MAX_TRACE_TARGET_BYTES} bytes"
         )));
     }
     if event.attributes.len() > MAX_TRACE_ATTRS_PER_EVENT {
@@ -345,6 +357,8 @@ impl<'a> AuditTraceBuilder<'a> {
     }
 
     /// Sets the target resource kind and identifier stamped onto the bookend events.
+    ///
+    /// A kind or id longer than [`MAX_TRACE_TARGET_BYTES`] makes [`Self::start`] fail.
     pub fn with_target(mut self, kind: impl Into<String>, id: impl Into<String>) -> Self {
         self.target_kind = Some(kind.into());
         self.target_id = Some(id.into());
@@ -515,8 +529,8 @@ impl<'a> AuditTrace<'a> {
     /// Logs an [`AuditEvent`] stamped with this trace/span context.
     ///
     /// The event must respect the trace size limits ([`MAX_TRACE_NAME_BYTES`] for its action,
-    /// [`MAX_TRACE_ATTRS_PER_EVENT`], [`MAX_TRACE_ATTR_KEY_BYTES`]); attribute values longer than
-    /// [`MAX_TRACE_ATTR_VALUE_BYTES`] are truncated.
+    /// [`MAX_TRACE_TARGET_BYTES`], [`MAX_TRACE_ATTRS_PER_EVENT`], [`MAX_TRACE_ATTR_KEY_BYTES`]);
+    /// attribute values longer than [`MAX_TRACE_ATTR_VALUE_BYTES`] are truncated.
     pub fn log(
         &self,
         event: &AuditEvent,

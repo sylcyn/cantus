@@ -1678,6 +1678,68 @@ fn dropped_trace_is_recorded_as_abandoned_and_try_finish_can_be_retried() -> Res
 }
 
 #[test]
+fn relogged_bookend_cannot_set_another_traces_status() -> Result<(), ScoreError> {
+    use cantus_score::{TraceStatus, root_span_id};
+
+    let (hot, logger) = plaintext_trace_logger(AuditSeverity::Info)?;
+    let victim = logger.start_trace("victim", 1_000)?;
+    let victim_id = victim.trace_id();
+    let other = logger.start_trace("other", 1_100)?;
+    let failed = other
+        .fail("boom", 1_200)?
+        .ok_or(ScoreError::InvalidEncoding)?;
+
+    // Decode a genuine `.failed` bookend and retarget it at the victim's root span.
+    let mut forged =
+        AuditEvent::from_canonical_bytes(&failed.open_event(None)?.to_canonical_bytes()?)?
+            .with_span(victim_id, root_span_id(victim_id), None);
+    forged.action = "victim.failed".to_owned();
+    let written = logger
+        .log(&forged, 1_300)?
+        .ok_or(ScoreError::InvalidEncoding)?;
+    assert_eq!(written.open_event(None)?.bookend(), None);
+    let signer = SigningKeyPair::generate()?;
+    let _ = logger.log_signed_by(&forged, &signer, 1_400)?;
+
+    let summary = summary_of(&hot, victim_id)?;
+    assert_eq!(summary.status, TraceStatus::InProgress);
+    assert_eq!(summary.failure_reason, None);
+    let _ = victim.finish(1_500)?;
+    assert_eq!(summary_of(&hot, victim_id)?.status, TraceStatus::Completed);
+    Ok(())
+}
+
+#[test]
+fn oversized_trace_target_is_rejected_before_any_bookend() -> Result<(), ScoreError> {
+    use cantus_score::MAX_TRACE_TARGET_BYTES;
+
+    let (hot, logger) = plaintext_trace_logger(AuditSeverity::Info)?;
+    let long = "x".repeat(MAX_TRACE_TARGET_BYTES + 1);
+    let fits = "x".repeat(MAX_TRACE_TARGET_BYTES);
+
+    for (kind, id) in [(long.as_str(), "doc-1"), ("document", long.as_str())] {
+        let started = logger.trace("job").with_target(kind, id).start(1_000);
+        assert!(matches!(started, Err(ScoreError::Config(_))));
+    }
+    let root = logger
+        .trace("job")
+        .with_target(fits.as_str(), fits.as_str())
+        .start(2_000)?;
+    let child = AuditEvent::new(AuditSeverity::Info, "job.step").with_target("document", &long);
+    assert!(matches!(
+        root.log(&child, 2_100),
+        Err(ScoreError::Config(_))
+    ));
+    let _ = root.finish(2_200)?;
+
+    // Only the accepted trace reached storage; nothing was written for the rejected ones,
+    // including no `.abandoned` bookend when their handles were dropped.
+    let entries = hot.list_entries(OpusId::DEFAULT, OctaveId::DEFAULT)?;
+    assert_eq!(entries.len(), 2);
+    Ok(())
+}
+
+#[test]
 fn span_below_minimum_severity_is_recorded_entirely_or_not_at_all() -> Result<(), ScoreError> {
     let (hot, logger) = plaintext_trace_logger(AuditSeverity::Notice)?;
     let entries = || hot.list_entries(OpusId::DEFAULT, OctaveId::DEFAULT);

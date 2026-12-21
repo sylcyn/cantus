@@ -40,6 +40,6 @@ pub use sinks::{
 pub use trace::{
     AuditTrace, AuditTraceBuilder, MAX_TRACE_ATTR_KEY_BYTES, MAX_TRACE_ATTR_VALUE_BYTES,
     MAX_TRACE_ATTRS_PER_EVENT, MAX_TRACE_FAILURE_CODE_BYTES, MAX_TRACE_FAILURE_REASON_BYTES,
-    MAX_TRACE_NAME_BYTES, TraceContext, TraceStatus, TraceSummary, generate_span_id,
-    generate_trace_id, root_span_id, summarize_trace,
+    MAX_TRACE_NAME_BYTES, MAX_TRACE_TARGET_BYTES, TraceContext, TraceStatus, TraceSummary,
+    generate_span_id, generate_trace_id, root_span_id, summarize_trace,
 };

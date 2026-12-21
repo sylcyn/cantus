@@ -375,7 +375,8 @@ impl ScoreLogger {
 
     /// Logs an [`AuditEvent`] signed by the logger's default authority key, fanning out to all sinks.
     ///
-    /// Returns `Ok(None)` when `event.severity < minimum_severity`.
+    /// Returns `Ok(None)` when `event.severity < minimum_severity`. A span bookend marker on
+    /// `event` ([`AuditEvent::bookend`]) is dropped: only the trace API writes bookends.
     ///
     /// Recorded timestamps never decrease along the chain: when `now_ms` is earlier than the
     /// previous entry's timestamp (for example after the system clock was set back), the entry
@@ -500,6 +501,13 @@ impl ScoreLogger {
     ) -> Result<Option<SignedAuditEntry>, ScoreError> {
         if event.severity < self.min_severity {
             return Ok(None);
+        }
+        if event.bookend.is_some() {
+            // Span bookend markers decide a trace's status, so only the trace API writes them
+            // (through `write_bookend`); a decoded or re-logged event loses its marker here.
+            let mut cleared = event.clone();
+            cleared.bookend = None;
+            return self.write_event(&cleared, actor_signer, now_ms).map(Some);
         }
         self.write_event(event, actor_signer, now_ms).map(Some)
     }
