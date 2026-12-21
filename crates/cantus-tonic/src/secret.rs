@@ -35,7 +35,7 @@ pub fn zeroize_slice(buf: &mut [u8]) {
 
 #[cfg(all(feature = "os-mlock", windows))]
 #[allow(unsafe_code)]
-mod os_lock {
+mod os_sys {
     use core::ffi::c_void;
 
     #[link(name = "kernel32")]
@@ -44,51 +44,148 @@ mod os_lock {
         fn VirtualUnlock(lp_address: *const c_void, dw_size: usize) -> i32;
     }
 
-    pub fn try_lock(ptr: *const u8, len: usize) -> bool {
-        if len == 0 {
-            return false;
-        }
-        // SAFETY: `ptr` points to a valid live boxed allocation of `len` bytes.
-        unsafe { VirtualLock(ptr.cast::<c_void>(), len) != 0 }
+    /// Windows uses 4 KiB pages on every supported architecture.
+    pub const fn page_size() -> usize {
+        4096
     }
 
-    pub fn unlock(ptr: *const u8, len: usize) {
-        if len == 0 {
-            return;
-        }
-        // SAFETY: `ptr` was previously locked by `VirtualLock` for `len` bytes.
+    /// Locks (`on == true`) or unlocks one page, returning `true` on success.
+    pub fn set_page_locked(page: usize, size: usize, on: bool) -> bool {
+        let addr = core::ptr::with_exposed_provenance::<c_void>(page);
+        // SAFETY: `page` is the start of a page overlapping a live heap allocation. Locking or
+        // unlocking it changes residency only and never reads or writes the memory.
         unsafe {
-            let _ = VirtualUnlock(ptr.cast::<c_void>(), len);
+            if on {
+                VirtualLock(addr, size) != 0
+            } else {
+                VirtualUnlock(addr, size) != 0
+            }
         }
     }
 }
 
 #[cfg(all(feature = "os-mlock", unix))]
 #[allow(unsafe_code)]
-mod os_lock {
+mod os_sys {
     use core::ffi::c_void;
 
     unsafe extern "C" {
         fn mlock(addr: *const c_void, len: usize) -> i32;
         fn munlock(addr: *const c_void, len: usize) -> i32;
+        fn getpagesize() -> i32;
     }
 
+    /// Returns the OS page size, or `0` if it cannot be determined.
+    pub fn page_size() -> usize {
+        // SAFETY: `getpagesize` has no preconditions.
+        usize::try_from(unsafe { getpagesize() }).unwrap_or(0)
+    }
+
+    /// Locks (`on == true`) or unlocks one page, returning `true` on success.
+    pub fn set_page_locked(page: usize, size: usize, on: bool) -> bool {
+        let addr = core::ptr::with_exposed_provenance::<c_void>(page);
+        // SAFETY: `page` is the start of a page overlapping a live heap allocation. Locking or
+        // unlocking it changes residency only and never reads or writes the memory.
+        unsafe {
+            if on {
+                mlock(addr, size) == 0
+            } else {
+                munlock(addr, size) == 0
+            }
+        }
+    }
+}
+
+/// Per-page reference counts for locked memory.
+///
+/// `VirtualUnlock` and `munlock` unlock whole pages without counting how often they were locked,
+/// so small buffers sharing a page would unlock each other. Each page is instead locked when its
+/// first buffer arrives and unlocked only when its last buffer leaves.
+#[cfg(any(test, all(feature = "os-mlock", any(windows, unix))))]
+mod page_refs {
+    use std::collections::BTreeMap;
+
+    /// Returns `(first_page, page_count)` for the pages overlapping `[addr, addr + len)`.
+    /// `len` must be non-zero and `page_size` a power of two.
+    pub fn span(addr: usize, len: usize, page_size: usize) -> (usize, usize) {
+        let mask = !(page_size - 1);
+        let first = addr & mask;
+        let last = (addr + len - 1) & mask;
+        (first, (last - first) / page_size + 1)
+    }
+
+    /// Takes a reference on each page, locking pages that had none through `set_locked`.
+    /// If a lock fails, every reference taken by this call is released and `false` is returned.
+    pub fn acquire(
+        counts: &mut BTreeMap<usize, usize>,
+        (first, n): (usize, usize),
+        page_size: usize,
+        mut set_locked: impl FnMut(usize, bool) -> bool,
+    ) -> bool {
+        for i in 0..n {
+            let page = first + i * page_size;
+            let count = counts.entry(page).or_insert(0);
+            if *count == 0 && !set_locked(page, true) {
+                counts.remove(&page);
+                release(counts, (first, i), page_size, set_locked);
+                return false;
+            }
+            *count += 1;
+        }
+        true
+    }
+
+    /// Drops one reference on each page, unlocking pages whose count reaches zero.
+    pub fn release(
+        counts: &mut BTreeMap<usize, usize>,
+        (first, n): (usize, usize),
+        page_size: usize,
+        mut set_locked: impl FnMut(usize, bool) -> bool,
+    ) {
+        for i in 0..n {
+            let page = first + i * page_size;
+            if let Some(count) = counts.get_mut(&page) {
+                *count -= 1;
+                if *count == 0 {
+                    counts.remove(&page);
+                    let _ = set_locked(page, false);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "os-mlock", any(windows, unix)))]
+mod os_lock {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, PoisonError};
+
+    use super::{os_sys, page_refs};
+
+    static LOCKED_PAGES: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
     pub fn try_lock(ptr: *const u8, len: usize) -> bool {
-        if len == 0 {
+        let size = os_sys::page_size();
+        if len == 0 || !size.is_power_of_two() {
             return false;
         }
-        // SAFETY: `ptr` points to a valid live boxed allocation of `len` bytes.
-        unsafe { mlock(ptr.cast::<c_void>(), len) == 0 }
+        let span = page_refs::span(ptr.expose_provenance(), len, size);
+        let mut pages = LOCKED_PAGES.lock().unwrap_or_else(PoisonError::into_inner);
+        page_refs::acquire(&mut pages, span, size, |page, on| {
+            os_sys::set_page_locked(page, size, on)
+        })
     }
 
     pub fn unlock(ptr: *const u8, len: usize) {
-        if len == 0 {
+        let size = os_sys::page_size();
+        if len == 0 || !size.is_power_of_two() {
             return;
         }
-        // SAFETY: `ptr` was previously locked by `mlock` for `len` bytes.
-        unsafe {
-            let _ = munlock(ptr.cast::<c_void>(), len);
-        }
+        let span = page_refs::span(ptr.expose_provenance(), len, size);
+        let mut pages = LOCKED_PAGES.lock().unwrap_or_else(PoisonError::into_inner);
+        page_refs::release(&mut pages, span, size, |page, on| {
+            os_sys::set_page_locked(page, size, on)
+        });
     }
 }
 
@@ -108,7 +205,8 @@ mod os_lock {
 /// * `Debug` and `Display` always emit `[REDACTED]` to prevent accidental log leaks.
 /// * Equality uses constant-time comparison (`ct_eq`).
 /// * When compiled with the `os-mlock` feature on Windows or Unix, pins underlying RAM pages
-///   with `VirtualLock` / `mlock` (unlocked strictly *after* zeroization on drop).
+///   with `VirtualLock` / `mlock` (unlocked strictly *after* zeroization on drop). Pages shared
+///   with other live `SecretBytes` stay locked until the last of them is dropped.
 pub struct SecretBytes {
     inner: Box<[u8]>,
     locked: bool,
@@ -132,7 +230,9 @@ impl SecretBytes {
         Self { inner, locked }
     }
 
-    /// Returns `true` if the backing pages are actively pinned in RAM by the OS (`os-mlock`).
+    /// Returns `true` if every backing page is pinned in RAM by the OS (`os-mlock`). Stays
+    /// accurate when other buffers sharing a page are dropped; `false` when locking failed (for
+    /// example once the process's lock quota is exhausted) or the feature is off.
     pub const fn is_memory_locked(&self) -> bool {
         self.locked
     }
@@ -215,6 +315,60 @@ mod tests {
         let mut buf = [0xaa_u8; 32];
         zeroize_slice(&mut buf);
         assert!(buf.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn shared_pages_unlock_only_after_last_release() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        const PAGE: usize = 0x1000;
+        let mut counts = BTreeMap::new();
+        // Simulated OS lock state; locking an already locked page or unlocking an unlocked one
+        // reports failure, as a non-counting OS would make that state wrong.
+        let mut os = BTreeSet::new();
+        let mut set = |page: usize, on: bool| {
+            if on {
+                os.insert(page)
+            } else {
+                os.remove(&page)
+            }
+        };
+
+        let a = page_refs::span(0x1010, 32, PAGE);
+        let b = page_refs::span(0x1ff0, 32, PAGE);
+        assert_eq!(a, (0x1000, 1));
+        assert_eq!(b, (0x1000, 2));
+        assert!(page_refs::acquire(&mut counts, a, PAGE, &mut set));
+        assert!(page_refs::acquire(&mut counts, b, PAGE, &mut set));
+
+        // Releasing `a` keeps the page it shares with `b` locked.
+        page_refs::release(&mut counts, a, PAGE, &mut set);
+        assert_eq!(counts.get(&0x1000), Some(&1));
+        assert_eq!(counts.get(&0x2000), Some(&1));
+
+        page_refs::release(&mut counts, b, PAGE, &mut set);
+        assert_eq!(counts.len(), 0);
+        drop(set);
+        assert_eq!(os.len(), 0);
+    }
+
+    #[test]
+    fn failed_page_lock_rolls_back_earlier_pages() {
+        use std::collections::BTreeMap;
+
+        const PAGE: usize = 0x1000;
+        let mut counts = BTreeMap::new();
+        let mut unlocked = Vec::new();
+        let span = page_refs::span(0x1000, 3 * PAGE, PAGE);
+        let ok = page_refs::acquire(&mut counts, span, PAGE, |page, on| {
+            if !on {
+                unlocked.push(page);
+            }
+            !(on && page == 0x3000)
+        });
+        assert!(!ok);
+        assert_eq!(counts.len(), 0);
+        assert_eq!(unlocked, vec![0x1000, 0x2000]);
     }
 
     #[cfg(all(feature = "os-mlock", windows))]

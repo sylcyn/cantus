@@ -213,8 +213,8 @@ impl EpochKey {
     /// Generates a fresh 256-bit `EpochKey` at the given `epoch` number with an independent
     /// random 128-bit [`KeyId`].
     pub fn generate(epoch: u32) -> Result<Self, FermataError> {
-        let mut raw = prim::random_array::<SYMMETRIC_KEY_LEN>()?;
         let key_id = KeyId::from_bytes(prim::random_array::<16>()?);
+        let mut raw = prim::random_array::<SYMMETRIC_KEY_LEN>()?;
         let secret = SecretBytes::from_vec(raw.to_vec());
         zeroize_slice(&mut raw);
         Ok(Self {

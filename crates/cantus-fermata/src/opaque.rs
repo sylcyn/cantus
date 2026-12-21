@@ -7,10 +7,14 @@
 //! * The server never sees plaintext passwords (only blinded Ristretto255 points `r * H(password)`).
 //! * Persisted database records contain **zero** offline-testable password verifiers without the
 //!   server's separate `oprf_seed`.
-//! * Unknown or disabled accounts execute a dummy `3DH` + fake `KE2` path that produces messages
-//!   of the same sizes and performs the same cryptographic work as a real login. This alone does
-//!   not make the two cases indistinguishable: callers must also equalise storage access (lookups
-//!   and challenge writes) and rate-limit behaviour between real and fake accounts.
+//! * Unknown or disabled accounts take a fake `KE2` path that produces messages of the same sizes
+//!   and runs the same sequence of primitive operations as a real login: one OPRF evaluation, the
+//!   same `BLAKE3` KDF calls, three RNG draws, one `X25519` key generation plus one public-key
+//!   derivation, and three `X25519` DH computations (the real path derives and discards the fake
+//!   record values so the counts stay equal). Only the kind and number of operations are matched;
+//!   memory access patterns, allocations, and the caller's record lookup are not. Callers must
+//!   also equalise storage access (lookups and challenge writes) and rate-limit behaviour between
+//!   real and fake accounts.
 //! * `3DH` mutual authentication binds application context, `KE1`, `KE2`, `credential_id`, and
 //!   `Argon2Params` into `server_mac`, `client_mac`, and a shared `session_key` returned to both
 //!   client and server.
@@ -171,6 +175,11 @@ impl OpaqueServerSetup {
         argon2_params.validate_bounds()?;
         let ku = prim::oprf_derive_key_scalar(self.oprf_seed.as_slice(), credential_id);
         let evaluated_element = prim::oprf_evaluate(ku.as_slice(), &ke1.blinded_element)?;
+        // Same derivation the fake path uses in place of a stored record, discarded here so both
+        // paths perform the same KDF and `X25519` work.
+        drop(core::hint::black_box(
+            self.fake_record_material(credential_id),
+        ));
 
         let masking_nonce = prim::random_array::<32>()?;
         let masked_response = mask_credential_response(
@@ -225,9 +234,12 @@ impl OpaqueServerSetup {
 
     /// Server-side fake `KE2` for unknown or disabled accounts executing the same OPRF,
     /// credential masking, and 3DH computation path as [`Self::start_login`], so the response has
-    /// the same wire structure and costs the same cryptographic work. Callers must still equalise
-    /// storage access and rate limiting around this call to avoid revealing whether a username
-    /// exists or is disabled.
+    /// the same wire structure and the same sequence and number of KDF, RNG, `X25519` and MAC
+    /// operations. The stored record is replaced by a masking key and client public key derived
+    /// from `(oprf_seed, fake_credential_id)` and an all-zero envelope nonce and tag (hidden by
+    /// the mask). Memory access patterns and allocations are not matched, and callers must still
+    /// equalise storage access and rate limiting around this call to avoid revealing whether a
+    /// username exists or is disabled.
     pub fn start_fake_login(
         &self,
         ke1: &OpaqueLoginRequest,
@@ -238,27 +250,18 @@ impl OpaqueServerSetup {
         let fake_ku = prim::oprf_derive_key_scalar(self.oprf_seed.as_slice(), fake_credential_id);
         let evaluated_element = prim::oprf_evaluate(fake_ku.as_slice(), &ke1.blinded_element)?;
 
-        let mut fake_seed_input =
-            Vec::with_capacity(self.oprf_seed.len() + fake_credential_id.len());
-        fake_seed_input.extend_from_slice(self.oprf_seed.as_slice());
-        fake_seed_input.extend_from_slice(fake_credential_id);
-        let mut fake_masking_key = prim::kdf_derive_key(CTX_FAKE_MASKING_KEY, &fake_seed_input);
-        let mut fake_client_secret = prim::kdf_derive_key(CTX_FAKE_CLIENT_SK, &fake_seed_input);
-        zeroize_slice(&mut fake_seed_input);
-        let fake_client_public = prim::x25519_public_from_secret(&fake_client_secret)?;
-        zeroize_slice(&mut fake_client_secret);
+        let (fake_masking_key, fake_client_public) =
+            self.fake_record_material(fake_credential_id)?;
 
         let masking_nonce = prim::random_array::<32>()?;
-        let fake_nonce = prim::random_array::<32>()?;
-        let fake_tag = prim::random_array::<32>()?;
         let masked_response = mask_credential_response(
-            &fake_masking_key,
+            &fake_masking_key.0,
             &masking_nonce,
             &self.server_ake_pk,
-            &fake_nonce,
-            &fake_tag,
+            &[0u8; 32],
+            &[0u8; HASH_LEN],
         );
-        zeroize_slice(&mut fake_masking_key);
+        drop(fake_masking_key);
 
         let server_nonce = prim::random_array::<32>()?;
         let (eph_secret, server_eph_pk) = prim::x25519_keygen()?;
@@ -303,6 +306,22 @@ impl OpaqueServerSetup {
         ))
     }
 
+    /// Derives the masking key and client public key that stand in for a stored registration
+    /// record on the fake login path.
+    fn fake_record_material(
+        &self,
+        credential_id: &[u8],
+    ) -> Result<(prim::WipeOnDrop<32>, [u8; X25519_KEY_LEN]), FermataError> {
+        let mut seed_input = Vec::with_capacity(self.oprf_seed.len() + credential_id.len());
+        seed_input.extend_from_slice(self.oprf_seed.as_slice());
+        seed_input.extend_from_slice(credential_id);
+        let masking_key = prim::WipeOnDrop(prim::kdf_derive_key(CTX_FAKE_MASKING_KEY, &seed_input));
+        let client_secret = prim::WipeOnDrop(prim::kdf_derive_key(CTX_FAKE_CLIENT_SK, &seed_input));
+        zeroize_slice(&mut seed_input);
+        let client_public = prim::x25519_public_from_secret(&client_secret.0)?;
+        Ok((masking_key, client_public))
+    }
+
     /// Authentically encrypts an [`OpaqueServerLoginState`] under a server-only key derived from
     /// `self.oprf_seed`, binding `challenge_id` via AEAD AAD.
     ///
@@ -314,8 +333,8 @@ impl OpaqueServerSetup {
         challenge_id: &[u8; 16],
         state: &OpaqueServerLoginState,
     ) -> Result<Vec<u8>, FermataError> {
-        let mut seal_key = prim::kdf_derive_key(CTX_LOGIN_STATE_SEAL, self.oprf_seed.as_slice());
         let nonce = prim::random_array::<AEAD_NONCE_LEN>()?;
+        let mut seal_key = prim::kdf_derive_key(CTX_LOGIN_STATE_SEAL, self.oprf_seed.as_slice());
         let aad = build_login_state_aad(challenge_id);
         let mut plain = state.to_plain_bytes();
         let ct = prim::aead_seal(&seal_key, &nonce, &aad, &plain);
@@ -722,27 +741,27 @@ fn finalize_oprf_and_stretch(
     evaluated_element: &[u8; 32],
     argon2_params: Argon2Params,
 ) -> Result<SecretBytes, FermataError> {
-    let mut unblinded = prim::oprf_unblind(blind, evaluated_element)?;
-    let mut fin_buf = Vec::with_capacity(password.len() + 36);
     let pw_len = u32::try_from(password.len()).map_err(|_| FermataError::PasswordKdfFailed)?;
+    let unblinded = prim::WipeOnDrop(prim::oprf_unblind(blind, evaluated_element)?);
+    let mut fin_buf = Vec::with_capacity(password.len() + 36);
     fin_buf.extend_from_slice(&pw_len.to_be_bytes());
     fin_buf.extend_from_slice(password);
-    fin_buf.extend_from_slice(&unblinded);
-    let mut oprf_output = prim::kdf_derive_key(CTX_OPRF_FINALIZE, &fin_buf);
+    fin_buf.extend_from_slice(&unblinded.0);
+    let oprf_output = prim::WipeOnDrop(prim::kdf_derive_key(CTX_OPRF_FINALIZE, &fin_buf));
     zeroize_slice(&mut fin_buf);
-    zeroize_slice(&mut unblinded);
+    drop(unblinded);
 
-    let salt_full = prim::kdf_derive_key(CTX_MHF_SALT, &oprf_output);
+    let salt_full = prim::kdf_derive_key(CTX_MHF_SALT, &oprf_output.0);
     let mut salt = [0u8; 16];
     salt.copy_from_slice(&salt_full[..16]);
 
-    let stretched = prim::pwhash_argon2id(&oprf_output, &salt, argon2_params)?;
+    let stretched = prim::pwhash_argon2id(&oprf_output.0, &salt, argon2_params)?;
 
     let mut combined = Vec::with_capacity(SYMMETRIC_KEY_LEN * 2);
-    combined.extend_from_slice(&oprf_output);
+    combined.extend_from_slice(&oprf_output.0);
     combined.extend_from_slice(stretched.as_slice());
     let mut raw_rp = prim::kdf_derive_key(CTX_RANDOMIZED_PWD, &combined);
-    zeroize_slice(&mut oprf_output);
+    drop(oprf_output);
     zeroize_slice(&mut combined);
     let randomized_pwd = SecretBytes::from_vec(raw_rp.to_vec());
     zeroize_slice(&mut raw_rp);
@@ -757,17 +776,25 @@ fn derive_envelope_keys(
     mat.extend_from_slice(randomized_pwd);
     mat.extend_from_slice(envelope_nonce);
 
+    // The fallible public-key derivation runs before `auth_key` exists, so an error cannot leave
+    // that key unwiped.
+    let mut raw_sk = prim::kdf_derive_key(CTX_CLIENT_AKE_SK, &mat);
+    let client_secret = SecretBytes::from_vec(raw_sk.to_vec());
+    zeroize_slice(&mut raw_sk);
+    let client_public = match prim::x25519_public_from_secret(client_secret.as_slice()) {
+        Ok(pk) => pk,
+        Err(e) => {
+            zeroize_slice(&mut mat);
+            return Err(e);
+        }
+    };
+
     let auth_key = prim::kdf_derive_key(CTX_AUTH_KEY, &mat);
     let mut raw_export = prim::kdf_derive_key(CTX_EXPORT_KEY, &mat);
     let export_key = SecretBytes::from_vec(raw_export.to_vec());
     zeroize_slice(&mut raw_export);
-
-    let mut raw_sk = prim::kdf_derive_key(CTX_CLIENT_AKE_SK, &mat);
-    let client_secret = SecretBytes::from_vec(raw_sk.to_vec());
-    zeroize_slice(&mut raw_sk);
     zeroize_slice(&mut mat);
 
-    let client_public = prim::x25519_public_from_secret(client_secret.as_slice())?;
     Ok((auth_key, export_key, client_secret, client_public))
 }
 

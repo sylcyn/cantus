@@ -485,7 +485,11 @@ impl TransportSession {
         Ok(pt)
     }
 
-    /// Ratchets both send and receive symmetric keys one-way for post-compromise forward secrecy.
+    /// Ratchets both send and receive symmetric keys one-way, giving forward secrecy: a key
+    /// captured after `rekey()` cannot decrypt frames sealed under earlier keys.
+    ///
+    /// This is a deterministic hash ratchet with no fresh key agreement, so it does not provide
+    /// post-compromise security: anyone holding the current keys can derive every later key.
     ///
     /// Both peers must invoke `rekey()` at the same synchronized frame boundary.
     pub fn rekey(&mut self) {

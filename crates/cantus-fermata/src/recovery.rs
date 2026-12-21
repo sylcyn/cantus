@@ -103,8 +103,8 @@ impl RecoveryKit {
 
     /// Wraps a [`UserMasterKey`] so it can later be recovered offline with this kit.
     pub fn wrap_master_key(&self, master_key: &UserMasterKey) -> Result<Vec<u8>, FermataError> {
-        let mut wrap_key = prim::kdf_derive_key(RECOVERY_WRAP_CTX, self.secret.as_slice());
         let nonce = prim::random_array::<AEAD_NONCE_LEN>()?;
+        let mut wrap_key = prim::kdf_derive_key(RECOVERY_WRAP_CTX, self.secret.as_slice());
         let ct = prim::aead_seal(&wrap_key, &nonce, RECOVERY_WRAP_AAD, master_key.as_bytes());
         zeroize_slice(&mut wrap_key);
         let ct = ct?;
@@ -165,25 +165,42 @@ impl RecoveryCode {
 
     /// Formats the code in the canonical 28-character hyphenated format:
     /// `XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`.
+    ///
+    /// The returned `String` is an ordinary heap allocation that is not wiped when dropped. Prefer
+    /// [`Self::to_printable_secret`] unless the text is handed straight to the user.
     pub fn to_printable(&self) -> String {
-        let mut payload = [0u8; 18];
-        payload[..RECOVERY_CODE_RAW_BYTES].copy_from_slice(self.secret.as_slice());
-        let checksum = recovery_code_checksum(self.secret.as_slice());
-        payload[16] = checksum[0];
-        payload[17] = checksum[1];
+        String::from_utf8_lossy(self.to_printable_secret().as_slice()).into_owned()
+    }
 
-        let mut encoded = String::with_capacity(RECOVERY_CODE_CHARS);
+    /// Formats the code like [`Self::to_printable`], returning the ASCII text in a
+    /// [`SecretBytes`] buffer that is wiped on drop (including on early returns and unwinding).
+    pub fn to_printable_secret(&self) -> SecretBytes {
+        let mut payload = prim::WipeOnDrop([0u8; 18]);
+        payload.0[..RECOVERY_CODE_RAW_BYTES].copy_from_slice(self.secret.as_slice());
+        let checksum = recovery_code_checksum(self.secret.as_slice());
+        payload.0[16] = checksum[0];
+        payload.0[17] = checksum[1];
+
+        // Characters plus one hyphen between each pair of groups, written straight into the
+        // wiped buffer so no intermediate copy of the text is left behind.
+        let mut grouped =
+            SecretBytes::zeroed(RECOVERY_CODE_CHARS + RECOVERY_CODE_CHARS / RECOVERY_GROUP_LEN - 1);
+        let out = grouped.as_mut_slice();
+        let mut pos = 0usize;
         for i in 0..RECOVERY_CODE_CHARS {
+            if i > 0 && i % RECOVERY_GROUP_LEN == 0 {
+                out[pos] = b'-';
+                pos += 1;
+            }
             let bit_offset = i * 5;
             let byte_idx = bit_offset / 8;
             let bit_in_byte = bit_offset % 8;
-            let two_bytes = u16::from_be_bytes([payload[byte_idx], payload[byte_idx + 1]]);
+            let two_bytes = u16::from_be_bytes([payload.0[byte_idx], payload.0[byte_idx + 1]]);
             let idx = ((two_bytes >> (11 - bit_in_byte)) & 0x1f) as usize;
-            encoded.push(CROCKFORD_ALPHABET[idx] as char);
+            out[pos] = CROCKFORD_ALPHABET[idx];
+            pos += 1;
         }
-        zeroize_slice(&mut payload);
-
-        format_hyphenated_groups(&encoded, RECOVERY_GROUP_LEN)
+        grouped
     }
 
     /// Parses and checksum-verifies a 28-character hyphenated recovery token.
@@ -242,8 +259,16 @@ impl RecoveryCode {
 
     /// Parses, verifies, and returns the canonical uppercase hyphenated representation
     /// (`XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`).
+    ///
+    /// The returned `String` is not wiped when dropped. Prefer [`Self::normalize_secret`].
     pub fn normalize(input: &str) -> Result<String, FermataError> {
         Ok(Self::from_printable(input)?.to_printable())
+    }
+
+    /// Like [`Self::normalize`], returning the canonical text in a [`SecretBytes`] buffer that is
+    /// wiped on drop.
+    pub fn normalize_secret(input: &str) -> Result<SecretBytes, FermataError> {
+        Ok(Self::from_printable(input)?.to_printable_secret())
     }
 
     /// Exposes the raw 16-byte entropy slice.
@@ -303,10 +328,12 @@ pub fn wrap_master_key_with_password_with_floor(
     params.meets_floor(min_floor)?;
     let salt = prim::random_array::<16>()?;
     let derived = prim::pwhash_argon2id(password, &salt, params)?;
-    let mut wrap_key: [u8; SYMMETRIC_KEY_LEN] = derived
-        .as_slice()
-        .try_into()
-        .map_err(|_| FermataError::InvalidKeyMaterial)?;
+    let wrap_key = prim::WipeOnDrop::<SYMMETRIC_KEY_LEN>(
+        derived
+            .as_slice()
+            .try_into()
+            .map_err(|_| FermataError::InvalidKeyMaterial)?,
+    );
     let nonce = prim::random_array::<AEAD_NONCE_LEN>()?;
 
     let mut aad_enc = WireEncoder::new();
@@ -317,8 +344,8 @@ pub fn wrap_master_key_with_password_with_floor(
     aad_enc.write_bytes(&salt)?;
     let aad = aad_enc.finish();
 
-    let ct = prim::aead_seal(&wrap_key, &nonce, &aad, master_key.as_bytes());
-    zeroize_slice(&mut wrap_key);
+    let ct = prim::aead_seal(&wrap_key.0, &nonce, &aad, master_key.as_bytes());
+    drop(wrap_key);
     let ct = ct?;
 
     let mut enc = WireEncoder::new();
@@ -362,10 +389,12 @@ pub fn unwrap_master_key_with_password(
         lanes,
     };
     let derived = prim::pwhash_argon2id(password, &salt, params)?;
-    let mut wrap_key: [u8; SYMMETRIC_KEY_LEN] = derived
-        .as_slice()
-        .try_into()
-        .map_err(|_| FermataError::InvalidKeyMaterial)?;
+    let wrap_key = prim::WipeOnDrop::<SYMMETRIC_KEY_LEN>(
+        derived
+            .as_slice()
+            .try_into()
+            .map_err(|_| FermataError::InvalidKeyMaterial)?,
+    );
 
     let mut aad_enc = WireEncoder::new();
     aad_enc.write_bytes(PASSWORD_WRAP_AAD)?;
@@ -375,8 +404,8 @@ pub fn unwrap_master_key_with_password(
     aad_enc.write_bytes(&salt)?;
     let aad = aad_enc.finish();
 
-    let pt = prim::aead_open(&wrap_key, &nonce, &aad, ct);
-    zeroize_slice(&mut wrap_key);
+    let pt = prim::aead_open(&wrap_key.0, &nonce, &aad, ct);
+    drop(wrap_key);
 
     UserMasterKey::from_bytes(SecretBytes::from_vec(pt?))
 }
@@ -389,17 +418,6 @@ fn recovery_checksum(secret: &[u8]) -> [u8; RECOVERY_CHECKSUM_BYTES] {
 fn recovery_code_checksum(secret: &[u8]) -> [u8; 2] {
     let digest = prim::kdf_derive_key(RECOVERY_CODE_CHECKSUM_CTX, secret);
     [digest[0], digest[1] & 0xf0]
-}
-
-fn format_hyphenated_groups(encoded: &str, group_len: usize) -> String {
-    let mut grouped = String::with_capacity(encoded.len() + encoded.len() / group_len);
-    for (i, ch) in encoded.chars().enumerate() {
-        if i > 0 && i % group_len == 0 {
-            grouped.push('-');
-        }
-        grouped.push(ch);
-    }
-    grouped
 }
 
 fn encode_crockford_base32(bytes: &[u8]) -> String {
@@ -492,6 +510,27 @@ mod tests {
         assert_eq!(text.split('-').count(), 14);
         let restored = RecoveryKit::from_printable(&text)?;
         assert_eq!(restored.to_printable(), text);
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_code_printable_secret_matches_printable_and_round_trips() -> Result<(), FermataError>
+    {
+        let code = RecoveryCode::generate()?;
+        let secret_text = code.to_printable_secret();
+        let text = code.to_printable();
+        assert_eq!(secret_text.as_slice(), text.as_bytes());
+        assert_eq!(text.len(), RECOVERY_CODE_CHARS + 6);
+        assert_eq!(text.split('-').count(), 7);
+        let messy = text.to_lowercase().replace('-', " ");
+        assert_eq!(
+            RecoveryCode::normalize_secret(&messy)?.as_slice(),
+            text.as_bytes()
+        );
+        assert_eq!(
+            RecoveryCode::from_printable(&text)?.as_bytes(),
+            code.as_bytes()
+        );
         Ok(())
     }
 

@@ -263,13 +263,12 @@ pub fn ed25519_verify(
 
 /// Generates a new `X25519` secret key and public key pair.
 pub fn x25519_keygen() -> Result<(SecretBytes, [u8; X25519_KEY_LEN]), FermataError> {
-    let mut raw_sk = random_array::<X25519_KEY_LEN>()?;
-    let sk = x25519::SecretKey::new(raw_sk);
+    let raw_sk = WipeOnDrop(random_array::<X25519_KEY_LEN>()?);
+    let sk = x25519::SecretKey::new(raw_sk.0);
     let pk = sk
         .recover_public_key()
         .map_err(|_| FermataError::InvalidKeyMaterial)?;
-    let secret = SecretBytes::from_vec(raw_sk.to_vec());
-    zeroize_slice(&mut raw_sk);
+    let secret = SecretBytes::from_vec(raw_sk.0.to_vec());
     Ok((secret, *pk))
 }
 
