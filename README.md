@@ -60,4 +60,6 @@ cargo deny --all-features check
 
 Live tests require TCP and UDP loopback plus local IPC. All-feature builds enable the test-only FFI setting `fast-test-kdf`. Exclude it from release builds.
 
-[Apache License 2.0](LICENSE)
+## License
+
+Copyright 2026 sylcyn. Licensed under the [Apache License 2.0](LICENSE).
