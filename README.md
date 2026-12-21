@@ -2,7 +2,7 @@
 
 Rust libraries for local-first applications with shared identity, encrypted records, offline collaboration and optional self-hosted sync.
 
-**1.4.0 research preview · Fresh installs only · C ABI 2**
+**[1.4.0 research preview](CHANGELOG.md) · Fresh installs only · C ABI 2**
 Use a new database and key files. Earlier previews are incompatible. See the [installation and compatibility notes](docs/architecture.md#7-installing-the-140-preview). Contributions are currently closed.
 
 > [!WARNING]
