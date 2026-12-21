@@ -16,6 +16,10 @@ const TOKEN_VERSION_V2: u8 = 2;
 /// Maximum permitted future clock skew on `IdentityClaims::issued_at_ms` (5 minutes).
 pub const MAX_TOKEN_CLOCK_SKEW_MS: u64 = 5 * 60 * 1_000;
 
+/// Most groups one identity token can name; group membership is capped here so every member
+/// can still be issued a token.
+pub const MAX_TOKEN_GROUPS: usize = 1024;
+
 /// Authenticated claims embedded inside an offline-verifiable [`IdentityToken`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentityClaims {
@@ -87,7 +91,7 @@ impl IdentityClaims {
         let opus_id = OpusId::from_bytes(dec.read_id16()?);
         let octave_id = OctaveId::from_bytes(dec.read_id16()?);
         let group_count = dec.enter_array()? as usize;
-        if group_count > 1024 {
+        if group_count > MAX_TOKEN_GROUPS {
             return Err(ClefError::TokenInvalid);
         }
         let mut groups = Vec::with_capacity(group_count);

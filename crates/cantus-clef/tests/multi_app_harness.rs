@@ -1725,3 +1725,82 @@ fn sqlite_database_file_is_created_owner_only() -> Result<(), ClefError> {
     let _ = std::fs::remove_file(&path);
     Ok(())
 }
+
+#[test]
+fn group_rosters_only_admit_users_of_the_groups_own_octave() -> Result<(), ClefError> {
+    use cantus_clef::{GroupId, GroupRecord, SignedRosterEvent, WrappedEpochGrant};
+    use cantus_fermata::KeyId;
+
+    let svc = build_service(MemoryClefStore::new())?;
+    let now_ms: u64 = 1_765_800_000_000;
+    let other_opus = svc.create_opus(b"other".to_vec(), now_ms)?.opus_id;
+    let other_octave = svc
+        .create_octave(other_opus, None, b"other".to_vec(), now_ms)?
+        .octave_id;
+    let register = |name: &str, opus_id, octave_id| {
+        let username = Username::parse(name)?;
+        svc.register_user(
+            &RegisterUserRequest {
+                opus_id,
+                octave_id,
+                username: username.clone(),
+                password: "Sovereign-Piano-42!".to_owned(),
+                profile: UserProfile::new(&username),
+            },
+            now_ms,
+        )
+    };
+    let alice = register("alice", OpusId::DEFAULT, OctaveId::DEFAULT)?;
+    let carol = register("carol", OpusId::DEFAULT, OctaveId::DEFAULT)?;
+    let victim = register("victim", other_opus, other_octave)?;
+
+    let create = |members: &[UserId]| -> Result<(), ClefError> {
+        let group_id = GroupId::from_bytes(random_array::<16>()?);
+        let group = GroupRecord {
+            group_id,
+            opus_id: OpusId::DEFAULT,
+            octave_id: OctaveId::DEFAULT,
+            admin_verifying_key: alice.signing_keypair.verifying_key(),
+            current_epoch: 1,
+            encrypted_metadata: Vec::new(),
+            created_at_ms: now_ms,
+        };
+        let grants = members
+            .iter()
+            .map(|user_id| WrappedEpochGrant {
+                recipient_user_id: *user_id,
+                epoch_key_id: KeyId::from_bytes([7; 16]),
+                epoch: 1,
+                fermata_envelope: vec![1, 2, 3],
+            })
+            .collect();
+        let event = SignedRosterEvent::create_signed(
+            group_id,
+            OpusId::DEFAULT,
+            OctaveId::DEFAULT,
+            1,
+            [0u8; 32],
+            alice.user_id,
+            now_ms,
+            RosterEventKind::GroupCreated {
+                initial_epoch: 1,
+                grants,
+            },
+            &alice.signing_keypair,
+        )?;
+        svc.commit_signed_group_create(&group, &event)
+    };
+
+    create(&[alice.user_id, carol.user_id])?;
+    // Another tenant's user and a user that does not exist get the same refusal.
+    assert!(matches!(
+        create(&[alice.user_id, victim.user_id]),
+        Err(ClefError::RosterChainInvalid)
+    ));
+    assert!(matches!(
+        create(&[UserId::from_bytes([9; 16])]),
+        Err(ClefError::RosterChainInvalid)
+    ));
+    assert_eq!(svc.store().list_user_groups(victim.user_id)?.len(), 0);
+    Ok(())
+}

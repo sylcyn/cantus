@@ -27,7 +27,7 @@ use crate::domain::roster::{
     RosterEventKind, SignedRosterEvent, WrappedEpochGrant, replay_and_verify_roster,
     verify_roster_chain, wrap_epoch_key_for_recipient,
 };
-use crate::domain::token::{IdentityClaims, IdentityToken};
+use crate::domain::token::{IdentityClaims, IdentityToken, MAX_TOKEN_GROUPS};
 use crate::domain::totp::{TotpConfig, TotpSecret};
 use crate::error::ClefError;
 use crate::ports::store::ClefStore;
@@ -44,8 +44,9 @@ const MAX_LOCKOUT_LEVEL: u32 = 10;
 /// How long the cached census of stored `Argon2id` parameter sets is reused.
 const ARGON2_CENSUS_TTL_MS: u64 = 30 * 1_000;
 const MAX_RATE_LIMIT_BUCKETS: usize = 16_384;
-/// While a bucket map is saturated with live buckets it is re-scanned for expired entries at most
-/// once per this interval, so a flood of fresh keys costs `O(1)` per failure instead of `O(n)`.
+/// While a bucket map is saturated with active lockouts it is re-scanned for expired entries at
+/// most once per this interval, so a flood of fresh keys costs `O(1)` per failure instead of
+/// `O(n)`.
 const RATE_LIMIT_SATURATION_RESCAN_MS: u64 = 1_000;
 /// Per-client failure threshold as a multiple of the per-`(user, client)` threshold.
 const CLIENT_FAILURE_MULTIPLIER: u32 = 4;
@@ -171,9 +172,24 @@ impl RateBucketMap {
                 live
             });
             if guard.map.len() >= MAX_RATE_LIMIT_BUCKETS {
-                guard.saturated_until_ms =
-                    earliest_expiry_ms.max(now_ms.saturating_add(RATE_LIMIT_SATURATION_RESCAN_MS));
-                return;
+                // Still full of buckets inside their window: make room by dropping the least
+                // severe one that is not locked out. Forgetting a few unlocked failures gives an
+                // attacker no more than a fresh client tag would, whereas refusing every new key
+                // would let a flood of cheap tags block all new clients.
+                let evict = guard
+                    .map
+                    .iter()
+                    .filter(|(_, b)| now_ms >= b.locked_until_ms)
+                    .min_by_key(|(_, b)| (b.level, b.failures, b.window_start_ms))
+                    .map(|(k, _)| *k);
+                if let Some(evict) = evict {
+                    guard.map.remove(&evict);
+                } else {
+                    // Every bucket is an active lockout: those are never dropped, so fail closed.
+                    guard.saturated_until_ms = earliest_expiry_ms
+                        .max(now_ms.saturating_add(RATE_LIMIT_SATURATION_RESCAN_MS));
+                    return;
+                }
             }
         }
         let entry = guard.map.entry(key).or_insert(AuthRateBucket {
@@ -2058,6 +2074,7 @@ impl<S: ClefStore> ClefService<S> {
         }
         let verified =
             replay_and_verify_roster(std::slice::from_ref(event), &group.admin_verifying_key, 1)?;
+        self.check_new_group_members(group, &[], &verified.members)?;
         let mut canonical_group = group.clone();
         canonical_group.current_epoch = verified.current_epoch;
         self.store
@@ -2084,8 +2101,32 @@ impl<S: ClefStore> ClefService<S> {
         chain.push(event.clone());
         let verified =
             replay_and_verify_roster(&chain, &group.admin_verifying_key, expected_min_seq)?;
+        let previous = self.store.list_group_members(group_id)?;
+        self.check_new_group_members(&group, &previous, &verified.members)?;
         self.store
             .commit_roster_event(group_id, verified.current_epoch, &verified.members, event)
+    }
+
+    /// Admits only users of the group's own `Opus`/`Octave` as new members (a missing and a
+    /// foreign user get the same error), and none already in [`MAX_TOKEN_GROUPS`] groups, so a
+    /// roster commit can neither reach into another tenant nor make a member's token unissuable.
+    fn check_new_group_members(
+        &self,
+        group: &GroupRecord,
+        previous: &[UserId],
+        members: &[UserId],
+    ) -> Result<(), ClefError> {
+        for user_id in members.iter().filter(|m| !previous.contains(m)) {
+            match self.store.get_user(*user_id)? {
+                Some(user)
+                    if user.opus_id == group.opus_id && user.octave_id == group.octave_id => {}
+                _ => return Err(ClefError::RosterChainInvalid),
+            }
+            if self.store.list_user_groups(*user_id)?.len() >= MAX_TOKEN_GROUPS {
+                return Err(ClefError::RateLimited);
+            }
+        }
+        Ok(())
     }
 
     /// Returns the stored `Argon2id` parameter sets with their credential counts, re-reading them
@@ -2293,6 +2334,54 @@ mod rate_limiter_tests {
         // Victim's active lockout MUST still be enforced!
         assert!(matches!(
             limiter.check_user_or_pair_allowed(victim, None, now_ms + 2_000),
+            Err(ClefError::RateLimited)
+        ));
+    }
+
+    #[test]
+    fn a_flood_of_unlocked_client_tags_never_blocks_a_new_client() {
+        let limiter = AuthRateLimiter::new(3, 60_000);
+        let now_ms = 1_766_000_000_000;
+        let user = |i: u64, marker: u8| {
+            let mut uid_bytes = [0u8; 16];
+            uid_bytes[..8].copy_from_slice(&i.to_be_bytes());
+            uid_bytes[15] = marker;
+            UserId::from_bytes(uid_bytes)
+        };
+        // Lock out one account, then fill the rest of the map with live, unlocked buckets.
+        let locked = user(0, 0x03);
+        for _ in 0..3 {
+            limiter.record_user_and_client_failure(locked, None, now_ms);
+        }
+        for i in 0..(MAX_RATE_LIMIT_BUCKETS as u64) {
+            limiter
+                .user_buckets
+                .record_failure(AuthRateLimiter::user_key(user(i, 0x01)), now_ms);
+        }
+
+        // A new account is neither refused up front nor left untracked.
+        let newcomer = user(1, 0x02);
+        assert!(
+            limiter
+                .check_user_or_pair_allowed(newcomer, None, now_ms + 10)
+                .is_ok()
+        );
+        for _ in 0..3 {
+            limiter.record_user_and_client_failure(newcomer, None, now_ms + 10);
+        }
+        assert!(matches!(
+            limiter.check_user_or_pair_allowed(newcomer, None, now_ms + 20),
+            Err(ClefError::RateLimited)
+        ));
+        // Nor is any other new account.
+        assert!(
+            limiter
+                .check_user_or_pair_allowed(user(2, 0x02), None, now_ms + 20)
+                .is_ok()
+        );
+        // The existing lockout survived the evictions.
+        assert!(matches!(
+            limiter.check_user_or_pair_allowed(locked, None, now_ms + 20),
             Err(ClefError::RateLimited)
         ));
     }
