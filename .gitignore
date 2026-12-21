@@ -16,6 +16,13 @@
 !/.cargo/config.toml
 
 # Documentation
+!/AGENTS.md
+!/CLAUDE.md
+!/skills/
+!/skills/*/
+!/skills/*/SKILL.md
+!/skills/*/references/
+!/skills/*/references/*.md
 !/docs/
 !/docs/**/
 !/docs/**/*.md

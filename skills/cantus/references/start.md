@@ -1,0 +1,15 @@
+# Start a Cantus app
+
+Choose the identity boundary before configuring storage. Check [Clef features](../../../crates/cantus-clef/Cargo.toml) in the selected checkout.
+
+- **One app.** Follow the memory or SQLite path in the [Clef harness](../../../crates/cantus-clef/tests/multi_app_harness.rs). Keep registration separate from login. Reopen the same store with the same identity material.
+- **Several local apps.** Follow the [IPC example](../../../crates/cantus-clef/examples/mode2_multi_app_ipc.rs). Give each app its own scoped descriptor. Keep the controller with the broker owner. Unsandboxed processes under the same OS account share a trust boundary.
+- **Remote identity.** Follow [Echo setup](../../../README.md#sync-with-echo). Local sign-in alone does not establish a remote session.
+
+For 1.4, use a fresh data directory. Keep credentials, descriptors and keys out of logs. Use the [installation notes](../../../docs/architecture.md#7-installing-the-140-preview) when checking compatibility.
+
+~~~sh
+cargo test --locked -p cantus-clef --features sqlite --test multi_app_harness multi_app_harness_over_
+~~~
+
+Expect both store cases to pass. For a persistent app, also verify that reopening finds the original workspace and that failed login creates no replacement account.
