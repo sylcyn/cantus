@@ -14,7 +14,7 @@ use cantus_cadence::{
 };
 use cantus_clef::{ClefError, SharedSqliteConnection, SqliteClefStore};
 use cantus_fermata::{blake3_hash, kdf_derive_key, random_array};
-use cantus_tonic::migration::{ColumnType, MigrationBuilder, MigrationReport, MigrationSpec};
+use cantus_tonic::migration::{MigrationBuilder, MigrationReport, MigrationSpec};
 use cantus_tonic::{DeviceId, Hlc, OctaveId, OpusId, RecordId, UserId};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -24,94 +24,12 @@ use crate::error::EchoError;
 pub const ECHO_MIGRATION_COMPONENT: &str = "cantus-echo";
 
 /// Ordered pure-Rust migration specifications owned by `cantus-echo`.
-pub const ECHO_MIGRATIONS: &[MigrationSpec] = &[
-    MigrationSpec {
-        version: 1,
-        name: "m0001_echo_relay_init",
-        up: up_m0001,
-        down: Some(down_m0001),
-    },
-    MigrationSpec {
-        version: 2,
-        name: "m0002_op_is_shred",
-        up: up_m0002,
-        down: Some(down_m0002),
-    },
-    MigrationSpec {
-        version: 3,
-        name: "m0003_registration_invites",
-        up: up_m0003,
-        down: Some(down_m0003),
-    },
-    MigrationSpec {
-        version: 4,
-        name: "m0004_op_pusher_user",
-        up: up_m0004,
-        down: Some(down_m0004),
-    },
-    MigrationSpec {
-        version: 5,
-        name: "m0005_user_storage_quota",
-        up: up_m0005,
-        down: Some(down_m0005),
-    },
-];
-
-fn up_m0005(m: &mut MigrationBuilder) {
-    m.add_column("echo_blobs", "pusher_user_id", ColumnType::Blob, |c| {
-        c.nullable();
-    });
-    m.create_table("echo_user_storage", |t| {
-        t.blob("user_id").not_null();
-        t.int64("stored_bytes").not_null().default_int(0);
-        t.primary_key(&["user_id"]);
-    });
-}
-
-fn down_m0005(m: &mut MigrationBuilder) {
-    m.drop_table("echo_user_storage");
-    m.drop_column("echo_blobs", "pusher_user_id");
-}
-
-fn up_m0003(m: &mut MigrationBuilder) {
-    m.create_table("echo_registration_invites", |t| {
-        t.blob("token_hash").not_null();
-        t.blob("opus_id").not_null();
-        t.blob("octave_id").not_null();
-        t.int64("expires_at_ms").not_null();
-        t.int64("failed_attempts").not_null().default_int(0);
-        t.primary_key(&["token_hash"]);
-    });
-}
-
-fn down_m0003(m: &mut MigrationBuilder) {
-    m.drop_table("echo_registration_invites");
-}
-
-fn up_m0004(m: &mut MigrationBuilder) {
-    m.add_column(
-        "echo_durable_ops",
-        "pusher_user_id",
-        ColumnType::Blob,
-        |c| {
-            c.nullable();
-        },
-    );
-}
-
-fn down_m0004(m: &mut MigrationBuilder) {
-    m.drop_column("echo_durable_ops", "pusher_user_id");
-}
-
-fn up_m0002(m: &mut MigrationBuilder) {
-    m.add_column("echo_durable_ops", "is_shred", ColumnType::Bool, |c| {
-        c.not_null().default_bool(false);
-    });
-}
-
-fn down_m0002(m: &mut MigrationBuilder) {
-    m.drop_column("echo_durable_ops", "is_shred");
-}
+pub const ECHO_MIGRATIONS: &[MigrationSpec] = &[MigrationSpec {
+    version: 1,
+    name: "m0001_echo_relay_init",
+    up: up_m0001,
+    down: Some(down_m0001),
+}];
 
 fn up_m0001(m: &mut MigrationBuilder) {
     m.create_table("echo_scope_seq", |t| {
@@ -130,6 +48,8 @@ fn up_m0001(m: &mut MigrationBuilder) {
         t.blob("device_id").not_null();
         t.blob("hlc").not_null();
         t.blob("fermata_envelope").not_null();
+        t.blob("pusher_user_id").nullable();
+        t.bool("is_shred").not_null().default_bool(false);
         t.primary_key(&["opus_id", "octave_id", "server_seq"]);
     });
     m.create_unique_index(
@@ -143,11 +63,28 @@ fn up_m0001(m: &mut MigrationBuilder) {
         t.blob("octave_id").not_null();
         t.blob("chunk_hash").not_null();
         t.blob("fermata_envelope").not_null();
+        t.blob("pusher_user_id").nullable();
         t.primary_key(&["opus_id", "octave_id", "chunk_hash"]);
+    });
+
+    m.create_table("echo_registration_invites", |t| {
+        t.blob("token_hash").not_null();
+        t.blob("opus_id").not_null();
+        t.blob("octave_id").not_null();
+        t.int64("expires_at_ms").not_null();
+        t.int64("failed_attempts").not_null().default_int(0);
+        t.primary_key(&["token_hash"]);
+    });
+    m.create_table("echo_user_storage", |t| {
+        t.blob("user_id").not_null();
+        t.int64("stored_bytes").not_null().default_int(0);
+        t.primary_key(&["user_id"]);
     });
 }
 
 fn down_m0001(m: &mut MigrationBuilder) {
+    m.drop_table("echo_user_storage");
+    m.drop_table("echo_registration_invites");
     m.drop_table("echo_blobs");
     m.drop_index("idx_echo_ops_dedup");
     m.drop_table("echo_durable_ops");

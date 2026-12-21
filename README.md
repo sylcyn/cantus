@@ -2,10 +2,11 @@
 
 Rust libraries for local-first applications with shared identity, encrypted records, offline collaboration and optional self-hosted sync.
 
-Research preview. Not maintained and not accepting contributions.
+**1.4.0 research preview · Fresh installs only · C ABI 2**
+Use a new database and key files. Earlier previews are incompatible. See the [installation and compatibility notes](docs/architecture.md#7-installing-the-140-preview). Contributions are currently closed.
 
 > [!WARNING]
-> Cantus has not undergone an independent security audit. Do not use it for production deployments or verification of untrusted code.
+> Cantus has not undergone an independent security audit. Do not use it for production deployments or verification of untrusted code. [Report security issues privately](SECURITY.md).
 
 ## Try it locally
 
@@ -33,7 +34,7 @@ An `Opus` is an organisation. An `Octave` is a tenant or location within it. The
 
 ## Sync with Echo
 
-Clients encrypt record contents before sync. Echo holds service keys and authentication state. It sees routing metadata including workspace, device and record identifiers, timestamps, sizes, sequence numbers and shred flags. See the [architecture and threat model](docs/architecture.md) for protocol differences, trust assumptions and upgrade notes.
+Clients encrypt record contents before sync. Echo holds service keys and authentication state. It sees routing metadata including workspace, device and record identifiers, timestamps, sizes, sequence numbers and shred flags. See the [architecture and threat model](docs/architecture.md) for protocol differences and trust assumptions.
 
 Run the [full-stack example](crates/cantus-echo/examples/full_stack_echo.rs) to try invite-only registration, a relay restart and a second simulated device. It requires local TCP connections.
 

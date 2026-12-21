@@ -21,6 +21,7 @@ pub fn up(m: &mut MigrationBuilder) {
         t.blob("hlc_bytes").not_null();
         t.blob("fermata_envelope").not_null();
         t.int64("server_seq").nullable();
+        t.bool("is_shred").not_null().default_bool(false);
     });
     m.create_index(
         "idx_cadence_ops_scope_hlc",
@@ -58,10 +59,36 @@ pub fn up(m: &mut MigrationBuilder) {
         t.blob("octave_id").not_null();
         t.blob("fermata_envelope").not_null();
     });
+
+    m.create_table("cadence_quarantined_ops", |t| {
+        t.blob("opus_id").not_null();
+        t.blob("octave_id").not_null();
+        t.blob("op_id").not_null();
+        t.blob("record_id").not_null();
+        t.blob("device_id").not_null();
+        t.blob("hlc").not_null();
+        t.int64("server_seq").nullable();
+        t.bool("is_shred").not_null().default_bool(false);
+        t.blob("fermata_envelope").not_null();
+        t.bool("evictable").not_null().default_bool(false);
+        t.text("reason").not_null();
+        t.int64("quarantined_at_ms").not_null();
+        t.primary_key(&["opus_id", "octave_id", "op_id"]);
+    });
+
+    m.create_table("cadence_pending_purges", |t| {
+        t.blob("opus_id").not_null();
+        t.blob("octave_id").not_null();
+        t.blob("record_id").not_null();
+        t.blob("keep_op_id").not_null();
+        t.primary_key(&["opus_id", "octave_id", "record_id"]);
+    });
 }
 
 /// Drops all `cadence_*` tables and indexes cleanly.
 pub fn down(m: &mut MigrationBuilder) {
+    m.drop_table("cadence_pending_purges");
+    m.drop_table("cadence_quarantined_ops");
     m.drop_table("cadence_blobs");
     m.drop_table("cadence_sync_cursors");
     m.drop_index("idx_cadence_records_scope_col");

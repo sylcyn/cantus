@@ -79,16 +79,11 @@ fn live_tcp_echo_blind_auth_sync_presence_blobs_and_zero_plaintext_on_disk() -> 
 
     // Inspect pure-Rust migrations for both components.
     let (clef_migs, echo_migs) = echo.inspect_migrations()?;
-    assert_eq!(clef_migs.len(), 4);
-    assert_eq!(clef_migs[0].status, MigrationStatus::Applied);
-    assert_eq!(clef_migs[1].status, MigrationStatus::Applied);
-    assert_eq!(clef_migs[2].status, MigrationStatus::Applied);
-    assert_eq!(echo_migs.len(), 5);
-    assert!(
-        echo_migs
-            .iter()
-            .all(|m| m.status == MigrationStatus::Applied)
-    );
+    for reports in [&clef_migs, &echo_migs] {
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].status, MigrationStatus::Applied);
+        assert_eq!(reports[0].version, 1);
+    }
 
     // Bootstrap Opus/Octave & register Alice on the echo's Clef service.
     let opus = OpusId::DEFAULT;

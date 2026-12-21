@@ -3433,12 +3433,39 @@ fn entity_save_keeps_fields_and_text_merged_from_another_device_since_it_was_loa
 
 #[cfg(feature = "sqlite")]
 #[test]
-fn schema_v2_database_upgrades_and_ops_stored_before_the_shred_flag_still_open()
--> Result<(), CadenceError> {
-    // BLAKE3 of the rendered SQLite DDL of migrations 1 and 2 as first released. A database
-    // created back then recorded exactly these, so they must never change again.
-    const V1_CHECKSUM: &str = "475766eff44bf9c5995f5f923e0e851eff23c40dbf44b1d7242d5445b59679cf";
-    const V2_CHECKSUM: &str = "158af609181f78917aba335a6fb878271356c3a79220a9405e7233b7a2f4fe5b";
+fn rejects_the_13_migration_ledger_without_resetting_it() -> Result<(), Box<dyn std::error::Error>>
+{
+    use cantus_cadence::SqliteCadenceStore;
+    // The SQLite checksum recorded by the original 1.3 Cadence schema.
+    const OLD: &str = "475766eff44bf9c5995f5f923e0e851eff23c40dbf44b1d7242d5445b59679cf";
+    let store = SqliteCadenceStore::open_in_memory()?;
+    let shared = store.shared_connection();
+    assert_eq!(store.rollback_last_migration()?, Some(1));
+    {
+        let db = shared.lock().map_err(|_| "sqlite mutex poisoned")?;
+        db.execute(
+            "INSERT INTO _cantus_migrations (component, version, name, checksum)
+             VALUES ('cantus-cadence', 1, 'm0001_init', unhex(?1))",
+            [OLD],
+        )?;
+    }
+    assert!(matches!(
+        SqliteCadenceStore::from_shared(shared.clone()),
+        Err(CadenceError::MigrationFailed(message)) if message.contains("checksum mismatch")
+    ));
+    let db = shared.lock().map_err(|_| "sqlite mutex poisoned")?;
+    let checksum: String = db.query_row(
+        "SELECT lower(hex(checksum)) FROM _cantus_migrations WHERE component='cantus-cadence' AND version=1",
+        [], |row| row.get(0),
+    )?;
+    assert_eq!(checksum, OLD);
+    assert!(!db.table_exists(None, "cadence_ops")?);
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn fresh_schema_preserves_unflagged_ops_across_reopen() -> Result<(), CadenceError> {
     let sql = |e: &dyn std::fmt::Display| CadenceError::Storage(e.to_string());
 
     let opus = OpusId::from_bytes([0x61; 16]);
@@ -3467,29 +3494,14 @@ fn schema_v2_database_upgrades_and_ops_stored_before_the_shred_flag_still_open()
         false,
     )?;
 
-    // Bring a database to schema v2 and fill it the way the old build did.
+    // Omit is_shred to exercise the default for imported unflagged envelopes.
     let store = cantus_cadence::SqliteCadenceStore::open_in_memory()?;
-    assert_eq!(store.rollback_last_migration()?, Some(3));
     let shared = store.shared_connection();
     drop(store);
     {
         let conn = shared
             .lock()
             .map_err(|_| CadenceError::Storage("sqlite mutex poisoned".to_owned()))?;
-        for (version, expected) in [(1i64, V1_CHECKSUM), (2i64, V2_CHECKSUM)] {
-            let recorded: String = conn
-                .query_row(
-                    "SELECT lower(hex(checksum)) FROM _cantus_migrations
-                     WHERE component = 'cantus-cadence' AND version = ?1",
-                    (version,),
-                    |row| row.get(0),
-                )
-                .map_err(|e| sql(&e))?;
-            assert_eq!(
-                recorded, expected,
-                "migration {version} was edited in place"
-            );
-        }
         for env in [&write, &legacy_shred] {
             let _ = conn
                 .execute(
@@ -3510,7 +3522,7 @@ fn schema_v2_database_upgrades_and_ops_stored_before_the_shred_flag_still_open()
         }
     }
 
-    // The current build opens it, upgrades it, and reads every stored op.
+    // Reopening the same baseline preserves both operations.
     let store = cantus_cadence::SqliteCadenceStore::from_shared(shared)?;
     assert!(
         store

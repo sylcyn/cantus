@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "cantus-cadence"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "cantus-clef",
  "cantus-fermata",
@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "cantus-clef"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "cantus-fermata",
  "cantus-tonic",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "cantus-echo"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "cantus-cadence",
  "cantus-clef",
@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "cantus-fermata"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "argon2",
  "blake3",
@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "cantus-ffi"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "cantus-cadence",
  "cantus-clef",
@@ -139,14 +139,14 @@ dependencies = [
 
 [[package]]
 name = "cantus-keysig"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "cantus-tonic",
 ]
 
 [[package]]
 name = "cantus-score"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "cantus-fermata",
  "cantus-tonic",
@@ -155,7 +155,7 @@ dependencies = [
 
 [[package]]
 name = "cantus-tonic"
-version = "1.3.0"
+version = "1.4.0"
 
 [[package]]
 name = "cc"

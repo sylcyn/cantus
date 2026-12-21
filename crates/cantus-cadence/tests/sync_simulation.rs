@@ -558,6 +558,7 @@ fn shared_sqlite_connection_coexists_with_clef_and_supports_rollback() -> Result
         .map_err(|e| CadenceError::Storage(e.to_string()))?;
     let cadence_status = cadence_store.inspect_migrations()?;
     assert_eq!(clef_status[0].status, MigrationStatus::Applied);
+    assert_eq!(cadence_status.len(), 1);
     assert_eq!(cadence_status[0].status, MigrationStatus::Applied);
 
     // 2. Run real Clef bootstrap + real Cadence encrypted writes + RecordFilter SQL queries on the SAME DB
@@ -616,11 +617,7 @@ fn shared_sqlite_connection_coexists_with_clef_and_supports_rollback() -> Result
     assert_eq!(trashed.len(), 1);
     assert_eq!(trashed[0].record_id, rec_trashed);
 
-    // 3. Roll back cadence v3, v2 & v1 cleanly without disturbing clef_* tables in the same DB!
-    let rolled_v3 = engine.store().rollback_last_migration()?;
-    assert_eq!(rolled_v3, Some(3));
-    let rolled_v2 = engine.store().rollback_last_migration()?;
-    assert_eq!(rolled_v2, Some(2));
+    // Roll back the fresh Cadence baseline without disturbing Clef.
     let rolled_v1 = engine.store().rollback_last_migration()?;
     assert_eq!(rolled_v1, Some(1));
     assert_eq!(

@@ -401,16 +401,14 @@ fn insert_user_with_password(
     let opaque_bytes = cred.opaque_record.to_bytes();
     tx.execute(
         "INSERT INTO clef_password_credentials (
-            user_id, pw_salt, argon2_memory_kib, argon2_iterations, argon2_lanes,
-            auth_verifying_key, encrypted_umk, credential_version, opaque_record
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            user_id, argon2_memory_kib, argon2_iterations, argon2_lanes,
+            encrypted_umk, credential_version, opaque_record
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             cred.user_id.as_bytes().as_slice(),
-            [0u8; 16].as_slice(),
             i64::from(cred.argon2_params.memory_kib),
             i64::from(cred.argon2_params.iterations),
             i64::from(cred.argon2_params.lanes),
-            [0u8; 32].as_slice(),
             cred.encrypted_umk.as_slice(),
             u64_to_i64(cred.credential_version),
             opaque_bytes.as_slice(),
@@ -735,7 +733,7 @@ impl ClefStore for SqliteClefStore {
                         row.get::<_, i64>(1)?,
                         row.get::<_, i64>(2)?,
                         row.get::<_, i64>(3)?,
-                        row.get::<_, Option<Vec<u8>>>(4)?,
+                        row.get::<_, Vec<u8>>(4)?,
                         row.get::<_, Vec<u8>>(5)?,
                         row.get::<_, i64>(6)?,
                     ))
@@ -744,11 +742,9 @@ impl ClefStore for SqliteClefStore {
             .optional()
             .map_err(map_sql_err)?;
 
-        let Some((uid_b, mem, iter, lanes, opaque_opt, enc_umk, ver)) = row_opt else {
+        let Some((uid_b, mem, iter, lanes, opaque_raw, enc_umk, ver)) = row_opt else {
             return Ok(None);
         };
-        let opaque_raw = opaque_opt
-            .ok_or_else(|| ClefError::Storage("missing OPAQUE credential record".to_owned()))?;
         let opaque_record = OpaqueRegistrationRecord::from_bytes(&opaque_raw)?;
         Ok(Some(PasswordCredentialRecord {
             user_id: UserId::from_bytes(to_arr::<16>(&uid_b)?),
@@ -769,22 +765,18 @@ impl ClefStore for SqliteClefStore {
         let changed = conn
             .execute(
                 "UPDATE clef_password_credentials SET
-                    pw_salt = ?2,
-                    argon2_memory_kib = ?3,
-                    argon2_iterations = ?4,
-                    argon2_lanes = ?5,
-                    auth_verifying_key = ?6,
-                    opaque_record = ?7,
-                    encrypted_umk = ?8,
-                    credential_version = ?9
+                    argon2_memory_kib = ?2,
+                    argon2_iterations = ?3,
+                    argon2_lanes = ?4,
+                    opaque_record = ?5,
+                    encrypted_umk = ?6,
+                    credential_version = ?7
                  WHERE user_id = ?1",
                 params![
                     cred.user_id.as_bytes().as_slice(),
-                    [0u8; 16].as_slice(),
                     i64::from(cred.argon2_params.memory_kib),
                     i64::from(cred.argon2_params.iterations),
                     i64::from(cred.argon2_params.lanes),
-                    [0u8; 32].as_slice(),
                     opaque_bytes.as_slice(),
                     cred.encrypted_umk.as_slice(),
                     u64_to_i64(cred.credential_version),

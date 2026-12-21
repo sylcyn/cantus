@@ -584,6 +584,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn abi_v2_matches_the_public_header() {
+        let header = include_str!("../include/cantus.h");
+        let version = cantus_abi_version();
+        assert_eq!(version, 2);
+        let declaration = format!("#define CANTUS_ABI_VERSION {version}");
+        assert!(header.lines().any(|line| line == declaration));
+    }
+
+    #[test]
     fn version_string_marks_fast_test_kdf_builds_and_only_those() {
         let text = version_display_string();
         assert!(text.starts_with(&cantus_tonic::version_info().to_string()));

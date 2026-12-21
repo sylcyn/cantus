@@ -23,7 +23,8 @@
 extern "C" {
 #endif
 
-#define CANTUS_ABI_VERSION 1
+/* Check cantus_abi_version() before using any other entry point. */
+#define CANTUS_ABI_VERSION 2
 
 typedef enum CantusStatus {
     CANTUS_OK = 0,
@@ -49,6 +50,11 @@ typedef struct CantusBuffer {
 
 /* Diagnostics & memory ownership */
 uint32_t cantus_abi_version(void);
+#if defined(__wasm32__) || defined(__wasm__)
+/* Linear-memory staging only. Release returned CantusBuffers with cantus_buffer_free. */
+uint8_t *cantus_wasm_alloc(size_t size);
+void cantus_wasm_dealloc(uint8_t *ptr, size_t size);
+#endif
 int32_t cantus_version_four_part(CantusBuffer *out_buf);
 /* Full version display string. A library compiled with the test-only `fast-test-kdf` Cargo
  * feature appends " [fast-test-kdf]"; production builds never do, so a deployment can check for
@@ -176,6 +182,7 @@ int32_t cantus_stream_open(
 
 /* Clef Zero-Knowledge Identity Service */
 int32_t cantus_clef_new_memory(uint8_t fast_test_kdf, uint64_t *out_clef_handle);
+#if !defined(__wasm32__) && !defined(__wasm__)
 /* Persists the authority signing key, TOTP sealing key and OPAQUE server setup in the sidecar
  * file `<db_path>.keys`. That file is PLAINTEXT, protected only by owner-only file permissions;
  * use cantus_clef_open_sqlite_sealed to keep it encrypted. */
@@ -197,6 +204,8 @@ int32_t cantus_clef_open_sqlite_sealed(
     uint8_t fast_test_kdf,
     uint64_t *out_clef_handle
 );
+#endif
+
 int32_t cantus_clef_register_user(
     uint64_t clef_handle,
     const uint8_t *opus_id_16,
@@ -238,6 +247,7 @@ int32_t cantus_cadence_new_memory(
     uint64_t now_ms,
     uint64_t *out_cadence_handle
 );
+#if !defined(__wasm32__) && !defined(__wasm__)
 int32_t cantus_cadence_open_sqlite(
     const uint8_t *db_path_ptr,
     size_t db_path_len,
@@ -247,6 +257,8 @@ int32_t cantus_cadence_open_sqlite(
     uint64_t now_ms,
     uint64_t *out_cadence_handle
 );
+#endif
+
 int32_t cantus_cadence_relay_new(uint64_t *out_relay_handle);
 int32_t cantus_cadence_set_text_field(
     uint64_t cadence_handle,
@@ -324,6 +336,7 @@ int32_t cantus_cadence_sync_with_relay(
     uint64_t *out_applied
 );
 
+#if !defined(__wasm32__) && !defined(__wasm__)
 /* Live Encrypted TCP Echo & Mode 2 Cross-Process Local IPC (Native Targets Only) */
 int32_t cantus_echo_start_in_memory(
     const uint8_t *bind_ptr,
@@ -443,6 +456,7 @@ int32_t cantus_ipc_client_request_app_key(
     CantusBuffer *out_token_bytes
 );
 int32_t cantus_ipc_client_lock(uint64_t client_handle);
+#endif
 
 #ifdef __cplusplus
 }

@@ -408,6 +408,9 @@ fn clef_pure_rust_migrations_render_both_sqlite_and_postgres() -> Result<(), Cle
     assert!(pg_sql.contains("user_id BYTEA PRIMARY KEY NOT NULL"));
     assert!(pg_sql.contains("disabled BOOLEAN NOT NULL DEFAULT FALSE"));
     assert!(pg_sql.contains("created_at_ms BIGINT NOT NULL"));
+    assert!(!sqlite_sql.contains("ALTER TABLE"));
+    assert!(sqlite_sql.contains("opaque_record BLOB NOT NULL"));
+    assert!(!sqlite_sql.contains("auth_verifying_key"));
     assert!(sqlite_sql.contains("idx_clef_opaque_challenges_pair"));
     assert!(pg_sql.contains("idx_clef_opaque_challenges_pair"));
     Ok(())
@@ -463,12 +466,16 @@ fn shared_sqlite_db_coexists_with_app_migrations_and_supports_rollback() -> Resu
         Err(ClefError::MigrationFailed(_))
     ));
 
-    // Roll back `cantus-clef` latest migration (v4) cleanly via `down()` and re-apply `up()` without error
+    // Rebuild Clef's baseline without rolling back the application's tables.
     let rolled = store.rollback_last_component_migration(
         cantus_clef::adapters::migrations::MIGRATION_COMPONENT,
         cantus_clef::adapters::migrations::MIGRATIONS,
     )?;
-    assert_eq!(rolled, Some(4));
+    assert_eq!(rolled, Some(1));
+    assert_eq!(
+        store.inspect_component_migrations("app-todo", APP_TODO_SPECS)?[0].status,
+        cantus_tonic::MigrationStatus::Applied
+    );
     store.apply_component_migrations(
         cantus_clef::adapters::migrations::MIGRATION_COMPONENT,
         cantus_clef::adapters::migrations::MIGRATIONS,
@@ -534,25 +541,11 @@ fn inspect_migrations_and_shared_connection_work_end_to_end() -> Result<(), Clef
     // 1. Create a SQLite store and inspect both Clef (Applied) and app-notes (Pending)
     let primary_store = cantus_clef::SqliteClefStore::open_in_memory()?;
     let clef_reports = primary_store.inspect_migrations()?;
-    assert_eq!(clef_reports.len(), 4);
+    assert_eq!(clef_reports.len(), 1);
     assert_eq!(clef_reports[0].status, MigrationStatus::Applied);
-    assert_eq!(clef_reports[1].status, MigrationStatus::Applied);
-    assert_eq!(clef_reports[2].status, MigrationStatus::Applied);
     assert_eq!(
         clef_reports[0].to_string(),
         "[APPLIED] cantus-clef v1 (m0001_init)"
-    );
-    assert_eq!(
-        clef_reports[1].to_string(),
-        "[APPLIED] cantus-clef v2 (m0002_lifecycle_and_recovery_codes)"
-    );
-    assert_eq!(
-        clef_reports[2].to_string(),
-        "[APPLIED] cantus-clef v3 (m0003_opaque_credentials)"
-    );
-    assert_eq!(
-        clef_reports[3].to_string(),
-        "[APPLIED] cantus-clef v4 (m0004_challenge_client_tag)"
     );
 
     let pending_notes = primary_store.inspect_component_migrations("app-notes", NOTES_SPECS)?;
