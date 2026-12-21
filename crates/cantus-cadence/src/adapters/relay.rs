@@ -27,7 +27,14 @@ struct ScopeLog {
     blobs: BTreeMap<[u8; 32], EncryptedBlobChunk>,
 }
 
-/// Blind, zero-knowledge relay hub usable both in `cantus-echo` and in-process simulations.
+/// Blind, zero-knowledge in-memory relay hub: the backing store of a `lan-p2p` host and of
+/// in-process simulations (`cantus-echo` has its own persistent relay store).
+///
+/// The hub cannot read ops, so `purge_record_ops` trusts the outer shred flag of the op it is
+/// asked to keep: anyone who can push to the hub (on a LAN host, any allowed peer) can push an
+/// envelope flagged as a shred for a visible `record_id` and purge that record's earlier ops.
+/// Devices that had not pulled them yet never receive them. Closing this needs ops signed by
+/// their author with write authorization checked before a purge.
 #[derive(Default)]
 pub struct BlindRelayHub {
     scopes: RwLock<BTreeMap<ScopeKey, ScopeLog>>,

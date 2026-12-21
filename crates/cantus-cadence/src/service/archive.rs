@@ -20,7 +20,7 @@ use cantus_tonic::{Hlc, OctaveId, OpusId, RecordFilter, RecordId, SecretBytes};
 
 use crate::domain::blobs::EncryptedBlobChunk;
 use crate::domain::ops::SyncOp;
-use crate::domain::record::{FieldValue, RecordState};
+use crate::domain::record::{ConflictPolicy, FieldValue, RecordState};
 use crate::error::CadenceError;
 use crate::ports::store::CadenceStore;
 use crate::service::engine::{CadenceEngine, encode_snapshot_row};
@@ -363,7 +363,7 @@ pub(crate) fn import_octave_archive<S: CadenceStore>(
         incoming.opus_id = engine.opus_id();
         incoming.octave_id = engine.octave_id();
         let final_state = match engine.get_record(incoming.record_id, target_epoch_key)? {
-            Some(existing) => merge_record_states(existing, incoming)?,
+            Some(existing) => merge_record_states(existing, incoming),
             None => incoming,
         };
         if final_state.is_shredded() {
@@ -469,16 +469,13 @@ fn decode_frame_body(
     Ok(())
 }
 
-fn merge_record_states(
-    mut existing: RecordState,
-    incoming: RecordState,
-) -> Result<RecordState, CadenceError> {
+fn merge_record_states(mut existing: RecordState, incoming: RecordState) -> RecordState {
     if let Some(shred_hlc) = incoming.shredded_at {
         existing.apply_shred(shred_hlc);
-        return Ok(existing);
+        return existing;
     }
     if existing.is_shredded() {
-        return Ok(existing);
+        return existing;
     }
     if let Some(t) = incoming.trashed_at {
         existing.apply_soft_delete(t);
@@ -488,29 +485,16 @@ fn merge_record_states(
     }
     for (name, inc_cell) in incoming.fields {
         match inc_cell.value {
-            FieldValue::CollaborativeText(inc_crdt) => {
-                if let Some(ex_cell) = existing.fields.get_mut(&name) {
-                    if let FieldValue::CollaborativeText(ex_crdt) = &mut ex_cell.value {
-                        ex_crdt.merge(&inc_crdt);
-                        if inc_cell.updated_at > ex_cell.updated_at {
-                            ex_cell.updated_at = inc_cell.updated_at;
-                        }
-                    } else {
-                        return Err(CadenceError::FieldTypeMismatch);
-                    }
-                } else {
-                    existing.fields.insert(
-                        name,
-                        crate::domain::record::FieldCell {
-                            value: FieldValue::CollaborativeText(inc_crdt),
-                            updated_at: inc_cell.updated_at,
-                            policy: inc_cell.policy,
-                            conflicts: inc_cell.conflicts,
-                            resolved_at: inc_cell.resolved_at,
-                            superseded: inc_cell.superseded,
-                        },
-                    );
-                }
+            text @ FieldValue::CollaborativeText(_) => {
+                // Merges into a text field, or replaces a scalar one (collaborative text wins).
+                existing.apply_set_field_causal(
+                    &name,
+                    text,
+                    inc_cell.updated_at,
+                    ConflictPolicy::LastWriteWins,
+                    false,
+                    None,
+                );
             }
             scalar => {
                 let resolved = inc_cell
@@ -525,7 +509,9 @@ fn merge_record_states(
                     resolved,
                     base_hlc,
                 );
-                if let Some(ex_cell) = existing.fields.get_mut(&name) {
+                if let Some(ex_cell) = existing.fields.get_mut(&name)
+                    && !matches!(ex_cell.value, FieldValue::CollaborativeText(_))
+                {
                     if let Some(r) = inc_cell.resolved_at
                         && ex_cell.resolved_at.is_none_or(|cur| r > cur)
                     {
@@ -552,7 +538,7 @@ fn merge_record_states(
             }
         }
     }
-    Ok(existing)
+    existing
 }
 
 fn compute_archive_digest(payload_bytes: &[u8]) -> [u8; 32] {

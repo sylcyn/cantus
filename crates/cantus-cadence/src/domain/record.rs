@@ -308,6 +308,21 @@ impl RecordState {
             self.updated_at = hlc;
         }
 
+        // A collaborative text field wins any type conflict with a scalar value regardless of
+        // HLC or delivery order: a text CRDT state merges in (replacing a scalar value), while a
+        // scalar write onto a collaborative text field is ignored.
+        if let FieldValue::CollaborativeText(incoming) = &value {
+            self.update_collaborative_text(field_name, hlc, |crdt| crdt.merge(incoming));
+            return;
+        }
+        if self
+            .fields
+            .get(field_name)
+            .is_some_and(|cell| matches!(cell.value, FieldValue::CollaborativeText(_)))
+        {
+            return;
+        }
+
         let Some(cell) = self.fields.get_mut(field_name) else {
             let mut superseded = Vec::new();
             if policy == ConflictPolicy::PreserveConflicts
@@ -353,7 +368,9 @@ impl RecordState {
     /// Applies replicated collaborative [`TextOp`] deltas to a text field.
     ///
     /// Late edits arriving after a permanent `shred` are deterministically dropped; edits arriving
-    /// while soft-deleted in Trash are preserved cleanly in case the record is restored.
+    /// while soft-deleted in Trash are preserved cleanly in case the record is restored. A field
+    /// holding a scalar value becomes a collaborative text field (see
+    /// [`Self::apply_set_field_causal`]), so replicas converge whatever order they receive both.
     pub fn apply_text_ops(
         &mut self,
         field_name: &str,
@@ -366,27 +383,34 @@ impl RecordState {
         if hlc > self.updated_at {
             self.updated_at = hlc;
         }
+        self.update_collaborative_text(field_name, hlc, |crdt| crdt.apply_ops(ops));
+        Ok(())
+    }
 
+    /// Applies `update` to the text CRDT of `field_name` at `hlc`. A missing field, or one holding
+    /// a scalar value, is first replaced by an empty CRDT: the scalar value and its timestamps,
+    /// conflicts and policy are dropped, leaving the cell exactly as on a replica that never
+    /// received the scalar write.
+    fn update_collaborative_text(
+        &mut self,
+        field_name: &str,
+        hlc: Hlc,
+        update: impl FnOnce(&mut TextCrdt),
+    ) {
         let cell = self
             .fields
             .entry(field_name.to_owned())
-            .or_insert_with(|| FieldCell {
-                value: FieldValue::CollaborativeText(TextCrdt::new()),
-                updated_at: hlc,
-                policy: ConflictPolicy::LastWriteWins,
-                conflicts: Vec::new(),
-                resolved_at: None,
-                superseded: Vec::new(),
-            });
-
-        let FieldValue::CollaborativeText(crdt) = &mut cell.value else {
-            return Err(CadenceError::FieldTypeMismatch);
-        };
-        crdt.apply_ops(ops);
-        if hlc > cell.updated_at {
-            cell.updated_at = hlc;
+            .or_insert_with(|| collaborative_text_cell(TextCrdt::new(), hlc));
+        if let FieldValue::CollaborativeText(crdt) = &mut cell.value {
+            update(crdt);
+            if hlc > cell.updated_at {
+                cell.updated_at = hlc;
+            }
+        } else {
+            let mut crdt = TextCrdt::new();
+            update(&mut crdt);
+            *cell = collaborative_text_cell(crdt, hlc);
         }
-        Ok(())
     }
 
     /// Soft-deletes the record (moves to Trash) while preserving all field data and concurrent edits.
@@ -537,6 +561,17 @@ impl RecordState {
             shredded_at,
             updated_at,
         })
+    }
+}
+
+const fn collaborative_text_cell(crdt: TextCrdt, hlc: Hlc) -> FieldCell {
+    FieldCell {
+        value: FieldValue::CollaborativeText(crdt),
+        updated_at: hlc,
+        policy: ConflictPolicy::LastWriteWins,
+        conflicts: Vec::new(),
+        resolved_at: None,
+        superseded: Vec::new(),
     }
 }
 

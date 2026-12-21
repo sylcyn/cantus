@@ -12,7 +12,9 @@ use crate::domain::record::{ConflictPolicy, FieldValue, RecordState};
 use crate::domain::text_crdt::TextCrdt;
 use crate::error::CadenceError;
 use crate::ports::store::CadenceStore;
-use crate::service::engine::{CadenceEngine, encode_snapshot_row, ensure_local_snapshot_fits};
+use crate::service::engine::{
+    CadenceEngine, encode_snapshot_row, ensure_local_snapshot_fits, is_scalar_onto_text,
+};
 use crate::service::hooks::{ChangeEvent, ChangeKind, ChangeSource};
 
 /// Summary returned by [`UnitOfWork::save_changes`] and [`CadenceEngine::save_entity`].
@@ -393,6 +395,9 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
                     policy,
                 } => {
                     let existing_cell = state_opt.as_ref().and_then(|s| s.fields.get(field));
+                    if existing_cell.is_some_and(|cell| is_scalar_onto_text(&cell.value, value)) {
+                        return Err(CadenceError::FieldTypeMismatch);
+                    }
                     // A value the caller left as loaded is not a write: whatever is stored now
                     // (possibly merged from another device since) stays.
                     let caller_changed = baseline.get(field) != Some(value);

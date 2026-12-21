@@ -2368,7 +2368,17 @@ fn round5_historical_key_cutoff_clock_overflow_and_quarantine_ttl() -> Result<()
         t0 + 10,
     )?;
     victim.add_historical_key(key_v1_clone_local);
-    let forged_shred = revoked_member.shred_record(rec, "notes", &key_v1, t0 + 50)?;
+    // Stamped past the cutoff registered in step 2, so that policy keeps refusing it when the
+    // keyring change pulls it again.
+    let forged_shred = SyncOp {
+        opus_id: opus,
+        octave_id: octave,
+        record_id: rec,
+        collection: "notes".to_owned(),
+        hlc: Hlc::new(t0 + 105, DeviceId::from_bytes([0x71; 16])),
+        kind: SyncOpKind::ShredRecord,
+    }
+    .seal(&key_v1, PaddingProfile::Exact)?;
     let _ = relay.push_ops(opus, octave, &[forged_shred])?;
     let s1 = victim.sync_with(&relay, "relay", &key_v2, t0 + 60)?;
     assert_eq!(s1.applied_remote_ops, 0);
@@ -2379,7 +2389,7 @@ fn round5_historical_key_cutoff_clock_overflow_and_quarantine_ttl() -> Result<()
     let held = victim.persisted_quarantined_ops()?;
     assert_eq!(held.len(), 1);
     assert_eq!(held[0].reason, CadenceError::RetiredKeyWrite.to_string());
-    assert!(!held[0].evictable);
+    assert!(held[0].evictable);
     assert!(victim.discard_quarantined_op(held[0].envelope.op_id)?);
 
     // 2. H5 cutoff: `add_historical_key_with_cutoff` accepts ops <= cutoff and rejects ops > cutoff.
@@ -2408,7 +2418,9 @@ fn round5_historical_key_cutoff_clock_overflow_and_quarantine_ttl() -> Result<()
     let s2 = victim.sync_with(&relay, "relay", &key_v2, t0 + 120)?;
     assert_eq!(s2.applied_remote_ops, 1);
     assert_eq!(s2.rejected_ops, 0);
-    assert_eq!(s2.quarantined_ops, 1);
+    // The post-cutoff write, plus the step 1 shred pulled again after the keyring changed.
+    assert_eq!(s2.quarantined_ops, 2);
+    assert!(victim.get_record(rec, &key_v2)?.is_some());
     assert!(victim.get_record(rec_pre, &key_v2)?.is_some());
     assert!(victim.get_record(rec_post, &key_v2)?.is_none());
 
@@ -2467,12 +2479,12 @@ fn round5_historical_key_cutoff_clock_overflow_and_quarantine_ttl() -> Result<()
     let _ = relay.push_ops(opus, octave, &[unknown_op])?;
     let s4 = victim.sync_with(&relay, "relay", &key_v2, t0 + 170)?;
     assert_eq!(s4.quarantined_ops, 1);
-    // The unknown-key op plus the post-cutoff retired-key write from step 2.
-    assert_eq!(victim.persisted_quarantined_ops()?.len(), 2);
+    // The unknown-key op plus the two post-cutoff retired-key ops from step 2.
+    assert_eq!(victim.persisted_quarantined_ops()?.len(), 3);
 
-    // After 10_000 ms TTL, next sync expires both and reports each expiry.
+    // After 10_000 ms TTL, next sync expires all of them and reports each expiry.
     let s5 = victim.sync_with(&relay, "relay", &key_v2, t0 + 10_200)?;
-    assert_eq!(s5.rejected_ops, 2);
+    assert_eq!(s5.rejected_ops, 3);
     assert_eq!(victim.persisted_quarantined_ops()?.len(), 0);
     assert!(
         victim
@@ -2723,7 +2735,7 @@ fn retired_key_backlog_is_quarantined_until_seq_cutoff_and_local_export_still_re
         receiver
             .persisted_quarantined_ops()?
             .iter()
-            .all(|q| q.reason == CadenceError::RetiredKeyWrite.to_string() && !q.evictable)
+            .all(|q| q.reason == CadenceError::RetiredKeyWrite.to_string() && q.evictable)
     );
 
     // The app accepts everything the relay had sequenced when the key was retired (seq <= 2).
@@ -3769,5 +3781,239 @@ fn sqlite_database_file_is_created_owner_only() -> Result<(), CadenceError> {
         sidecar.push(suffix);
         let _ = std::fs::remove_file(sidecar);
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn text_deltas_and_a_scalar_write_to_one_field_converge_in_every_delivery_order()
+-> Result<(), CadenceError> {
+    let opus = OpusId::from_bytes([0xe1; 16]);
+    let octave = OctaveId::from_bytes([0xe2; 16]);
+    let t0: u64 = 1_771_100_000_000;
+    let key = EpochKey::generate(1)?;
+    let editor = DeviceId::from_bytes([0xe3; 16]);
+    let writer = DeviceId::from_bytes([0xe4; 16]);
+    let rec = RecordId::from_bytes([0xe5; 16]);
+    let op = |hlc: Hlc, kind: SyncOpKind| SyncOp {
+        opus_id: opus,
+        octave_id: octave,
+        record_id: rec,
+        collection: "notes".to_owned(),
+        hlc,
+        kind,
+    };
+
+    // Text deltas both older and newer than a plain-text write to the same field.
+    let mut source = TextCrdt::new();
+    let early_hlc = Hlc::new(t0 + 5, editor);
+    let late_hlc = Hlc::new(t0 + 20, editor);
+    let early = source.insert_str(0, "draft", early_hlc);
+    let late = source.insert_str(5, " final", late_hlc);
+    let envelopes = [
+        op(
+            early_hlc,
+            SyncOpKind::TextDelta {
+                field: "body".to_owned(),
+                ops: early,
+            },
+        )
+        .seal(&key, PaddingProfile::Exact)?,
+        op(
+            Hlc::new(t0 + 10, writer),
+            SyncOpKind::SetField {
+                field: "body".to_owned(),
+                value: text_field("plain"),
+                policy: ConflictPolicy::PreserveConflicts,
+                resolve_conflicts: false,
+                base_hlc: None,
+            },
+        )
+        .seal(&key, PaddingProfile::Exact)?,
+        op(
+            late_hlc,
+            SyncOpKind::TextDelta {
+                field: "body".to_owned(),
+                ops: late,
+            },
+        )
+        .seal(&key, PaddingProfile::Exact)?,
+    ];
+
+    let orders = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let mut states = Vec::new();
+    let mut first_replica = None;
+    for (n, order) in orders.iter().enumerate() {
+        let relay = BlindRelayHub::new();
+        for &i in order {
+            let _ = relay.push_ops(opus, octave, std::slice::from_ref(&envelopes[i]))?;
+        }
+        let mut device = [0xe6u8; 16];
+        device[0] = u8::try_from(n).map_err(|_| CadenceError::InvalidOperation)?;
+        let mut replica = CadenceEngine::new(
+            MemoryCadenceStore::new(),
+            opus,
+            octave,
+            DeviceId::from_bytes(device),
+            t0,
+        );
+        let summary = replica.sync_with(&relay, "relay", &key, t0 + 100)?;
+        assert_eq!((summary.quarantined_ops, summary.rejected_ops), (0, 0));
+        assert_eq!(replica.persisted_quarantined_ops()?.len(), 0);
+        states.push(
+            replica
+                .get_record(rec, &key)?
+                .ok_or(CadenceError::NotFound)?,
+        );
+        if first_replica.is_none() {
+            first_replica = Some(replica);
+        }
+    }
+    let expected = states[0].clone();
+    for state in &states {
+        assert_eq!(state, &expected);
+    }
+    let FieldValue::CollaborativeText(body) = &expected.fields["body"].value else {
+        return Err(CadenceError::FieldTypeMismatch);
+    };
+    assert_eq!(body.render_string(), "draft final");
+
+    // Snapshots merged through archives converge the same way, in both directions.
+    let full = first_replica.ok_or(CadenceError::NotFound)?;
+    let (text_archive, _) = full.export_octave_archive(
+        &key,
+        ArchiveExportOptions::compact_snapshot(),
+        &ArchiveKey::Epoch(&key),
+        t0 + 200,
+    )?;
+    let mut scalar_only = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        opus,
+        octave,
+        DeviceId::from_bytes([0xe7; 16]),
+        t0,
+    );
+    let _ = scalar_only.ingest_remote_op(&envelopes[1], &key, t0 + 100)?;
+    let (scalar_archive, _) = scalar_only.export_octave_archive(
+        &key,
+        ArchiveExportOptions::compact_snapshot(),
+        &ArchiveKey::Epoch(&key),
+        t0 + 200,
+    )?;
+    let mut text_only = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        opus,
+        octave,
+        DeviceId::from_bytes([0xe8; 16]),
+        t0,
+    );
+    let _ = text_only.ingest_remote_op(&envelopes[2], &key, t0 + 100)?;
+    let _ = text_only.ingest_remote_op(&envelopes[0], &key, t0 + 100)?;
+
+    let _ = scalar_only.import_octave_archive_at(
+        &text_archive,
+        &ArchiveKey::Epoch(&key),
+        &key,
+        ImportMode::Merge,
+        t0 + 300,
+    )?;
+    let _ = text_only.import_octave_archive_at(
+        &scalar_archive,
+        &ArchiveKey::Epoch(&key),
+        &key,
+        ImportMode::Merge,
+        t0 + 300,
+    )?;
+    for engine in [&scalar_only, &text_only] {
+        assert_eq!(engine.get_record(rec, &key)?.as_ref(), Some(&expected));
+    }
+    Ok(())
+}
+
+#[test]
+fn retired_key_flood_cannot_fill_the_quarantine_and_an_evicted_backlog_op_is_pulled_again()
+-> Result<(), CadenceError> {
+    let opus = OpusId::from_bytes([0xf1; 16]);
+    let octave = OctaveId::from_bytes([0xf2; 16]);
+    let t0: u64 = 1_771_200_000_000;
+    let old_key = EpochKey::generate(1)?;
+    let new_key = EpochKey::generate(2)?;
+    let relay = BlindRelayHub::new();
+    let member = DeviceId::from_bytes([0xf3; 16]);
+
+    // A device that was offline during the rotation left one op under the old key (seq 1).
+    let rec_backlog = RecordId::from_bytes([0xf4; 16]);
+    let backlog = title_op(
+        opus,
+        octave,
+        rec_backlog,
+        Hlc::new(t0 + 1, member),
+        "backlog",
+    )
+    .seal(&old_key, PaddingProfile::Exact)?;
+    let _ = relay.push_ops(opus, octave, std::slice::from_ref(&backlog))?;
+    let mut receiver = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        opus,
+        octave,
+        DeviceId::from_bytes([0xf5; 16]),
+        t0,
+    )
+    .with_historical_key(clone_epoch_key(&old_key)?);
+    let first = receiver.sync_with(&relay, "relay", &new_key, t0 + 10)?;
+    assert_eq!(first.quarantined_ops, 1);
+
+    // A removed member then floods the relay under the retired key, followed by one real op.
+    let flood = u16::try_from(cantus_cadence::MAX_PERSISTED_QUARANTINE + 40)
+        .map_err(|_| CadenceError::InvalidOperation)?;
+    let mut batch = Vec::new();
+    for i in 0..flood {
+        let mut id = [0xf6u8; 16];
+        id[..2].copy_from_slice(&i.to_be_bytes());
+        let hlc = Hlc::new(t0 + 20 + u64::from(i), member);
+        batch.push(
+            title_op(opus, octave, RecordId::from_bytes(id), hlc, "forged")
+                .seal(&old_key, PaddingProfile::Exact)?,
+        );
+    }
+    let rec_good = RecordId::from_bytes([0xf7; 16]);
+    batch.push(
+        title_op(opus, octave, rec_good, Hlc::new(t0 + 4_000, member), "real")
+            .seal(&new_key, PaddingProfile::Exact)?,
+    );
+    let _ = relay.push_ops(opus, octave, &batch)?;
+
+    let second = receiver.sync_with(&relay, "relay", &new_key, t0 + 5_000)?;
+    assert_eq!(second.applied_remote_ops, 1);
+    assert_eq!(second.new_cursor, u64::from(flood) + 2);
+    assert!(receiver.get_record(rec_good, &new_key)?.is_some());
+    let held = receiver.persisted_quarantined_ops()?;
+    assert_eq!(held.len(), cantus_cadence::MAX_UNAUTHENTICATED_QUARANTINE);
+    assert!(held.iter().all(|q| q.evictable));
+    assert!(held.iter().all(|q| q.envelope.op_id != backlog.op_id));
+
+    // Registering the cutoff that covers the backlog pulls the evicted op again and applies it,
+    // while the forged ops past the cutoff stay out.
+    receiver.add_historical_key_with_seq_cutoff(clone_epoch_key(&old_key)?, 1);
+    let _ = receiver.sync_with(&relay, "relay", &new_key, t0 + 6_000)?;
+    assert!(receiver.get_record(rec_backlog, &new_key)?.is_some());
+    assert_eq!(
+        receiver.persisted_quarantined_ops()?.len(),
+        cantus_cadence::MAX_UNAUTHENTICATED_QUARANTINE
+    );
+    let mut forged_id = [0xf6u8; 16];
+    forged_id[..2].copy_from_slice(&(flood - 1).to_be_bytes());
+    assert!(
+        receiver
+            .get_record(RecordId::from_bytes(forged_id), &new_key)?
+            .is_none()
+    );
     Ok(())
 }

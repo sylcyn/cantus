@@ -248,7 +248,9 @@ impl<S: CadenceStore> CadenceEngine<S> {
     /// new writes or shreds; they are **quarantined** with [`CadenceError::RetiredKeyWrite`]
     /// rather than dropped, so the in-flight backlog of a device that was offline during the
     /// rotation can still be accepted by registering a cutoff with
-    /// [`Self::add_historical_key_with_seq_cutoff`] and retrying the quarantine.
+    /// [`Self::add_historical_key_with_seq_cutoff`] and syncing again. Such entries are in the
+    /// bounded, evictable part of the quarantine; one evicted meanwhile is pulled from the relay
+    /// again once the cutoff is registered.
     pub fn add_historical_key(&mut self, key: EpochKey) {
         self.insert_historical_key(key, None, None);
     }
@@ -346,14 +348,19 @@ impl<S: CadenceStore> CadenceEngine<S> {
         )
     }
 
-    /// Identifies the set of keys (and protocol versions) able to open remote ops: when it
-    /// changes, ops deferred under the old set may now open.
+    /// Identifies the set of keys, their remote acceptance cutoffs, and the protocol version
+    /// able to open remote ops: when it changes, ops deferred under the old set may now open.
     fn keyring_fingerprint(&self, epoch_key: &EpochKey) -> u64 {
         let mut ids = Vec::with_capacity(32 + 16 * (self.historical_keys.len() + 1));
         ids.extend_from_slice(env!("CARGO_PKG_VERSION").as_bytes());
         ids.extend_from_slice(epoch_key.key_id().as_bytes());
-        for id in self.historical_keys.keys() {
+        // Acceptance cutoffs count too: widening one admits retired-key ops evicted earlier.
+        for (id, entry) in &self.historical_keys {
             ids.extend_from_slice(id.as_bytes());
+            for cutoff in [entry.remote_cutoff_ms, entry.remote_cutoff_seq] {
+                ids.push(u8::from(cutoff.is_some()));
+                ids.extend_from_slice(&cutoff.unwrap_or(0).to_le_bytes());
+            }
         }
         let digest = cantus_fermata::blake3_hash(&ids);
         let mut out = [0u8; 8];
@@ -1003,6 +1010,9 @@ impl<S: CadenceStore> CadenceEngine<S> {
     }
 
     /// Sets a scalar field locally (offline-ready) using `policy` (`LastWriteWins` or `PreserveConflicts`).
+    ///
+    /// Returns [`CadenceError::FieldTypeMismatch`] for a scalar `value` on a field that holds
+    /// collaborative text: such a write never replaces collaborative text on any replica.
     #[allow(clippy::too_many_arguments)]
     pub fn set_field(
         &mut self,
@@ -1014,9 +1024,17 @@ impl<S: CadenceStore> CadenceEngine<S> {
         epoch_key: &EpochKey,
         now_ms: u64,
     ) -> Result<EncryptedOpEnvelope, CadenceError> {
-        let base_hlc = self
+        let mut base_hlc = None;
+        if let Some(cell) = self
             .get_record(record_id, epoch_key)?
-            .and_then(|rec| rec.fields.get(field).map(|cell| cell.updated_at));
+            .as_ref()
+            .and_then(|rec| rec.fields.get(field))
+        {
+            if is_scalar_onto_text(&cell.value, &value) {
+                return Err(CadenceError::FieldTypeMismatch);
+            }
+            base_hlc = Some(cell.updated_at);
+        }
         let hlc = self.clock.tick(now_ms)?;
         let op = SyncOp {
             opus_id: self.opus_id,
@@ -1906,10 +1924,13 @@ const fn classify_remote_error(err: &CadenceError) -> RemoteOpVerdict {
         // Wrong scope, op id or metadata that contradicts the authenticated payload, or a
         // structurally impossible value.
         CadenceError::InvalidOperation => RemoteOpVerdict::Reject,
+        // Written under a retired key past its acceptance cutoff: no longer trusted, and a
+        // removed member could otherwise fill the quarantine. If an evicted one was legitimate,
+        // it is pulled again once a cutoff that admits it is registered.
+        CadenceError::RetiredKeyWrite => RETRY_UNAUTHENTICATED,
         CadenceError::FieldTypeMismatch
         | CadenceError::LocalSnapshotKeyMissing
         | CadenceError::UnsupportedOpVersion
-        | CadenceError::RetiredKeyWrite
         | CadenceError::OpTooLarge { .. }
         | CadenceError::RecordTooLarge { .. }
         | CadenceError::RecordShredded
@@ -1922,6 +1943,13 @@ const fn classify_remote_error(err: &CadenceError) -> RemoteOpVerdict {
         | CadenceError::MigrationFailed(_)
         | CadenceError::QuarantineFull => RemoteOpVerdict::LocalFailure,
     }
+}
+
+/// Returns `true` when writing `value` over `stored` would be ignored because a scalar value
+/// never replaces collaborative text.
+pub(crate) const fn is_scalar_onto_text(stored: &FieldValue, value: &FieldValue) -> bool {
+    matches!(stored, FieldValue::CollaborativeText(_))
+        && !matches!(value, FieldValue::CollaborativeText(_))
 }
 
 const fn is_payload_too_large(err: &CadenceError) -> bool {

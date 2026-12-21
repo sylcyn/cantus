@@ -45,9 +45,9 @@ pub enum CadenceError {
     /// this way are quarantined and apply after the local build is upgraded.
     UnsupportedOpVersion,
     /// A remote op was sealed under a retired (historical) epoch key outside the acceptance
-    /// policy registered for that key. The op is quarantined, never dropped: widen the policy
-    /// (e.g. [`crate::CadenceEngine::add_historical_key_with_seq_cutoff`]) to accept it or
-    /// discard it explicitly.
+    /// policy registered for that key. The op is quarantined in the evictable class, never
+    /// dropped: widen the policy (e.g. [`crate::CadenceEngine::add_historical_key_with_seq_cutoff`])
+    /// to accept it (an evicted op is pulled from the relay again) or discard it explicitly.
     RetiredKeyWrite,
     /// A single op is too large to seal and transmit (`len` bytes or text ops, `max` permitted).
     OpTooLarge {

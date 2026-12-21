@@ -42,9 +42,10 @@ pub struct QuarantinedOpEnvelope {
     /// the same envelope never refreshes it).
     pub quarantined_at_ms: u64,
     /// `true` when the envelope could not be authenticated under any held key (e.g. unknown
-    /// epoch key). Such entries are the cheapest thing a hostile relay can fabricate, so they
-    /// may use at most [`MAX_UNAUTHENTICATED_QUARANTINE`] slots and the oldest one is evicted to
-    /// make room; all other entries are never evicted.
+    /// epoch key) or only under a retired key past its acceptance cutoff. Such entries are the
+    /// cheapest thing a hostile relay or removed member can produce, so they may use at most
+    /// [`MAX_UNAUTHENTICATED_QUARANTINE`] slots and the oldest one is evicted to make room; all
+    /// other entries are never evicted.
     pub evictable: bool,
 }
 
