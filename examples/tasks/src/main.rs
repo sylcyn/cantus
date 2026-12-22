@@ -28,6 +28,7 @@ fn run() -> Result<(), Failure> {
         }
         Request::Run(command) => {
             let mut app = workspace()?.open()?;
+            app.register_schema(task::Task::schema()?)?;
             let mut session = app.login(cli::credentials()?)?;
             commands::execute(&mut session, command)?;
             session.lock();

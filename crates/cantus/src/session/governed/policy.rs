@@ -73,6 +73,7 @@ impl Policy {
         action: &str,
         row: &RecordState,
         changed: &[String],
+        schema: Option<&crate::EntitySchema>,
     ) -> bool {
         if row.opus_id != self.opus || row.octave_id != self.octave || row.is_shredded() {
             return false;
@@ -84,13 +85,17 @@ impl Policy {
             &row.collection,
             row.record_id.to_string(),
         );
-        if row.fields.contains_key("owner") {
-            let Ok(owner) = EntityReader::new(row).get::<UserId>("owner") else {
+        if row
+            .fields
+            .contains_key(schema.map_or("owner", |s| s.stored("owner")))
+        {
+            let Ok(owner) = EntityReader::mapped(row, schema).get::<UserId>("owner") else {
                 return false;
             };
             resource = resource.with_owner(owner);
         }
         for name in changed {
+            let name = schema.map_or(name.as_str(), |s| s.logical(name));
             resource = resource.with_attr(format!("changed.{name}"), "true");
         }
         self.engine

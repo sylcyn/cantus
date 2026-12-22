@@ -51,6 +51,7 @@ impl Cantus {
     /// Select a stable device ID before creating or opening it.
     pub fn local(namespace: impl Into<String>) -> Config {
         Config {
+            schemas: std::collections::BTreeMap::new(),
             namespace: namespace.into(),
             opus: OpusId::DEFAULT,
             octave: OctaveId::DEFAULT,
@@ -74,6 +75,7 @@ pub(crate) enum Adapter {
 #[must_use]
 #[derive(Clone)]
 pub struct Config {
+    pub(crate) schemas: std::collections::BTreeMap<&'static str, crate::EntitySchema>,
     pub(crate) namespace: String,
     pub(crate) opus: OpusId,
     pub(crate) octave: OctaveId,
@@ -82,6 +84,15 @@ pub struct Config {
     pub(crate) clock: Rc<dyn Fn() -> Result<u64, Error>>,
 }
 impl Config {
+    pub(crate) fn schema<T: crate::CantusEntity>(
+        &self,
+    ) -> Result<Option<&crate::EntitySchema>, Error> {
+        let schema = self.schemas.get(T::COLLECTION);
+        if let Some(s) = schema {
+            s.check::<T>()?;
+        }
+        Ok(schema)
+    }
     /// Select a single-device SQLite workspace, reusing the device in its scope.
     /// For a new path, generate a device for creation. To pin an independently
     /// managed device instead, use [`Self::sqlite`] and [`Self::device`].

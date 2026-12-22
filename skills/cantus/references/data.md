@@ -12,10 +12,13 @@ Start with the closest working example in the selected checkout.
 
 Decide which concurrent edits must survive. Keep ordinary fields and collaborative text distinct. Use existing change hooks for notifications in 1.4 and rerun the query when its results may have changed. Treat JSON exports as readable data.
 
+On nightly, register one [descriptor](../../../examples/tasks/src/task.rs) per mapped collection with `app.register_schema(Task::schema()?)?` before login on each open. Without a descriptor the existing names apply. Use logical names in queries, `index_field::<Task>("title")`, watches and policies. `stored_as("name")` keeps the physical key. `default_if_missing(false)` applies only to absent cells. Declare optional fields with `.optional("due")` and `Option<T>`. Load before editing to preserve untouched defaults.
+
 On nightly, finish a declarative query with `take(n).into_watch_plan()?` and subscribe on the active session. Each session supports 32 watches with pages of 1–256 rows. Apply the initial reset, then poll after edits and while idle. Remove, upsert and reorder on a delta. Call `refresh` if generations diverge or another process writes. On any poll error clear the view. Close or drop unused handles.
 
 ~~~sh
 cargo test --locked -p cantus --all-features --lib session::watch
+cargo test --locked -p cantus-tasks --test mapping
 cargo test --locked -p cantus-cadence --features sqlite --test entity_and_query_suite
 ~~~
 

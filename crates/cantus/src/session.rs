@@ -17,6 +17,8 @@ macro_rules! read_engine {
         }
     };
 }
+#[cfg(test)]
+mod mapping_tests;
 pub(crate) mod status;
 mod typed;
 pub(crate) mod watch;
@@ -47,7 +49,6 @@ impl fmt::Debug for Session<'_> {
     }
 }
 
-// M5 will resolve logical names here for both reads and writes.
 fn resolve(field: &str) -> Result<&str, Error> {
     if field.trim().is_empty() {
         Err(Error::InvalidField)
@@ -84,6 +85,27 @@ impl<'a> Session<'a> {
     pub const fn expires_at_ms(&self) -> u64 {
         self.grant.expires
     }
+    /// Index a logical field for active equality filters. The index is local.
+    pub fn index_field<T: crate::CantusEntity>(&mut self, field: &str) -> Result<(), Error> {
+        self.now()?;
+        let name = match self.config.schema::<T>()? {
+            Some(s) => s.resolve(field)?,
+            None => resolve(field)?,
+        };
+        match &self.records {
+            Records::Memory(e) => {
+                e.borrow_mut()
+                    .index_field(T::COLLECTION, name, &self.grant.key)?
+            }
+            #[cfg(feature = "sqlite")]
+            Records::Sqlite(e) => {
+                e.borrow_mut()
+                    .index_field(T::COLLECTION, name, &self.grant.key)?
+            }
+        };
+        Ok(())
+    }
+
     /// Read a field from an active record in this workspace.
     pub fn field(&self, id: RecordId, field: &str) -> Result<Option<FieldValue>, Error> {
         self.now()?;
@@ -93,10 +115,16 @@ impl<'a> Session<'a> {
             #[cfg(feature = "sqlite")]
             Records::Sqlite(engine) => engine.borrow().get_record(id, &self.grant.key)?,
         };
-        Ok(row
-            .filter(|r| !r.is_trashed())
-            .and_then(|mut r| r.fields.remove(name))
-            .map(|cell| cell.value))
+        let Some(row) = row.filter(|r| !r.is_trashed()) else {
+            return Ok(None);
+        };
+        let schema = self.config.schemas.get(row.collection.as_str());
+        if let Some(s) = schema {
+            s.resolve(name)?;
+        }
+        Ok(cantus_cadence::EntityReader::mapped(&row, schema)
+            .value(name)
+            .cloned())
     }
     /// Commit one scalar change through Cadence with explicit conflict semantics.
     pub fn set_field(
@@ -108,7 +136,10 @@ impl<'a> Session<'a> {
         policy: ConflictPolicy,
     ) -> Result<(), Error> {
         let now = self.now()?;
-        let name = resolve(field)?;
+        let name = match self.config.schemas.get(collection) {
+            Some(s) => s.resolve_scalar(field, &value)?,
+            None => resolve(field)?,
+        };
         match &mut self.records {
             Records::Memory(engine) => engine.borrow_mut().set_field(
                 id,

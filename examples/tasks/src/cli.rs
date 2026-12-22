@@ -92,7 +92,7 @@ fn add(name: &str, mut options: &[String]) -> Result<Command, Failure> {
     }
     Ok(Command::Add(Task {
         id: new_record_id()?,
-        name: name.into(),
+        title: name.into(),
         done: false,
         priority: priority.unwrap_or_default(),
         description: description.unwrap_or_default(),

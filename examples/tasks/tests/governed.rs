@@ -18,7 +18,8 @@ fn host() -> Result<(App, Governance), Box<dyn std::error::Error>> {
     let config = Cantus::local("org.example.tasks")
         .device(DeviceId::from_bytes([3; 16]))
         .with_clock(|| NOW);
-    let app = config.create(login()?)?;
+    let mut app = config.create(login()?)?;
+    app.register_schema(Task::schema()?)?;
     let mut engine = PolicyEngine::new();
     engine.add_policy(PolicyStatement::allow("operations").actions(&["workspace:status"]))?;
     engine.add_policy(
@@ -31,6 +32,14 @@ fn host() -> Result<(App, Governance), Box<dyn std::error::Error>> {
             .actions(&["tasks:update"])
             .when(Condition::ResourceAttrEquals {
                 key: "changed.priority".into(),
+                value: "true".into(),
+            }),
+    )?;
+    engine.add_policy(
+        PolicyStatement::deny("fixed-title")
+            .actions(&["tasks:update"])
+            .when(Condition::ResourceAttrEquals {
+                key: "changed.title".into(),
                 value: "true".into(),
             }),
     )?;
@@ -62,7 +71,7 @@ fn login() -> Result<Credentials, Error> {
 fn create(session: &mut GovernedSession<'_>, name: &str) -> Result<Task, Error> {
     let task = Task {
         id: new_record_id()?,
-        name: name.into(),
+        title: name.into(),
         done: false,
         description: String::new(),
         due: None,
@@ -85,6 +94,17 @@ fn complete_and_archive_together() -> Result<(), Box<dyn std::error::Error>> {
         .take(20)
         .into_watch_plan()?;
     let (_, mut watch) = session.subscribe(plan)?;
+    session.index_field::<Task>("title")?;
+    current.title = "Changed".into();
+    assert!(matches!(session.save(&current), Err(Error::Denied)));
+    assert_eq!(
+        session
+            .query::<Task>()
+            .where_eq("title", "Review notes")
+            .count()?,
+        1
+    );
+    current.title = "Review notes".into();
     current.priority = 9;
     let denied = session.transaction(|tx| {
         tx.soft_delete::<Task>(old.id)?;
@@ -110,5 +130,43 @@ fn complete_and_archive_together() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(session.flush_audit(10)?.delivered, 3);
     assert_eq!(session.status()?.audit_backlog, cantus::Metric::Value(0));
     session.lock();
+    Ok(())
+}
+
+#[test]
+fn governed_watch_resolves_missing_completion() -> Result<(), Box<dyn std::error::Error>> {
+    use cantus::{ConflictPolicy, FieldValue, WatchUpdate};
+    let (mut app, rules) = host()?;
+    let id = new_record_id()?;
+    {
+        let mut seed = app.login(login()?)?;
+        for (field, value) in [
+            ("title", FieldValue::Text("Draft".into())),
+            ("priority", FieldValue::Int64(1)),
+        ] {
+            seed.set_field(id, "tasks", field, value, ConflictPolicy::LastWriteWins)?;
+        }
+    }
+    let mut session = app.login_governed(login()?, rules)?;
+    assert_eq!(session.query::<Task>().where_eq("done", false).count()?, 1);
+    session.index_field::<Task>("done")?;
+    let plan = session
+        .query::<Task>()
+        .where_eq("done", false)
+        .order_by_desc("title")
+        .take(1)
+        .into_watch_plan()?;
+    let (initial, mut watch) = session.subscribe(plan)?;
+    assert!(matches!(initial,WatchUpdate::Reset{rows,..} if rows[0].id==id));
+    let mut task = session.find::<Task>(id)?.ok_or(Error::NotFound)?;
+    task.title = "Denied".into();
+    assert!(matches!(session.save(&task), Err(Error::Denied)));
+    assert!(session.poll(&mut watch)?.is_none());
+    task.title = "Draft".into();
+    task.done = true;
+    session.save(&task)?;
+    assert!(
+        matches!(session.poll(&mut watch)?,Some(WatchUpdate::Delta{removed_ids,..}) if removed_ids==[id])
+    );
     Ok(())
 }

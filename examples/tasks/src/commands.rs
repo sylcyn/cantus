@@ -65,7 +65,7 @@ pub(crate) fn render(tasks: &[Task]) {
             task.id,
             task.priority,
             task.due.as_deref().unwrap_or("-"),
-            task.name,
+            task.title,
             task.description
         );
     }

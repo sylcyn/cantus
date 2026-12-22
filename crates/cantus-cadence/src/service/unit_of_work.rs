@@ -426,8 +426,8 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
         staged: &mut BTreeMap<RecordId, StagedRecord>,
         envelopes: &mut Vec<EncryptedOpEnvelope>,
     ) -> Result<(), CadenceError> {
-        let existing_opt = self.load_staged_or_store(staged, record_id)?;
-        if existing_opt.as_ref().is_some_and(RecordState::is_shredded) {
+        let mut state_opt = self.load_staged_or_store(staged, record_id)?;
+        if state_opt.as_ref().is_some_and(RecordState::is_shredded) {
             return Err(CadenceError::RecordShredded);
         }
         let (baseline, baseline_evicted) =
@@ -437,7 +437,6 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
             updates.entry(record_id).or_insert_with(|| baseline.clone());
         }
 
-        let mut state_opt = existing_opt;
         let mut last_hlc: Option<Hlc> = None;
         let mut changed_fields: Vec<String> = Vec::new();
 
@@ -456,6 +455,8 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
                     // (possibly merged from another device since) stays.
                     let caller_changed = baseline.get(field) != Some(value);
                     let value = match existing_cell {
+                        // A virtual default is part of the loaded baseline only.
+                        None if !caller_changed && state_opt.is_some() => continue,
                         Some(cell) if !caller_changed && cell.policy == *policy => continue,
                         Some(cell) if !caller_changed => cell.value.clone(),
                         Some(cell) if cell.value == *value && cell.policy == *policy => continue,

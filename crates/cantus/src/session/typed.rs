@@ -38,10 +38,14 @@ impl<'a> Session<'a> {
     pub fn find<T: CantusEntity>(&self, id: RecordId) -> Result<Option<T>, Error> {
         self.now()?;
         let key = &self.grant.key;
-        Ok(match &self.records {
-            Records::Memory(engine) => engine.borrow().collection::<T>(key).find(id)?,
-            #[cfg(feature = "sqlite")]
-            Records::Sqlite(engine) => engine.borrow().collection::<T>(key).find(id)?,
+        let schema = self.config.schema::<T>()?;
+        read_engine!(self, engine, {
+            engine
+                .get_record(id, key)?
+                .filter(|r| r.collection == T::COLLECTION && r.matches_filter(RecordFilter::Active))
+                .map(|r| engine.hydrate_mapped(&r, schema))
+                .transpose()
+                .map_err(Error::from)
         })
     }
 
@@ -96,6 +100,7 @@ impl<'a> Session<'a> {
         id: RecordId,
         change: &Change<'_, T>,
     ) -> Result<CommitReceipt, Error> {
+        let schema = self.config.schema::<T>()?;
         let key = &self.grant.key;
         // Lifecycle operations must never create a placeholder or cross collections.
         match engine.get_record(id, key)? {
@@ -109,7 +114,14 @@ impl<'a> Session<'a> {
         let transaction_id = cantus_fermata::random_array()?;
         let mut work = engine.begin_unit_of_work(key, now);
         match change {
-            Change::Save(entity) => work.save(*entity),
+            Change::Save(entity) => {
+                let mut writer = cantus_cadence::EntityWriter::new();
+                entity.write_fields(&mut writer);
+                if let Some(schema) = schema {
+                    writer.map_fields(schema)?;
+                }
+                work.save_mapped(id, T::COLLECTION, writer)
+            }
             Change::Trash => work.soft_delete_entity::<T>(id),
             Change::Restore => work.restore_entity::<T>(id),
         };
@@ -185,6 +197,7 @@ impl<T: CantusEntity> Query<'_, '_, T> {
     }
 
     fn compile(self) -> Result<WatchPlan<T>, Error> {
+        let schema = self.session.config.schema::<T>()?;
         read_engine!(self.session, engine, {
             let mut q = engine
                 .query(T::COLLECTION, &self.session.grant.key)
@@ -199,7 +212,11 @@ impl<T: CantusEntity> Query<'_, '_, T> {
             for field in self.sorts {
                 q = q.order_by_desc(resolve(&field)?);
             }
-            Ok(WatchPlan::new(q.into_watch_plan()?))
+            let plan = q.into_watch_plan()?;
+            if let Some(schema) = schema {
+                plan.validate_schema(schema)?;
+            }
+            Ok(WatchPlan::new(plan))
         })
     }
     /// Count authorised matches before pagination.
@@ -223,14 +240,17 @@ impl<T: CantusEntity> Query<'_, '_, T> {
         let result = (|| {
             let access = self.access()?;
             let plan = self.compile()?;
+            let schema = session.config.schema::<T>()?;
             read_engine!(session, engine, {
-                let (rows, _) = plan
-                    .raw
-                    .execute(engine, &session.grant.key, |row| access.visible(row))?;
+                let (rows, _) =
+                    plan.raw
+                        .execute_mapped(engine, &session.grant.key, schema, |row| {
+                            access.visible(row, schema)
+                        })?;
                 let count = rows.len();
                 let items = if hydrate {
                     rows.iter()
-                        .map(|row| engine.hydrate_entity(row))
+                        .map(|row| engine.hydrate_mapped(row, schema))
                         .collect::<Result<_, _>>()?
                 } else {
                     vec![]

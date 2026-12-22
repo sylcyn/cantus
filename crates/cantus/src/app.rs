@@ -46,6 +46,18 @@ impl fmt::Debug for App {
 }
 
 impl App {
+    /// Register one local descriptor per collection before login. The
+    /// session borrows the app exclusively, freezing its mapping until lock.
+    pub fn register_schema(&mut self, schema: crate::EntitySchema) -> Result<(), Error> {
+        if self.config.schemas.contains_key(schema.collection()) {
+            return Err(schema
+                .error(schema.collection(), crate::SchemaIssue::EntityMismatch)
+                .into());
+        }
+        self.config.schemas.insert(schema.collection(), schema);
+        Ok(())
+    }
+
     pub(crate) fn load(config: Config, registration: Option<Credentials>) -> Result<Self, Error> {
         config.validate()?;
         match &config.adapter {

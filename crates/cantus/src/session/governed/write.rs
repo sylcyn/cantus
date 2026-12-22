@@ -20,6 +20,7 @@ type Snapshot = Option<(StoredRecordRow, RecordState)>;
 
 /// One mutation per record. A staging error invalidates the whole transaction.
 pub struct Transaction<'a> {
+    config: &'a crate::Config,
     load: &'a dyn Fn(RecordId) -> Result<Snapshot, Error>,
     revisions: Revisions,
     changes: BTreeMap<RecordId, Mutation>,
@@ -42,12 +43,21 @@ impl Transaction<'_> {
         self.stage::<T>(id, Operation::Restore)
     }
 
-    fn stage<T: CantusEntity>(&mut self, id: RecordId, operation: Operation) -> Result<(), Error> {
+    fn stage<T: CantusEntity>(
+        &mut self,
+        id: RecordId,
+        mut operation: Operation,
+    ) -> Result<(), Error> {
         if self.failed || self.changes.contains_key(&id) || self.changes.len() >= 64 {
             self.failed = true;
             return Err(Error::UnsupportedOperation);
         }
         self.failed = true;
+        if let Some(schema) = self.config.schema::<T>()?
+            && let Operation::Save(writer) = &mut operation
+        {
+            writer.map_fields(schema)?;
+        }
         let (revision, old) = (self.load)(id)?.unzip();
         match &old {
             Some(row)
@@ -125,6 +135,7 @@ impl GovernedSession<'_> {
             })
         };
         let mut tx = Transaction {
+            config: self.inner.config,
             load: &load,
             revisions: Revisions::new(),
             changes: BTreeMap::new(),
@@ -165,22 +176,27 @@ impl GovernedSession<'_> {
                     "restore"
                 }
             };
-            checks.push((id, mutation.old, action));
+            checks.push((
+                id,
+                mutation.old,
+                action,
+                self.inner.config.schemas.get(mutation.collection),
+            ));
         }
         let transaction_id = cantus_fermata::random_array()?;
         let mut affected = vec![];
         work.save_atomic::<Error>(&tx.revisions, self.rules.capacity, |states| {
             let user = self.inner.grant.user;
-            for (id, old, action) in checks {
+            for (id, old, action, schema) in checks {
                 let change = states.iter().find(|(row, _)| row.record_id == id);
                 let fields = change.map_or(&[][..], |(_, names)| *names);
                 if let Some(previous) = old
-                    && !policy.allows(user, action, &previous, fields)
+                    && !policy.allows(user, action, &previous, fields, schema)
                 {
                     return Err(Error::Denied);
                 }
                 if let Some((row, _)) = change {
-                    if !policy.allows(user, action, row, fields) {
+                    if !policy.allows(user, action, row, fields, schema) {
                         return Err(Error::Denied);
                     }
                     affected.push((id, action));

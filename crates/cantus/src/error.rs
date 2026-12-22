@@ -7,6 +7,8 @@ use std::fmt;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
+    /// Local schema or typed field mismatch.
+    Schema(crate::SchemaError),
     /// Closed watch or a handle from a different session.
     InvalidWatch,
     /// Subscription count or requested window exceeds the session bound.
@@ -63,6 +65,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Schema(error) => return error.fmt(f),
             Self::InvalidWatch => "watch closed or session changed",
             Self::WatchLimit => "watch requires a bounded page and an available subscription slot",
             Self::Denied => "permission denied",
@@ -96,6 +99,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Schema(e) => Some(e),
             Self::Identity(e) => Some(e),
             Self::Data(e) => Some(e),
             Self::Protection(e) => Some(e),
@@ -115,10 +119,12 @@ macro_rules! from_error {
         }
     };
 }
+from_error!(crate::SchemaError, Schema);
 from_error!(ClefError, Identity);
 impl From<CadenceError> for Error {
     fn from(value: CadenceError) -> Self {
         match value {
+            CadenceError::Schema(e) => Self::Schema(e),
             CadenceError::StaleRevision => Self::StaleRevision,
             CadenceError::OutboxFull => Self::OutboxFull,
             other => Self::Data(other),

@@ -36,6 +36,36 @@ impl RecordPlan {
         key: &EpochKey,
         visible: impl Fn(&RecordState) -> bool,
     ) -> Result<(Vec<RecordState>, usize), CadenceError> {
-        RecordQuery::bind(engine, key, self).execute(visible)
+        self.execute_mapped(engine, key, None, visible)
+    }
+
+    /// Check names against the receiving descriptor, including detached plans.
+    pub fn validate_schema(&self, schema: &crate::EntitySchema) -> Result<(), crate::SchemaError> {
+        if self.collection.as_deref() != Some(schema.collection()) {
+            return Err(schema.error(schema.collection(), crate::SchemaIssue::EntityMismatch));
+        }
+        for predicate in &self.predicates {
+            schema.resolve(predicate.field())?;
+        }
+        for sort in &self.sorts {
+            if let SortKey::Field(field, _) = sort {
+                schema.resolve(field)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve logical predicates and sort keys against physical snapshots.
+    pub fn execute_mapped<S: CadenceStore>(
+        &self,
+        engine: &CadenceEngine<S>,
+        key: &EpochKey,
+        schema: Option<&crate::EntitySchema>,
+        visible: impl Fn(&RecordState) -> bool,
+    ) -> Result<(Vec<RecordState>, usize), CadenceError> {
+        if let Some(schema) = schema {
+            self.validate_schema(schema).map_err(CadenceError::Schema)?;
+        }
+        RecordQuery::bind(engine, key, self).execute(schema, visible)
     }
 }

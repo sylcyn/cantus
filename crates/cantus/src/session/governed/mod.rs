@@ -155,6 +155,11 @@ impl GovernedSession<'_> {
             .is_allowed())
     }
 
+    /// Index a logical field without exposing the number of stored records.
+    pub fn index_field<T: CantusEntity>(&mut self, field: &str) -> Result<(), Error> {
+        self.policy()?;
+        self.inner.index_field::<T>(field)
+    }
     /// Last policy refresh as Unix milliseconds.
     pub fn last_refresh_ms(&self) -> Option<u64> {
         self.rules.source.last_refresh_ms()

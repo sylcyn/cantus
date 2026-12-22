@@ -545,12 +545,27 @@ impl<S: CadenceStore> CadenceEngine<S> {
     /// Hydrates `rec` into a typed entity and records its field values as the baseline that a
     /// later save of that entity is diffed against.
     pub fn hydrate_entity<T: CantusEntity>(&self, rec: &RecordState) -> Result<T, CadenceError> {
-        let entity = T::from_record(&EntityReader::new(rec))?;
-        let fields = rec
+        self.hydrate_mapped(rec, None)
+    }
+
+    /// Decode logical fields but retain physical names for dirty checking.
+    pub fn hydrate_mapped<T: CantusEntity>(
+        &self,
+        rec: &RecordState,
+        schema: Option<&crate::EntitySchema>,
+    ) -> Result<T, CadenceError> {
+        if let Some(schema) = schema {
+            schema.check::<T>().map_err(CadenceError::Schema)?;
+        }
+        let entity = T::from_record(&EntityReader::mapped(rec, schema))?;
+        let mut fields = rec
             .fields
             .iter()
             .map(|(name, cell)| (name.clone(), cell.value.clone()))
             .collect();
+        if let Some(schema) = schema {
+            schema.extend_baseline(&mut fields);
+        }
         self.remember_entity_baseline(rec.record_id, fields);
         Ok(entity)
     }
@@ -809,13 +824,30 @@ impl<S: CadenceStore> CadenceEngine<S> {
         field: &str,
         epoch_key: &EpochKey,
     ) -> Result<usize, CadenceError> {
-        self.index.register_field(collection, field);
         let records = self.query_records(Some(collection), RecordFilter::Active, epoch_key)?;
-        let count = records.len();
-        for rec in &records {
+        self.index.register_field(collection, field);
+        Ok(self.rebuild_indexes(collection, &records))
+    }
+
+    /// Refresh local equality indexes after another connection has written to storage.
+    pub fn refresh_indexes(
+        &mut self,
+        collection: &str,
+        epoch_key: &EpochKey,
+    ) -> Result<(), CadenceError> {
+        if self.index.contains_collection(collection) {
+            let records = self.query_records(Some(collection), RecordFilter::Active, epoch_key)?;
+            self.rebuild_indexes(collection, &records);
+        }
+        Ok(())
+    }
+
+    fn rebuild_indexes(&mut self, collection: &str, records: &[RecordState]) -> usize {
+        self.index.clear_collection(collection);
+        for rec in records {
             self.index.upsert_record(rec);
         }
-        Ok(count)
+        records.len()
     }
 
     /// Registers a device-local full-text inverted + prefix search index on `collection` and
@@ -2017,6 +2049,7 @@ const fn classify_remote_error(err: &CadenceError) -> RemoteOpVerdict {
         CadenceError::Transport(_)
         | CadenceError::Storage(_)
         | CadenceError::MigrationFailed(_)
+        | CadenceError::Schema(_)
         | CadenceError::UnsupportedWatchPredicate
         | CadenceError::StaleRevision
         | CadenceError::OutboxFull

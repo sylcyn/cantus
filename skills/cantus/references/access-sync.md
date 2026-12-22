@@ -4,7 +4,7 @@ Identify the action, principal and workspace. Follow only the path relevant to t
 
 On nightly, enable `cantus/governance` and start with [governed Tasks](../../../examples/tasks/tests/governed.rs). The host authenticates policy snapshots and provisions one synchronous Score logger per stable destination ID. Use `login_governed` for every protected path. The personal profile and raw keys bypass local policy.
 
-Use collection actions such as `tasks:read`, `tasks:create`, `tasks:update`, `tasks:trash` and `tasks:restore`. Map ownership as `owner: UserId`. Changed fields set attributes such as `changed.priority=true`. A transaction supports one change per ID and up to 64 records. Filtered pages use a zero-based offset.
+Use collection actions such as `tasks:read`, `tasks:create`, `tasks:update`, `tasks:trash` and `tasks:restore`. Map ownership as `owner: UserId`. Changed fields use logical names. For example, deny `changed.title=true` even when Tasks stores the title as `name`. Ownership must come from stored data and cannot use a virtual default. A transaction supports one change per ID and up to 64 records. Filtered pages use a zero-based offset.
 
 Treat `Pending` as committed. Keep one dispatcher per workspace. Use `backlog`, `flush_audit(limit)` and `retry_audit(transaction_id)`. Capacity counts outstanding destinations. Each encrypted intent stays until its destination acknowledges it. Preserve destination IDs and resume persistent Score chains after restart. Delivery is at least once. Deduplicate on `event_id` at the destination. Check `attempt_failed()` separately for login and denial logging.
 

@@ -11,6 +11,8 @@ Identify the app revision, resolved Cantus version, enabled features and target.
 | `health` | Map milestone acceptance criteria to delivered behavior, test evidence and outstanding decisions. Identify scope drift and the next dependency. |
 | `release` | Match build and test evidence to the exact revision. Check test-only features, platform coverage, compatibility notes and open assurance work. |
 
+For mapped entities, compare scans, indexed filters and watched pages with a missing field and an explicit null. Check policies against logical names. Reopen using the physical names after an unrelated edit and check optional values, unknown fields and absent defaults. See the [Tasks fixture](../../../examples/tasks/tests/mapping.rs) and [operation count check](../../../crates/cantus/src/session/mapping_tests.rs).
+
 Use the consuming project's own checks first. For the library itself, select relevant [verification commands](../../../README.md#verify). A passing library test alone cannot establish app behavior. Record checks skipped and why. Keep synthetic fixtures separate from user stores.
 
 Report each important result as **met**, **gap**, **blocked** or **unverified**. Include the expected outcome, observed evidence, impact and next check. Highlight decisions that change the release recommendation. Avoid numerical security scores and independent audit claims.

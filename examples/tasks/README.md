@@ -28,6 +28,8 @@ unset password
 
 The directory defaults to the current directory. Only `init` creates `tasks.sqlite`. Each command reads one password line from redirected stdin. `add` prints the committed ID. `list` shows open tasks by descending priority, breaking ties by ID. `--all` includes completed tasks. `--trash` shows only trashed tasks. Restoring preserves completion. An empty list prints `No tasks.` and succeeds. Exit codes are 1 for workspace errors, 2 for input errors, 3 for a missing task or wrong state and 4 for failed login.
 
+Tasks registers [one schema](src/task.rs) on each open. Use `title` in Rust, queries and policies. The stored key remains `name`. A missing `done` reads as `false` until explicitly changed. The [mapping test](tests/mapping.rs) reopens the same SQLite workspace through both views and checks that unrelated edits preserve due dates and unknown fields.
+
 Start with [main](src/main.rs) for the workspace lifecycle, [task](src/task.rs) for field mapping, [commands](src/commands.rs) for typed reads and writes, and [cli](src/cli.rs) for input and errors. Run `cargo test --locked -p cantus-tasks` for the [process test](tests/workflow.rs).
 
 ## Watch and status

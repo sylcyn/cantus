@@ -47,7 +47,7 @@ impl Session<'_> {
             let visible_conflicts = engine
                 .query_records(None, RecordFilter::Active, &self.grant.key)?
                 .iter()
-                .filter(|r| access.visible(r))
+                .filter(|r| access.visible(r, self.config.schemas.get(r.collection.as_str())))
                 .flat_map(|r| r.fields.values())
                 .filter(|c| !c.conflicts.is_empty())
                 .count();

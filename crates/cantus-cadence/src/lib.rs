@@ -44,6 +44,7 @@ pub use domain::presence::{
     DEFAULT_PRESENCE_TTL_MS, EncryptedPresenceFrame, PresenceTracker, PresenceUpdate,
 };
 pub use domain::record::{ConflictPolicy, FieldCell, FieldConflict, FieldValue, RecordState};
+pub use domain::schema::{EntitySchema, FieldSpec, SchemaBuilder, SchemaError, SchemaIssue};
 pub use domain::text_crdt::{CharId, CursorAnchor, TextCrdt, TextOp};
 pub use error::CadenceError;
 pub use ports::store::{

@@ -26,11 +26,14 @@ impl Access {
     pub(super) fn governed(s: &GovernedSession<'_>) -> Result<Self, Error> {
         Ok(Self::Governed(s.policy()?, s.inner.grant.user))
     }
-    pub(super) fn visible(&self, row: &RecordState) -> bool {
+    pub(super) fn visible(&self, row: &RecordState, schema: Option<&crate::EntitySchema>) -> bool {
         match self {
-            Self::Personal => !row.is_shredded(),
+            Self::Personal => {
+                let _ = schema;
+                !row.is_shredded()
+            }
             #[cfg(feature = "governance")]
-            Self::Governed(policy, user) => policy.allows(*user, "read", row, &[]),
+            Self::Governed(policy, user) => policy.allows(*user, "read", row, &[], schema),
         }
     }
     fn revision(&self) -> u64 {
@@ -131,15 +134,18 @@ impl Session<'_> {
             return Err(Error::WatchLimit);
         }
         let token = Rc::new(());
+        let schema = self.config.schema::<T>()?;
         read_engine!(self, engine, {
-            let (states, scanned) = plan
-                .raw
-                .execute(engine, &self.grant.key, |r| access.visible(r))?;
+            let (states, scanned) =
+                plan.raw
+                    .execute_mapped(engine, &self.grant.key, schema, |r| {
+                        access.visible(r, schema)
+                    })?;
             let _ = scanned;
             let page = revisions(&states)?;
             let rows = states
                 .iter()
-                .map(|r| engine.hydrate_entity(r))
+                .map(|r| engine.hydrate_mapped(r, schema))
                 .collect::<Result<_, _>>()?;
             self.watches.push(Entry {
                 token: Rc::downgrade(&token),
@@ -176,14 +182,29 @@ impl Session<'_> {
             .iter_mut()
             .find(|w| std::ptr::eq(w.token.as_ptr(), Rc::as_ptr(token)))
             .ok_or(Error::InvalidWatch)?;
+        let schema = self.config.schema::<T>()?;
+        if force {
+            match &self.records {
+                super::Records::Memory(e) => e
+                    .borrow_mut()
+                    .refresh_indexes(T::COLLECTION, &self.grant.key)?,
+                #[cfg(feature = "sqlite")]
+                super::Records::Sqlite(e) => e
+                    .borrow_mut()
+                    .refresh_indexes(T::COLLECTION, &self.grant.key)?,
+            }
+        }
         read_engine!(self, engine, {
             let reset = force || access.revision() != entry.policy;
             if !reset && entry.engine == engine.generation() {
                 return Ok(None);
             }
-            let (states, scanned) = entry
-                .plan
-                .execute(engine, &self.grant.key, |r| access.visible(r))?;
+            let (states, scanned) =
+                entry
+                    .plan
+                    .execute_mapped(engine, &self.grant.key, schema, |r| {
+                        access.visible(r, schema)
+                    })?;
             let _ = scanned;
             #[cfg(test)]
             {
@@ -201,7 +222,7 @@ impl Session<'_> {
                     generation: to,
                     rows: states
                         .iter()
-                        .map(|r| engine.hydrate_entity(r))
+                        .map(|r| engine.hydrate_mapped(r, schema))
                         .collect::<Result<_, _>>()?,
                 }
             } else {
@@ -216,7 +237,7 @@ impl Session<'_> {
                     .iter()
                     .zip(&next)
                     .filter(|(_, rev)| !entry.page.contains(rev))
-                    .map(|(r, _)| engine.hydrate_entity(r))
+                    .map(|(r, _)| engine.hydrate_mapped(r, schema))
                     .collect::<Result<_, _>>()?;
                 WatchUpdate::Delta {
                     from,
