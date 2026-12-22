@@ -49,13 +49,7 @@ impl App {
     /// Register one local descriptor per collection before login. The
     /// session borrows the app exclusively, freezing its mapping until lock.
     pub fn register_schema(&mut self, schema: crate::EntitySchema) -> Result<(), Error> {
-        if self.config.schemas.contains_key(schema.collection()) {
-            return Err(schema
-                .error(schema.collection(), crate::SchemaIssue::EntityMismatch)
-                .into());
-        }
-        self.config.schemas.insert(schema.collection(), schema);
-        Ok(())
+        self.config.register(schema)
     }
 
     pub(crate) fn load(config: Config, registration: Option<Credentials>) -> Result<Self, Error> {
@@ -204,4 +198,16 @@ pub(crate) fn authenticate<S: ClefStore>(
         user: claims.user_id,
         expires: claims.expires_at_ms,
     })
+}
+
+impl Config {
+    pub(crate) fn register(&mut self, schema: crate::EntitySchema) -> Result<(), Error> {
+        if self.schemas.contains_key(schema.collection()) {
+            return Err(schema
+                .error(schema.collection(), crate::SchemaIssue::EntityMismatch)
+                .into());
+        }
+        self.schemas.insert(schema.collection(), schema);
+        Ok(())
+    }
 }

@@ -32,7 +32,7 @@ cargo run --locked -p cantus-cadence --example typed_entities_and_queries
 
 | Crate | Purpose |
 | --- | --- |
-| [Cantus](crates/cantus) | Nightly local application facade, in memory or with SQLite |
+| [Cantus](crates/cantus) | Nightly local application facade, in memory or with SQLite. Optional Echo sync and shared local identity |
 | [Tonic](crates/cantus-tonic) | Typed IDs, logical clocks, codecs, secret storage and migrations |
 | [Fermata](crates/cantus-fermata) | Encryption, recovery, password protocols and authenticated channels |
 | [Clef](crates/cantus-clef) | Local, shared-device and remote identity, sessions and app grants |
@@ -48,13 +48,15 @@ An `Opus` is an organisation. An `Octave` is a tenant or location within it. The
 
 Clients encrypt record contents before sync. Echo holds service keys and authentication state. It sees routing metadata including workspace, device and record identifiers, timestamps, sizes, sequence numbers and shred flags. See the [architecture and threat model](docs/architecture.md) for protocol differences and trust assumptions.
 
+On nightly, [Cantus Tasks](examples/tasks/README.md#devices-and-sync) signs in two independent devices and moves records between workspaces with encrypted archives.
+
 Run the [full-stack example](crates/cantus-echo/examples/full_stack_echo.rs) to try invite-only registration, a relay restart and a second simulated device. It requires local TCP connections.
 
 ```sh
 cargo run --locked -p cantus-echo --example full_stack_echo
 ```
 
-For a persistent relay, set `CANTUS_KEY_PASSPHRASE` in the server environment and review the generated configuration before starting. Use the configured database path when issuing invites.
+For a persistent relay, set `CANTUS_KEY_PASSPHRASE` in the server environment and review the generated configuration before starting. Startup prints the `client pin` that clients need. Use the configured database path when issuing invites.
 
 ```sh
 cargo run --locked -p cantus-echo -- init-config --out cantus-echo.toml

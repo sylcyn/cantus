@@ -30,7 +30,7 @@ pub(crate) fn local_device(path: &Path) -> Result<crate::DeviceId, Error> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let scope: String = db
         .query_row(
-            "SELECT scope FROM cantus_local WHERE singleton=1 AND version=1",
+            "SELECT scope FROM cantus_local WHERE singleton=1 AND version IN (1,2,3)",
             [],
             |row| row.get(0),
         )
@@ -46,7 +46,7 @@ pub(crate) struct Disk {
     sealed: Vec<u8>,
 }
 
-fn wrapping_key(
+pub(crate) fn wrapping_key(
     config: &Config,
     credentials: &Credentials,
     salt: [u8; 16],
@@ -94,7 +94,7 @@ fn seal(
     )?)
 }
 
-struct Staging(PathBuf);
+pub(crate) struct Staging(pub PathBuf);
 impl Drop for Staging {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);

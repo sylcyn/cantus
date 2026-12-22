@@ -23,6 +23,7 @@
 !/examples/tasks/src/
 !/examples/tasks/src/**/*.rs
 !/examples/tasks/tests/
+!/examples/tasks/tests/**/
 !/examples/tasks/tests/**/*.rs
 
 # Documentation

@@ -6,6 +6,7 @@ pub(crate) enum Command {
     Status,
     Add(Task),
     List(View),
+    Describe(RecordId, String),
     Complete(RecordId),
     Trash(RecordId),
     Restore(RecordId),
@@ -27,6 +28,11 @@ pub(crate) fn execute(session: &mut Session<'_>, command: Command) -> Result<(),
             println!("{}", task.id);
         }
         Command::List(view) => list(session, view)?,
+        Command::Describe(id, text) => {
+            let mut task = session.find::<Task>(id)?.ok_or(Error::NotFound)?;
+            task.description = text;
+            session.save(&task)?;
+        }
         Command::Complete(id) => {
             let mut task = session.find::<Task>(id)?.ok_or(Error::NotFound)?;
             task.done = true;

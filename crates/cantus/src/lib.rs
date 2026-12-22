@@ -6,7 +6,23 @@ mod app;
 pub use session::governed::*;
 mod config;
 mod error;
+#[cfg(any(feature = "echo", feature = "ipc"))]
+mod replica;
 mod session;
+#[cfg(any(feature = "echo", feature = "ipc"))]
+pub use replica::Replica;
+#[cfg(feature = "echo")]
+mod remote;
+#[cfg(feature = "echo")]
+pub use cantus_cadence::SyncSummary;
+#[cfg(feature = "ipc")]
+pub use cantus_clef::LocalIpcDescriptor;
+#[cfg(any(feature = "ipc", feature = "echo"))]
+pub use cantus_fermata::VerifyingKey;
+#[cfg(feature = "echo")]
+pub use remote::EchoTarget;
+#[cfg(feature = "sqlite")]
+pub use session::recovery::Protection;
 #[cfg(feature = "sqlite")]
 mod sqlite;
 

@@ -7,6 +7,10 @@ use std::fmt;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
+    /// Pinned relay unavailable or authentication rejected.
+    Relay,
+    /// Archive or protection rejected.
+    Recovery,
     /// Local schema or typed field mismatch.
     Schema(crate::SchemaError),
     /// Closed watch or a handle from a different session.
@@ -65,6 +69,8 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Relay => "Echo connection or authentication failed",
+            Self::Recovery => "archive verification failed",
             Self::Schema(error) => return error.fmt(f),
             Self::InvalidWatch => "watch closed or session changed",
             Self::WatchLimit => "watch requires a bounded page and an available subscription slot",

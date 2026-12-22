@@ -1,6 +1,6 @@
 # Cantus Tasks
 
-A single-user, offline CLI. It depends only on `cantus` with the `sqlite` feature. Use disposable data on a local filesystem that supports hard links. There is no password recovery, relay or audit delivery.
+A personal, offline-first CLI. It depends only on `cantus` with the `sqlite` and `echo` features. Use disposable data on a local filesystem that supports hard links. Sync through Echo is optional. There is no password recovery or audit delivery.
 
 Run `cargo run --locked -p cantus-tasks -- --help` from the repository root to explore the commands. This Bash example reads a password silently once and pipes it to each process. Use a long, mixed-case test password with digits and punctuation. Task arguments and list output are visible to your shell.
 
@@ -26,11 +26,11 @@ printf '%s\n' "$password" "add Review appendix" "status" "refresh" "quit" |
 unset password
 ~~~
 
-The directory defaults to the current directory. Only `init` creates `tasks.sqlite`. Each command reads one password line from redirected stdin. `add` prints the committed ID. `list` shows open tasks by descending priority, breaking ties by ID. `--all` includes completed tasks. `--trash` shows only trashed tasks. Restoring preserves completion. An empty list prints `No tasks.` and succeeds. Exit codes are 1 for workspace errors, 2 for input errors, 3 for a missing task or wrong state and 4 for failed login.
+The directory defaults to the current directory. Only `init`, a first `connect` and `restore-backup` create `tasks.sqlite`. Each command reads one password line from redirected stdin. `add` prints the committed ID. `list` shows open tasks by descending priority, breaking ties by ID. `--all` includes completed tasks. `--trash` shows only trashed tasks. Restoring preserves completion. An empty list prints `No tasks.` and succeeds. Exit codes are 1 for workspace errors, 2 for input errors, 3 for a missing task or wrong state and 4 for failed login.
 
 Tasks registers [one schema](src/task.rs) on each open. Use `title` in Rust, queries and policies. The stored key remains `name`. A missing `done` reads as `false` until explicitly changed. The [mapping test](tests/mapping.rs) reopens the same SQLite workspace through both views and checks that unrelated edits preserve due dates and unknown fields.
 
-Start with [main](src/main.rs) for the workspace lifecycle, [task](src/task.rs) for field mapping, [commands](src/commands.rs) for typed reads and writes, and [cli](src/cli.rs) for input and errors. Run `cargo test --locked -p cantus-tasks` for the [process test](tests/workflow.rs).
+Start with [main](src/main.rs) for the workspace lifecycle, [task](src/task.rs) for field mapping, [commands](src/commands.rs) for typed reads and writes, and [cli](src/cli.rs) for input and errors. Run `cargo test --locked -p cantus-tasks` for the [process test](tests/workflow.rs) and the [device test](tests/devices.rs).
 
 ## Watch and status
 
@@ -39,6 +39,57 @@ Start with [main](src/main.rs) for the workspace lifecycle, [task](src/task.rs) 
 Edits through the session update the page automatically. Use `refresh` for changes made by another process. The watch checks expiry while idle. Exiting drops its page, but previously printed rows remain in terminal history.
 
 `status` counts visible fields with conflicts and shows current queue depths. A measured zero differs from `Disabled` for inactive features and `Unavailable` for restricted or unsupported metrics.
+
+## Devices and sync
+
+Each device has its own directory and signs in for itself. Nothing is copied between them. Start a relay in a second terminal with a passphrase in `CANTUS_KEY_PASSPHRASE`. It prints a `client pin`. Pass that key to each device through a trusted channel.
+
+~~~bash
+cargo run --locked -p cantus-echo -- serve --db echo.sqlite --keys echo.keys --key-passphrase-env CANTUS_KEY_PASSPHRASE
+~~~
+
+Register once with an invite, then sign in from every other device. The CLI reads the password on the first line and any second secret on the next. The user defaults to `local`. Change it with `--user NAME` after `--workspace`.
+
+~~~bash
+pin=PASTE_THE_CLIENT_PIN
+laptop=$(mktemp -d)
+phone=$(mktemp -d)
+read -rs -p 'Test password: ' password
+printf '\n'
+on() {
+  dir=$1
+  shift
+  cargo run --quiet --locked -p cantus-tasks -- --workspace "$dir" "$@"
+}
+invite=$(cargo run --quiet --locked -p cantus-echo -- mint-invite --db echo.sqlite)
+printf '%s\n' "$password" "$invite" | on "$laptop" connect 127.0.0.1:7443 "$pin" --register
+printf '%s\n' "$password" | on "$phone" connect 127.0.0.1:7443 "$pin"
+printf '%s\n' "$password" | on "$laptop" add "Review notes"
+printf '%s\n' "$password" | on "$laptop" sync 127.0.0.1:7443 "$pin"
+printf '%s\n' "$password" | on "$phone" sync 127.0.0.1:7443 "$pin"
+printf '%s\n' "$password" | on "$phone" list
+~~~
+
+Only `connect` and `sync` use the network. Everything else works offline until the session from the last sign-in expires. Revocation reaches an offline device when it next connects or that session ends. A failed sync keeps local changes, so run it again. Repeat while it prints `more_pending=true`. A nonzero `quarantined`, `rejected` or `skipped` count means some changes did not arrive.
+
+Records are sealed under a key personal to the account. Give each account its own Octave. Two accounts in one Octave cannot read each other's records and fill each other's quarantine. A different server key is always refused. Check why it changed before moving to a new server as described below.
+
+## Backup and restore
+
+`backup FILE` writes an encrypted archive under a separate passphrase of at least 12 bytes. It holds records only. Accounts, passwords and relay access stay behind. No command replaces an existing file.
+
+- `restore-backup FILE` creates a new local workspace in an existing empty directory. It verifies every record before the workspace appears. The password on the first line becomes the new local password.
+- `import-backup FILE` merges an archive into the current workspace. Newer edits and permanent deletions win. Importing twice changes nothing.
+
+A local or restored workspace cannot connect in place. To move it to an account, run `connect` in a new directory, then `import-backup` and `sync`. Use the same steps after losing a device or replacing the server. The original workspace stays as it was.
+
+~~~bash
+read -rs -p 'Archive passphrase: ' archive_passphrase
+printf '\n'
+printf '%s\n' "$password" "$archive_passphrase" | on "$workspace" backup tasks.cantus
+printf '%s\n' "$password" "$archive_passphrase" | on "$laptop" import-backup tasks.cantus
+printf '%s\n' "$password" | on "$laptop" sync 127.0.0.1:7443 "$pin"
+~~~
 
 ## Governed writes
 

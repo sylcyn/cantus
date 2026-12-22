@@ -19,6 +19,8 @@ macro_rules! read_engine {
 }
 #[cfg(test)]
 mod mapping_tests;
+#[cfg(feature = "sqlite")]
+pub(crate) mod recovery;
 pub(crate) mod status;
 mod typed;
 pub(crate) mod watch;
@@ -37,8 +39,12 @@ pub(crate) enum Records<'a> {
 /// An authenticated local grant. Dropping it releases its application key.
 pub struct Session<'a> {
     config: &'a Config,
-    grant: Grant,
-    records: Records<'a>,
+    pub(crate) grant: Grant,
+    pub(crate) records: Records<'a>,
+    #[cfg(feature = "echo")]
+    pub(crate) online: Option<crate::remote::Online>,
+    #[cfg(feature = "ipc")]
+    pub(crate) broker: Option<crate::replica::Broker>,
     expired: Cell<bool>,
     watches: Vec<watch::Entry>,
 }
@@ -63,15 +69,27 @@ impl<'a> Session<'a> {
             config,
             grant,
             records,
+            #[cfg(feature = "echo")]
+            online: None,
+            #[cfg(feature = "ipc")]
+            broker: None,
             expired: Cell::new(false),
             watches: Vec::new(),
         }
     }
-    fn now(&self) -> Result<u64, Error> {
+    pub(crate) fn now(&self) -> Result<u64, Error> {
         let now = (self.config.clock)()?;
         if self.expired.get() || now >= self.grant.expires {
             self.expired.set(true);
             return Err(Error::Expired);
+        }
+        #[cfg(feature = "ipc")]
+        if let Some(broker) = &self.broker {
+            broker.check(self.config, &self.grant, now)?;
+        }
+        #[cfg(feature = "echo")]
+        if let Some(online) = &self.online {
+            online.check()?;
         }
         Ok(now)
     }

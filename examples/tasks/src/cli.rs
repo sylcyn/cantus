@@ -2,7 +2,7 @@ use crate::{
     commands::{Command, View},
     task::Task,
 };
-use cantus::{Credentials, Error, RecordId, new_record_id};
+use cantus::{Credentials, EchoTarget, Error, RecordId, VerifyingKey, new_record_id};
 use std::{
     env,
     io::{self, IsTerminal},
@@ -10,7 +10,14 @@ use std::{
     process::ExitCode,
 };
 
-pub(crate) const HELP: &str = "Usage: cantus-tasks [--workspace DIR] COMMAND
+pub(crate) const HELP: &str = "Usage: cantus-tasks [--workspace DIR] [--user NAME] COMMAND
+
+  connect ADDR PIN [--register]   Sign in to pinned Echo, optionally with an invite
+  sync ADDR PIN             Sign in and exchange one batch
+  describe ID TEXT          Edit collaborative description
+  backup FILE               Export with a separate passphrase
+  restore-backup FILE       Restore to a fresh empty directory
+  import-backup FILE        Merge into the current workspace
 
   watch                     Follow up to 20 open tasks, then read commands from stdin
   status                    Show local diagnostics
@@ -28,6 +35,11 @@ pub(crate) enum Request {
     Help,
     Init,
     Run(Command),
+    Connect(EchoTarget, bool),
+    Sync(EchoTarget),
+    Backup(PathBuf),
+    Recover(PathBuf),
+    Import(PathBuf),
 }
 
 pub(crate) enum Failure {
@@ -107,6 +119,9 @@ fn parse(args: &[String]) -> Result<Command, Failure> {
     let id = |s: &str| RecordId::from_hex(s).map_err(|_| Failure::Usage);
     Ok(match (verb.as_str(), tail) {
         ("add", [name, options @ ..]) => return add(name, options),
+        ("describe", [value, text]) if !text.contains(char::is_control) => {
+            Command::Describe(id(value)?, text.clone())
+        }
         ("watch", []) => Command::Watch,
         ("status", []) => Command::Status,
         ("list", []) => Command::List(View::Open),
@@ -133,7 +148,7 @@ pub(crate) fn watch_command(line: &str) -> Result<Command, Failure> {
     }
 }
 
-pub(crate) fn credentials() -> Result<Credentials, Failure> {
+pub(crate) fn secret() -> Result<String, Failure> {
     // Accept a pipe from a password provider. Never echo a terminal or parse a password flag.
     let stdin = io::stdin();
     if stdin.is_terminal() {
@@ -152,10 +167,32 @@ pub(crate) fn credentials() -> Result<Credentials, Failure> {
     if password.is_empty() {
         return Err(Failure::Password);
     }
-    Ok(Credentials::new("local", password)?)
+    Ok(password)
 }
 
-pub(crate) fn request() -> Result<(PathBuf, Request), Failure> {
+pub(crate) fn credentials(user: &str) -> Result<Credentials, Failure> {
+    Ok(Credentials::new(user, secret()?)?)
+}
+
+pub(crate) fn hex(value: &str) -> Result<[u8; 32], Failure> {
+    if value.len() != 64 || !value.is_ascii() {
+        return Err(Failure::Usage);
+    }
+    let mut bytes = [0; 32];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[2 * i..2 * i + 2], 16).map_err(|_| Failure::Usage)?;
+    }
+    Ok(bytes)
+}
+
+fn target(address: &str, pin: &str) -> Result<EchoTarget, Failure> {
+    Ok(EchoTarget {
+        address: address.parse().map_err(|_| Failure::Usage)?,
+        node: VerifyingKey::from_bytes(hex(pin)?),
+    })
+}
+
+pub(crate) fn request() -> Result<(PathBuf, String, Request), Failure> {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
     let (dir, args) = match args.as_slice() {
         [flag, path, rest @ ..] if flag == "--workspace" => (PathBuf::from(path), rest),
@@ -165,14 +202,24 @@ pub(crate) fn request() -> Result<(PathBuf, Request), Failure> {
         .iter()
         .map(|v| v.to_str().map(str::to_owned).ok_or(Failure::Usage))
         .collect::<Result<Vec<_>, _>>()?;
-    let request = if args == ["--help"] || args == ["-h"] {
-        Request::Help
-    } else if args == ["init"] {
-        Request::Init
-    } else {
-        Request::Run(parse(&args)?)
+    let (user, args) = match args.as_slice() {
+        [flag, user, rest @ ..] if flag == "--user" => (user.clone(), rest),
+        other => ("local".to_owned(), other),
     };
-    Ok((dir, request))
+    let request = match args {
+        [v] if v == "--help" || v == "-h" => Request::Help,
+        [v] if v == "init" => Request::Init,
+        [v, path] if v == "backup" => Request::Backup(path.into()),
+        [v, path] if v == "restore-backup" => Request::Recover(path.into()),
+        [v, path] if v == "import-backup" => Request::Import(path.into()),
+        [v, addr, pin] if v == "connect" => Request::Connect(target(addr, pin)?, false),
+        [v, addr, pin, flag] if v == "connect" && flag == "--register" => {
+            Request::Connect(target(addr, pin)?, true)
+        }
+        [v, addr, pin] if v == "sync" => Request::Sync(target(addr, pin)?),
+        other => Request::Run(parse(other)?),
+    };
+    Ok((dir, user, request))
 }
 
 impl Failure {

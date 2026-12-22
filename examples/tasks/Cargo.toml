@@ -8,9 +8,10 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-cantus = { path = "../../crates/cantus", version = "1.5.0-alpha.1", features = ["sqlite"] }
+cantus = { path = "../../crates/cantus", version = "1.5.0-alpha.1", features = ["sqlite", "echo"] }
 
 [dev-dependencies]
+cantus-echo.workspace = true
 cantus = { path = "../../crates/cantus", version = "1.5.0-alpha.1", features = ["governance"] }
 cantus-fermata.workspace = true
 cantus-score = { path = "../../crates/cantus-score", version = "1.4.0" }

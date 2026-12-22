@@ -1,0 +1,187 @@
+//! Personal record archives. Never transfer identity, broker access or relay credentials.
+use super::{Records, Session};
+use crate::{Cantus, Config, Credentials, Error, config::Adapter, sqlite::Staging};
+use cantus_cadence::{
+    ArchiveExportOptions, ArchiveHeader, ArchiveKey, ArchiveKeyMode, ImportMode, OctaveArchive,
+    RecordFilter,
+};
+use cantus_fermata::Argon2Params;
+use cantus_tonic::SecretBytes;
+use std::{fs, io::Write, path::Path};
+
+/// Dedicated archive passphrase, independent of any account password.
+pub struct Protection(SecretBytes);
+impl Protection {
+    /// Use a long independent passphrase.
+    pub fn new(password: String) -> Result<Self, Error> {
+        let bytes = SecretBytes::from_vec(password.into_bytes());
+        if bytes.as_slice().len() < 12 {
+            return Err(Error::Recovery);
+        }
+        Ok(Self(bytes))
+    }
+    fn key(&self) -> ArchiveKey<'_> {
+        ArchiveKey::Passphrase {
+            passphrase: self.0.as_slice(),
+            params: Argon2Params::INTERACTIVE,
+        }
+    }
+}
+
+impl Session<'_> {
+    /// Write a new encrypted record archive without replacing any file.
+    pub fn backup(&self, destination: &Path, protection: Protection) -> Result<u64, Error> {
+        let now = self.now()?;
+        #[cfg(feature = "ipc")]
+        if self.broker.is_some() {
+            return Err(Error::UnsupportedOperation);
+        }
+        let (bytes, header) = read_engine!(
+            self,
+            e,
+            e.export_octave_archive(
+                &self.grant.key,
+                ArchiveExportOptions::full_replicable(),
+                &protection.key(),
+                now
+            )?
+        );
+        let temp =
+            Staging(destination.with_file_name(format!(".backup-{}", crate::new_record_id()?)));
+        {
+            let mut file = fs::File::create_new(&temp.0)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+        }
+        fs::hard_link(&temp.0, destination)?;
+        drop(protection);
+        Ok(header.record_count)
+    }
+
+    /// Merge an archive from the same organisation and tenant into this signed-in workspace.
+    /// Records are sealed again under the current key, so a local or restored workspace can
+    /// move to an Echo account. Newer edits and permanent deletions win. Imported changes
+    /// reach other devices on the next sync. Importing the same archive again changes nothing.
+    pub fn import_backup(&mut self, archive: &Path, protection: Protection) -> Result<u64, Error> {
+        let now = self.now()?;
+        #[cfg(feature = "ipc")]
+        if self.broker.is_some() {
+            return Err(Error::UnsupportedOperation);
+        }
+        let Records::Sqlite(engine) = &self.records else {
+            return Err(Error::UnsupportedOperation);
+        };
+        let (bytes, _) = open(self.config, archive)?;
+        let summary = engine
+            .borrow_mut()
+            .import_octave_archive_at(
+                &bytes,
+                &protection.key(),
+                &self.grant.key,
+                ImportMode::Merge,
+                now,
+            )
+            .map_err(|_| Error::Recovery)?;
+        drop(protection);
+        Ok(summary.imported_records as u64)
+    }
+
+    fn verify_records(&self, count: u64) -> Result<(), Error> {
+        let records = read_engine!(
+            self,
+            e,
+            e.query_records(None, RecordFilter::All, &self.grant.key)?
+        );
+        if records.len() as u64 != count {
+            return Err(Error::Recovery);
+        }
+        Ok(())
+    }
+}
+
+/// Read an archive and reject a foreign scope or unexpected protection before any key work.
+fn open(config: &Config, archive: &Path) -> Result<(Vec<u8>, ArchiveHeader), Error> {
+    let bytes = fs::read(archive)?;
+    let header = OctaveArchive::verify_integrity(&bytes).map_err(|_| Error::Recovery)?;
+    if !matches!(
+        header.key_mode,
+        ArchiveKeyMode::PassphraseArgon2 {
+            params: Argon2Params::INTERACTIVE,
+            ..
+        }
+    ) || header.opus_id != config.opus
+        || header.octave_id != config.octave
+    {
+        return Err(Error::Recovery);
+    }
+    Ok((bytes, header))
+}
+
+fn empty(dir: &Path) -> Result<(), Error> {
+    if fs::read_dir(dir)?.next().transpose()?.is_some() {
+        return Err(Error::AlreadyProvisioned);
+    }
+    Ok(())
+}
+impl Cantus {
+    /// Restore into an existing empty directory with a fresh device and new local login.
+    /// Publish the closed database only after reopening and decrypting its records.
+    pub fn restore_into_empty(
+        mut config: Config,
+        archive: &Path,
+        protection: Protection,
+        login: Credentials,
+    ) -> Result<u64, Error> {
+        let Adapter::Sqlite(path) = &config.adapter else {
+            return Err(Error::UnsupportedOperation);
+        };
+        let target = path.clone();
+        let dir = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or(Error::InvalidScope)?;
+        empty(dir)?;
+        let (bytes, header) = open(&config, archive)?;
+        let temp = Staging(dir.join(format!(".restore-{}", crate::new_record_id()?)));
+        config = config.local_sqlite(&temp.0)?;
+        let copy = || Credentials {
+            user: login.user.clone(),
+            password: SecretBytes::from_vec(login.password.as_slice().to_vec()),
+        };
+        {
+            let mut app = config.create(copy())?;
+            let session = app.login(copy())?;
+            let Records::Sqlite(engine) = &session.records else {
+                return Err(Error::UnsupportedOperation);
+            };
+            let summary = engine
+                .borrow_mut()
+                .import_octave_archive_at(
+                    &bytes,
+                    &protection.key(),
+                    &session.grant.key,
+                    ImportMode::RequireEmpty,
+                    session.now()?,
+                )
+                .map_err(|_| Error::Recovery)?;
+            if summary.imported_records as u64 != header.record_count
+                || summary.imported_ops as u64 != header.op_count
+                || summary.imported_blobs as u64 != header.blob_count
+            {
+                return Err(Error::Recovery);
+            }
+        }
+        {
+            let mut app = config.open()?;
+            app.login(login)?.verify_records(header.record_count)?;
+        }
+        for entry in fs::read_dir(dir)? {
+            if entry?.path() != temp.0 {
+                return Err(Error::AlreadyProvisioned);
+            }
+        }
+        fs::hard_link(&temp.0, target)?;
+        drop(protection);
+        Ok(header.record_count)
+    }
+}

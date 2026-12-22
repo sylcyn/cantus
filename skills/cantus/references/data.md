@@ -22,6 +22,8 @@ cargo test --locked -p cantus-tasks --test mapping
 cargo test --locked -p cantus-cadence --features sqlite --test entity_and_query_suite
 ~~~
 
+On nightly, use `session.backup`, `Cantus::restore_into_empty` and `session.import_backup` with a separate `Protection` passphrase. Restore creates a new local identity. To reach an Echo account, connect a fresh store and import the archive there. The [device test](../../../examples/tasks/tests/devices.rs) covers all three.
+
 For recovery, distinguish restoring an archive from recovering an identity. Confirm who holds the recovery material without requesting its contents. Exercise a synthetic round trip first.
 
 ~~~sh
