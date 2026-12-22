@@ -15,7 +15,7 @@ use cantus_tonic::{SecretBytes, UserId};
 use std::net::SocketAddr;
 
 /// A trusted Echo transport identity and its current address.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct EchoTarget {
     /// Current network endpoint. May change on restart.
     pub address: SocketAddr,

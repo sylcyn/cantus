@@ -84,7 +84,9 @@ pub struct OctaveWatchEvent {
 }
 
 /// Top-level canonical RPC request sent from a client to `cantus-echo`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Requests carry tokens, invites and login proofs, so `Debug` prints none of them.
+#[derive(Clone, PartialEq, Eq)]
 pub enum EchoRequest {
     /// Queries echo version and public verifying keys.
     ServerInfo,
@@ -388,6 +390,12 @@ fn decode_opaque_challenge(dec: &mut WireDecoder<'_>) -> Result<OpaqueLoginChall
         },
         expires_at_ms,
     })
+}
+
+impl std::fmt::Debug for EchoRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EchoRequest([REDACTED])")
+    }
 }
 
 impl EchoRequest {

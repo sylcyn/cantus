@@ -11,6 +11,11 @@ use std::{fs, io::Write, path::Path};
 
 /// Dedicated archive passphrase, independent of any account password.
 pub struct Protection(SecretBytes);
+impl std::fmt::Debug for Protection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Protection([REDACTED])")
+    }
+}
 impl Protection {
     /// Use a long independent passphrase.
     pub fn new(password: String) -> Result<Self, Error> {

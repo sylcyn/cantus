@@ -1,11 +1,11 @@
 //! Two local apps share one identity through the broker without sharing records.
 #![cfg(feature = "ipc")]
 use cantus::{
-    Cantus, Config, ConflictPolicy, DeviceId, Error, FieldValue, LocalIpcDescriptor, OctaveId,
-    OpusId, Protection, RecordId, Session,
+    Cantus, Config, ConflictPolicy, DeviceId, Error, FieldValue, IpcTokenScope, LocalIpcDescriptor,
+    OctaveId, OpusId, Protection, RecordId, Session,
 };
 use cantus_clef::{
-    ClefError, ClefService, IpcTokenScope, LocalIdentityBroker, LocalIpcServer, MemoryClefStore,
+    ClefError, ClefService, LocalIdentityBroker, LocalIpcServer, MemoryClefStore,
     PendingPasswordLogin, RegisterUserRequest, Username,
 };
 use cantus_fermata::{EpochKey, SigningKeyPair};
@@ -109,6 +109,9 @@ fn scoped_grants_stay_with_their_app() -> Result<()> {
     let authority = host.clef.authority_verifying_key();
     let tasks = host.ipc.issue_app_descriptor(TASKS)?;
     let notes = host.ipc.issue_app_descriptor(NOTES)?;
+    let shown = format!("{tasks:?}");
+    assert!(shown.contains(TASKS) && !shown.contains("session_token"));
+    assert!(!shown.contains(&format!("{:?}", tasks.session_token)));
     // Relabelling a descriptor does not widen the token behind it.
     let relabelled = LocalIpcDescriptor {
         scope: IpcTokenScope::App(TASKS.into()),

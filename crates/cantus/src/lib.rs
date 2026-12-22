@@ -1,6 +1,12 @@
-//! Single-user, local application facade. Memory is the default. Enable `sqlite`
-//! to persist a workspace. Creation is explicit and never replaces an existing store.
-//! Local lock ends access through this session. Callers retain any data they copied out.
+//! Personal application facade. Memory is the default. Creation is explicit and never
+//! replaces an existing store. Local lock ends access through this session. Callers
+//! retain any data they copied out.
+//!
+//! - `sqlite` persists a workspace and adds encrypted record archives.
+//! - `echo` signs in to a pinned relay and syncs independent devices.
+//! - `ipc` borrows an app-scoped grant from a local identity broker.
+//! - `governance` checks a trusted policy and queues audit delivery. Governed sessions
+//!   cannot sync.
 mod app;
 #[cfg(feature = "governance")]
 pub use session::governed::*;
@@ -16,7 +22,7 @@ mod remote;
 #[cfg(feature = "echo")]
 pub use cantus_cadence::SyncSummary;
 #[cfg(feature = "ipc")]
-pub use cantus_clef::LocalIpcDescriptor;
+pub use cantus_clef::{IpcTokenScope, LocalIpcDescriptor};
 #[cfg(any(feature = "ipc", feature = "echo"))]
 pub use cantus_fermata::VerifyingKey;
 #[cfg(feature = "echo")]

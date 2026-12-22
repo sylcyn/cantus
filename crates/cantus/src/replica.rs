@@ -53,6 +53,11 @@ pub(crate) struct Binding {
     pub salt: [u8; 16],
     pub sealed: Vec<u8>,
 }
+impl std::fmt::Debug for Replica {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Replica([REDACTED])")
+    }
+}
 impl Replica {
     /// Install a mapping before sign-in.
     pub fn register_schema(&mut self, schema: EntitySchema) -> Result<(), Error> {

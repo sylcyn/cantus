@@ -77,7 +77,7 @@ impl fmt::Display for Error {
             Self::Denied => "permission denied",
             Self::PolicyUnavailable => "missing, incompatible or expired policy",
             Self::StaleRevision => "record or policy changed",
-            Self::UnsupportedOperation => "unsupported governed operation",
+            Self::UnsupportedOperation => "operation unavailable for this session",
             Self::AuditUnavailable => "audit destination unavailable",
             Self::OutboxFull => "audit queue full",
             Self::InvalidGovernance => "invalid governance configuration",
