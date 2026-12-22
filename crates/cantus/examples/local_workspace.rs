@@ -1,7 +1,9 @@
 //! Run with `cargo run --locked -p cantus --example local_workspace`.
 //! Supply an unused path and enable `sqlite` for a disposable local database.
 //! All identifiers and credentials in this example are synthetic.
-use cantus::{Cantus, ConflictPolicy, Credentials, DeviceId, Error, FieldValue, RecordId};
+use cantus::{
+    Cantus, ConflictPolicy, Credentials, DeviceId, Error, FieldValue, RecordId, RecoveryKit,
+};
 
 fn credentials() -> Result<Credentials, Error> {
     Credentials::new("alice", "Synthetic!Tasks57")
@@ -14,7 +16,10 @@ fn main() -> Result<(), Error> {
         None => config,
     };
     let id = RecordId::from_bytes([2; 16]);
-    let mut app = config.create(credentials()?)?;
+    let (mut app, kit) = config.create(credentials()?)?;
+    // A real app shows this text once, then asks the user to type it back.
+    let typed = kit.to_printable();
+    app.confirm_recovery_kit(&RecoveryKit::parse(typed)?)?;
     let mut session = app.login(credentials()?)?;
     let task = FieldValue::Text("Reopen this task".into());
     session.set_field(

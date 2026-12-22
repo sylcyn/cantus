@@ -30,7 +30,7 @@ fn typed_session_enforces_expiry_collection_and_lifecycle() -> Result<(), Error>
     let cfg = Cantus::local("org.example.notes")
         .device(DeviceId::from_bytes([1; 16]))
         .with_clock(move || clock.get());
-    let mut app = cfg.create(credentials()?)?;
+    let (mut app, _kit) = cfg.create(credentials()?)?;
     let mut session = app.login(credentials()?)?;
     let id = new_record_id()?;
     let note = Note {
@@ -93,7 +93,7 @@ fn independent_edits_and_failed_save_survive_reopen() -> Result<(), Error> {
     let config = || Cantus::local("org.example.notes").local_sqlite(temp.0.join("notes.db"));
     let id = new_record_id()?;
     {
-        let mut first = config()?.create(credentials()?)?;
+        let (mut first, _kit) = config()?.create(credentials()?)?;
         let mut a = first.login(credentials()?)?;
         a.save(&Note {
             id,

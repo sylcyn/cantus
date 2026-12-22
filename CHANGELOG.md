@@ -6,6 +6,7 @@
 
 - The new `cantus` crate wires identity, records, recovery and sync together for one account. Add `echo` for independent devices, `ipc` for a shared local identity and `governance` for policy and audit delivery.
 - [Tasks](examples/tasks/README.md) is a working reference application.
+- Creating or restoring a local workspace creates its account and returns that account's recovery kit. `App::recover` uses it to set a new password and issues a replacement kit. Echo accounts have no kit yet.
 - Entities map logical fields to stored names. Queries can be watched, and trashed records can be permanently deleted.
 - Importing an older archive no longer restores permanently deleted records.
 - `cantus-echo serve` prints the full client pin.

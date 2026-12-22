@@ -2,6 +2,11 @@
 //! replaces an existing store. Local lock ends access through this session. Callers
 //! retain any data they copied out.
 //!
+//! A **workspace** is one app's encrypted store on one device. A local workspace also holds the
+//! one user account that owns it, so [`Config::create`] makes both. The [`RecoveryKit`] belongs
+//! to that account. With `echo` the account lives on the relay and each device has its own
+//! workspace. Those accounts have no kit yet.
+//!
 //! - `sqlite` persists a workspace and adds encrypted record archives.
 //! - `echo` signs in to a pinned relay and syncs independent devices.
 //! - `ipc` borrows an app-scoped grant from a local identity broker.
@@ -37,7 +42,7 @@ pub use cantus_cadence::{CantusEntity, IntoFieldValue, cantus_entity};
 pub use cantus_cadence::{ConflictPolicy, DeviceId, FieldValue, OctaveId, OpusId, RecordId};
 pub use cantus_cadence::{EntitySchema, SchemaBuilder, SchemaError, SchemaIssue};
 pub use cantus_tonic::UserId;
-pub use config::{Cantus, Capabilities, Config, Credentials, Storage};
+pub use config::{Cantus, Capabilities, Config, Credentials, RecoveryKit, Storage};
 pub use error::Error;
 pub use session::status::{Metric, Status, SyncAttempt};
 pub use session::watch::{Watch, WatchPlan, WatchUpdate};

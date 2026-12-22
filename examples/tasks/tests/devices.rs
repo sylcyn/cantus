@@ -140,10 +140,8 @@ fn recovery_round_trip() -> Result<()> {
     assert!(!fs::read(&archive)?.windows(7).any(|s| s == b"private"));
     target.script(&["restore-backup", path], 1, "Incorrect!Recovery88\n")?;
     assert_eq!(fs::read_dir(&target.0)?.count(), 0);
-    assert_eq!(
-        target.script(&["restore-backup", path], 0, recovery)?,
-        "Restored 1 records."
-    );
+    let restored = target.script(&["restore-backup", path], 0, recovery)?;
+    assert!(restored.starts_with("Restored 1 records.\n"));
     target.script(&["restore-backup", path], 1, recovery)?;
     assert_eq!(target.run(&["list"], 0)?, original);
     assert_eq!(source.run(&["list"], 0)?, original);

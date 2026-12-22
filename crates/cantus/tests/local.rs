@@ -1,7 +1,7 @@
 //! Local profile public contract tests.
 use cantus::{
     Cantus, Config, ConflictPolicy, Credentials, DeviceId, Error, FieldValue, MemoryStore,
-    RecordId, Storage,
+    RecordId, RecoveryKit, Storage,
 };
 use std::{cell::Cell, rc::Rc};
 
@@ -27,7 +27,7 @@ fn memory_reopen_and_expiry() -> Result<(), Error> {
         move || clock.get()
     });
     assert!(matches!(cfg.open(), Err(Error::MissingStore)));
-    let mut app = cfg.create(credentials()?)?;
+    let (mut app, _kit) = cfg.create(credentials()?)?;
     assert_eq!(app.capabilities().storage, Storage::Memory);
     assert_eq!(
         app.capabilities().sqlite_available,
@@ -82,6 +82,101 @@ fn memory_reopen_and_expiry() -> Result<(), Error> {
     drop(session);
     reopened.login(credentials()?)?.lock();
     Ok(())
+}
+
+/// Everything a user can do with a kit, on either store.
+fn kit_lifecycle(cfg: &Config) -> Result<(), Error> {
+    const NEXT: &str = "Moonlit!Archives68";
+    let login = |password: &str| Credentials::new("alice", password);
+    let task = Some(FieldValue::Text(MARKER.into()));
+    let (mut app, kit) = cfg.create(credentials()?)?;
+    assert_eq!(format!("{kit:?}"), "RecoveryKit([REDACTED])");
+    let mut session = app.login(credentials()?)?;
+    let user = session.user_id()?;
+    session.set_field(
+        ID,
+        "tasks",
+        "name",
+        FieldValue::Text(MARKER.into()),
+        ConflictPolicy::LastWriteWins,
+    )?;
+    session.lock();
+
+    // Another workspace's kit is well formed but opens nothing here.
+    let (_, foreign) = Cantus::local("other")
+        .device(DEVICE)
+        .create(credentials()?)?;
+    let typed = kit.to_printable();
+    assert!(matches!(
+        RecoveryKit::parse(&typed[1..]),
+        Err(Error::InvalidRecoveryKit)
+    ));
+    let typed = RecoveryKit::parse(typed.to_lowercase().replace('-', " "))?;
+    assert!(!app.recovery_kit_confirmed()?);
+    assert!(matches!(
+        app.confirm_recovery_kit(&foreign),
+        Err(Error::AuthenticationFailed)
+    ));
+    assert!(!app.recovery_kit_confirmed()?);
+    app.confirm_recovery_kit(&typed)?;
+    assert!(app.recovery_kit_confirmed()?);
+
+    // Refused attempts leave the password, kit and confirmation alone.
+    for (kit, login) in [
+        (&foreign, login(NEXT)?),
+        (&typed, Credentials::new("bob", NEXT)?),
+    ] {
+        assert!(matches!(
+            app.recover(kit, login),
+            Err(Error::AuthenticationFailed)
+        ));
+    }
+    let weak = app.recover(&typed, login("weak")?);
+    assert_eq!(
+        weak.err().map(|e| e.to_string()).as_deref(),
+        Some("password is too weak")
+    );
+    assert!(matches!(
+        app.replace_recovery_kit(login(NEXT)?),
+        Err(Error::AuthenticationFailed)
+    ));
+    assert!(app.recovery_kit_confirmed()?);
+    app.login(credentials()?)?.lock();
+
+    let second = app.recover(&typed, login(NEXT)?)?;
+    assert!(!app.recovery_kit_confirmed()?);
+    drop(app);
+    let mut app = cfg.open()?;
+    assert!(matches!(
+        app.login(credentials()?),
+        Err(Error::AuthenticationFailed)
+    ));
+    let session = app.login(login(NEXT)?)?;
+    assert_eq!(session.user_id()?, user);
+    assert_eq!(session.field(ID, "name")?, task);
+    session.lock();
+
+    // The used kit is cancelled, then replacing cancels the second one.
+    let third = app.replace_recovery_kit(login(NEXT)?)?;
+    for old in [&typed, &second] {
+        assert!(matches!(
+            app.recover(old, credentials()?),
+            Err(Error::AuthenticationFailed)
+        ));
+        assert!(matches!(
+            app.confirm_recovery_kit(old),
+            Err(Error::AuthenticationFailed)
+        ));
+    }
+    app.login(login(NEXT)?)?.lock();
+    let _fourth = app.recover(&third, credentials()?)?;
+    assert_eq!(app.login(credentials()?)?.field(ID, "name")?, task);
+    Ok(())
+}
+
+#[test]
+fn recovery_kit_in_memory() -> Result<(), Error> {
+    kit_lifecycle(&config())
 }
 
 #[test]
@@ -140,7 +235,7 @@ mod sqlite {
         let cfg = db(path);
         let create = std::env::var_os("CANTUS_M1_CREATE").is_some();
         let mut app = if create {
-            cfg.create(credentials()?)?
+            cfg.create(credentials()?)?.0
         } else {
             cfg.open()?
         };
@@ -175,6 +270,40 @@ mod sqlite {
             result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
             "{result:?}"
         );
+        Ok(())
+    }
+
+    fn temp() -> Result<Temp, Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("cantus-kit-{}", cantus::new_record_id()?));
+        fs::create_dir(&dir)?;
+        Ok(Temp(dir))
+    }
+
+    #[test]
+    fn recovery_kit_on_disk() -> Test {
+        let dir = temp()?;
+        Ok(kit_lifecycle(&db(&dir.0.join("app.db")))?)
+    }
+
+    /// An app left open while another process recovers the same workspace.
+    #[test]
+    fn recovery_beside_an_open_app() -> Test {
+        let dir = temp()?;
+        let cfg = db(&dir.0.join("app.db"));
+        let next = || Credentials::new("alice", "Moonlit!Archives68");
+        let (mut stale, kit) = cfg.create(credentials()?)?;
+        let replacement = cfg.open()?.recover(&kit, next()?)?;
+        assert!(matches!(
+            stale.replace_recovery_kit(credentials()?),
+            Err(Error::AuthenticationFailed)
+        ));
+        assert!(matches!(
+            stale.confirm_recovery_kit(&kit),
+            Err(Error::AuthenticationFailed)
+        ));
+        stale.login(next()?)?.lock();
+        stale.confirm_recovery_kit(&replacement)?;
+        assert!(cfg.open()?.recovery_kit_confirmed()?);
         Ok(())
     }
 

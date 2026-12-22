@@ -40,7 +40,7 @@ fn edit_through_either_descriptor() -> Result<(), Error> {
     let first = new_record_id()?;
     let second = new_record_id()?;
     {
-        let mut app = config()?.create(credentials()?)?;
+        let (mut app, _kit) = config()?.create(credentials()?)?;
         app.register_schema(
             EntitySchema::for_type::<StoredTask>(1)
                 .optional("due")

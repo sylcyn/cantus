@@ -1,21 +1,39 @@
 use crate::{
     cli::{self, Failure, Request},
-    commands,
+    commands::{self, Command},
     task::Task,
 };
-use cantus::{Cantus, Config, Credentials, Error, Protection, Session};
+use cantus::{Cantus, Config, Credentials, Error, Protection, RecoveryKit, Session};
 
 pub(crate) fn execute(config: Config, login: Credentials, request: Request) -> Result<(), Failure> {
     match request {
         Request::Help => return Err(Failure::Usage),
         Request::Init => {
-            config.create(login)?;
+            let (_, kit) = config.create(login)?;
             println!("Workspace created.");
+            show(&kit);
+        }
+        Request::ConfirmKit => {
+            let mut app = config.open()?;
+            app.login(login)?.lock();
+            app.confirm_recovery_kit(&cli::kit()?)?;
+            println!("Recovery kit confirmed.");
+        }
+        Request::ReplaceKit => {
+            let kit = config.open()?.replace_recovery_kit(login)?;
+            println!("The previous kit no longer works.");
+            show(&kit);
+        }
+        Request::ResetPassword => {
+            let kit = config.open()?.recover(&cli::kit()?, login)?;
+            println!("Password changed. The previous kit no longer works.");
+            show(&kit);
         }
         Request::Recover(path) => {
-            let count =
+            let (count, kit) =
                 Cantus::restore_into_empty(config, &path, Protection::new(cli::secret()?)?, login)?;
             println!("Restored {count} records.");
+            show(&kit);
         }
         Request::Connect(target, register) => {
             let mut replica = config.replica()?;
@@ -53,11 +71,29 @@ pub(crate) fn execute(config: Config, login: Credentials, request: Request) -> R
             } else {
                 let mut app = config.open()?;
                 app.register_schema(Task::schema()?)?;
+                let status = matches!(other, Request::Run(Command::Status));
                 local(app.login(login)?, other)?;
+                if status {
+                    let confirmed = app.recovery_kit_confirmed()?;
+                    println!(
+                        "Recovery kit: {}",
+                        if confirmed {
+                            "Confirmed"
+                        } else {
+                            "Not confirmed"
+                        }
+                    );
+                }
             }
         }
     }
     Ok(())
+}
+
+/// The only time the kit is shown. Tasks keeps no copy.
+fn show(kit: &RecoveryKit) {
+    println!("Save this recovery kit away from this computer, then run confirm-kit:");
+    println!("{}", kit.to_printable());
 }
 
 fn local(mut session: Session<'_>, request: Request) -> Result<(), Failure> {

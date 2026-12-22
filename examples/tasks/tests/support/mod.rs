@@ -21,6 +21,16 @@ impl Workspace {
         self.script(args, code, "")
     }
     pub fn script(&self, args: &[&str], code: i32, commands: &str) -> Result<String> {
+        let password = if code == 4 { "Incorrect!53" } else { PASSWORD };
+        self.script_as(password, args, code, commands)
+    }
+    pub fn script_as(
+        &self,
+        password: &str,
+        args: &[&str],
+        code: i32,
+        commands: &str,
+    ) -> Result<String> {
         let mut child = Command::new(env!("CARGO_BIN_EXE_cantus-tasks"))
             .arg("--workspace")
             .arg(&self.0)
@@ -29,7 +39,6 @@ impl Workspace {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
-        let password = if code == 4 { "Incorrect!53" } else { PASSWORD };
         write!(
             child.stdin.take().ok_or("no stdin")?,
             "{password}\n{commands}"

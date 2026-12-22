@@ -141,7 +141,7 @@ fn every_milestone_in_one_workflow() -> Result<()> {
 
     // The viewer has an identity of their own before anything is assigned to them.
     let viewer_id = {
-        let mut app = config(&for_viewer)?.create(login("viewer")?)?;
+        let (mut app, _kit) = config(&for_viewer)?.create(login("viewer")?)?;
         app.login(login("viewer")?)?.user_id()?
     };
     let shared = RecordId::from_hex(&a.run(&["add", "private shared"], 0)?)?;
@@ -177,7 +177,7 @@ fn every_milestone_in_one_workflow() -> Result<()> {
     restored.script(&["restore-backup", path], 0, &format!("{ARCHIVE}\n"))?;
     assert_eq!(restored.run(&["list", "--all"], 0)?, agreed);
 
-    Cantus::restore_into_empty(
+    let (_, _kit) = Cantus::restore_into_empty(
         config(&for_editor)?,
         &archive,
         protection()?,

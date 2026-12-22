@@ -8,7 +8,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-/// Local username and password. Consumed by provisioning or login.
+/// Local username and password. Consumed by provisioning, login or recovery.
 pub struct Credentials {
     pub(crate) user: Username,
     pub(crate) password: SecretBytes,
@@ -26,6 +26,31 @@ impl Credentials {
 impl fmt::Debug for Credentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Credentials([REDACTED])")
+    }
+}
+/// Lets the owner of a local account set a new password when the old one is lost.
+/// Show it once, then keep no copy.
+#[must_use = "without this kit a forgotten password locks the user out for good"]
+pub struct RecoveryKit(pub(crate) cantus_fermata::RecoveryKit);
+impl RecoveryKit {
+    /// Read a kit the user typed. Case, spaces and hyphens do not matter.
+    pub fn parse(text: impl Into<String>) -> Result<Self, Error> {
+        let text = SecretBytes::from_vec(text.into().into_bytes());
+        std::str::from_utf8(text.as_slice())
+            .ok()
+            .and_then(|text| cantus_fermata::RecoveryKit::from_printable(text).ok())
+            .map(Self)
+            .ok_or(Error::InvalidRecoveryKit)
+    }
+    /// Text for the user to print or store. The caller must keep it out of logs.
+    #[must_use]
+    pub fn to_printable(&self) -> String {
+        self.0.to_printable()
+    }
+}
+impl fmt::Debug for RecoveryKit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RecoveryKit([REDACTED])")
     }
 }
 /// Storage configured for an application.
@@ -112,7 +137,7 @@ impl Config {
         self.adapter = Adapter::Memory(store);
         self
     }
-    /// Select a workspace.
+    /// Select the organisation and tenant. Both have defaults, so most local apps skip this.
     pub const fn workspace(mut self, opus: OpusId, octave: OctaveId) -> Self {
         self.opus = opus;
         self.octave = octave;
@@ -168,12 +193,15 @@ impl Config {
             self.namespace, self.opus, self.octave, self.device
         )
     }
-    /// Provision a new single-user store. Never replaces a previous store.
-    pub fn create(&self, registration: Credentials) -> Result<App, Error> {
-        App::load(self.clone(), Some(registration))
+    /// Create a user account and the local workspace that holds it. Never replaces a store.
+    /// The returned kit recovers that account. Show it to the user, then call [`App::confirm_recovery_kit`] with what they saved.
+    pub fn create(&self, registration: Credentials) -> Result<(App, RecoveryKit), Error> {
+        let created = App::create(self.clone(), &registration);
+        drop(registration);
+        created
     }
-    /// Open a provisioned workspace without registering or logging in.
+    /// Open an existing local workspace. Creates no account and does not sign in.
     pub fn open(&self) -> Result<App, Error> {
-        App::load(self.clone(), None)
+        App::open(self.clone())
     }
 }

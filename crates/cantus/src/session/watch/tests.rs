@@ -26,7 +26,7 @@ fn config() -> crate::Config {
 #[ignore = "release-mode watch benchmark with 100k encrypted records"]
 fn refresh_measurements() -> Result<(), Error> {
     use std::time::Instant;
-    let mut app = config().create(credentials()?)?;
+    let (mut app, _kit) = config().create(credentials()?)?;
     let mut s = app.login(credentials()?)?;
     let mut previous = 0;
     for count in [1000_u32, 10_000, 100_000] {
@@ -133,7 +133,7 @@ fn window_and_lifecycle() -> Result<(), Error> {
     let time = Rc::new(std::cell::Cell::new(1_800_000_000_000));
     let clock = time.clone();
     let cfg = config().with_clock(move || clock.get());
-    let mut app = cfg.create(credentials()?)?;
+    let (mut app, _kit) = cfg.create(credentials()?)?;
     let mut s = app.login(credentials()?)?;
     for n in [101, 1, 2] {
         s.save(&row(n))?;
@@ -196,7 +196,7 @@ fn external_changes_need_explicit_refresh() -> Result<(), Error> {
     let path = std::env::temp_dir().join(format!("{}.db", crate::new_record_id()?));
     {
         let cfg = config().sqlite(&path);
-        let mut app = cfg.create(credentials()?)?;
+        let (mut app, _kit) = cfg.create(credentials()?)?;
         let mut s = app.login(credentials()?)?;
         let (_, mut w) = s.subscribe(open(&s).into_watch_plan()?)?;
         cfg.open()?.login(credentials()?)?.save(&row(1))?;
@@ -263,7 +263,7 @@ impl SyncTransport for FailedPull {
 fn replica_reorder_import_and_shred() -> Result<(), Error> {
     let now = 1_800_000_000_000;
     let cfg = config().with_clock(move || now);
-    let mut app = cfg.create(credentials()?)?;
+    let (mut app, _kit) = cfg.create(credentials()?)?;
     let mut s = app.login(credentials()?)?;
     assert_eq!(s.status()?.last_sync, Metric::Disabled);
     s.save(&row(1))?;
@@ -355,7 +355,7 @@ fn write_memory<R>(
 #[test]
 fn quarantine_retry_and_declarative_plans() -> Result<(), Error> {
     let now = 1_800_000_000_000;
-    let mut app = config().with_clock(move || now).create(credentials()?)?;
+    let (mut app, _kit) = config().with_clock(move || now).create(credentials()?)?;
     let mut s = app.login(credentials()?)?;
     let (_, mut watch) = s.subscribe(open(&s).into_watch_plan()?)?;
     let future = now + 3_600_000;

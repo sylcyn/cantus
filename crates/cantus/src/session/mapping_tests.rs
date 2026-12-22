@@ -54,7 +54,7 @@ fn operations(s: &Session<'_>, id: RecordId) -> Result<usize, Error> {
 #[test]
 fn virtual_fields_do_not_create_operations() -> Result<(), Error> {
     let login = || Credentials::new("local", "Synthetic!Tasks57");
-    let mut app = Cantus::local("org.test")
+    let (mut app, _kit) = Cantus::local("org.test")
         .device(DeviceId::from_bytes([4; 16]))
         .create(login()?)?;
     let mut seed = app.login(login()?)?;

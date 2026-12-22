@@ -1,6 +1,6 @@
 # Cantus Tasks
 
-A personal, offline-first CLI. It depends only on `cantus` with the `sqlite` and `echo` features. Use disposable data on a local filesystem that supports hard links. Sync through Echo is optional. There is no password recovery or audit delivery.
+A personal, offline-first CLI. It depends only on `cantus` with the `sqlite` and `echo` features. Use disposable data on a local filesystem that supports hard links. Sync through Echo is optional. There is no audit delivery.
 
 Run `cargo run --locked -p cantus-tasks -- --help` from the repository root to explore the commands. This Bash example reads a password silently once and pipes it to each process. Use a long, mixed-case test password with digits and punctuation. Task arguments and list output are visible to your shell.
 
@@ -11,7 +11,7 @@ printf '\n'
 tasks() {
   printf '%s\n' "$password" | cargo run --quiet --locked -p cantus-tasks -- --workspace "$workspace" "$@"
 }
-tasks init
+tasks init    # prints the recovery kit
 id=$(tasks add "Review notes" --priority 5 --description "Check dates" --due 2028-02-29)
 tasks list
 tasks complete "$id"
@@ -31,6 +31,27 @@ The directory defaults to the current directory. Only `init`, a first `connect` 
 Tasks registers [one schema](src/task.rs) on each open. Use `title` in Rust, queries and policies. The stored key remains `name`. A missing `done` reads as `false` until explicitly changed. The [mapping test](tests/mapping.rs) reopens the same SQLite workspace through both views and checks that unrelated edits preserve due dates and unknown fields.
 
 Start with [main](src/main.rs) for the workspace lifecycle, [task](src/task.rs) for field mapping, [commands](src/commands.rs) for typed reads and writes, and [cli](src/cli.rs) for input and errors. Run `cargo test --locked -p cantus-tasks` for the [process test](tests/workflow.rs) and the [device test](tests/devices.rs).
+
+## Recovery kit
+
+`init` creates your account and the workspace that holds it, `tasks.sqlite`. `restore-backup` creates a new account too. Both print that account's recovery kit once. Tasks keeps no copy. Save it away from the computer. Anyone holding both the kit and `tasks.sqlite` can read the tasks. Your terminal history may also keep it.
+
+- `confirm-kit` checks the kit you saved. `status` shows whether you have done this.
+- `recover` sets a new password with the kit. It cancels the old password and the used kit, then prints a new kit.
+- `replace-kit` cancels the current kit and prints a new one.
+
+A copy of `tasks.sqlite` made before a change still opens with the password and kit from that time. Pipe the password first and the kit second. For `recover`, the first line is the new password.
+
+~~~bash
+read -rs -p 'Test password: ' password
+printf '\n'
+read -rs -p 'Recovery kit: ' kit
+printf '\n'
+printf '%s\n' "$password" "$kit" | cargo run --quiet --locked -p cantus-tasks -- --workspace "$workspace" confirm-kit
+unset password kit
+~~~
+
+The kit works for local workspaces only. A workspace connected to Echo has no kit.
 
 ## Watch and status
 
@@ -78,7 +99,7 @@ Records are sealed under a key personal to the account. Give each account its ow
 
 `backup FILE` writes an encrypted archive under a separate passphrase of at least 12 bytes. It holds records only. Accounts, passwords and relay access stay behind. No command replaces an existing file.
 
-- `restore-backup FILE` creates a new local workspace in an existing empty directory. It verifies every record before the workspace appears. The password on the first line becomes the new local password.
+- `restore-backup FILE` creates a new local workspace in an existing empty directory. It verifies every record before the workspace appears. The password on the first line becomes the new local password, and it prints a new recovery kit.
 - `import-backup FILE` merges an archive into the current workspace. Newer edits and permanent deletions win. Importing twice changes nothing.
 
 A local or restored workspace cannot connect in place. To move it to an account, run `connect` in a new directory, then `import-backup` and `sync`. Use the same steps after losing a device or replacing the server. The original workspace stays as it was.

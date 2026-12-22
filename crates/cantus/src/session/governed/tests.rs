@@ -148,7 +148,7 @@ fn exercise(config: Config) -> Test {
     let time = Rc::new(Cell::new(NOW));
     let clock = time.clone();
     let cfg = config.with_clock(move || clock.get());
-    let mut app = cfg.create(credentials()?)?;
+    let (mut app, _kit) = cfg.create(credentials()?)?;
     let mut seed = app.login(credentials()?)?;
     let user = seed.user_id()?;
     seed.save(&item(A, user))?;
@@ -256,7 +256,7 @@ fn sqlite_commit_and_ack_faults() -> Test {
     let cfg = Cantus::local("org.test")
         .local_sqlite(&path)?
         .with_clock(|| NOW);
-    let mut app = cfg.create(credentials()?)?;
+    let (mut app, _kit) = cfg.create(credentials()?)?;
     let source = PolicySource::default();
     source.refresh(policy(1)?)?;
     let sink = Arc::new(Sink::default());
@@ -309,7 +309,7 @@ fn concurrent_revision_and_foreign_id() -> Test {
     let cfg = Cantus::local("org.test")
         .device(DeviceId::from_bytes([4; 16]))
         .with_clock(|| NOW);
-    let mut app = cfg.create(credentials()?)?;
+    let (mut app, _kit) = cfg.create(credentials()?)?;
     let source = PolicySource::default();
     source.refresh(policy(1)?)?;
     let sink = Arc::new(Sink::default());
@@ -332,7 +332,7 @@ fn concurrent_revision_and_foreign_id() -> Test {
     });
     assert!(matches!(stale, Err(Error::StaleRevision)));
     assert_eq!(s.find::<Item>(A)?.ok_or(Error::NotFound)?.priority, 55);
-    let mut foreign = Cantus::local("org.test")
+    let (mut foreign, _kit) = Cantus::local("org.test")
         .workspace(OpusId::DEFAULT, OctaveId::from_bytes([88; 16]))
         .device(DeviceId::from_bytes([5; 16]))
         .with_clock(|| NOW)
@@ -348,7 +348,7 @@ fn concurrent_revision_and_foreign_id() -> Test {
 fn configuration_and_attempts_fail_closed() -> Test {
     let time = Rc::new(Cell::new(NOW));
     let clock = time.clone();
-    let mut app = Cantus::local("org.test")
+    let (mut app, _kit) = Cantus::local("org.test")
         .device(DeviceId::from_bytes([4; 16]))
         .with_clock(move || clock.get())
         .create(credentials()?)?;
@@ -397,7 +397,7 @@ fn configuration_and_attempts_fail_closed() -> Test {
 fn status_and_watch_respect_revocation() -> Test {
     use crate::{ConflictPolicy, FieldValue, Metric, WatchUpdate};
     use cantus_cadence::{BlindRelayHub, MemoryCadenceStore};
-    let mut app = Cantus::local("org.test")
+    let (mut app, _kit) = Cantus::local("org.test")
         .device(DeviceId::from_bytes([4; 16]))
         .with_clock(|| NOW)
         .create(credentials()?)?;

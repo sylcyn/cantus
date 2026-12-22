@@ -2,7 +2,7 @@
 
 For a persistent nightly CLI, follow [Cantus Tasks](../../../examples/tasks/README.md). Use `local_sqlite` to reuse the workspace device or pin an explicit device with `sqlite` and `device`. Run `cargo test --locked -p cantus-tasks` to verify fresh processes.
 
-For a single-user app on nightly, start with the [local facade](../../../crates/cantus/examples/local_workspace.rs). Set a stable nonzero device ID. Use `create` once, `open` on later launches and `login` for each session. Never fall back to creation after a failed open. Memory retains data only while a store handle lives. Enable `cantus/sqlite` for persistence and start each development version with fresh data.
+For a single-user app on nightly, start with the [local facade](../../../crates/cantus/examples/local_workspace.rs). Set a stable nonzero device ID. Use `create` once, `open` on later launches and `login` for each session. `create` makes the user account and its workspace together, and returns the account's recovery kit. Show it once, ask the user to type it back, pass that to `confirm_recovery_kit` and never log it. Never fall back to creation after a failed open. Memory retains data only while a store handle lives. Enable `cantus/sqlite` for persistence and start each development version with fresh data.
 
 ~~~sh
 cargo run --locked -p cantus --example local_workspace

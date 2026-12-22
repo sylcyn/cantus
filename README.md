@@ -19,7 +19,7 @@ cargo run --locked -p cantus --example local_workspace
 cargo run --locked -p cantus --features sqlite --example local_workspace -- path/to/new.db
 ```
 
-Use a fresh path for each run on a local filesystem that supports hard links. The local password protects the embedded authority. M1 has no password recovery. During rapid development, use fresh stores between versions.
+Use a fresh path for each run on a local filesystem that supports hard links. A local workspace is one encrypted store and the account that owns it. Creating one returns that account's recovery kit. Save it, since a forgotten password cannot be reset without it. During rapid development, use fresh stores between versions.
 
 Use Rust 1.100.1 or newer. The first example merges concurrent edits from two simulated devices in memory. The second demonstrates typed records and queries. Neither requires a running server.
 

@@ -59,6 +59,35 @@ fn offline_lifecycle() -> Result<()> {
     Ok(())
 }
 
+/// Forget the password, then get back in with the printed kit.
+#[test]
+fn recovery_kit() -> Result<()> {
+    const NEXT: &str = "Moonlit!Archives68";
+    let dir = std::env::temp_dir().join(format!("kit {}", cantus::new_record_id()?));
+    fs::create_dir(&dir)?;
+    let w = Workspace(dir);
+    let kit = |out: String| Ok::<_, String>(format!("{}\n", out.lines().last().ok_or("no kit")?));
+    let first = kit(w.run(&["init"], 0)?)?;
+    w.run(&["add", "First"], 0)?;
+    let tasks = w.run(&["list"], 0)?;
+    assert!(w.run(&["status"], 0)?.contains("kit: Not confirmed"));
+    w.script(&["confirm-kit"], 2, "ABCD-1234\n")?;
+    w.script(&["confirm-kit"], 4, &first)?;
+    w.script(&["confirm-kit"], 0, &first)?;
+    assert!(w.run(&["status"], 0)?.contains("kit: Confirmed"));
+
+    w.script_as("Abc1!", &["recover"], 1, &first)?;
+    let second = kit(w.script_as(NEXT, &["recover"], 0, &first)?)?;
+    assert_ne!(first, second);
+    assert_eq!(w.script_as(NEXT, &["list"], 0, "")?, tasks);
+    w.script(&["recover"], 4, &first)?;
+    let third = kit(w.script_as(NEXT, &["replace-kit"], 0, "")?)?;
+    w.script(&["recover"], 4, &second)?;
+    w.script(&["recover"], 0, &third)?;
+    assert_eq!(w.run(&["list"], 0)?, tasks);
+    Ok(())
+}
+
 #[test]
 fn live_tasks_and_status() -> Result<()> {
     let dir = std::env::temp_dir().join(format!("watch {}", cantus::new_record_id()?));

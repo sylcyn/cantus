@@ -18,7 +18,7 @@ fn host() -> Result<(App, Governance), Box<dyn std::error::Error>> {
     let config = Cantus::local("org.example.tasks")
         .device(DeviceId::from_bytes([3; 16]))
         .with_clock(|| NOW);
-    let mut app = config.create(login()?)?;
+    let (mut app, _kit) = config.create(login()?)?;
     app.register_schema(Task::schema()?)?;
     let mut engine = PolicyEngine::new();
     engine.add_policy(PolicyStatement::allow("operations").actions(&["workspace:status"]))?;

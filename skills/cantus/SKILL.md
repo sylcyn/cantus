@@ -29,6 +29,7 @@ An explicit mode directs the current request. Keep that focus until the task cha
 Tell the user before building if the request needs one of these. Offer the nearest supported option.
 
 - **Shared workspaces.** The facade seals records under a key personal to one account. Two accounts cannot share records through it.
+- **Recovery.** A recovery kit belongs to an account. Only accounts created with a local workspace have one. An Echo account with a lost password cannot be recovered. Keep a backup.
 - **Passkeys.** Clef passkeys are not WebAuthn. Windows Hello, browsers and security keys cannot sign in.
 - **Groups and roles.** Governed sessions assert only the local user. The host must resolve “finance users” to user IDs in the policy.
 - **Governed sync.** Governed sessions cannot sync, back up or permanently delete. Policy limits that session, not the store beneath it.

@@ -1,6 +1,6 @@
 //! Personal record archives. Never transfer identity, broker access or relay credentials.
 use super::{Records, Session};
-use crate::{Cantus, Config, Credentials, Error, config::Adapter, sqlite::Staging};
+use crate::{Cantus, Config, Credentials, Error, RecoveryKit, config::Adapter, sqlite::Staging};
 use cantus_cadence::{
     ArchiveExportOptions, ArchiveHeader, ArchiveKey, ArchiveKeyMode, ImportMode, OctaveArchive,
     RecordFilter,
@@ -131,12 +131,13 @@ fn empty(dir: &Path) -> Result<(), Error> {
 impl Cantus {
     /// Restore into an existing empty directory with a fresh device and new local login.
     /// Publish the closed database only after reopening and decrypting its records.
+    /// This creates a new account, so it returns that account's kit with the record count.
     pub fn restore_into_empty(
         mut config: Config,
         archive: &Path,
         protection: Protection,
         login: Credentials,
-    ) -> Result<u64, Error> {
+    ) -> Result<(u64, RecoveryKit), Error> {
         let Adapter::Sqlite(path) = &config.adapter else {
             return Err(Error::UnsupportedOperation);
         };
@@ -153,8 +154,8 @@ impl Cantus {
             user: login.user.clone(),
             password: SecretBytes::from_vec(login.password.as_slice().to_vec()),
         };
-        {
-            let mut app = config.create(copy())?;
+        let kit = {
+            let (mut app, kit) = config.create(copy())?;
             let session = app.login(copy())?;
             let Records::Sqlite(engine) = &session.records else {
                 return Err(Error::UnsupportedOperation);
@@ -175,7 +176,8 @@ impl Cantus {
             {
                 return Err(Error::Recovery);
             }
-        }
+            kit
+        };
         {
             let mut app = config.open()?;
             app.login(login)?.verify_records(header.record_count)?;
@@ -187,6 +189,6 @@ impl Cantus {
         }
         fs::hard_link(&temp.0, target)?;
         drop(protection);
-        Ok(header.record_count)
+        Ok((header.record_count, kit))
     }
 }

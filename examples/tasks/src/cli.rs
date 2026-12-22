@@ -2,7 +2,7 @@ use crate::{
     commands::{Command, View},
     task::Task,
 };
-use cantus::{Credentials, EchoTarget, Error, RecordId, VerifyingKey, new_record_id};
+use cantus::{Credentials, EchoTarget, Error, RecordId, RecoveryKit, VerifyingKey, new_record_id};
 use std::{
     env,
     io::{self, IsTerminal},
@@ -21,7 +21,10 @@ pub(crate) const HELP: &str = "Usage: cantus-tasks [--workspace DIR] [--user NAM
 
   watch                     Follow up to 20 open tasks, then read commands from stdin
   status                    Show local diagnostics
-  init                      Create a workspace in an existing directory
+  init                      Create a workspace and print its recovery kit
+  confirm-kit               Check the kit you saved, read after the password
+  replace-kit               Cancel the kit and print a new one
+  recover                   Set a new password, then read the kit
   add NAME                  Print the saved ID
       [--priority N] [--due YYYY-MM-DD] [--description TEXT]
   list [--all | --trash]    Show open, all active or trashed tasks
@@ -35,6 +38,9 @@ Pipe one password line on standard input. The directory defaults to the current 
 pub(crate) enum Request {
     Help,
     Init,
+    ConfirmKit,
+    ReplaceKit,
+    ResetPassword,
     Run(Command),
     Connect(EchoTarget, bool),
     Sync(EchoTarget),
@@ -187,6 +193,10 @@ pub(crate) fn hex(value: &str) -> Result<[u8; 32], Failure> {
     Ok(bytes)
 }
 
+pub(crate) fn kit() -> Result<RecoveryKit, Failure> {
+    Ok(RecoveryKit::parse(secret()?)?)
+}
+
 fn target(address: &str, pin: &str) -> Result<EchoTarget, Failure> {
     Ok(EchoTarget {
         address: address.parse().map_err(|_| Failure::Usage)?,
@@ -211,6 +221,9 @@ pub(crate) fn request() -> Result<(PathBuf, String, Request), Failure> {
     let request = match args {
         [v] if v == "--help" || v == "-h" => Request::Help,
         [v] if v == "init" => Request::Init,
+        [v] if v == "confirm-kit" => Request::ConfirmKit,
+        [v] if v == "replace-kit" => Request::ReplaceKit,
+        [v] if v == "recover" => Request::ResetPassword,
         [v, path] if v == "backup" => Request::Backup(path.into()),
         [v, path] if v == "restore-backup" => Request::Recover(path.into()),
         [v, path] if v == "import-backup" => Request::Import(path.into()),
@@ -238,6 +251,7 @@ impl Failure {
             Self::Workspace(error) => {
                 eprintln!("{error}");
                 match error {
+                    Error::InvalidRecoveryKit => 2,
                     Error::NotFound => 3,
                     Error::AuthenticationFailed => 4,
                     _ => 1,

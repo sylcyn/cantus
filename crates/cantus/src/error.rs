@@ -46,7 +46,9 @@ pub enum Error {
     UnsupportedLayout,
     /// The selected storage adapter was not compiled.
     UnsupportedFeature,
-    /// Invalid local login or failed unlock.
+    /// Recovery kit text is incomplete or mistyped.
+    InvalidRecoveryKit,
+    /// Invalid local login, recovery kit or failed unlock.
     AuthenticationFailed,
     /// The session has reached its expiry.
     Expired,
@@ -89,10 +91,12 @@ impl fmt::Display for Error {
             Self::ScopeMismatch => "workspace scope mismatch",
             Self::UnsupportedLayout => "unsupported workspace layout",
             Self::UnsupportedFeature => "storage adapter unavailable",
+            Self::InvalidRecoveryKit => "recovery kit is incomplete or mistyped",
             Self::AuthenticationFailed => "authentication failed",
             Self::Expired => "session expired",
             Self::InvalidField => "invalid field name",
             Self::Clock => "invalid clock",
+            Self::Identity(ClefError::PasswordPolicyViolation(_)) => "password is too weak",
             Self::Identity(_) => "identity operation failed",
             Self::Data(_) => "record operation failed",
             Self::Protection(_) => "key operation failed",
