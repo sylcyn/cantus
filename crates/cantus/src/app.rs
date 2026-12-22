@@ -32,7 +32,7 @@ pub(crate) struct Grant {
 
 /// A provisioned workspace. Sign in to access records.
 pub struct App {
-    config: Config,
+    pub(crate) config: Config,
     #[cfg(feature = "sqlite")]
     disk: Option<crate::sqlite::Disk>,
 }

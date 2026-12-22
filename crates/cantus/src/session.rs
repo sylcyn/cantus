@@ -1,5 +1,7 @@
 use crate::{Config, ConflictPolicy, Error, FieldValue, RecordId, UserId, app::Grant};
 use cantus_cadence::{CadenceEngine, MemoryCadenceStore, RecordState};
+#[cfg(feature = "governance")]
+pub(crate) mod governed;
 mod typed;
 use std::{
     cell::{Cell, RefCell},

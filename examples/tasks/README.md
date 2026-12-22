@@ -26,3 +26,7 @@ unset password
 The directory defaults to the current directory. Only `init` creates `tasks.sqlite`. Each command reads one password line from redirected stdin. `add` prints the committed ID. `list` shows open tasks by descending priority, breaking ties by ID. `--all` includes completed tasks. `--trash` shows only trashed tasks. Restoring preserves completion. An empty list prints `No tasks.` and succeeds. Exit codes are 1 for workspace errors, 2 for input errors, 3 for a missing task or wrong state and 4 for failed login.
 
 Start with [main](src/main.rs) for the workspace lifecycle, [task](src/task.rs) for field mapping, [commands](src/commands.rs) for typed reads and writes, and [cli](src/cli.rs) for input and errors. Run `cargo test --locked -p cantus-tasks` for the [process test](tests/workflow.rs).
+
+## Governed writes
+
+Run `cargo test --locked -p cantus-tasks --test governed` for the [governed example](tests/governed.rs). It uses the same task model. A forbidden priority change cancels the accompanying trash operation. An allowed batch completes one task and archives another. The test host supplies a trusted policy and an in-memory Score destination. The CLI remains the personal profile.

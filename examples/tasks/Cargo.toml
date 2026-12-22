@@ -10,5 +10,10 @@ publish = false
 [dependencies]
 cantus = { path = "../../crates/cantus", version = "1.5.0-alpha.1", features = ["sqlite"] }
 
+[dev-dependencies]
+cantus = { path = "../../crates/cantus", version = "1.5.0-alpha.1", features = ["governance"] }
+cantus-fermata.workspace = true
+cantus-score = { path = "../../crates/cantus-score", version = "1.4.0" }
+
 [lints]
 workspace = true

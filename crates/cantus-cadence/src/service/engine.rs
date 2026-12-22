@@ -452,7 +452,8 @@ impl<S: CadenceStore> CadenceEngine<S> {
             .retain(|q| !record_ids.contains(&q.record_id));
     }
 
-    pub(crate) fn open_snapshot_row(
+    /// Open an exact stored revision for checking a staged operation.
+    pub fn open_snapshot_row(
         &self,
         row: &StoredRecordRow,
         active_key: &EpochKey,
@@ -539,10 +540,7 @@ impl<S: CadenceStore> CadenceEngine<S> {
 
     /// Hydrates `rec` into a typed entity and records its field values as the baseline that a
     /// later save of that entity is diffed against.
-    pub(crate) fn hydrate_entity<T: CantusEntity>(
-        &self,
-        rec: &RecordState,
-    ) -> Result<T, CadenceError> {
+    pub fn hydrate_entity<T: CantusEntity>(&self, rec: &RecordState) -> Result<T, CadenceError> {
         let entity = T::from_record(&EntityReader::new(rec))?;
         let fields = rec
             .fields
@@ -1989,6 +1987,8 @@ const fn classify_remote_error(err: &CadenceError) -> RemoteOpVerdict {
         CadenceError::Transport(_)
         | CadenceError::Storage(_)
         | CadenceError::MigrationFailed(_)
+        | CadenceError::StaleRevision
+        | CadenceError::OutboxFull
         | CadenceError::QuarantineFull => RemoteOpVerdict::LocalFailure,
     }
 }

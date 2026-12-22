@@ -2,6 +2,12 @@
 
 Identify the action, principal and workspace. Follow only the path relevant to the task.
 
+On nightly, enable `cantus/governance` and start with [governed Tasks](../../../examples/tasks/tests/governed.rs). The host authenticates policy snapshots and provisions one synchronous Score logger per stable destination ID. Use `login_governed` for every protected path. The personal profile and raw keys bypass local policy.
+
+Use collection actions such as `tasks:read`, `tasks:create`, `tasks:update`, `tasks:trash` and `tasks:restore`. Map ownership as `owner: UserId`. Changed fields set attributes such as `changed.priority=true`. A transaction supports one change per ID and up to 64 records. Filtered pages use a zero-based offset.
+
+Treat `Pending` as committed. Keep one dispatcher per workspace. Use `backlog`, `flush_audit(limit)` and `retry_audit(transaction_id)`. Capacity counts outstanding destinations. Each encrypted intent stays until its destination acknowledges it. Preserve destination IDs and resume persistent Score chains after restart. Delivery is at least once. Deduplicate on `event_id` at the destination. Check `attempt_failed()` separately for login and denial logging.
+
 - **Keysig.** Use the [policy example](../../../crates/cantus-keysig/examples/dynamic_policy_gate.rs). The application enforces the decision before returning data or committing a mutation. Test a denial as well as an allowance.
 - **Score.** Use the [audit example](../../../crates/cantus-score/examples/audit_logging_and_retention.rs). Distinguish queue acceptance from durable delivery. Check flush errors and dropped counts where applicable. Keep a trusted external checkpoint if rollback detection is required.
 - **Echo.** Use the [restart example](../../../crates/cantus-echo/examples/full_stack_echo.rs) and [live tests](../../../crates/cantus-echo/tests/live_echo_suite.rs). Use a trusted server identity and scoped invite. Check partial progress and quarantine in the sync summary. The example shares a session and key between simulated devices.
@@ -9,6 +15,8 @@ Identify the action, principal and workspace. Follow only the path relevant to t
 Run the matching check. Echo needs local TCP.
 
 ~~~sh
+cargo test --locked -p cantus-tasks --test governed
+cargo test --locked -p cantus --all-features --lib
 cargo test --locked -p cantus-keysig --test policy_suite
 cargo test --locked -p cantus-score --features sqlite --test audit_suite
 cargo run --locked -p cantus-echo --example full_stack_echo

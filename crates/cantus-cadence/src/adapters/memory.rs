@@ -15,6 +15,7 @@ use crate::ports::store::{
 
 #[derive(Default)]
 struct MemoryState {
+    outbox: Vec<Intent>,
     ops: BTreeMap<OpId, EncryptedOpEnvelope>,
     records: BTreeMap<RecordId, StoredRecordRow>,
     cursors: BTreeMap<String, u64>,
@@ -213,16 +214,14 @@ impl CadenceStore for MemoryCadenceStore {
         snapshots: &[StoredRecordRow],
     ) -> Result<(), CadenceError> {
         let mut s = self.write()?;
-        for rec_id in purges {
-            s.ops.retain(|_, op| op.record_id != *rec_id);
-            s.quarantined.retain(|_, q| q.envelope.record_id != *rec_id);
-        }
-        for op in ops {
-            s.ops.entry(op.op_id).or_insert_with(|| op.clone());
-        }
-        for row in snapshots {
-            s.records.insert(row.record_id, row.clone());
-        }
+        apply_batch(
+            &mut s,
+            Batch {
+                purges,
+                operations: ops,
+                snapshots,
+            },
+        );
         Ok(())
     }
 
@@ -341,5 +340,72 @@ impl CadenceStore for MemoryCadenceStore {
             .pending_purges
             .remove(&(opus_id, octave_id, record_id))
             .is_some())
+    }
+}
+
+use crate::outbox::{AtomicOutboxStore, Batch, Intent, Revisions};
+fn apply_batch(
+    s: &mut MemoryState,
+    Batch {
+        purges,
+        operations: ops,
+        snapshots,
+    }: Batch<'_>,
+) {
+    for rec_id in purges {
+        s.ops.retain(|_, op| op.record_id != *rec_id);
+        s.quarantined.retain(|_, q| q.envelope.record_id != *rec_id);
+    }
+    for op in ops {
+        s.ops.entry(op.op_id).or_insert_with(|| op.clone());
+    }
+    for row in snapshots {
+        s.records.insert(row.record_id, row.clone());
+    }
+}
+
+impl AtomicOutboxStore for MemoryCadenceStore {
+    fn prepare_outbox(&self) -> Result<(), CadenceError> {
+        Ok(())
+    }
+    fn commit_with_intents(
+        &self,
+        batch: Batch<'_>,
+        expected: &Revisions,
+        intents: &[Intent],
+        capacity: usize,
+    ) -> Result<(), CadenceError> {
+        let mut state = self.write()?;
+        if expected
+            .iter()
+            .any(|(id, row)| state.records.get(id) != row.as_ref())
+        {
+            return Err(CadenceError::StaleRevision);
+        }
+        if !intents.is_empty() && state.outbox.len().saturating_add(intents.len()) > capacity {
+            return Err(CadenceError::OutboxFull);
+        }
+        for (i, item) in intents.iter().enumerate() {
+            if state
+                .outbox
+                .iter()
+                .chain(&intents[..i])
+                .any(|other| other.id == item.id && other.destination == item.destination)
+            {
+                return Err(CadenceError::InvalidOperation);
+            }
+        }
+        apply_batch(&mut state, batch);
+        state.outbox.extend_from_slice(intents);
+        Ok(())
+    }
+    fn pending_intents(&self) -> Result<Vec<Intent>, CadenceError> {
+        Ok(self.read()?.outbox.clone())
+    }
+    fn acknowledge(&self, id: [u8; 16], destination: u32) -> Result<(), CadenceError> {
+        self.write()?
+            .outbox
+            .retain(|i| i.id != id || i.destination != destination);
+        Ok(())
     }
 }

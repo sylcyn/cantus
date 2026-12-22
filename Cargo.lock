@@ -87,6 +87,8 @@ dependencies = [
  "cantus-cadence",
  "cantus-clef",
  "cantus-fermata",
+ "cantus-keysig",
+ "cantus-score",
  "cantus-tonic",
  "rusqlite",
 ]
@@ -169,6 +171,8 @@ name = "cantus-tasks"
 version = "1.5.0-alpha.1"
 dependencies = [
  "cantus",
+ "cantus-fermata",
+ "cantus-score",
 ]
 
 [[package]]

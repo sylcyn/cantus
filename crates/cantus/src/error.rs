@@ -7,6 +7,21 @@ use std::fmt;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
+    /// Permission denied.
+    Denied,
+    /// Missing, incompatible or expired policy.
+    PolicyUnavailable,
+    /// Record or policy changed.
+    StaleRevision,
+    /// Unsupported governed operation.
+    UnsupportedOperation,
+    /// Audit destination unavailable.
+    AuditUnavailable,
+    /// Audit queue full.
+    OutboxFull,
+    /// Invalid governance configuration.
+    InvalidGovernance,
+
     /// Invalid namespace, workspace or device.
     InvalidScope,
     /// Expected a persisted workspace.
@@ -44,6 +59,14 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Denied => "permission denied",
+            Self::PolicyUnavailable => "missing, incompatible or expired policy",
+            Self::StaleRevision => "record or policy changed",
+            Self::UnsupportedOperation => "unsupported governed operation",
+            Self::AuditUnavailable => "audit destination unavailable",
+            Self::OutboxFull => "audit queue full",
+            Self::InvalidGovernance => "invalid governance configuration",
+
             Self::InvalidScope => "invalid workspace scope",
             Self::MissingStore => "workspace does not exist",
             Self::NotFound => "record not found",
@@ -87,7 +110,15 @@ macro_rules! from_error {
     };
 }
 from_error!(ClefError, Identity);
-from_error!(CadenceError, Data);
+impl From<CadenceError> for Error {
+    fn from(value: CadenceError) -> Self {
+        match value {
+            CadenceError::StaleRevision => Self::StaleRevision,
+            CadenceError::OutboxFull => Self::OutboxFull,
+            other => Self::Data(other),
+        }
+    }
+}
 from_error!(FermataError, Protection);
 from_error!(std::io::Error, Io);
 #[cfg(feature = "sqlite")]

@@ -13,6 +13,7 @@
 pub mod adapters;
 pub mod domain;
 pub mod error;
+pub mod outbox;
 pub mod ports;
 pub mod service;
 

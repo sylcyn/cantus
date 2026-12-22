@@ -314,6 +314,19 @@ pub struct ScoreLogger {
 }
 
 impl ScoreLogger {
+    /// Whether this logger has one direct destination accepting informational
+    /// events for this scope. Its sink must acknowledge writes synchronously.
+    pub fn supports_delivery(&self, opus: OpusId, octave: OctaveId) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.async_sinks.is_empty() {
+            return false;
+        }
+        self.opus_id == opus
+            && self.octave_id == octave
+            && matches!(self.sinks.as_slice(), [sink] if sink.acknowledges_delivery())
+            && self.min_severity <= AuditSeverity::Info
+    }
+
     /// Starts a fluent [`ScoreLoggerBuilder`] scoped to `(opus_id, octave_id)`.
     pub fn builder(
         opus_id: OpusId,

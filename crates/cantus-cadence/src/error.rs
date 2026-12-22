@@ -16,6 +16,10 @@ pub enum CadenceError {
     RecordShredded,
     /// Requested record, field, or blob chunk does not exist.
     NotFound,
+    /// A snapshot changed during batch preparation.
+    StaleRevision,
+    /// No space for all required delivery slots.
+    OutboxFull,
     /// Required entity field was missing from a stored record (e.g., after schema evolution).
     MissingField(String),
     /// Attempted a text CRDT operation on a field holding a non-text scalar value.
@@ -83,6 +87,8 @@ impl fmt::Display for CadenceError {
             Self::Tonic(e) => write!(f, "tonic error: {e}"),
             Self::Fermata(e) => write!(f, "fermata error: {e}"),
             Self::RecordShredded => f.write_str("record has been permanently crypto-shredded"),
+            Self::StaleRevision => f.write_str("stale record revision"),
+            Self::OutboxFull => f.write_str("outbox full"),
             Self::NotFound => f.write_str("record or chunk not found"),
             Self::MissingField(field) => write!(f, "missing required entity field '{field}'"),
             Self::FieldTypeMismatch => f.write_str("field type mismatch"),

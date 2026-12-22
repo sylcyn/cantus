@@ -2,6 +2,8 @@
 //! to persist a workspace. Creation is explicit and never replaces an existing store.
 //! Local lock ends access through this session. Callers retain any data they copied out.
 mod app;
+#[cfg(feature = "governance")]
+pub use session::governed::*;
 mod config;
 mod error;
 mod session;

@@ -9,6 +9,8 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+cantus-keysig = { workspace = true, optional = true }
+cantus-score = { path = "../cantus-score", version = "1.4.0", optional = true }
 cantus-tonic.workspace = true
 cantus-fermata.workspace = true
 cantus-clef.workspace = true
@@ -17,6 +19,7 @@ rusqlite = { workspace = true, optional = true }
 
 [features]
 default = []
+governance = ["dep:cantus-keysig", "dep:cantus-score"]
 sqlite = ["dep:rusqlite", "cantus-clef/sqlite", "cantus-cadence/sqlite"]
 
 [lints]

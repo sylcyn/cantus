@@ -9,6 +9,10 @@ use std::marker::PhantomData;
 pub enum AuditStatus {
     /// No audit delivery requested.
     Disabled,
+    /// Durably queued for delivery.
+    Pending,
+    /// All required destinations acknowledged.
+    Delivered,
 }
 
 /// Returned only after the local unit of work succeeds.
