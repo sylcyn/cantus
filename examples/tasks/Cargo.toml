@@ -1,0 +1,14 @@
+[package]
+name = "cantus-tasks"
+version = "1.5.0-alpha.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+cantus = { path = "../../crates/cantus", version = "1.5.0-alpha.1", features = ["sqlite"] }
+
+[lints]
+workspace = true

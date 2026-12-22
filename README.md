@@ -10,6 +10,8 @@ Use a new database and key files. Earlier previews are incompatible. See the [in
 
 ## Try it locally
 
+Run [Cantus Tasks](examples/tasks/README.md) on nightly to see a complete offline CLI built on typed sessions, from workspace creation through trash and restore.
+
 The nightly [local facade example](crates/cantus/examples/local_workspace.rs) saves an encrypted field, locks the single-user session and reopens the workspace.
 
 ```sh

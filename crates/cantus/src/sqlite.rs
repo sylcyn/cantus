@@ -13,12 +13,31 @@ use cantus_fermata::{
 };
 use cantus_tonic::SecretBytes;
 use rusqlite::{Connection, OpenFlags, params};
+
 use std::{
     cell::RefCell,
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+
+pub(crate) fn local_device(path: &Path) -> Result<crate::DeviceId, Error> {
+    if !path.try_exists()? {
+        return Ok(crate::DeviceId::from_bytes(random_array()?));
+    }
+    // This is only a hint. Load checks the complete scope and login verifies
+    // it against the sealed copy before granting access.
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let scope: String = db
+        .query_row(
+            "SELECT scope FROM cantus_local WHERE singleton=1 AND version=1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| Error::UnsupportedLayout)?;
+    let (_, device) = scope.rsplit_once(':').ok_or(Error::InvalidScope)?;
+    crate::DeviceId::from_hex(device).map_err(|_| Error::InvalidScope)
+}
 
 pub(crate) struct Disk {
     clef: SqliteClefStore,

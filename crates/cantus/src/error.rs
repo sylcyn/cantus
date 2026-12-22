@@ -11,6 +11,8 @@ pub enum Error {
     InvalidScope,
     /// Expected a persisted workspace.
     MissingStore,
+    /// No matching entity in the requested collection and lifecycle state.
+    NotFound,
     /// The requested destination is occupied.
     AlreadyProvisioned,
     /// The configured scope differs from the stored scope.
@@ -44,6 +46,7 @@ impl fmt::Display for Error {
         f.write_str(match self {
             Self::InvalidScope => "invalid workspace scope",
             Self::MissingStore => "workspace does not exist",
+            Self::NotFound => "record not found",
             Self::AlreadyProvisioned => "workspace destination already exists",
             Self::ScopeMismatch => "workspace scope mismatch",
             Self::UnsupportedLayout => "unsupported workspace layout",

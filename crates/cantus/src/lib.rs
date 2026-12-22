@@ -9,8 +9,14 @@ mod session;
 mod sqlite;
 
 pub use app::{App, MemoryStore};
+pub use cantus_cadence::{CantusEntity, IntoFieldValue, cantus_entity};
 pub use cantus_cadence::{ConflictPolicy, DeviceId, FieldValue, OctaveId, OpusId, RecordId};
 pub use cantus_tonic::UserId;
 pub use config::{Cantus, Capabilities, Config, Credentials, Storage};
 pub use error::Error;
-pub use session::Session;
+pub use session::{AuditStatus, CommitReceipt, Query, Session};
+
+/// Generate a random ID for a new entity without opening a workspace.
+pub fn new_record_id() -> Result<RecordId, Error> {
+    Ok(RecordId::from_bytes(cantus_fermata::random_array()?))
+}

@@ -1,9 +1,11 @@
 use crate::{Config, ConflictPolicy, Error, FieldValue, RecordId, UserId, app::Grant};
 use cantus_cadence::{CadenceEngine, MemoryCadenceStore, RecordState};
+mod typed;
 use std::{
     cell::{Cell, RefCell},
     fmt,
 };
+pub use typed::{AuditStatus, CommitReceipt, Query};
 
 pub(crate) enum Records<'a> {
     Memory(&'a RefCell<CadenceEngine<MemoryCadenceStore>>),

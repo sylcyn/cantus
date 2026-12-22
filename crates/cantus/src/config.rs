@@ -82,6 +82,15 @@ pub struct Config {
     pub(crate) clock: Rc<dyn Fn() -> Result<u64, Error>>,
 }
 impl Config {
+    /// Select a single-device SQLite workspace, reusing the device in its scope.
+    /// For a new path, generate a device for creation. To pin an independently
+    /// managed device instead, use [`Self::sqlite`] and [`Self::device`].
+    #[cfg(feature = "sqlite")]
+    pub fn local_sqlite(self, path: impl Into<PathBuf>) -> Result<Self, Error> {
+        let path = path.into();
+        let device = crate::sqlite::local_device(&path)?;
+        Ok(self.sqlite(path).device(device))
+    }
     /// Select an existing or new SQLite path. Requires the `sqlite` feature at use.
     pub fn sqlite(mut self, path: impl Into<PathBuf>) -> Self {
         self.adapter = Adapter::Sqlite(path.into());

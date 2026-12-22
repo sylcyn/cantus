@@ -4,6 +4,7 @@ Start with the closest working example in the selected checkout.
 
 | Task | Read |
 | --- | --- |
+| Save, query, complete or trash typed records on nightly | [Tasks commands](../../../examples/tasks/src/commands.rs) and [field mapping](../../../examples/tasks/src/task.rs) |
 | Map fields, query, index or batch edits | [Typed entities](../../../crates/cantus-cadence/examples/typed_entities_and_queries.rs) |
 | Preserve simultaneous text edits | [Offline notes](../../../crates/cantus-cadence/examples/offline_collab_notes.rs) |
 | Search, export or restore records | [Search and archives](../../../crates/cantus-cadence/examples/search_backup_and_gfs.rs) |
