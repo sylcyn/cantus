@@ -551,7 +551,8 @@ macro_rules! cantus_entity {
         impl $crate::CantusEntity for $ty {
             const COLLECTION: &'static str = $col;
 
-            fn field_spec(name:&str)->Option<$crate::FieldSpec>{
+            // Full paths: callers often define their own `Result` alias.
+            fn field_spec(name: &str) -> ::core::option::Option<$crate::FieldSpec> {
                 match name {
                     $( stringify!($field) => Some($crate::FieldSpec::of::<$ftype>(
                         matches!(stringify!($($($attr)+)?),"collab"|"collab_crdt")
@@ -570,7 +571,9 @@ macro_rules! cantus_entity {
                 )*
             }
 
-            fn from_record(reader: &$crate::EntityReader<'_>) -> Result<Self, $crate::CadenceError> {
+            fn from_record(
+                reader: &$crate::EntityReader<'_>,
+            ) -> ::core::result::Result<Self, $crate::CadenceError> {
                 Ok(Self {
                     $id_field: reader.record_id(),
                     $(
