@@ -129,21 +129,26 @@ fn recovery_round_trip() -> Result<()> {
         &["add", "private title", "--description", "private notes"],
         0,
     )?;
+    // Permanent deletions stay in the archive as tombstones, invisible to lists.
+    let deleted = source.run(&["add", "discarded"], 0)?;
+    source.run(&["trash", &deleted], 0)?;
+    source.run(&["delete", &deleted], 0)?;
     let original = source.run(&["list"], 0)?;
     let archive = source.0.join("backup.cantus");
     let path = archive.to_str().ok_or("path")?;
     let recovery = "Synthetic!Archive72\n";
     assert_eq!(
         source.script(&["backup", path], 0, recovery)?,
-        "Backed up 1 records."
+        "Backed up 2 records."
     );
     assert!(!fs::read(&archive)?.windows(7).any(|s| s == b"private"));
     target.script(&["restore-backup", path], 1, "Incorrect!Recovery88\n")?;
     assert_eq!(fs::read_dir(&target.0)?.count(), 0);
     let restored = target.script(&["restore-backup", path], 0, recovery)?;
-    assert!(restored.starts_with("Restored 1 records.\n"));
+    assert!(restored.starts_with("Restored 2 records.\n"));
     target.script(&["restore-backup", path], 1, recovery)?;
     assert_eq!(target.run(&["list"], 0)?, original);
+    assert_eq!(target.run(&["list", "--trash"], 0)?, "No tasks.");
     assert_eq!(source.run(&["list"], 0)?, original);
     Ok(())
 }

@@ -134,7 +134,7 @@ impl Replica {
             target.node,
             info.authority_verifying_key,
         )?;
-        self.bind(&binding, previous.is_none())?;
+        self.bind(&binding, previous.as_ref())?;
         let mut session = Session::new(&self.config, grant, self.records()?);
         session.online = Some(online);
         session.now()?;
@@ -177,7 +177,7 @@ impl Replica {
                 .map_err(|_| Error::UnsupportedLayout)?,
         );
         let key = EpochKey::from_bytes(id, 0, SecretBytes::from_vec(bytes[..32].to_vec()))?;
-        self.bind(&b, false)?;
+        self.bind(&b, Some(&b))?;
         drop(credentials);
         Ok(Session::new(
             &self.config,

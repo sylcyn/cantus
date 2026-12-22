@@ -59,7 +59,7 @@ The kit works for local workspaces only. A workspace connected to Echo has no ki
 
 Edits through the session update the page automatically. Use `refresh` for changes made by another process. The watch checks expiry while idle. Exiting drops its page, but previously printed rows remain in terminal history.
 
-`status` counts visible fields with conflicts and shows current queue depths. A measured zero differs from `Disabled` for inactive features and `Unavailable` for restricted or unsupported metrics.
+`status` counts visible fields with conflicts and shows current queue depths. A measured zero differs from `Disabled` for inactive features and `Unavailable` for restricted or unsupported metrics. The last sync result lives only in the process that performed the sync. Check the output of `sync` for that result. A later offline `status` can report `Disabled` even on a connected device.
 
 ## Devices and sync
 
@@ -97,7 +97,7 @@ Records are sealed under a key personal to the account. Give each account its ow
 
 ## Backup and restore
 
-`backup FILE` writes an encrypted archive under a separate passphrase of at least 12 bytes. It holds records only. Accounts, passwords and relay access stay behind. No command replaces an existing file.
+`backup FILE` writes an encrypted archive under a separate passphrase of at least 12 bytes. The record count includes deletion markers so it can exceed the number of visible tasks. The archive preserves those markers without restoring the deleted task contents. Accounts, passwords and relay access stay behind. No command replaces an existing file.
 
 - `restore-backup FILE` creates a new local workspace in an existing empty directory. It verifies every record before the workspace appears. The password on the first line becomes the new local password, and it prints a new recovery kit.
 - `import-backup FILE` merges an archive into the current workspace. Newer edits and permanent deletions win. Importing twice changes nothing.

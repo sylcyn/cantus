@@ -96,9 +96,9 @@ impl Replica {
             },
         )?))
     }
-    pub(crate) fn bind(&mut self, b: &Binding, new: bool) -> Result<(), Error> {
+    pub(crate) fn bind(&mut self, b: &Binding, previous: Option<&Binding>) -> Result<(), Error> {
         let path = self.path()?;
-        if new {
+        if previous.is_none() {
             let temp = Staging(path.with_file_name(format!(
                 ".replica-{}",
                 RecordId::from_bytes(cantus_fermata::random_array()?)
@@ -115,7 +115,28 @@ impl Replica {
             fs::hard_link(&temp.0, path)?;
         }
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        if db.execute("UPDATE cantus_local SET salt=?1,sealed=?2 WHERE singleton=1 AND version=?3 AND scope=?4 AND identity=?5",params![b.salt,b.sealed,b.version,self.config.scope(),b.identity])?!=1{
+        // Offline unlocks never write a lease. Reject a concurrent replacement
+        // instead of silently publishing the older credentials again.
+        let expected = previous.unwrap_or(b);
+        if expected.identity != b.identity {
+            return Err(Error::ScopeMismatch);
+        }
+        let scope = self.config.scope();
+        let matched = if expected.salt != b.salt || expected.sealed != b.sealed {
+            db.execute(
+                "UPDATE cantus_local SET salt=?6, sealed=?7
+                 WHERE singleton=1 AND version=?1 AND scope=?2 AND identity=?3 AND salt=?4 AND sealed=?5",
+                params![b.version,scope,b.identity,expected.salt,expected.sealed,b.salt,b.sealed],
+            )? == 1
+        } else {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM cantus_local
+                 WHERE singleton=1 AND version=?1 AND scope=?2 AND identity=?3 AND salt=?4 AND sealed=?5)",
+                params![b.version,scope,b.identity,b.salt,b.sealed],
+                |row| row.get::<_,bool>(0),
+            )?
+        };
+        if !matched {
             return Err(Error::ScopeMismatch);
         }
         let store = SqliteCadenceStore::from_shared(Arc::new(Mutex::new(db)))?;
@@ -139,3 +160,37 @@ impl Replica {
 mod ipc;
 #[cfg(feature = "ipc")]
 pub(crate) use ipc::Broker;
+
+#[cfg(all(test, feature = "echo"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_unlock_cannot_replace_a_renewed_lease() -> Result<(), Error> {
+        let path = std::env::temp_dir().join(format!("lease-{}.db", crate::new_record_id()?));
+        let _cleanup = Staging(path.clone());
+        let config = crate::Cantus::local("org.test").local_sqlite(path)?;
+        let mut reader = config.clone().replica()?;
+        let mut writer = config.replica()?;
+        let binding = |value| Binding {
+            version: 2,
+            identity: vec![1; 96],
+            salt: [value; 16],
+            sealed: vec![value],
+        };
+        writer.bind(&binding(1), None)?;
+        let stale = reader.binding(2)?.ok_or(Error::MissingStore)?;
+        writer.bind(&binding(2), Some(&stale))?;
+        assert!(matches!(
+            reader.bind(&stale, Some(&stale)),
+            Err(Error::ScopeMismatch)
+        ));
+        assert!(matches!(
+            reader.bind(&binding(3), Some(&stale)),
+            Err(Error::ScopeMismatch)
+        ));
+        let current = reader.binding(2)?.ok_or(Error::MissingStore)?;
+        assert_eq!(current.sealed, vec![2]);
+        Ok(())
+    }
+}

@@ -2,8 +2,8 @@
 use super::{Records, Session};
 use crate::{Cantus, Config, Credentials, Error, RecoveryKit, config::Adapter, sqlite::Staging};
 use cantus_cadence::{
-    ArchiveExportOptions, ArchiveHeader, ArchiveKey, ArchiveKeyMode, ImportMode, OctaveArchive,
-    RecordFilter,
+    ArchiveExportOptions, ArchiveHeader, ArchiveKey, ArchiveKeyMode, CadenceStore, ImportMode,
+    OctaveArchive,
 };
 use cantus_fermata::Argon2Params;
 use cantus_tonic::SecretBytes;
@@ -92,14 +92,19 @@ impl Session<'_> {
     }
 
     fn verify_records(&self, count: u64) -> Result<(), Error> {
-        let records = read_engine!(
-            self,
-            e,
-            e.query_records(None, RecordFilter::All, &self.grant.key)?
-        );
-        if records.len() as u64 != count {
-            return Err(Error::Recovery);
-        }
+        // Archive counts include shred tombstones. Even an unfiltered application
+        // query hides those, so verify the same snapshots used by the exporter.
+        read_engine!(self, engine, {
+            let rows = engine
+                .store()
+                .list_all_record_snapshots(engine.opus_id(), engine.octave_id())?;
+            if rows.len() as u64 != count {
+                return Err(Error::Recovery);
+            }
+            for row in &rows {
+                engine.open_snapshot_row(row, &self.grant.key)?;
+            }
+        });
         Ok(())
     }
 }

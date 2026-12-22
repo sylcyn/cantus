@@ -48,7 +48,7 @@ impl Replica {
             authority,
         };
         let grant = broker.grant(&self.config, (self.config.clock)()?)?;
-        let new = self.binding(3)?.is_none();
+        let previous = self.binding(3)?;
         let identity = [
             authority.as_bytes().as_slice(),
             grant.user.as_bytes(),
@@ -62,7 +62,7 @@ impl Replica {
                 salt: [0; 16],
                 sealed: vec![],
             },
-            new,
+            previous.as_ref(),
         )?;
         let mut session = Session::new(&self.config, grant, self.records()?);
         session.broker = Some(broker);
