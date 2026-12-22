@@ -16,6 +16,8 @@ pub use cantus_cadence::{ConflictPolicy, DeviceId, FieldValue, OctaveId, OpusId,
 pub use cantus_tonic::UserId;
 pub use config::{Cantus, Capabilities, Config, Credentials, Storage};
 pub use error::Error;
+pub use session::status::{Metric, Status, SyncAttempt};
+pub use session::watch::{Watch, WatchPlan, WatchUpdate};
 pub use session::{AuditStatus, CommitReceipt, Query, Session};
 
 /// Generate a random ID for a new entity without opening a workspace.

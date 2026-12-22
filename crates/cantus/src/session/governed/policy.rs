@@ -67,7 +67,7 @@ impl PolicySource {
 }
 
 impl Policy {
-    pub(super) fn allows(
+    pub(in crate::session) fn allows(
         &self,
         user: UserId,
         action: &str,

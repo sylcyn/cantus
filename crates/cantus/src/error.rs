@@ -7,6 +7,10 @@ use std::fmt;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
+    /// Closed watch or a handle from a different session.
+    InvalidWatch,
+    /// Subscription count or requested window exceeds the session bound.
+    WatchLimit,
     /// Permission denied.
     Denied,
     /// Missing, incompatible or expired policy.
@@ -59,6 +63,8 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::InvalidWatch => "watch closed or session changed",
+            Self::WatchLimit => "watch requires a bounded page and an available subscription slot",
             Self::Denied => "permission denied",
             Self::PolicyUnavailable => "missing, incompatible or expired policy",
             Self::StaleRevision => "record or policy changed",

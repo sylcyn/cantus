@@ -20,6 +20,7 @@ fn host() -> Result<(App, Governance), Box<dyn std::error::Error>> {
         .with_clock(|| NOW);
     let app = config.create(login()?)?;
     let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyStatement::allow("operations").actions(&["workspace:status"]))?;
     engine.add_policy(
         PolicyStatement::allow("editor")
             .actions(&["tasks:*"])
@@ -77,6 +78,13 @@ fn complete_and_archive_together() -> Result<(), Box<dyn std::error::Error>> {
     let mut session = app.login_governed(login()?, rules)?;
     let mut current = create(&mut session, "Review notes")?;
     let old = create(&mut session, "Draft notes")?;
+    let plan = session
+        .query::<Task>()
+        .where_eq("done", false)
+        .order_by_desc("priority")
+        .take(20)
+        .into_watch_plan()?;
+    let (_, mut watch) = session.subscribe(plan)?;
     current.priority = 9;
     let denied = session.transaction(|tx| {
         tx.soft_delete::<Task>(old.id)?;
@@ -84,6 +92,7 @@ fn complete_and_archive_together() -> Result<(), Box<dyn std::error::Error>> {
     });
     assert!(matches!(denied, Err(Error::Denied)));
     assert_eq!(session.query::<Task>().count()?, 2);
+    assert!(session.poll(&mut watch)?.is_none());
 
     let mut saved = session.find::<Task>(current.id)?.ok_or(Error::NotFound)?;
     assert_eq!(saved.priority, 1);
@@ -94,7 +103,12 @@ fn complete_and_archive_together() -> Result<(), Box<dyn std::error::Error>> {
     })?;
     assert_eq!(receipt.audit, AuditStatus::Pending);
     assert_eq!(session.query::<Task>().where_eq("done", false).count()?, 0);
+    assert!(
+        matches!(session.poll(&mut watch)?,Some(cantus::WatchUpdate::Delta{removed_ids,ordered_ids,..}) if removed_ids.len()==2 && ordered_ids.is_empty())
+    );
+    assert_eq!(session.status()?.audit_backlog, cantus::Metric::Value(3));
     assert_eq!(session.flush_audit(10)?.delivered, 3);
+    assert_eq!(session.status()?.audit_backlog, cantus::Metric::Value(0));
     session.lock();
     Ok(())
 }

@@ -30,7 +30,7 @@ impl Governance {
 }
 
 impl GovernedSession<'_> {
-    pub(super) fn attempt(&self, action: &str) {
+    pub(in crate::session) fn attempt(&self, action: &str) {
         if let Ok(now) = (self.inner.config.clock)() {
             self.rules.attempt(action, Some(self.inner.grant.user), now);
         } else {
@@ -95,7 +95,9 @@ impl GovernedSession<'_> {
 
     /// Inspect backlog without delivering events.
     pub fn backlog(&self) -> Result<FlushReport, Error> {
-        self.policy()?;
+        if !self.can_inspect()? {
+            return Err(Error::Denied);
+        }
         let now = self.inner.now()?;
         let pending = self.pending()?;
         Ok(FlushReport {
@@ -112,14 +114,18 @@ impl GovernedSession<'_> {
     /// destination blocks its successors only. A crash before acknowledgement
     /// can repeat the same event ID. Never retry the business write.
     pub fn flush_audit(&mut self, limit: usize) -> Result<FlushReport, Error> {
-        self.policy()?;
+        if !self.can_inspect()? {
+            return Err(Error::Denied);
+        }
         self.deliver(self.pending()?, limit)
     }
 
     /// Retry a transaction and any still-pending predecessors through that ID.
     /// Already acknowledged or unknown IDs perform no work.
     pub fn retry_audit(&mut self, transaction_id: [u8; 16]) -> Result<FlushReport, Error> {
-        self.policy()?;
+        if !self.can_inspect()? {
+            return Err(Error::Denied);
+        }
         let mut pending = self.pending()?;
         let end = pending
             .iter()
@@ -140,7 +146,9 @@ impl GovernedSession<'_> {
             if blocked.contains(&dest) {
                 continue;
             }
-            self.policy()?;
+            if !self.can_inspect()? {
+                return Err(Error::Denied);
+            }
             let raw = VaultEnvelope::open_with_epoch(
                 &self.context(intent.id, dest),
                 &intent.sealed,

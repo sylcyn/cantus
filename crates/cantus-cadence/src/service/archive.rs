@@ -387,11 +387,12 @@ pub(crate) fn import_octave_archive<S: CadenceStore>(
     engine
         .store()
         .commit_batch(&purges, &re_sealed_ops, &snapshot_rows)?;
-    for blob in &imported_blobs {
-        engine.store().save_blob_chunk(blob)?;
-    }
+    // Records are committed even if a subsequent attachment write fails.
     for state in &merged_states {
         engine.update_index_for_record(state);
+    }
+    for blob in &imported_blobs {
+        engine.store().save_blob_chunk(blob)?;
     }
 
     Ok(ImportSummary {

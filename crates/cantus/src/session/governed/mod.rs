@@ -1,5 +1,5 @@
 //! Policy-checked single-user operations. Raw data access is deliberately absent.
-use super::{AuditStatus, CommitReceipt, Session, resolve};
+use super::{AuditStatus, CommitReceipt, Session};
 use crate::{App, CantusEntity, Credentials, Error, RecordId, UserId};
 use cantus_cadence::{CadenceEngine, outbox::AtomicOutboxStore};
 pub use cantus_score::ScoreLogger;
@@ -127,14 +127,34 @@ impl App {
 /// `changed.<field>` to `true`. Transfers require both ownership checks.
 /// Only the local Clef user is asserted. No group claims are inferred.
 pub struct GovernedSession<'a> {
-    inner: Session<'a>,
+    pub(super) inner: Session<'a>,
     rules: Governance,
 }
 
 impl GovernedSession<'_> {
-    fn policy(&self) -> Result<Rc<Policy>, Error> {
+    pub(super) fn policy(&self) -> Result<Rc<Policy>, Error> {
         self.rules.source.current(&self.inner, self.rules.max_age)
     }
+    pub(in crate::session) fn can_inspect(&self) -> Result<bool, Error> {
+        let policy = self.policy()?;
+        let user = cantus_keysig::PrincipalContext::new(
+            self.inner.grant.user,
+            policy.opus,
+            policy.octave,
+            vec![],
+        );
+        let resource = cantus_keysig::ResourceContext::new(
+            policy.opus,
+            policy.octave,
+            "workspace",
+            &policy.namespace,
+        );
+        Ok(policy
+            .engine
+            .evaluate(&user, "workspace:status", &resource)
+            .is_allowed())
+    }
+
     /// Last policy refresh as Unix milliseconds.
     pub fn last_refresh_ms(&self) -> Option<u64> {
         self.rules.source.last_refresh_ms()

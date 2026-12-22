@@ -181,6 +181,8 @@ pub struct CadenceEngine<S: CadenceStore> {
     index: LocalFieldIndex,
     search_index: LocalSearchIndex,
     hooks: ChangeHub,
+    generation: u64,
+    last_sync: Option<crate::service::watch::SyncAttempt>,
     quarantined_ops: Vec<QuarantinedOp>,
     quarantine_retry_errors: Vec<QuarantinedOp>,
     rejected_ops: Vec<QuarantinedOp>,
@@ -229,6 +231,8 @@ impl<S: CadenceStore> CadenceEngine<S> {
             index: LocalFieldIndex::default(),
             search_index: LocalSearchIndex::default(),
             hooks: ChangeHub::default(),
+            generation: 0,
+            last_sync: None,
             quarantined_ops: Vec::new(),
             quarantine_retry_errors: Vec::new(),
             rejected_ops: Vec::new(),
@@ -1049,6 +1053,7 @@ impl<S: CadenceStore> CadenceEngine<S> {
     pub(crate) fn update_index_for_record(&mut self, state: &RecordState) {
         self.index.upsert_record(state);
         self.search_index.upsert_record(state);
+        self.generation = self.generation.wrapping_add(1);
     }
 
     pub(crate) fn emit_change(&self, event: &ChangeEvent) {
@@ -1342,6 +1347,32 @@ impl<S: CadenceStore> CadenceEngine<S> {
 
     /// Synchronizes local encrypted ops with any blind [`SyncTransport`] (cloud relay or LAN peer).
     pub fn sync_with<T: SyncTransport>(
+        &mut self,
+        transport: &T,
+        cursor_key: &str,
+        epoch_key: &EpochKey,
+        now_ms: u64,
+    ) -> Result<SyncSummary, CadenceError> {
+        use crate::service::watch::SyncAttempt;
+        let result = self.run_sync(transport, cursor_key, epoch_key, now_ms);
+        self.last_sync = Some(match &result {
+            Ok(summary) => SyncAttempt::Completed(*summary),
+            Err(_) => SyncAttempt::Failed,
+        });
+        result
+    }
+
+    /// Local invalidation counter. Compare only within the same engine.
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Most recent sync attempt on this engine, without transport error details.
+    pub const fn last_sync(&self) -> Option<crate::service::watch::SyncAttempt> {
+        self.last_sync
+    }
+
+    fn run_sync<T: SyncTransport>(
         &mut self,
         transport: &T,
         cursor_key: &str,
@@ -1908,8 +1939,7 @@ impl<S: CadenceStore> CadenceEngine<S> {
         // a second fallible store call here could report failure after a successful commit.
         self.prune_in_memory_quarantine_for_records(&purges);
         self.forget_entity_baselines(&purges);
-        self.index.upsert_record(&state);
-        self.search_index.upsert_record(&state);
+        self.update_index_for_record(&state);
         self.hooks.emit(&ChangeEvent {
             record_id: state.record_id,
             collection: state.collection,
@@ -1987,6 +2017,7 @@ const fn classify_remote_error(err: &CadenceError) -> RemoteOpVerdict {
         CadenceError::Transport(_)
         | CadenceError::Storage(_)
         | CadenceError::MigrationFailed(_)
+        | CadenceError::UnsupportedWatchPredicate
         | CadenceError::StaleRevision
         | CadenceError::OutboxFull
         | CadenceError::QuarantineFull => RemoteOpVerdict::LocalFailure,

@@ -12,6 +12,8 @@ use std::{
 
 pub(crate) const HELP: &str = "Usage: cantus-tasks [--workspace DIR] COMMAND
 
+  watch                     Follow up to 20 open tasks, then read commands from stdin
+  status                    Show local diagnostics
   init                      Create a workspace in an existing directory
   add NAME                  Print the saved ID
       [--priority N] [--due YYYY-MM-DD] [--description TEXT]
@@ -105,6 +107,8 @@ fn parse(args: &[String]) -> Result<Command, Failure> {
     let id = |s: &str| RecordId::from_hex(s).map_err(|_| Failure::Usage);
     Ok(match (verb.as_str(), tail) {
         ("add", [name, options @ ..]) => return add(name, options),
+        ("watch", []) => Command::Watch,
+        ("status", []) => Command::Status,
         ("list", []) => Command::List(View::Open),
         ("list", [flag]) if flag == "--all" => Command::List(View::All),
         ("list", [flag]) if flag == "--trash" => Command::List(View::Trash),
@@ -113,6 +117,20 @@ fn parse(args: &[String]) -> Result<Command, Failure> {
         ("restore", [value]) => Command::Restore(id(value)?),
         _ => return Err(Failure::Usage),
     })
+}
+
+pub(crate) fn watch_command(line: &str) -> Result<Command, Failure> {
+    if let Some(name) = line.strip_prefix("add ") {
+        return add(name, &[]);
+    }
+    let args = line
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    match parse(&args)? {
+        Command::Watch => Err(Failure::Usage),
+        other => Ok(other),
+    }
 }
 
 pub(crate) fn credentials() -> Result<Credentials, Failure> {

@@ -2,6 +2,7 @@
 //! facades (`TypedCollection`, `TypedCollectionMut`), and device-local $O(1)$ equality indexes
 //! (`LocalFieldIndex`).
 
+use super::watch::RecordPlan;
 use core::cmp::Ordering;
 use core::marker::PhantomData;
 use std::collections::{BTreeMap, BTreeSet};
@@ -186,7 +187,8 @@ impl LocalFieldIndex {
     }
 }
 
-enum FieldPredicate {
+#[derive(Clone)]
+pub(super) enum FieldPredicate {
     Eq(String, FieldValue),
     Ne(String, FieldValue),
     Gt(String, FieldValue),
@@ -281,7 +283,8 @@ fn field_text(rec: &RecordState, field: &str) -> Option<String> {
     }
 }
 
-enum SortKey {
+#[derive(Clone)]
+pub(super) enum SortKey {
     Field(String, SortDirection),
     UpdatedAt(SortDirection),
 }
@@ -568,6 +571,39 @@ impl<'a, S: CadenceStore> RecordQuery<'a, S> {
         self
     }
 
+    /// Detach predicates, ordering and window without retaining an engine or key.
+    pub fn into_watch_plan(self) -> Result<RecordPlan, CadenceError> {
+        if !self.custom_predicates.is_empty() {
+            return Err(CadenceError::UnsupportedWatchPredicate);
+        }
+        Ok(RecordPlan {
+            collection: self.collection,
+            filter: self.filter,
+            predicates: self.predicates,
+            sorts: self.sorts,
+            skip: self.skip,
+            take: self.take,
+        })
+    }
+
+    pub(super) fn bind(
+        engine: &'a CadenceEngine<S>,
+        epoch_key: &'a EpochKey,
+        plan: &RecordPlan,
+    ) -> Self {
+        Self {
+            engine,
+            epoch_key,
+            collection: plan.collection.clone(),
+            filter: plan.filter,
+            predicates: plan.predicates.clone(),
+            custom_predicates: vec![],
+            sorts: plan.sorts.clone(),
+            skip: plan.skip,
+            take: plan.take,
+        }
+    }
+
     fn load_candidates(&self) -> Result<Vec<RecordState>, CadenceError> {
         // Fast path: when querying active records in a named collection with an indexed `where_eq`,
         // intersect all indexed candidate ID sets and decrypt ONLY those matching rows!
@@ -606,24 +642,34 @@ impl<'a, S: CadenceStore> RecordQuery<'a, S> {
     /// Executes the query and returns all matching [`RecordState`]s after filtering, sorting,
     /// `skip`, and `take`.
     pub fn to_vec(self) -> Result<Vec<RecordState>, CadenceError> {
-        let mut results: Vec<RecordState> = self
-            .load_candidates()?
+        Ok(self.execute(|_| true)?.0)
+    }
+
+    pub(super) fn execute(
+        self,
+        visible: impl Fn(&RecordState) -> bool,
+    ) -> Result<(Vec<RecordState>, usize), CadenceError> {
+        let candidates = self.load_candidates()?;
+        let scanned = candidates.len();
+        let mut results: Vec<RecordState> = candidates
             .into_iter()
             .filter(|rec| {
                 self.predicates.iter().all(|p| p.matches(rec))
                     && self.custom_predicates.iter().all(|f| f(rec))
+                    && visible(rec)
             })
             .collect();
 
-        if !self.sorts.is_empty() {
-            results.sort_by(|a, b| compare_records(a, b, &self.sorts));
-        }
+        results.sort_by(|a, b| compare_records(a, b, &self.sorts));
 
         let iter = results.into_iter().skip(self.skip);
-        Ok(match self.take {
-            Some(limit) => iter.take(limit).collect(),
-            None => iter.collect(),
-        })
+        Ok((
+            match self.take {
+                Some(limit) => iter.take(limit).collect(),
+                None => iter.collect(),
+            },
+            scanned,
+        ))
     }
 
     /// Returns the first matching record, or `Ok(None)` if empty (mirrors EF `FirstOrDefault`).
@@ -925,6 +971,14 @@ impl<'a, S: CadenceStore, T: CantusEntity> TypedQuery<'a, S, T> {
     ) -> Self {
         self.inner = self.inner.where_not_in(field, values);
         self
+    }
+
+    /// Detach a typed declarative query. Arbitrary Rust closures cannot be replayed.
+    pub fn into_watch_plan(self) -> Result<RecordPlan, CadenceError> {
+        if !self.entity_predicates.is_empty() {
+            return Err(CadenceError::UnsupportedWatchPredicate);
+        }
+        self.inner.into_watch_plan()
     }
 
     /// Attaches a strongly-typed Rust predicate over the hydrated entity `&T`.

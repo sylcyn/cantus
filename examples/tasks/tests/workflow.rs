@@ -18,6 +18,9 @@ impl Drop for Workspace {
 
 impl Workspace {
     fn run(&self, args: &[&str], code: i32) -> Result<String> {
+        self.script(args, code, "")
+    }
+    fn script(&self, args: &[&str], code: i32, commands: &str) -> Result<String> {
         let mut child = Command::new(env!("CARGO_BIN_EXE_cantus-tasks"))
             .arg("--workspace")
             .arg(&self.0)
@@ -27,7 +30,10 @@ impl Workspace {
             .stderr(Stdio::piped())
             .spawn()?;
         let password = if code == 4 { "Incorrect!53" } else { PASSWORD };
-        writeln!(child.stdin.take().ok_or("no stdin")?, "{password}")?;
+        write!(
+            child.stdin.take().ok_or("no stdin")?,
+            "{password}\n{commands}"
+        )?;
         let result = child.wait_with_output()?;
         let out = String::from_utf8(result.stdout)?;
         let err = String::from_utf8(result.stderr)?;
@@ -90,5 +96,26 @@ fn offline_lifecycle() -> Result<()> {
     w.run(&["restore", &a], 0)?;
     assert_eq!(w.run(&["list"], 0)?, first);
     assert_eq!(w.run(&["list", "--trash"], 0)?, "No tasks.");
+    Ok(())
+}
+
+#[test]
+fn live_tasks_and_status() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("watch {}", cantus::new_record_id()?));
+    fs::create_dir(&dir)?;
+    let w = Workspace(dir);
+    w.run(&["init"], 0)?;
+    let id = w.run(&["add", "First"], 0)?;
+    let commands = format!("complete {id}\nadd Second task\nstatus\nrefresh\nquit\n");
+    let out = w.script(&["watch"], 0, &commands)?;
+    assert_eq!(out.matches("Open tasks (page ").count(), 4);
+    assert_eq!(out.matches("First").count(), 1);
+    assert!(out.contains("No tasks."));
+    assert_eq!(out.matches("Second task").count(), 2);
+    assert!(out.contains("Audit backlog: Disabled"));
+    let status = w.run(&["status"], 0)?;
+    assert!(status.contains("Last sync: Disabled"));
+    assert!(status.contains("Quarantine: 0"));
+    assert!(!status.contains(&id) && !status.contains("Second task"));
     Ok(())
 }

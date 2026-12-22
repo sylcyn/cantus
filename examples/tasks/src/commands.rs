@@ -1,7 +1,9 @@
 use crate::task::Task;
-use cantus::{Error, RecordId, Session};
+use cantus::{Error, Metric, RecordId, Session, Status, SyncAttempt};
 
 pub(crate) enum Command {
+    Watch,
+    Status,
     Add(Task),
     List(View),
     Complete(RecordId),
@@ -18,6 +20,8 @@ pub(crate) enum View {
 
 pub(crate) fn execute(session: &mut Session<'_>, command: Command) -> Result<(), Error> {
     match command {
+        Command::Watch => crate::watch::run(session)?,
+        Command::Status => render_status(session.status()?),
         Command::Add(task) => {
             session.save(&task)?;
             println!("{}", task.id);
@@ -46,6 +50,11 @@ fn list(session: &Session<'_>, view: View) -> Result<(), Error> {
         View::Trash => query.only_trashed(),
     }
     .to_vec()?;
+    render(&tasks);
+    Ok(())
+}
+
+pub(crate) fn render(tasks: &[Task]) {
     if tasks.is_empty() {
         println!("No tasks.");
     }
@@ -60,5 +69,29 @@ fn list(session: &Session<'_>, view: View) -> Result<(), Error> {
             task.description
         );
     }
-    Ok(())
+}
+
+fn render_status(status: Status) {
+    fn count(metric: Metric<usize>) -> String {
+        match metric {
+            Metric::Disabled => "Disabled".into(),
+            Metric::Unavailable => "Unavailable".into(),
+            Metric::Value(n) => n.to_string(),
+        }
+    }
+    let sync = match status.last_sync {
+        Metric::Disabled => "Disabled".into(),
+        Metric::Unavailable => "Unavailable".into(),
+        Metric::Value(SyncAttempt::Failed) => "Failed".into(),
+        Metric::Value(SyncAttempt::Completed(summary)) => format!(
+            "{} pushed, {} applied, more pending {}",
+            summary.pushed_ops, summary.applied_remote_ops, summary.more_pending
+        ),
+    };
+    println!("Visible conflicts: {}", status.visible_conflicts);
+    println!("Audit backlog: {}", count(status.audit_backlog));
+    println!("Last sync: {sync}");
+    println!("Quarantine: {}", count(status.quarantine));
+    println!("Pending purges: {}", count(status.pending_purges));
+    println!("Pending local: {}", count(status.pending_local));
 }

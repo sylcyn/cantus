@@ -1,3 +1,4 @@
+use super::watch::{Access, WatchPlan};
 use super::{Records, Session, resolve};
 use crate::{CantusEntity, Error, FieldValue, IntoFieldValue, RecordId};
 use cantus_cadence::{CadenceEngine, CadenceStore, RecordFilter};
@@ -48,6 +49,10 @@ impl<'a> Session<'a> {
     pub fn query<T: CantusEntity>(&self) -> Query<'_, 'a, T> {
         Query {
             session: self,
+            #[cfg(feature = "governance")]
+            governed: None,
+            skip: 0,
+            take: None,
             filter: RecordFilter::Active,
             predicates: Vec::new(),
             sorts: Vec::new(),
@@ -125,6 +130,10 @@ impl<'a> Session<'a> {
 #[must_use]
 pub struct Query<'s, 'a, T> {
     session: &'s Session<'a>,
+    #[cfg(feature = "governance")]
+    pub(super) governed: Option<&'s super::governed::GovernedSession<'a>>,
+    skip: usize,
+    take: Option<usize>,
     filter: RecordFilter,
     predicates: Vec<(String, FieldValue)>,
     sorts: Vec<String>,
@@ -151,27 +160,90 @@ impl<T: CantusEntity> Query<'_, '_, T> {
         self
     }
 
-    /// Execute and hydrate the selected records.
-    pub fn to_vec(self) -> Result<Vec<T>, Error> {
-        self.session.now()?;
-        match &self.session.records {
-            Records::Memory(engine) => self.execute(&engine.borrow()),
-            #[cfg(feature = "sqlite")]
-            Records::Sqlite(engine) => self.execute(&engine.borrow()),
-        }
+    /// Skip this many authorised matches.
+    pub const fn skip(mut self, n: usize) -> Self {
+        self.skip = n;
+        self
+    }
+    /// Bound the visible window.
+    pub const fn take(mut self, n: usize) -> Self {
+        self.take = Some(n);
+        self
     }
 
-    fn execute<S: CadenceStore>(self, engine: &CadenceEngine<S>) -> Result<Vec<T>, Error> {
-        let mut query = engine
-            .collection::<T>(&self.session.grant.key)
-            .query()
-            .with_filter(self.filter);
-        for (name, value) in self.predicates {
-            query = query.where_eq(resolve(&name)?, value);
+    fn access(&self) -> Result<Access, Error> {
+        #[cfg(feature = "governance")]
+        if let Some(g) = self.governed {
+            return Access::governed(g);
         }
-        for name in self.sorts {
-            query = query.order_by_desc(resolve(&name)?);
+        Access::personal(self.session)
+    }
+    /// Compile a key-free plan. Subscription requires an explicit limit.
+    pub fn into_watch_plan(self) -> Result<WatchPlan<T>, Error> {
+        self.access()?;
+        self.compile()
+    }
+
+    fn compile(self) -> Result<WatchPlan<T>, Error> {
+        read_engine!(self.session, engine, {
+            let mut q = engine
+                .query(T::COLLECTION, &self.session.grant.key)
+                .with_filter(self.filter)
+                .skip(self.skip);
+            if let Some(take) = self.take {
+                q = q.take(take);
+            }
+            for (field, value) in self.predicates {
+                q = q.where_eq(resolve(&field)?, value);
+            }
+            for field in self.sorts {
+                q = q.order_by_desc(resolve(&field)?);
+            }
+            Ok(WatchPlan::new(q.into_watch_plan()?))
+        })
+    }
+    /// Count authorised matches before pagination.
+    pub fn count(mut self) -> Result<usize, Error> {
+        self.skip = 0;
+        self.take = None;
+        self.run(false).map(|(n, _)| n)
+    }
+    /// Read a zero-based window of visible rows.
+    pub fn page(self, offset: usize, limit: usize) -> Result<Vec<T>, Error> {
+        self.skip(offset).take(limit).to_vec()
+    }
+    /// Execute and hydrate the selected records.
+    pub fn to_vec(self) -> Result<Vec<T>, Error> {
+        self.run(true).map(|(_, rows)| rows)
+    }
+    fn run(self, hydrate: bool) -> Result<(usize, Vec<T>), Error> {
+        let session = self.session;
+        #[cfg(feature = "governance")]
+        let governed = self.governed;
+        let result = (|| {
+            let access = self.access()?;
+            let plan = self.compile()?;
+            read_engine!(session, engine, {
+                let (rows, _) = plan
+                    .raw
+                    .execute(engine, &session.grant.key, |row| access.visible(row))?;
+                let count = rows.len();
+                let items = if hydrate {
+                    rows.iter()
+                        .map(|row| engine.hydrate_entity(row))
+                        .collect::<Result<_, _>>()?
+                } else {
+                    vec![]
+                };
+                Ok((count, items))
+            })
+        })();
+        #[cfg(feature = "governance")]
+        if result.is_err()
+            && let Some(g) = governed
+        {
+            g.attempt("query.failed");
         }
-        Ok(query.to_vec()?)
+        result
     }
 }

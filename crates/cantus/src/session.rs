@@ -2,7 +2,24 @@ use crate::{Config, ConflictPolicy, Error, FieldValue, RecordId, UserId, app::Gr
 use cantus_cadence::{CadenceEngine, MemoryCadenceStore, RecordState};
 #[cfg(feature = "governance")]
 pub(crate) mod governed;
+macro_rules! read_engine {
+    ($session:expr,$name:ident,$body:expr) => {
+        match &$session.records {
+            crate::session::Records::Memory(cell) => {
+                let $name = &*cell.borrow();
+                $body
+            }
+            #[cfg(feature = "sqlite")]
+            crate::session::Records::Sqlite(cell) => {
+                let $name = &*cell.borrow();
+                $body
+            }
+        }
+    };
+}
+pub(crate) mod status;
 mod typed;
+pub(crate) mod watch;
 use std::{
     cell::{Cell, RefCell},
     fmt,
@@ -21,6 +38,7 @@ pub struct Session<'a> {
     grant: Grant,
     records: Records<'a>,
     expired: Cell<bool>,
+    watches: Vec<watch::Entry>,
 }
 
 impl fmt::Debug for Session<'_> {
@@ -45,6 +63,7 @@ impl<'a> Session<'a> {
             grant,
             records,
             expired: Cell::new(false),
+            watches: Vec::new(),
         }
     }
     fn now(&self) -> Result<u64, Error> {

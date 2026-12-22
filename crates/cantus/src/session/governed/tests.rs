@@ -72,6 +72,7 @@ fn logger(sink: &Arc<Sink>) -> Result<ScoreLogger, Box<dyn std::error::Error>> {
 }
 fn policy(revision: u64) -> Result<Policy, Box<dyn std::error::Error>> {
     let mut engine = PolicyEngine::new();
+    engine.add_policy(PolicyStatement::allow("operations").actions(&["workspace:status"]))?;
     engine.add_policy(
         PolicyStatement::allow("own")
             .actions(&["items:*"])
@@ -107,12 +108,20 @@ fn check_access(
     assert!(session.find::<Item>(B)?.is_none());
     let ops = count_ops(session, A)?;
     down.down.store(true, SeqCst);
+    let (_, mut watch) = session.subscribe(
+        session
+            .query::<Item>()
+            .order_by_desc("priority")
+            .take(1)
+            .into_watch_plan()?,
+    )?;
     let mixed = session.transaction(|tx| {
         tx.soft_delete::<Item>(A)?;
         tx.save(&item(B, user))
     });
     assert!(matches!(mixed, Err(Error::Denied)));
     assert!(session.attempt_failed());
+    assert!(session.poll(&mut watch)?.is_none());
     down.down.store(false, SeqCst);
     assert!(matches!(session.save(&item(A, OTHER)), Err(Error::Denied)));
     let mut replacement = policy(2)?;
@@ -124,6 +133,9 @@ fn check_access(
         source.refresh(replacement)
     });
     assert!(matches!(stale, Err(Error::StaleRevision)));
+    assert!(
+        matches!(session.poll(&mut watch)?,Some(crate::WatchUpdate::Reset{rows,..}) if rows.len()==1 && rows[0].id==A)
+    );
     assert!(matches!(session.soft_delete::<Item>(A), Err(Error::Denied)));
     source.refresh(policy(3)?)?;
     assert!(session.find::<Item>(A)?.is_some());
@@ -252,8 +264,10 @@ fn sqlite_commit_and_ack_faults() -> Test {
     let mut s = app.login_governed(credentials()?, rules.clone())?;
     let user = s.user_id()?;
     let db = rusqlite::Connection::open(&path)?;
+    let (_, mut watch) = s.subscribe(s.query::<Item>().take(5).into_watch_plan()?)?;
     db.execute_batch("CREATE TRIGGER fail_enqueue BEFORE INSERT ON cadence_outbox BEGIN SELECT RAISE(ABORT, 'test'); END;")?;
     assert!(matches!(s.save(&item(A, user)), Err(Error::Data(_))));
+    assert!(s.poll(&mut watch)?.is_none());
     assert!(s.find::<Item>(A)?.is_none());
     assert_eq!(count_ops(&s, A)?, 0);
     assert_eq!(s.backlog()?.remaining, 0);
@@ -376,5 +390,110 @@ fn configuration_and_attempts_fail_closed() -> Test {
         source.refresh(policy(1)?),
         Err(Error::PolicyUnavailable)
     ));
+    Ok(())
+}
+
+#[test]
+fn status_and_watch_respect_revocation() -> Test {
+    use crate::{ConflictPolicy, FieldValue, Metric, WatchUpdate};
+    use cantus_cadence::{BlindRelayHub, MemoryCadenceStore};
+    let mut app = Cantus::local("org.test")
+        .device(DeviceId::from_bytes([4; 16]))
+        .with_clock(|| NOW)
+        .create(credentials()?)?;
+    let mut seed = app.login(credentials()?)?;
+    let user = seed.user_id()?;
+    seed.save(&item(A, user))?;
+    seed.save(&item(B, OTHER))?;
+    let mut peer = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        OpusId::DEFAULT,
+        OctaveId::DEFAULT,
+        DeviceId::from_bytes([5; 16]),
+        NOW,
+    );
+    let relay = BlindRelayHub::new();
+    for id in [A, B] {
+        seed.set_field(
+            id,
+            "items",
+            "extra",
+            FieldValue::Int64(10),
+            ConflictPolicy::PreserveConflicts,
+        )?;
+        peer.set_field(
+            id,
+            "items",
+            "extra",
+            FieldValue::Int64(11),
+            ConflictPolicy::PreserveConflicts,
+            &seed.grant.key,
+            NOW + 1,
+        )?;
+    }
+    peer.sync_with(&relay, "peer", &seed.grant.key, NOW + 2)?;
+    match &seed.records {
+        crate::session::Records::Memory(e) => {
+            e.borrow_mut()
+                .sync_with(&relay, "test", &seed.grant.key, NOW + 3)?;
+        }
+        #[cfg(feature = "sqlite")]
+        _ => unreachable!(),
+    }
+    assert_eq!(seed.status()?.visible_conflicts, 2);
+    seed.lock();
+    let source = PolicySource::default();
+    source.refresh(policy(1)?)?;
+    let rules =
+        Governance::new(source.clone()).destination(1, logger(&Arc::new(Sink::default()))?)?;
+    let mut s = app.login_governed(credentials()?, rules)?;
+    assert_eq!(s.status()?.visible_conflicts, 1);
+    let (first, mut watch) = s.subscribe(s.query::<Item>().take(2).into_watch_plan()?)?;
+    assert!(matches!(first,WatchUpdate::Reset{rows,..} if rows.len()==1 && rows[0].id==A));
+    // B sorts between the visible rows and must never consume a page slot.
+    let plan = s
+        .query::<Item>()
+        .order_by_desc("priority")
+        .skip(1)
+        .take(1)
+        .into_watch_plan()?;
+    let (initial, mut window) = s.subscribe(plan)?;
+    assert!(matches!(initial,WatchUpdate::Reset{rows,..} if rows.is_empty()));
+    s.save(&item(C, user))?;
+    let fresh = s.query::<Item>().order_by_desc("priority").page(1, 1)?;
+    assert_eq!(fresh[0].id, A);
+    assert!(
+        matches!(s.poll(&mut window)?, Some(WatchUpdate::Delta{ordered_ids,upserts,..})
+        if ordered_ids==[fresh[0].id] && upserts.len()==1 && upserts[0].id==A)
+    );
+    s.soft_delete::<Item>(C)?;
+    assert!(
+        matches!(s.poll(&mut window)?,Some(WatchUpdate::Delta{removed_ids,ordered_ids,..})
+        if removed_ids==[A] && ordered_ids.is_empty())
+    );
+    assert_eq!(
+        s.query::<Item>()
+            .order_by_desc("priority")
+            .page(1, 1)?
+            .len(),
+        0
+    );
+    s.restore::<Item>(C)?;
+    assert!(
+        matches!(s.poll(&mut window)?,Some(WatchUpdate::Delta{ordered_ids,..}) if ordered_ids==[A])
+    );
+    // The other handle has coalesced all three mutations. Revocation wins.
+    let mut revoked = policy(2)?;
+    revoked.engine = PolicyEngine::new();
+    source.refresh(revoked)?;
+    let status = s.status()?;
+    assert_eq!(status.visible_conflicts, 0);
+    assert_eq!(status.audit_backlog, Metric::Unavailable);
+    assert_eq!(status.last_sync, Metric::Unavailable);
+    assert_eq!(status.pending_purges, Metric::Unavailable);
+    assert!(matches!(s.backlog(), Err(Error::Denied)));
+    assert!(matches!(s.poll(&mut watch)?,Some(WatchUpdate::Reset{rows,..}) if rows.is_empty()));
+    assert!(s.poll(&mut watch)?.is_none());
+    assert_eq!(s.query::<Item>().count()?, 0);
     Ok(())
 }

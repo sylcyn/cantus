@@ -6,3 +6,4 @@ pub mod hooks;
 pub mod query;
 pub mod search;
 pub mod unit_of_work;
+pub mod watch;

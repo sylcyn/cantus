@@ -2,6 +2,7 @@
 mod cli;
 mod commands;
 mod task;
+mod watch;
 
 use cantus::Cantus;
 use cli::{Failure, Request};

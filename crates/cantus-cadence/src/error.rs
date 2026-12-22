@@ -26,6 +26,8 @@ pub enum CadenceError {
     FieldTypeMismatch,
     /// Binary sync frame or operation payload was malformed.
     InvalidOperation,
+    /// A closure cannot become a detached query.
+    UnsupportedWatchPredicate,
     /// Chunk hash verification failed during attachment reassembly (tampering detected).
     BlobIntegrityFailed,
     /// Requested attachment chunk was missing from the blob store.
@@ -92,6 +94,7 @@ impl fmt::Display for CadenceError {
             Self::NotFound => f.write_str("record or chunk not found"),
             Self::MissingField(field) => write!(f, "missing required entity field '{field}'"),
             Self::FieldTypeMismatch => f.write_str("field type mismatch"),
+            Self::UnsupportedWatchPredicate => f.write_str("watch requires declarative predicates"),
             Self::InvalidOperation => f.write_str("malformed sync operation"),
             Self::BlobIntegrityFailed => f.write_str("blob chunk content hash mismatch"),
             Self::MissingBlobChunk(_) => f.write_str("missing attachment chunk"),

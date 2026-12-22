@@ -8,6 +8,8 @@ Use collection actions such as `tasks:read`, `tasks:create`, `tasks:update`, `ta
 
 Treat `Pending` as committed. Keep one dispatcher per workspace. Use `backlog`, `flush_audit(limit)` and `retry_audit(transaction_id)`. Capacity counts outstanding destinations. Each encrypted intent stays until its destination acknowledges it. Preserve destination IDs and resume persistent Score chains after restart. Delivery is at least once. Deduplicate on `event_id` at the destination. Check `attempt_failed()` separately for login and denial logging.
 
+Grant `workspace:status` on resource type `workspace` to inspect workspace metrics and run audit delivery. Without it, `status()` still counts visible conflicted fields. Check `last_sync` separately from current quarantine and purge counts. `more_pending` refers to the next pull. A policy revision triggers a watch reset even when no records changed.
+
 - **Keysig.** Use the [policy example](../../../crates/cantus-keysig/examples/dynamic_policy_gate.rs). The application enforces the decision before returning data or committing a mutation. Test a denial as well as an allowance.
 - **Score.** Use the [audit example](../../../crates/cantus-score/examples/audit_logging_and_retention.rs). Distinguish queue acceptance from durable delivery. Check flush errors and dropped counts where applicable. Keep a trusted external checkpoint if rollback detection is required.
 - **Echo.** Use the [restart example](../../../crates/cantus-echo/examples/full_stack_echo.rs) and [live tests](../../../crates/cantus-echo/tests/live_echo_suite.rs). Use a trusted server identity and scoped invite. Check partial progress and quarantine in the sync summary. The example shares a session and key between simulated devices.
