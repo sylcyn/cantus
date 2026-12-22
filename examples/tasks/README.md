@@ -94,3 +94,7 @@ printf '%s\n' "$password" | on "$laptop" sync 127.0.0.1:7443 "$pin"
 ## Governed writes
 
 Run `cargo test --locked -p cantus-tasks --test governed` for the [governed example](tests/governed.rs). It uses the same task model. A forbidden priority change cancels the accompanying trash operation. An allowed batch completes one task and archives another. The test host supplies a trusted policy and an in-memory Score destination. The CLI remains the personal profile.
+
+## Combined workflow
+
+Run `cargo test --locked -p cantus-tasks --test rehearsal` for the [combined workflow](tests/rehearsal.rs). Two devices sync through a relay under different mappings. An editor has one batch denied, crashes after another commits, then delivers its audit event once. A restricted viewer sees only the task assigned to them.

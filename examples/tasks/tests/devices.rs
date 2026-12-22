@@ -1,81 +1,14 @@
 //! Every CLI invocation owns a separate process and reopens its device database.
+#[path = "support/relay.rs"]
+mod relay;
 mod support;
 #[path = "../src/task.rs"]
 mod task;
-use cantus::{Cantus, Credentials, EchoTarget, Error, OctaveId, OpusId};
-use cantus_echo::{EchoConfig, EchoKeyBundle, EchoServer, RegistrationPolicy};
-use cantus_fermata::Argon2Params;
-use std::{
-    cell::Cell,
-    fs,
-    path::Path,
-    rc::Rc,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use cantus::{Cantus, Credentials, EchoTarget, Error};
+use cantus_echo::EchoServer;
+use relay::{directory, hex, now, setup, start, sync};
+use std::{cell::Cell, fs, rc::Rc};
 use support::{Result, Workspace};
-
-fn directory() -> Result<Workspace> {
-    let path = std::env::temp_dir().join(format!("devices-{}", cantus::new_record_id()?));
-    fs::create_dir(&path)?;
-    Ok(Workspace(path))
-}
-fn start(dir: &Path) -> Result<EchoServer> {
-    let path = dir.join("echo.keys");
-    let keys = EchoKeyBundle::load_or_create_sealed(
-        &path,
-        b"Synthetic!Server74",
-        Argon2Params::MIN_PRODUCTION,
-    )?;
-    let cfg = EchoConfig {
-        bind: "127.0.0.1:0".into(),
-        db_path: Some(dir.join("relay.sqlite")),
-        key_file: Some(path),
-        allow_plaintext_dev: false,
-        registration_policy: RegistrationPolicy::InviteOnly,
-        ..EchoConfig::default()
-    };
-    Ok(EchoServer::builder()
-        .with_config(&cfg)
-        .with_key_bundle(keys)
-        .with_argon2_params(Argon2Params::MIN_PRODUCTION)
-        .start()?)
-}
-fn now() -> Result<u64> {
-    Ok(SystemTime::now()
-        .duration_since(UNIX_EPOCH)?
-        .as_millis()
-        .try_into()?)
-}
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::new(), |mut s, b| {
-        use std::fmt::Write;
-        let _ = write!(s, "{b:02x}");
-        s
-    })
-}
-fn setup(server: &EchoServer, a: &Workspace, b: &Workspace) -> Result<String> {
-    server.clef().bootstrap_default_workspace(now()?)?;
-    let invite = server.issue_registration_invite(OpusId::DEFAULT, OctaveId::DEFAULT, 120_000)?;
-    let addr = server.local_addr().to_string();
-    let pin = hex(server.node_verifying_key().as_bytes());
-    let output = a.script(
-        &["connect", &addr, &pin, "--register"],
-        0,
-        &format!("{}\n", hex(&invite)),
-    )?;
-    assert!(!output.contains(&hex(&invite)));
-    b.run(&["connect", &addr, &pin], 0)?;
-    Ok(pin)
-}
-fn sync(client: &Workspace, addr: &str, pin: &str) -> Result<()> {
-    let out = client.run(&["sync", addr, pin], 0)?;
-    assert!(
-        out.contains("skipped=0 rejected=0 quarantined=0 retry_failures=0 more_pending=false"),
-        "{out}"
-    );
-    assert!(!out.contains("private"));
-    Ok(())
-}
 
 #[test]
 fn independent_devices() -> Result<()> {
