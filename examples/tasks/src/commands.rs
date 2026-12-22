@@ -10,6 +10,7 @@ pub(crate) enum Command {
     Complete(RecordId),
     Trash(RecordId),
     Restore(RecordId),
+    Delete(RecordId),
 }
 
 #[derive(Clone, Copy)]
@@ -43,6 +44,9 @@ pub(crate) fn execute(session: &mut Session<'_>, command: Command) -> Result<(),
         }
         Command::Restore(id) => {
             session.restore::<Task>(id)?;
+        }
+        Command::Delete(id) => {
+            session.shred::<Task>(id)?;
         }
     }
     Ok(())

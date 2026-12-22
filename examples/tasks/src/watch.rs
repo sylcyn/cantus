@@ -75,7 +75,7 @@ pub(crate) fn run(session: &mut Session<'_>) -> Result<(), Error> {
                     Ok(command) => commands::execute(session, command)?,
                     Err(_) => {
                         eprintln!(
-                            "Expected add NAME, complete ID, trash ID, restore ID, list, status, refresh or quit."
+                            "Expected add NAME, complete ID, trash ID, restore ID, delete ID, list, status, refresh or quit."
                         );
                     }
                 },

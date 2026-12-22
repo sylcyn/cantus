@@ -56,7 +56,30 @@ fn independent_devices() -> Result<()> {
             !status.contains(&id) && !status.contains("private") && !status.contains(first_text)
         );
     }
+    delete_reaches_the_other_device(&server, &pin, [&a, &b], &id)?;
     verify_expiry_and_revocation(&server, &a)?;
+    Ok(())
+}
+
+/// A late edit made elsewhere cannot bring a permanently deleted task back.
+fn delete_reaches_the_other_device(
+    server: &EchoServer,
+    pin: &str,
+    [a, b]: [&Workspace; 2],
+    id: &str,
+) -> Result<()> {
+    let addr = server.local_addr().to_string();
+    a.run(&["trash", id], 0)?;
+    a.run(&["delete", id], 0)?;
+    b.run(&["describe", id, "late edit"], 0)?;
+    for w in [a, b, a, b] {
+        sync(w, &addr, pin)?;
+    }
+    for w in [a, b] {
+        assert_eq!(w.run(&["list", "--all"], 0)?, "No tasks.");
+        assert_eq!(w.run(&["list", "--trash"], 0)?, "No tasks.");
+        assert!(w.run(&["status"], 0)?.contains("Pending purges: 0"));
+    }
     Ok(())
 }
 

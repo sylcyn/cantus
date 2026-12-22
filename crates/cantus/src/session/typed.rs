@@ -31,6 +31,7 @@ enum Change<'a, T> {
     Save(&'a T),
     Trash,
     Restore,
+    Shred,
 }
 
 impl<'a> Session<'a> {
@@ -80,6 +81,15 @@ impl<'a> Session<'a> {
         self.commit::<T>(id, &Change::Restore)
     }
 
+    /// Permanently delete a trashed entity. This cannot be undone.
+    ///
+    /// Active entities return [`Error::NotFound`], so trash first. Late edits from other
+    /// devices are dropped and the next sync asks the relay to purge its copies. Archives
+    /// made earlier keep theirs.
+    pub fn shred<T: CantusEntity>(&mut self, id: RecordId) -> Result<CommitReceipt, Error> {
+        self.commit::<T>(id, &Change::Shred)
+    }
+
     fn commit<T: CantusEntity>(
         &self,
         id: RecordId,
@@ -107,7 +117,7 @@ impl<'a> Session<'a> {
             Some(row)
                 if row.collection == T::COLLECTION
                     && !row.is_shredded()
-                    && row.is_trashed() == matches!(change, Change::Restore) => {}
+                    && row.is_trashed() == matches!(change, Change::Restore | Change::Shred) => {}
             None if matches!(change, Change::Save(_)) => {}
             _ => return Err(Error::NotFound),
         }
@@ -124,6 +134,7 @@ impl<'a> Session<'a> {
             }
             Change::Trash => work.soft_delete_entity::<T>(id),
             Change::Restore => work.restore_entity::<T>(id),
+            Change::Shred => work.shred_entity::<T>(id),
         };
         let summary = work.save_changes()?;
         Ok(CommitReceipt {

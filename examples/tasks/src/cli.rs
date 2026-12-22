@@ -28,6 +28,7 @@ pub(crate) const HELP: &str = "Usage: cantus-tasks [--workspace DIR] [--user NAM
   complete ID               Mark a task done
   trash ID                  Move a task to the trash
   restore ID                Restore a trashed task
+  delete ID                 Permanently delete a trashed task
 
 Pipe one password line on standard input. The directory defaults to the current directory.";
 
@@ -129,6 +130,7 @@ fn parse(args: &[String]) -> Result<Command, Failure> {
         ("list", [flag]) if flag == "--trash" => Command::List(View::Trash),
         ("complete", [value]) => Command::Complete(id(value)?),
         ("trash", [value]) => Command::Trash(id(value)?),
+        ("delete", [value]) => Command::Delete(id(value)?),
         ("restore", [value]) => Command::Restore(id(value)?),
         _ => return Err(Failure::Usage),
     })

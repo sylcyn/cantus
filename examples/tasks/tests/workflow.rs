@@ -50,6 +50,12 @@ fn offline_lifecycle() -> Result<()> {
     w.run(&["restore", &a], 0)?;
     assert_eq!(w.run(&["list"], 0)?, first);
     assert_eq!(w.run(&["list", "--trash"], 0)?, "No tasks.");
+    w.run(&["delete", &a], 3)?;
+    assert_eq!(w.run(&["list"], 0)?, first);
+    w.run(&["trash", &a], 0)?;
+    w.run(&["delete", &a], 0)?;
+    assert_eq!(w.run(&["list", "--trash"], 0)?, "No tasks.");
+    w.run(&["restore", &a], 3)?;
     Ok(())
 }
 
