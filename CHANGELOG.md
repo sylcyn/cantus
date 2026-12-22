@@ -12,6 +12,7 @@
 - Entities map logical fields to stored names. Queries can be watched, and trashed records can be permanently deleted.
 - Importing an older archive no longer restores permanently deleted records.
 - `cantus-echo serve` prints the full client pin.
+- The Score retention example registers its administrator signer before verifying the chain.
 - Session tokens, invites and login proofs no longer appear in debug output.
 
 Accounts cannot share records through the facade, governed sessions cannot sync, and Clef passkeys are not WebAuthn. See the [current limits](skills/cantus/SKILL.md#current-limits).

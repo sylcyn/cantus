@@ -11,7 +11,7 @@ Treat `Pending` as committed. Keep one dispatcher per workspace. Use `backlog`, 
 Grant `workspace:status` on resource type `workspace` to inspect workspace metrics and run audit delivery. Without it, `status()` still counts visible conflicted fields. Check `last_sync` separately from current quarantine and purge counts. `more_pending` refers to the next pull. A policy revision triggers a watch reset even when no records changed.
 
 - **Keysig.** Use the [policy example](../../../crates/cantus-keysig/examples/dynamic_policy_gate.rs). The application enforces the decision before returning data or committing a mutation. Test a denial as well as an allowance.
-- **Score.** Use the [audit example](../../../crates/cantus-score/examples/audit_logging_and_retention.rs). Distinguish queue acceptance from durable delivery. Check flush errors and dropped counts where applicable. Keep a trusted external checkpoint if rollback detection is required.
+- **Score.** Use the [audit example](../../../crates/cantus-score/examples/audit_logging_and_retention.rs). Register each additional trusted signer with `with_trusted_signer` before resuming or compacting a chain. Distinguish queue acceptance from durable delivery. Check flush errors and dropped counts where applicable. Keep a trusted external checkpoint if rollback detection is required.
 - **Echo on nightly.** Follow [Tasks devices](../../../examples/tasks/README.md#devices-and-sync) with `cantus/echo`. Call `replica()`, then `enroll` once with an invite and `login_remote` on every device. Use `login_offline` without a network. `sync` needs a remote login. Repeat it while `more_pending` is true. Pin the full server key and refuse a changed one. Keys are personal, so give each account its own Octave. Governed sessions cannot sync. Move records into a governed workspace with an archive, as the [combined workflow](../../../examples/tasks/tests/rehearsal.rs) does. Policy limits the governed session only. The store underneath still holds every record.
 - **Echo in 1.4.** Use the [restart example](../../../crates/cantus-echo/examples/full_stack_echo.rs) and [live tests](../../../crates/cantus-echo/tests/live_echo_suite.rs). Use a trusted server identity and scoped invite. Check partial progress and quarantine in the sync summary. The example shares a session and key between simulated devices.
 
@@ -26,6 +26,7 @@ cargo test --locked -p cantus-tasks --test rehearsal
 cargo test --locked -p cantus --all-features --lib
 cargo test --locked -p cantus-keysig --test policy_suite
 cargo test --locked -p cantus-score --features sqlite --test audit_suite
+cargo run --locked -p cantus-score --example audit_logging_and_retention
 cargo run --locked -p cantus-echo --example full_stack_echo
 ~~~
 

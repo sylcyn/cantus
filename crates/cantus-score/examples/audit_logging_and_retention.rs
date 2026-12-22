@@ -29,6 +29,8 @@ fn main() -> Result<(), ScoreError> {
     // 1. Configure fluent async multi-sink encrypted pipeline + tiered retention.
     let logger = Arc::new(
         ScoreLogger::builder(opus, octave, authority_kp)
+            // Compaction verifies every entry, including the administrator's.
+            .with_trusted_signer(admin_kp.verifying_key())
             .minimum_severity(AuditSeverity::Info)
             .encrypted_with(EpochKey::from_bytes(
                 audit_key.key_id(),
@@ -71,6 +73,8 @@ fn main() -> Result<(), ScoreError> {
 
     // 3. Compact at day 56: entries older than 30 days move to immutable weekly cold bundles.
     let report = logger.compact_and_prune(hot.as_ref(), &cold, 56 * DAY_MS)?;
+    assert_eq!(report.bundled_entries, 2);
+    assert_eq!(hot.list_entries(opus, octave)?.len(), 1);
     println!(
         "Retention compacted {} entries into {} cold bundle(s); {} active hot entry remaining.",
         report.bundled_entries,

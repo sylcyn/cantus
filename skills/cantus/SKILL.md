@@ -16,7 +16,7 @@ Default to `auto`. Select the smallest set of modes that produces the requested 
 | `start` | Project setup, store selection, provisioning | [Setup](references/start.md) |
 | `identity` | Login, app grants, shared local identity | [Setup](references/start.md) |
 | `data` | Typed fields, queries, batches, concurrent edits | [Data](references/data.md) |
-| `recovery` | Archives, restore, recovery material | [Data](references/data.md) |
+| `recovery` | Backups, archives, restore, recovery material | [Data](references/data.md) |
 | `access` | Enforcing Keysig decisions | [Access and sync](references/access-sync.md) |
 | `audit` | Recording and delivering Score events | [Access and sync](references/access-sync.md) |
 | `sync` | Connecting to Echo and reconciling replicas | [Access and sync](references/access-sync.md) |
@@ -24,7 +24,7 @@ Default to `auto`. Select the smallest set of modes that produces the requested 
 
 An explicit mode directs the current request. Keep that focus until the task changes or the user selects another mode. `auto` resumes inference. Reconsider routing on each follow-up. With no task, ask what to build. If the goal changes to planning or assessment, follow [Maestro](../maestro/SKILL.md) and pause edits. “Log changes” means Cantus audit. “Assess log delivery” means Maestro audit.
 
-For an offline task, start with setup and then data. Add sync only on request. After a review, implement only the approved change. A new review switches back to Maestro. If slash commands are unavailable, open this file and use the same mode names in plain language.
+For an offline task, start with setup and then data. Add sync only on request. After `/cantus ffi`, `/cantus auto` releases that focus. A backup request selects recovery. After a review, implement only the approved change. A new review switches back to Maestro. If slash commands are unavailable, open this file and use the same mode names in plain language.
 
 ## Current limits
 
