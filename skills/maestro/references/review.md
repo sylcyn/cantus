@@ -15,4 +15,12 @@ For mapped entities, compare scans, indexed filters and watched pages with a mis
 
 Use the consuming project's own checks first. For the library itself, select relevant [verification commands](../../../README.md#verify). A passing library test alone cannot establish app behavior. Record checks skipped and why. Keep synthetic fixtures separate from user stores.
 
+Trace the [combined workflow](../../../examples/tasks/tests/rehearsal.rs) across both mappings, reconnect, denial, interrupted delivery, lock and the restricted view. With verification in scope, run the rehearsal from a disposable checkout. Expect a single delivery after restart and no hidden rows for the viewer. For a strictly read-only request inspect existing results instead.
+
+~~~sh
+cargo test --locked -p cantus-tasks --test rehearsal
+~~~
+
+For release review, identify one clean commit and use the [target matrix](../../../docs/architecture.md#targets-and-build-profiles). Record the actual binary version and hash. Separate experimental Node evidence from browser support.
+
 Number findings from most to least severe. Report each important result as **met**, **gap**, **blocked** or **unverified**. Include the expected outcome, observed evidence, impact and next check. Highlight decisions that change the release recommendation. Avoid numerical security scores and independent audit claims.

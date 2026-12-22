@@ -24,6 +24,8 @@ Default to `auto`. Select the smallest set of modes that produces the requested 
 
 An explicit mode directs the current request. Keep that focus until the task changes or the user selects another mode. `auto` resumes inference. Reconsider routing on each follow-up. With no task, ask what to build. If the goal changes to planning or assessment, follow [Maestro](../maestro/SKILL.md) and pause edits. “Log changes” means Cantus audit. “Assess log delivery” means Maestro audit.
 
+For an offline task, start with setup and then data. Add sync only on request. After a review, implement only the approved change. A new review switches back to Maestro. If slash commands are unavailable, open this file and use the same mode names in plain language.
+
 ## Current limits
 
 Tell the user before building if the request needs one of these. Offer the nearest supported option.
@@ -42,6 +44,7 @@ From the Cantus checkout, run the check in the reference you opened. Use synthet
 
 ~~~sh
 cargo test --locked -p cantus-ffi --lib
+cargo build --release --locked -p cantus-ffi --target wasm32-unknown-unknown
 ~~~
 
-Report what changed, evidence of success and anything untested. Keep secrets out of output. Never ship `fast-test-kdf` builds.
+Expect ABI 2. The experimental WebAssembly build needs host randomness and supports in-memory operations. A successful build alone cannot verify a host. Report what changed, evidence of success and anything untested. Keep secrets out of output. Never ship `fast-test-kdf` builds.

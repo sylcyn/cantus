@@ -2,7 +2,9 @@
 
 | To | Read |
 | --- | --- |
-| Build, modify or integrate a Cantus application | [/cantus](skills/cantus/SKILL.md) |
-| Plan, review or assess a Cantus application | [/maestro](skills/maestro/SKILL.md) |
+| Build or change an app, such as saving tasks offline | [/cantus](skills/cantus/SKILL.md) |
+| Plan an upgrade or review an app without editing it | [/maestro](skills/maestro/SKILL.md) |
+| Add audit logging to a write | [/cantus audit](skills/cantus/SKILL.md) |
+| Check whether audit delivery survived a restart | [/maestro audit](skills/maestro/SKILL.md) |
 
 Start with the requested outcome. Use automatic mode unless a mode is specified. If slash commands are unavailable, open the linked file directly. Load only the references needed for the current task.

@@ -8,10 +8,15 @@ For a single-user app on nightly, start with the [local facade](../../../crates/
 cargo run --locked -p cantus --example local_workspace
 ~~~
 
+For a shared identity on nightly, use `cantus/ipc` and [the scoped broker test](../../../crates/cantus/tests/ipc.rs). Pass an app descriptor and trusted authority to `replica.attach_ipc`. A sibling descriptor must fail and a locked broker must stop access.
+
+~~~sh
+cargo test --locked -p cantus --features ipc --test ipc
+~~~
+
 For direct crate use or 1.4, choose the identity boundary before configuring storage. Check [Clef features](../../../crates/cantus-clef/Cargo.toml) in the selected checkout.
 
 - **One app.** Follow the memory or SQLite path in the [Clef harness](../../../crates/cantus-clef/tests/multi_app_harness.rs). Keep registration separate from login. Reopen the same store with the same identity material. The harness uses weak test-only `FAST_ARGON2` settings. Never copy them. Prefer the facade for a persistent app, since it also stores the wrapped keys.
-- **Several local apps on nightly.** Enable `cantus/ipc`, call `replica()` and `attach_ipc` with that app's descriptor and the trusted authority key. See the [facade test](../../../crates/cantus/tests/ipc.rs). Every operation asks the broker again, so a lock stops open sessions.
 - **Several local apps with Clef.** Follow the [IPC example](../../../crates/cantus-clef/examples/mode2_multi_app_ipc.rs). Give each app its own scoped descriptor. Keep the controller with the broker owner. Unsandboxed processes under the same OS account share a trust boundary.
 - **Remote identity.** Follow [Echo setup](../../../README.md#sync-with-echo). Local sign-in alone does not establish a remote session.
 

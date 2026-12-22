@@ -15,6 +15,8 @@ Grant `workspace:status` on resource type `workspace` to inspect workspace metri
 - **Echo on nightly.** Follow [Tasks devices](../../../examples/tasks/README.md#devices-and-sync) with `cantus/echo`. Call `replica()`, then `enroll` once with an invite and `login_remote` on every device. Use `login_offline` without a network. `sync` needs a remote login. Repeat it while `more_pending` is true. Pin the full server key and refuse a changed one. Keys are personal, so give each account its own Octave. Governed sessions cannot sync. Move records into a governed workspace with an archive, as the [combined workflow](../../../examples/tasks/tests/rehearsal.rs) does. Policy limits the governed session only. The store underneath still holds every record.
 - **Echo in 1.4.** Use the [restart example](../../../crates/cantus-echo/examples/full_stack_echo.rs) and [live tests](../../../crates/cantus-echo/tests/live_echo_suite.rs). Use a trusted server identity and scoped invite. Check partial progress and quarantine in the sync summary. The example shares a session and key between simulated devices.
 
+For delivery, follow the [interrupted editor](../../../examples/tasks/tests/rehearsal.rs). Commit the permitted batch, restart before delivery, flush and check that a second flush has nothing left. A successful queue insertion alone cannot prove delivery.
+
 Run the matching check. Echo needs local TCP.
 
 ~~~sh

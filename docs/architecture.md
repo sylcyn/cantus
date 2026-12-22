@@ -179,12 +179,20 @@ Clef, Cadence, Echo and Score each start with one component-scoped SQLite migrat
 
 ### Targets and build profiles
 
+| Nightly profile | Supported scope | Verification boundary |
+| --- | --- | --- |
+| `cantus` / `sqlite` | Personal memory or persistent workspace, local account recovery | Fresh installs and same-build restarts |
+| `echo` / `ipc` | Personal sync or shared local identity, both enable SQLite | Independent devices for one account or separate scoped apps |
+| `governance` | Local policy, transactions and audit delivery | No governed sync, archives or permanent deletion |
+| Native FFI | C ABI 2 on Windows and Linux x86-64 | Component APIs only |
+| Experimental WebAssembly FFI | In-memory subset with a host RNG | Node smoke test only |
+
 Windows x86-64 and Linux x86-64 are the native verification targets. Use `cargo build --release --locked -p cantus-echo -p cantus-ffi` for default native artefacts. Record the commit, compiler, features and SHA-256 of each binary. Verify that the FFI version string has no `[fast-test-kdf]` marker. All-feature builds are for testing only. `cantus-ffi/os-mlock` requests page locking for Rust secret buffers. OS limits apply and caller buffers are excluded.
 
 For release verification, run the [default and all-feature suites](../README.md#verify), then exercise the optional APIs with optimized code and the production FFI settings. Confirm `production_ffi_rejects_fast_test_kdf_and_null_out_pointers` passes in both the default and optimized runs.
 
 ```sh
-cargo test --release --locked --workspace --features "cantus-clef/federation,cantus-fermata/stream,cantus-score/sqlite,cantus-ffi/os-mlock" --no-fail-fast
+cargo test --release --locked --workspace --features "cantus/echo,cantus/ipc,cantus/governance,cantus-clef/federation,cantus-fermata/stream,cantus-score/sqlite,cantus-ffi/os-mlock" --no-fail-fast
 ```
 
 - Fermata exposes `StreamSession` by default. The reserved `stream` flag has no effect. The Vault reader rejects Stream messages.

@@ -22,4 +22,6 @@ Start with one executable workflow. For each milestone state the prerequisite, u
 
 For example, a persistence milestone passes when a second process reopens the same task and failed login leaves the store unchanged. Identify the first test that can demonstrate it.
 
+For a concrete acceptance test, read [Tasks recovery](../../../examples/tasks/tests/devices.rs). A fresh target must restore visible content and preserve deletion markers. Plan a separate test for account recovery. State which combinations are untested.
+
 If asked to maintain a plan, retain existing decisions and record the app goal, version, enabled features, current milestone, acceptance evidence and unresolved choices. Keep credentials and real user records out of the plan.

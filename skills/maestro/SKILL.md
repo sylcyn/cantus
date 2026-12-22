@@ -24,4 +24,6 @@ Default to `auto`. Infer the decision from the current request. For a new app, s
 
 Prefer an explicit mode for this task. `auto` restores inference. Re-evaluate when the goal changes. For a mixed request, sequence only the relevant checks and reuse evidence. For example, “plan a schema change and check older clients” combines `plan` and `compatibility`. When the user asks to implement a change, switch to [Cantus](../cantus/SKILL.md) for that work. Never infer permission to fix findings from a request to assess them.
 
+If slash commands are unavailable, open this file directly. For an upgrade, plan first and then check compatibility against named reader and store versions. For “Are we on track?” stay in health mode. A missing measurement is unverified. For “Check audit delivery” inspect restart and acknowledgement evidence. To add logging switch to [Cantus](../cantus/SKILL.md).
+
 Return the decision first, then the evidence, open questions and smallest useful next step. Separate observations from recommendations. Mark unavailable evidence as unverified.
