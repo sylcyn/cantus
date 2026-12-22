@@ -1,8 +1,8 @@
-# Cantus Architecture Blueprint (`syl-cantus-rs`)
+# Cantus Architecture Blueprint (`cantus`)
 
 Cantus provides local-first identity, encryption, policy, audit and sync. Clients encrypt record contents before syncing. Echo holds service keys and authentication state and sees routing metadata, including workspace, device and record identifiers, timestamps, sizes, sequence numbers and shred flags.
 
-**Primary Repository:** `syl-cantus-rs` (Rust Cargo Workspace)  
+**Primary Repository:** `cantus` (Rust Cargo Workspace)
 **Package Prefix:** `cantus-*` (Rust)
 
 ---
@@ -41,10 +41,10 @@ Universal concepts stay grounded (`User`, `Group`), while structural boundaries 
 
 ## 3. Workspace Layout & Crate Architecture
 
-All core libraries live in **one Cargo Workspace monorepo** (`syl-cantus-rs`) to guarantee atomic protocol evolution, a single `Cargo.lock`, unified `cargo-deny` auditing (`0` duplicate crate versions), and one FFI cross-compilation pipeline. Future products live in their own repositories and consume only the crates/packages they need.
+All core libraries live in **one Cargo Workspace monorepo** (`cantus`) to guarantee atomic protocol evolution, a single `Cargo.lock`, unified `cargo-deny` auditing (`0` duplicate crate versions), and one FFI cross-compilation pipeline. Future products live in their own repositories and consume only the crates/packages they need.
 
 ```text
-syl-cantus-rs/
+cantus/
 ├── Cargo.toml                  # Workspace root & shared dependency versions
 ├── deny.toml                   # Strict dependency & license budget gate (Apache-2.0)
 └── crates/

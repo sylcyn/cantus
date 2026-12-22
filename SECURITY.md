@@ -2,7 +2,7 @@
 
 ## Report privately
 
-[Report a vulnerability to the maintainers](https://github.com/sylcyn/syl-cantus-rs/security/advisories/new) through GitHub private vulnerability reporting. Please keep sensitive details out of public issues, pull requests and discussions.
+[Report a vulnerability to the maintainers](https://github.com/sylcyn/cantus/security/advisories/new) through GitHub private vulnerability reporting. Please keep sensitive details out of public issues, pull requests and discussions.
 
 Include the affected commit or version, operating system, crate and enabled features, expected behaviour, observed behaviour and impact. Use synthetic examples. Remove passwords, keys, recovery material, tokens and personal data from any evidence.
 
