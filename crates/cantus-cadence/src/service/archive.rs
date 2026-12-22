@@ -359,7 +359,18 @@ pub(crate) fn import_octave_archive<S: CadenceStore>(
 
     let mut merged_states = Vec::with_capacity(imported_records.len());
     let mut purges = Vec::new();
+    // A shred is permanent. An older archive must not restore its ops, nor purge the shred op
+    // itself while it may still be waiting for the relay.
+    let mut already_shredded = BTreeSet::new();
     for mut incoming in imported_records {
+        if engine
+            .store()
+            .get_record_snapshot(incoming.record_id)?
+            .is_some_and(|row| row.shredded)
+        {
+            already_shredded.insert(incoming.record_id);
+            continue;
+        }
         incoming.opus_id = engine.opus_id();
         incoming.octave_id = engine.octave_id();
         let final_state = match engine.get_record(incoming.record_id, target_epoch_key)? {
@@ -372,6 +383,7 @@ pub(crate) fn import_octave_archive<S: CadenceStore>(
         merged_states.push(final_state);
     }
 
+    imported_ops.retain(|op| !already_shredded.contains(&op.record_id));
     let mut re_sealed_ops = Vec::with_capacity(imported_ops.len());
     for mut op in imported_ops {
         op.opus_id = engine.opus_id();
