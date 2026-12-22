@@ -2035,15 +2035,18 @@ fn serve_refuses_a_persistent_database_without_a_key_file() -> Result<(), EchoEr
         .stderr(Stdio::null())
         .spawn()
         .map_err(io_err)?;
-    let mut line = String::new();
-    let read = child
-        .stdout
-        .take()
-        .map(|out| BufReader::new(out).read_line(&mut line));
+    let (mut line, mut pin) = (String::new(), String::new());
+    let read = child.stdout.take().map(|out| {
+        let mut out = BufReader::new(out);
+        out.read_line(&mut line)?;
+        out.read_line(&mut pin)
+    });
     let _ = child.kill();
     let _ = child.wait();
     read.transpose().map_err(io_err)?;
     assert!(line.contains("listening on"), "unexpected output: {line}");
+    let pin = pin.trim_end().strip_prefix("client pin: ").unwrap_or("");
+    assert!(pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()));
     Ok(())
 }
 
