@@ -5,11 +5,11 @@ description: Build or change a Rust application using Cantus. Use for setup, ide
 
 # Cantus
 
-Use `/cantus [mode] <task>` or describe the change in plain language. Check the app's resolved Cantus version and enabled features against the [workspace](../../Cargo.toml). The 1.4 preview uses individual crates. Nightly adds the local facade. Assume fresh stores between development versions unless the maintainer specifies a compatibility target.
+Use `/cantus [mode] <task>` or describe the change in plain language. Check the app's resolved Cantus version and enabled features against the [workspace](../../Cargo.toml). The 1.4 preview uses individual crates. Nightly adds the [facade](../../crates/cantus/Cargo.toml), which has its own version. Assume fresh stores between development versions unless the maintainer specifies a compatibility target.
 
 ## Choose the next step
 
-Default to `auto`. Select the smallest set of modes that produces the requested outcome. Start with the first dependency and open the next reference only when needed. Reuse a loaded reference across modes. For example, “persist shared notes offline and sync later” starts with `start`, then `data`, then `sync`.
+Default to `auto`. Select the smallest set of modes that produces the requested outcome. Start with the first dependency and open the next reference only when needed. Reuse a loaded reference across modes. For example, “persist notes offline and sync them between my devices later” starts with `start`, then `data`, then `sync`.
 
 | Mode | Use for | Read |
 | --- | --- | --- |
@@ -24,9 +24,20 @@ Default to `auto`. Select the smallest set of modes that produces the requested 
 
 An explicit mode directs the current request. Keep that focus until the task changes or the user selects another mode. `auto` resumes inference. Reconsider routing on each follow-up. With no task, ask what to build. If the goal changes to planning or assessment, follow [Maestro](../maestro/SKILL.md) and pause edits. “Log changes” means Cantus audit. “Assess log delivery” means Maestro audit.
 
+## Current limits
+
+Tell the user before building if the request needs one of these. Offer the nearest supported option.
+
+- **Shared workspaces.** The facade seals records under a key personal to one account. Two accounts cannot share records through it.
+- **Passkeys.** Clef passkeys are not WebAuthn. Windows Hello, browsers and security keys cannot sign in.
+- **Groups and roles.** Governed sessions assert only the local user. The host must resolve “finance users” to user IDs in the policy.
+- **Governed sync.** Governed sessions cannot sync, back up or permanently delete. Policy limits that session, not the store beneath it.
+- **Untrusted members.** Changes are not signed by their author. Sync only with devices and relays the user trusts.
+- **Scheduling.** Backups, sync and audit delivery run only when the app calls them.
+
 ## Verify
 
-Run the relevant check from the Cantus checkout with synthetic data and verify the outcome in the consuming app when available. For `ffi`, check [target support](../../docs/architecture.md#targets-and-build-profiles), compare the ABI before other calls and respect handle and buffer ownership.
+From the Cantus checkout, run the check in the reference you opened. Use synthetic data and verify the outcome in the consuming app when available. For `ffi`, run the command below, check [target support](../../docs/architecture.md#targets-and-build-profiles), compare the ABI before other calls and respect handle and buffer ownership.
 
 ~~~sh
 cargo test --locked -p cantus-ffi --lib

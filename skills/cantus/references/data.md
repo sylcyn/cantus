@@ -4,7 +4,7 @@ Start with the closest working example in the selected checkout.
 
 | Task | Read |
 | --- | --- |
-| Save, query, complete or trash typed records on nightly | [Tasks commands](../../../examples/tasks/src/commands.rs) and [field mapping](../../../examples/tasks/src/task.rs) |
+| Save, query, trash or permanently delete typed records on nightly | [Tasks commands](../../../examples/tasks/src/commands.rs) and [field mapping](../../../examples/tasks/src/task.rs) |
 | Keep an ordered page current on nightly | [Tasks watch](../../../examples/tasks/src/watch.rs) and [governed changes](../../../examples/tasks/tests/governed.rs) |
 | Map fields, query, index or batch edits | [Typed entities](../../../crates/cantus-cadence/examples/typed_entities_and_queries.rs) |
 | Preserve simultaneous text edits | [Offline notes](../../../crates/cantus-cadence/examples/offline_collab_notes.rs) |
@@ -23,6 +23,8 @@ cargo test --locked -p cantus-cadence --features sqlite --test entity_and_query_
 ~~~
 
 On nightly, use `session.backup`, `Cantus::restore_into_empty` and `session.import_backup` with a separate `Protection` passphrase. Restore creates a new local identity. To reach an Echo account, connect a fresh store and import the archive there. The [device test](../../../examples/tasks/tests/devices.rs) covers all three.
+
+Permanent deletion takes two steps, `soft_delete` then `shred`. Archives made earlier still contain the record.
 
 For recovery, distinguish restoring an archive from recovering an identity. Confirm who holds the recovery material without requesting its contents. Exercise a synthetic round trip first.
 

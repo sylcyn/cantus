@@ -1,5 +1,5 @@
 //! RFC 9807 `OPAQUE` password authentication (`Ristretto255-OPRF + Argon2id + 3DH`) and
-//! Passkey (`WebAuthn + PRF`) credentials.
+//! Passkey credentials with optional PRF unlock.
 //!
 //! Plaintext passwords never cross the wire, never exist in server memory, and persisted database
 //! rows contain **zero** offline-testable password verifiers without the server's separate

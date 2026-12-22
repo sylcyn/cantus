@@ -151,7 +151,7 @@ pub enum EchoRequest {
         /// Optional single-use admin-issued registration invite token (consumed atomically on commit).
         invite_token: Option<[u8; 32]>,
     },
-    /// Registers a WebAuthn / Passkey public credential (and optional PRF-wrapped UMK), requiring
+    /// Registers a Passkey public credential (and optional PRF-wrapped UMK), requiring
     /// a valid, non-revoked [`IdentityToken`] proving ownership of `passkey.user_id`.
     RegisterPasskey {
         /// Authenticated caller session token whose `user_id` must match `passkey.user_id`.

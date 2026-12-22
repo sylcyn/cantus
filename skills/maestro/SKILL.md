@@ -9,7 +9,7 @@ Use `/maestro [mode] <task>` or state the decision in plain language. Start read
 
 ## Choose the next step
 
-Default to `auto`. Infer the decision from the current request. For a new app, start with `plan`. For “are we on track?”, compare the current milestone with evidence in `health`. If the goal is unclear, ask which outcome matters.
+Default to `auto`. Infer the decision from the current request. For a new app, start with `plan`. For “are we on track?”, compare the current milestone with evidence in `health`. If there is no task or the goal is unclear, ask which outcome matters. Use `audit` for security questions. Check a plan against the [current limits](../cantus/SKILL.md#current-limits).
 
 | Mode | Decision | Read |
 | --- | --- | --- |

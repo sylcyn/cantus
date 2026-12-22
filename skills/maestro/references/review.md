@@ -15,4 +15,4 @@ For mapped entities, compare scans, indexed filters and watched pages with a mis
 
 Use the consuming project's own checks first. For the library itself, select relevant [verification commands](../../../README.md#verify). A passing library test alone cannot establish app behavior. Record checks skipped and why. Keep synthetic fixtures separate from user stores.
 
-Report each important result as **met**, **gap**, **blocked** or **unverified**. Include the expected outcome, observed evidence, impact and next check. Highlight decisions that change the release recommendation. Avoid numerical security scores and independent audit claims.
+Number findings from most to least severe. Report each important result as **met**, **gap**, **blocked** or **unverified**. Include the expected outcome, observed evidence, impact and next check. Highlight decisions that change the release recommendation. Avoid numerical security scores and independent audit claims.

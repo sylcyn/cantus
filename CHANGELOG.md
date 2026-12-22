@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.5.0 — Unreleased
+
+**Fresh installs only.** Stores from 1.4 and earlier nightly builds are not supported.
+
+- The new `cantus` crate wires identity, records, recovery and sync together for one account. Add `echo` for independent devices, `ipc` for a shared local identity and `governance` for policy and audit delivery.
+- [Tasks](examples/tasks/README.md) is a working reference application.
+- Entities map logical fields to stored names. Queries can be watched, and trashed records can be permanently deleted.
+- Importing an older archive no longer restores permanently deleted records.
+- `cantus-echo serve` prints the full client pin.
+- Session tokens, invites and login proofs no longer appear in debug output.
+
+Accounts cannot share records through the facade, governed sessions cannot sync, and Clef passkeys are not WebAuthn. See the [current limits](skills/cantus/SKILL.md#current-limits).
+
 ## 1.4.0 — Research preview
 
 **Fresh installs only.** There is no upgrade path from 1.3 or earlier nightly builds. Start with a new database, configuration and key files. Use matching clients and relay.

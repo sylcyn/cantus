@@ -14,7 +14,7 @@ Trace one action, such as editing a task offline and reconnecting. For each boun
 | Access | Where does the application enforce Keysig decisions? What happens when policy is stale? |
 | Audit | Which actions require durable delivery? Who retains the independent checkpoint? |
 
-Skip unused integrations. Record missing assumptions that change the design. Check the [review boundaries](../../../docs/architecture.md#review-boundaries) before promising behavior.
+A local workspace cannot connect to Echo in place. Plan for a fresh connected store and an archive import. Skip unused integrations. Record missing assumptions that change the design. Check the [review boundaries](../../../docs/architecture.md#review-boundaries) before promising behavior.
 
 ## Plan
 

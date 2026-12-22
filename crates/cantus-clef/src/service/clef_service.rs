@@ -1651,7 +1651,7 @@ impl<S: ClefStore> ClefService<S> {
         Ok(code.keyed_digest(&key, &ctx))
     }
 
-    /// Registers a WebAuthn / Passkey credential locally (Mode 1 embedded calls).
+    /// Registers a Passkey credential locally (Mode 1 embedded calls).
     ///
     /// Rejects empty or duplicate `credential_id` values with [`ClefError::PasskeyInvalid`] or
     /// [`ClefError::AlreadyExists`] so existing passkeys cannot be silently overwritten.
@@ -1666,7 +1666,7 @@ impl<S: ClefStore> ClefService<S> {
         self.store.save_passkey(passkey)
     }
 
-    /// Registers a WebAuthn / Passkey credential strictly after verifying that `session_token` is
+    /// Registers a Passkey credential strictly after verifying that `session_token` is
     /// a valid, non-revoked session belonging to `passkey.user_id`.
     ///
     /// Rejects duplicate `credential_id` values with [`ClefError::AlreadyExists`].
