@@ -10,4 +10,4 @@ Include the affected commit or version, operating system, crate and enabled feat
 
 Cantus is an unaudited research preview. Do not deploy it in production. The repository maintainer reviews reports against the current `nightly` branch, coordinates fixes and retesting privately, and agrees disclosure timing with the reporter. There is no guaranteed response time or backport commitment for older previews.
 
-The 1.4.0 preview targets fresh installations on Windows and Linux. WebAssembly is experimental. Please identify whether a report concerns embedded use, shared local IPC, LAN sync, an Echo deployment or an FFI host. See the [trust boundaries and release scope](docs/architecture.md#7-installing-the-140-preview).
+The 0.1.0 development build targets fresh installations on Windows and Linux. WebAssembly is experimental. Please identify whether a report concerns embedded use, shared local IPC, LAN sync, an Echo deployment or an FFI host. See the [trust boundaries and release scope](docs/architecture.md#7-starting-a-fresh-workspace).

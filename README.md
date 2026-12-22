@@ -2,8 +2,8 @@
 
 Rust libraries for local-first applications with shared identity, encrypted records, offline collaboration and optional self-hosted sync.
 
-**[1.4.0 research preview](CHANGELOG.md) · Fresh installs only · C ABI 2**
-Use a new database and key files. Earlier previews are incompatible. See the [installation and compatibility notes](docs/architecture.md#7-installing-the-140-preview). Contributions are currently closed.
+**[0.1.0 in development](CHANGELOG.md) · Fresh installs only · C ABI 2**
+Start each independent run with a fresh database and keys. Use matching commits across devices. See the [installation and compatibility notes](docs/architecture.md#7-starting-a-fresh-workspace). Contributions are currently closed.
 
 > [!WARNING]
 > Cantus has not undergone an independent security audit. Do not use it for production deployments or verification of untrusted code. [Report security issues privately](SECURITY.md).

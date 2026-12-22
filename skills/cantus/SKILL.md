@@ -5,7 +5,7 @@ description: Build or change a Rust application using Cantus. Use for setup, ide
 
 # Cantus
 
-Use `/cantus [mode] <task>` or describe the change in plain language. Check the app's resolved Cantus version and enabled features against the [workspace](../../Cargo.toml). The 1.4 preview uses individual crates. Nightly adds the [facade](../../crates/cantus/Cargo.toml), which has its own version. Assume fresh stores between development versions unless the maintainer specifies a compatibility target.
+Use `/cantus [mode] <task>` or describe the change in plain language. Check the app's resolved Cantus version and enabled features against the [workspace](../../Cargo.toml). The [facade](../../crates/cantus/Cargo.toml) and components share version `0.1.0`. Match commits and start each independent run with fresh stores.
 
 ## Choose the next step
 

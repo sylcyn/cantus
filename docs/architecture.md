@@ -139,24 +139,26 @@ Core state machines (`cantus-tonic`, `cantus-fermata`, `cantus-clef`, `cantus-ke
 
 ---
 
-## 6. Release & Hardening Milestones
+## 6. Development history
+
+The numbers below identify past milestones. All current packages use `0.1.0` during development. Identify a build by its commit.
 
 1. **v0.1 – v0.4 (Completed):** Core workspace (`cantus-tonic`, `cantus-fermata`, `cantus-clef`, `cantus-keysig`, `cantus-cadence`), pure-Rust migrations, unified `cantus-ffi` C-ABI binary, and bindings for `.NET`, Python, Go, Java, and TypeScript (since withdrawn from the repository until their design is settled).
 2. **v1.0 – v1.1 (Completed):** `cantus-fermata::channel` Noise transport, `Stream` (`0x02`) Hybrid PQ ratcheting sessions, live `cantus-echo` TCP server/client + `WatchOctave`, `lan-p2p` blinded discovery & sync, Mode 2 cross-process OS IPC, `federation` (OIDC/SAML/SCIM), and live WASM TypeScript SDK.
 3. **v1.2 – v1.3 (Completed):** Typed `cantus_entity!` collections, fluent queries, `UnitOfWork`, full-text search, `OctaveArchive` + `GfsRetentionPolicy`, `cantus-score` tamper-evident audit logging, Apache-2.0 licensing, and standalone CLI examples.
-4. **v1.4 Security & Architecture Hardening (Current `nightly`):**
+4. **v1.4 Security & Architecture Hardening:**
    * `cantus-cadence` Epoch Keyring (`add_historical_key` / `rekey_local_snapshots`) for seamless key-rotation sync & mixed-epoch queries, hierarchical Myers LCS diffing (`char -> line -> word`) for `[collab]` saves, persistent out-of-order `TextCrdt` pending queues, per-Octave durable remote op quarantine (`1,024` entries, at most `512` unauthenticated and evictable) holding cursors on `QuarantineFull`, retired-key remote writes quarantined (evictably) as `RetiredKeyWrite`, permanent rejection (`rejected_ops`) only of ops that fail authentication or cannot be decoded, non-blocking retry diagnostics, atomic shred quarantine purge + exponential-backoff blind-relay purges (`PRAGMA secure_delete = ON` verified fail-closed), keyed `OpId`s with v1 snapshot/op backward compatibility, atomic `UnitOfWork` rollback preservation, and causal `PreserveConflicts` ancestry.
    * `OPAQUE` modeled on RFC 9807 over `BLAKE3` (`Ristretto255-OPRF + Argon2id + 3DH` mutual `session_key`, OWASP 19 MiB `MIN_PRODUCTION` KDF floor across both raw `cantus-fermata` and `cantus-clef`, `XChaCha20-Poly1305`-sealed server login challenges with indexed expiry purge, per-`(user, client_tag)` eviction, and fail-closed global cap, work-matched stored fake-KE2 anti-enumeration, and multi-bucket fail-closed peer/user/account rate limiting + login-begin budgets) across `cantus-fermata`, `cantus-clef` (SQLite baseline `v1`, fail-closed `PRAGMA secure_delete = ON`), and `cantus-echo` (`EchoKeyBundle` v2).
    * Hardened `Stream` (`0x02`) with per-message `Ed25519` sender signatures, unique-leaf, unique-signing-key, and 1-to-1 roster/grant commit validation, admin-leaf-pinned commit authorization (`pinned_admin_key` on `join_from_commit`), immediate `epoch_secret` zeroization, and per-sender + single-pass global (`4,096`) FIFO skipped-key eviction caps.
    * Fail-closed transport pinning (`EchoClient` + `LanPeerNode`), server-owned Echo relay wall clock with per-RPC `"cantus-echo"` audience/expiry/future-`iat`/revocation checks, normalized peer-IP / IPv6 `/64` throttling across password and Passkey RPCs, verified `PurgeRecordOps` with fail-closed `PRAGMA secure_delete = ON`, and verified-by-default head-hash pinned signed roster reads (`EchoClient::list_group_roster`).
    * Hardened Mode 2 OS IPC (`0600` Unix Domain Sockets & kernel-ACL Windows Named Pipes with `PIPE_REJECT_REMOTE_CLIENTS`, `FILE_FLAG_FIRST_PIPE_INSTANCE`, explicit owner + Protected Owner-Only SID DACL, overlapped `io_timeout`, `SECURITY_IDENTIFICATION`, documented same-user OS trust boundary), per-app 256-bit bearer token isolation & revocation, atomic symlink-safe owner-only file writes (`cantus_tonic::os_security` across Clef, Echo, and Score cold bundles), canonical checksummed `_cantus_migrations` + `ScoreError::PartialWrite` failed sink indices in `cantus-score`, `cantus-ffi` handle arena (`RwLock<BTreeMap>` with a per-handle `Arc`, the map lock released before any long-running work) with fail-closed poisoned stateful handles, opt-in `fast-test-kdf` feature gate, full-capacity buffer zeroing, and C ABI 2. Host-language bindings have been withdrawn.
-5. **Reserved Post-1.x Milestone:** Runtime `postgres` storage adapter (dialect SQL already rendered & verified by `MigrationBuilder`).
+5. **Future work:** Runtime `postgres` storage adapter (dialect SQL already rendered & verified by `MigrationBuilder`).
 
 ---
 
-## 7. Installing the 1.4.0 preview
+## 7. Starting a fresh workspace
 
-**Fresh installations only.** This research preview intentionally breaks compatibility with 1.3 and earlier nightly builds. It does not include an in-place upgrade or a conversion tool. Keep any older experiments and their matching binaries, databases, configuration and keys separate.
+**Fresh installations only.** Create a new database for each independent run. Reopen that database when testing persistence within the same scenario. There is no cross-build upgrade path. Keep any older experiments and their matching binaries, databases, configuration and keys separate.
 
 1. Start in a new application data directory. Generate a new `cantus-echo.toml` with `cantus-echo init-config` and review the `[echo]` section. Use unused paths for the database and key bundle. Follow the [startup commands](../README.md#sync-with-echo).
 2. Provision the new server identity and distribute its verification key through a trusted channel. Use matching clients and relay. The default standalone relay accepts registration by invitation. Issue a scoped invite with `cantus-echo mint-invite --db <path>` and keep it private.

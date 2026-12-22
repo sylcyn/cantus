@@ -10,7 +10,7 @@ Start with the closest working example in the selected checkout.
 | Preserve simultaneous text edits | [Offline notes](../../../crates/cantus-cadence/examples/offline_collab_notes.rs) |
 | Search, export or restore records | [Search and archives](../../../crates/cantus-cadence/examples/search_backup_and_gfs.rs) |
 
-Decide which concurrent edits must survive. Keep ordinary fields and collaborative text distinct. Use existing change hooks for notifications in 1.4 and rerun the query when its results may have changed. Treat JSON exports as readable data.
+Decide which concurrent edits must survive. Keep ordinary fields and collaborative text distinct. For direct Cadence integration, use change hooks for notifications and rerun the query when its results may have changed. Treat JSON exports as readable data.
 
 On nightly, register one [descriptor](../../../examples/tasks/src/task.rs) per mapped collection with `app.register_schema(Task::schema()?)?` before login on each open. Without a descriptor the existing names apply. Use logical names in queries, `index_field::<Task>("title")`, watches and policies. `stored_as("name")` keeps the physical key. `default_if_missing(false)` applies only to absent cells. Declare optional fields with `.optional("due")` and `Option<T>`. Load before editing to preserve untouched defaults.
 

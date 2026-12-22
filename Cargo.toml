@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.4.0"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.1"
 license = "Apache-2.0"
@@ -22,12 +22,14 @@ repository = "https://github.com/sylcyn/cantus"
 publish = false
 
 [workspace.dependencies]
-cantus-tonic = { path = "crates/cantus-tonic", version = "1.4.0" }
-cantus-fermata = { path = "crates/cantus-fermata", version = "1.4.0" }
-cantus-clef = { path = "crates/cantus-clef", version = "1.4.0" }
-cantus-keysig = { path = "crates/cantus-keysig", version = "1.4.0" }
-cantus-cadence = { path = "crates/cantus-cadence", version = "1.4.0" }
-cantus-echo = { path = "crates/cantus-echo", version = "1.4.0" }
+cantus = { path = "crates/cantus", version = "0.1.0" }
+cantus-score = { path = "crates/cantus-score", version = "0.1.0" }
+cantus-tonic = { path = "crates/cantus-tonic", version = "0.1.0" }
+cantus-fermata = { path = "crates/cantus-fermata", version = "0.1.0" }
+cantus-clef = { path = "crates/cantus-clef", version = "0.1.0" }
+cantus-keysig = { path = "crates/cantus-keysig", version = "0.1.0" }
+cantus-cadence = { path = "crates/cantus-cadence", version = "0.1.0" }
+cantus-echo = { path = "crates/cantus-echo", version = "0.1.0" }
 
 # Layer 0 cryptographic primitives (strictly isolated inside cantus-fermata::prim)
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
