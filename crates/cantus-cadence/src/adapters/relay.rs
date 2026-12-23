@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::RwLock;
 
+use cantus_fermata::blake3_hash;
 use cantus_tonic::{DeviceId, OctaveId, OpusId, RecordId};
 
 use crate::domain::blobs::EncryptedBlobChunk;
@@ -14,6 +15,11 @@ use crate::domain::ops::{EncryptedOpEnvelope, OpId};
 use crate::domain::presence::EncryptedPresenceFrame;
 use crate::error::CadenceError;
 use crate::ports::transport::{SyncTransport, pull_budget_prefix_len};
+
+/// Same limit per device as `cantus-echo`.
+const MAX_PRESENCE_FRAMES_PER_DEVICE: usize = 64;
+/// Devices per scope that can receive presence. Later ones still sync.
+const MAX_PRESENCE_DEVICES: usize = 256;
 
 type ScopeKey = (OpusId, OctaveId);
 
@@ -168,7 +174,9 @@ impl SyncTransport for BlindRelayHub {
             .write()
             .map_err(|_| CadenceError::Transport("relay lock poisoned".to_owned()))?;
         let log = scopes.entry((frame.opus_id, frame.octave_id)).or_default();
-        log.subscribed_devices.insert(frame.sender_device_id);
+        if log.subscribed_devices.len() < MAX_PRESENCE_DEVICES {
+            log.subscribed_devices.insert(frame.sender_device_id);
+        }
         let recipients: Vec<DeviceId> = log
             .subscribed_devices
             .iter()
@@ -176,10 +184,12 @@ impl SyncTransport for BlindRelayHub {
             .filter(|&d| d != frame.sender_device_id)
             .collect();
         for peer in recipients {
-            log.ephemeral_presence
-                .entry(peer)
-                .or_default()
-                .push(frame.clone());
+            let queue = log.ephemeral_presence.entry(peer).or_default();
+            // A device that left never polls, so keep only its latest frames.
+            if queue.len() >= MAX_PRESENCE_FRAMES_PER_DEVICE {
+                queue.remove(0);
+            }
+            queue.push(frame.clone());
         }
         Ok(())
     }
@@ -204,6 +214,9 @@ impl SyncTransport for BlindRelayHub {
     }
 
     fn put_blob_chunk(&self, chunk: &EncryptedBlobChunk) -> Result<(), CadenceError> {
+        if blake3_hash(&chunk.fermata_envelope) != chunk.chunk_hash {
+            return Err(CadenceError::BlobIntegrityFailed);
+        }
         let mut scopes = self
             .scopes
             .write()

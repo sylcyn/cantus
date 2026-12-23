@@ -9,6 +9,8 @@
 //!    schema evolution, and `PreserveConflicts` tracks causal ancestry so sequential overwrites
 //!    create zero false conflicts in any delivery order.
 
+use std::cell::RefCell;
+
 use cantus_cadence::{
     ArchiveExportOptions, ArchiveKey, BlindRelayHub, CadenceEngine, CadenceError, CadenceStore,
     ConflictPolicy, DeviceId, EncryptedBlobChunk, EncryptedOpEnvelope, FieldValue, ImportMode,
@@ -1525,7 +1527,9 @@ fn collab_entity_save_with_two_distant_edits_merges_with_concurrent_middle_edit(
 
 /// [`CadenceStore`] wrapper whose standalone `purge_quarantined_for_record` always fails, proving
 /// no caller depends on that redundant post-commit call (`commit_batch` purges atomically).
-struct FailingQuarantinePurgeStore(MemoryCadenceStore);
+///
+/// The second field is a row that another process stores just before the next commit.
+struct FailingQuarantinePurgeStore(MemoryCadenceStore, RefCell<Option<StoredRecordRow>>);
 
 impl CadenceStore for FailingQuarantinePurgeStore {
     fn save_op(&self, op: &EncryptedOpEnvelope) -> Result<bool, CadenceError> {
@@ -1613,8 +1617,12 @@ impl CadenceStore for FailingQuarantinePurgeStore {
         purges: &[RecordId],
         ops: &[EncryptedOpEnvelope],
         snapshots: &[StoredRecordRow],
+        expected: &cantus_cadence::outbox::Revisions,
     ) -> Result<(), CadenceError> {
-        self.0.commit_batch(purges, ops, snapshots)
+        if let Some(row) = self.1.take() {
+            self.0.save_record_snapshot(&row)?;
+        }
+        self.0.commit_batch(purges, ops, snapshots, expected)
     }
     fn save_quarantined_op(&self, item: &QuarantinedOpEnvelope) -> Result<bool, CadenceError> {
         self.0.save_quarantined_op(item)
@@ -1662,6 +1670,114 @@ impl CadenceStore for FailingQuarantinePurgeStore {
     ) -> Result<bool, CadenceError> {
         self.0.clear_pending_purge(opus_id, octave_id, record_id)
     }
+}
+
+/// Every kind of write keeps a change that another process stored after the record was read.
+#[test]
+fn no_write_path_overwrites_a_change_from_another_process() -> Result<(), CadenceError> {
+    let now: u64 = 1_768_700_000_000;
+    let id = RecordId::from_bytes([0x51; 16]);
+    let (key, next_key) = (EpochKey::generate(1)?, EpochKey::generate(2)?);
+    let engine = |device: u8, row: Option<&StoredRecordRow>| -> Result<_, CadenceError> {
+        let store = FailingQuarantinePurgeStore(MemoryCadenceStore::new(), RefCell::default());
+        if let Some(row) = row {
+            store.save_record_snapshot(row)?;
+        }
+        let device = DeviceId::from_bytes([device; 16]);
+        Ok(CadenceEngine::new(
+            store,
+            OpusId::DEFAULT,
+            OctaveId::DEFAULT,
+            device,
+            now,
+        ))
+    };
+    let policy = ConflictPolicy::LastWriteWins;
+    let write = |e: &mut CadenceEngine<_>, field: &str| {
+        e.set_field(id, "notes", field, text_field(field), policy, &key, now)
+    };
+    let row = |e: &CadenceEngine<FailingQuarantinePurgeStore>| {
+        e.store()
+            .get_record_snapshot(id)?
+            .ok_or(CadenceError::NotFound)
+    };
+    let mut rival = engine(1, None)?;
+    write(&mut rival, "first")?;
+    let read = row(&rival)?;
+    write(&mut rival, "rival")?;
+    let changed = row(&rival)?;
+
+    // Each case starts from `read`. `changed` arrives between its read and its commit.
+    let raced = || -> Result<_, CadenceError> {
+        let e = engine(2, Some(&read))?;
+        e.store().1.replace(Some(changed.clone()));
+        Ok(e)
+    };
+    let fields = |e: &CadenceEngine<_>, key: &EpochKey| -> Result<Vec<String>, CadenceError> {
+        let record = e.get_record(id, key)?.ok_or(CadenceError::NotFound)?;
+        Ok(record.fields.into_keys().collect())
+    };
+
+    let mut edit = raced()?;
+    write(&mut edit, "mine")?;
+    assert_eq!(fields(&edit, &key)?, ["first", "mine", "rival"]);
+
+    let mut batch = raced()?;
+    batch
+        .begin_unit_of_work(&key, now)
+        .set_field(id, "notes", "mine", "x", policy)
+        .save_changes()?;
+    assert_eq!(fields(&batch, &key)?, ["first", "mine", "rival"]);
+
+    let mut other_device = engine(3, None)?;
+    let op = write(&mut other_device, "mine")?;
+    let mut pull = raced()?;
+    assert!(pull.ingest_remote_op(&op, &key, now)?);
+    assert_eq!(fields(&pull, &key)?, ["first", "mine", "rival"]);
+
+    // An import reads every record first, so it stops and stores nothing.
+    let archive_key = ArchiveKey::Epoch(&key);
+    let options = ArchiveExportOptions::compact_snapshot();
+    let (archive, _) = other_device.export_octave_archive(&key, options, &archive_key, now)?;
+    let mut import = raced()?;
+    let result =
+        import.import_octave_archive_at(&archive, &archive_key, &key, ImportMode::Merge, now);
+    assert_eq!(result.map(drop), Err(CadenceError::StaleRevision));
+    assert_eq!(fields(&import, &key)?, ["first", "rival"]);
+
+    // The old key may be destroyed after this, so the rival's row needs the new key too.
+    let mut rekey = raced()?;
+    rekey.add_historical_key(key);
+    assert_eq!(rekey.rekey_local_snapshots(&next_key)?, 1);
+    let without_old_key = engine(4, Some(&row(&rekey)?))?;
+    assert_eq!(fields(&without_old_key, &next_key)?, ["first", "rival"]);
+    Ok(())
+}
+
+#[test]
+fn presence_for_absent_devices_is_bounded() -> Result<(), CadenceError> {
+    let hub = BlindRelayHub::new();
+    let (opus, octave) = (OpusId::DEFAULT, OctaveId::DEFAULT);
+    let device = |n: u16| {
+        let mut id = [9; 16];
+        id[..2].copy_from_slice(&n.to_be_bytes());
+        DeviceId::from_bytes(id)
+    };
+    hub.register_presence_peer(opus, octave, device(1_000))?;
+    for n in 0..300 {
+        hub.broadcast_presence(&cantus_cadence::EncryptedPresenceFrame {
+            opus_id: opus,
+            octave_id: octave,
+            record_id: RecordId::from_bytes([1; 16]),
+            sender_device_id: device(n),
+            fermata_envelope: n.to_be_bytes().to_vec(),
+        })?;
+    }
+    let waiting = hub.poll_presence(opus, octave, device(1_000))?;
+    assert_eq!(waiting.len(), 64);
+    assert_eq!(waiting[63].fermata_envelope, 299u16.to_be_bytes());
+    assert_eq!(hub.poll_presence(opus, octave, device(298))?.len(), 0);
+    Ok(())
 }
 
 fn text_field(value: &str) -> FieldValue {
@@ -2154,7 +2270,7 @@ fn shred_save_changes_never_fails_after_commit_on_redundant_quarantine_purge()
     let relay = BlindRelayHub::new();
 
     let mut eng = CadenceEngine::new(
-        FailingQuarantinePurgeStore(MemoryCadenceStore::new()),
+        FailingQuarantinePurgeStore(MemoryCadenceStore::new(), RefCell::default()),
         opus,
         octave,
         DeviceId::from_bytes([0xda; 16]),

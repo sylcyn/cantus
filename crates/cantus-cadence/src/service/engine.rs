@@ -6,6 +6,7 @@ use std::sync::Mutex;
 
 use cantus_fermata::{
     EnvelopeContext, EpochKey, FermataError, KeyId, PaddingProfile, VaultEnvelope, VaultRecipient,
+    blake3_hash,
 };
 use cantus_tonic::hlc::DEFAULT_MAX_DRIFT_MS;
 use cantus_tonic::{DeviceId, Hlc, OctaveId, OpusId, RecordFilter, RecordId, TonicError};
@@ -19,6 +20,7 @@ use crate::domain::presence::{PresenceTracker, PresenceUpdate};
 use crate::domain::record::{ConflictPolicy, FieldValue, RecordState};
 use crate::domain::text_crdt::TextCrdt;
 use crate::error::CadenceError;
+use crate::outbox::Revisions;
 use crate::ports::store::{
     CadenceStore, MAX_PERSISTED_QUARANTINE, PendingRecordPurge, QuarantinedOpEnvelope,
     StoredRecordRow,
@@ -34,6 +36,8 @@ use crate::service::unit_of_work::{SaveSummary, UnitOfWork};
 
 const SNAPSHOT_AAD_VERSION: u64 = 0x534e_4150; // "SNAP"
 const DEFAULT_PULL_BATCH_LIMIT: usize = 512;
+/// How often a write is prepared again because another process changed the record first.
+pub(crate) const MAX_COMMIT_ATTEMPTS: usize = 16;
 /// At most this many records keep remembered entity versions; remembering one more forgets the
 /// versions of the least recently remembered record.
 const MAX_REMEMBERED_ENTITY_RECORDS: usize = 4_096;
@@ -404,18 +408,28 @@ impl<S: CadenceStore> CadenceEngine<S> {
         &mut self,
         new_epoch_key: &EpochKey,
     ) -> Result<usize, CadenceError> {
-        let rows = self
+        let mut rows = self
             .store
             .list_all_record_snapshots(self.opus_id, self.octave_id)?;
         let mut rekeyed = 0usize;
-        for row in rows {
+        while let Some(row) = rows.pop() {
             if row.shredded || decode_snapshot_row(&row, new_epoch_key).is_ok() {
                 continue;
             }
             let state = self.open_snapshot_row(&row, new_epoch_key)?;
             let updated = encode_snapshot_row(&state, new_epoch_key)?;
-            self.store.save_record_snapshot(&updated)?;
-            rekeyed += 1;
+            let id = row.record_id;
+            let expected = Revisions::from([(id, Some(row))]);
+            match self.store.commit_batch(&[], &[], &[updated], &expected) {
+                // Another process just wrote it, perhaps still under the old key.
+                Err(CadenceError::StaleRevision) => {
+                    rows.extend(self.store.get_record_snapshot(id)?);
+                }
+                result => {
+                    result?;
+                    rekeyed += 1;
+                }
+            }
         }
         Ok(rekeyed)
     }
@@ -1053,8 +1067,30 @@ impl<S: CadenceStore> CadenceEngine<S> {
         Ok(Some(self.hydrate_entity(&rec)?))
     }
 
-    pub(crate) fn tick_clock(&mut self, now_ms: u64) -> Result<Hlc, CadenceError> {
-        Ok(self.clock.tick(now_ms)?)
+    /// Next local timestamp, always later than everything `state` holds. Only this record's
+    /// edits follow a stored time that is ahead of the clock, not every later edit.
+    pub(crate) fn tick_after(
+        &mut self,
+        state: Option<&RecordState>,
+        now_ms: u64,
+    ) -> Result<Hlc, CadenceError> {
+        let hlc = self.clock.tick(now_ms)?;
+        match state {
+            Some(state) if state.updated_at >= hlc => {
+                let mut next = Hlc {
+                    device_id: self.device_id,
+                    ..state.updated_at
+                };
+                Ok(next.tick(now_ms)?)
+            }
+            _ => Ok(hlc),
+        }
+    }
+
+    /// A shred wins whatever its date. It takes the given time even when this clock or the record
+    /// is ahead, because other devices hold back an op from too far in the future.
+    pub(crate) const fn shred_time(&self, now_ms: u64) -> Hlc {
+        Hlc::new(now_ms, self.device_id)
     }
 
     /// Merges timestamps that arrived outside sync (an archive) into the local clock under the
@@ -1096,7 +1132,7 @@ impl<S: CadenceStore> CadenceEngine<S> {
     ///
     /// Returns [`CadenceError::FieldTypeMismatch`] for a scalar `value` on a field that holds
     /// collaborative text: such a write never replaces collaborative text on any replica.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
     pub fn set_field(
         &mut self,
         record_id: RecordId,
@@ -1107,36 +1143,23 @@ impl<S: CadenceStore> CadenceEngine<S> {
         epoch_key: &EpochKey,
         now_ms: u64,
     ) -> Result<EncryptedOpEnvelope, CadenceError> {
-        let mut base_hlc = None;
-        if let Some(cell) = self
-            .get_record(record_id, epoch_key)?
-            .as_ref()
-            .and_then(|rec| rec.fields.get(field))
-        {
-            if is_scalar_onto_text(&cell.value, &value) {
+        self.apply_local_edit(record_id, collection, epoch_key, now_ms, |state, _| {
+            let cell = state.and_then(|rec| rec.fields.get(field));
+            if cell.is_some_and(|cell| is_scalar_onto_text(&cell.value, &value)) {
                 return Err(CadenceError::FieldTypeMismatch);
             }
-            base_hlc = Some(cell.updated_at);
-        }
-        let hlc = self.clock.tick(now_ms)?;
-        let op = SyncOp {
-            opus_id: self.opus_id,
-            octave_id: self.octave_id,
-            record_id,
-            collection: collection.to_owned(),
-            hlc,
-            kind: SyncOpKind::SetField {
+            Ok(SyncOpKind::SetField {
                 field: field.to_owned(),
-                value,
+                value: value.clone(),
                 policy,
                 resolve_conflicts: false,
-                base_hlc,
-            },
-        };
-        self.record_and_apply_local_op(&op, epoch_key)
+                base_hlc: cell.map(|cell| cell.updated_at),
+            })
+        })
     }
 
     /// Explicitly resolves retained conflicts on a `PreserveConflicts` field to `winning_value`.
+    #[allow(clippy::needless_pass_by_value)]
     pub fn resolve_field_conflict(
         &mut self,
         record_id: RecordId,
@@ -1146,25 +1169,17 @@ impl<S: CadenceStore> CadenceEngine<S> {
         epoch_key: &EpochKey,
         now_ms: u64,
     ) -> Result<EncryptedOpEnvelope, CadenceError> {
-        let base_hlc = self
-            .get_record(record_id, epoch_key)?
-            .and_then(|rec| rec.fields.get(field).map(|cell| cell.updated_at));
-        let hlc = self.clock.tick(now_ms)?;
-        let op = SyncOp {
-            opus_id: self.opus_id,
-            octave_id: self.octave_id,
-            record_id,
-            collection: collection.to_owned(),
-            hlc,
-            kind: SyncOpKind::SetField {
+        self.apply_local_edit(record_id, collection, epoch_key, now_ms, |state, _| {
+            Ok(SyncOpKind::SetField {
                 field: field.to_owned(),
-                value: winning_value,
+                value: winning_value.clone(),
                 policy: ConflictPolicy::PreserveConflicts,
                 resolve_conflicts: true,
-                base_hlc,
-            },
-        };
-        self.record_and_apply_local_op(&op, epoch_key)
+                base_hlc: state
+                    .and_then(|rec| rec.fields.get(field))
+                    .map(|cell| cell.updated_at),
+            })
+        })
     }
 
     /// Inserts `text` into a collaborative `TextCrdt` field at visible offset `visible_pos`.
@@ -1179,34 +1194,19 @@ impl<S: CadenceStore> CadenceEngine<S> {
         epoch_key: &EpochKey,
         now_ms: u64,
     ) -> Result<EncryptedOpEnvelope, CadenceError> {
-        let hlc = self.clock.tick(now_ms)?;
-        let mut state = self.load_or_init_record(record_id, collection, hlc, epoch_key)?;
-        if state.is_shredded() {
-            return Err(CadenceError::RecordShredded);
-        }
-
-        let text_ops = if let Some(cell) = state.fields.get_mut(field) {
-            match &mut cell.value {
-                FieldValue::CollaborativeText(crdt) => crdt.insert_str(visible_pos, text, hlc),
-                _ => return Err(CadenceError::FieldTypeMismatch),
-            }
-        } else {
-            let mut crdt = TextCrdt::new();
-            crdt.insert_str(visible_pos, text, hlc)
-        };
-
-        let op = SyncOp {
-            opus_id: self.opus_id,
-            octave_id: self.octave_id,
-            record_id,
-            collection: collection.to_owned(),
-            hlc,
-            kind: SyncOpKind::TextDelta {
+        self.apply_local_edit(record_id, collection, epoch_key, now_ms, |state, hlc| {
+            let mut crdt = match state.and_then(|rec| rec.fields.get(field)) {
+                None => TextCrdt::new(),
+                Some(cell) => match &cell.value {
+                    FieldValue::CollaborativeText(crdt) => crdt.clone(),
+                    _ => return Err(CadenceError::FieldTypeMismatch),
+                },
+            };
+            Ok(SyncOpKind::TextDelta {
                 field: field.to_owned(),
-                ops: text_ops,
-            },
-        };
-        self.record_and_apply_local_op(&op, epoch_key)
+                ops: crdt.insert_str(visible_pos, text, hlc),
+            })
+        })
     }
 
     /// Deletes `count` visible characters starting at `visible_pos` from a collaborative `TextCrdt` field.
@@ -1221,32 +1221,18 @@ impl<S: CadenceStore> CadenceEngine<S> {
         epoch_key: &EpochKey,
         now_ms: u64,
     ) -> Result<EncryptedOpEnvelope, CadenceError> {
-        let hlc = self.clock.tick(now_ms)?;
-        let mut state = self.load_or_init_record(record_id, collection, hlc, epoch_key)?;
-        if state.is_shredded() {
-            return Err(CadenceError::RecordShredded);
-        }
-
-        let text_ops = match state.fields.get_mut(field) {
-            Some(cell) => match &mut cell.value {
-                FieldValue::CollaborativeText(crdt) => crdt.delete_range(visible_pos, count),
-                _ => return Err(CadenceError::FieldTypeMismatch),
-            },
-            None => return Err(CadenceError::NotFound),
-        };
-
-        let op = SyncOp {
-            opus_id: self.opus_id,
-            octave_id: self.octave_id,
-            record_id,
-            collection: collection.to_owned(),
-            hlc,
-            kind: SyncOpKind::TextDelta {
+        self.apply_local_edit(record_id, collection, epoch_key, now_ms, |state, _| {
+            let cell = state
+                .and_then(|rec| rec.fields.get(field))
+                .ok_or(CadenceError::NotFound)?;
+            let FieldValue::CollaborativeText(crdt) = &cell.value else {
+                return Err(CadenceError::FieldTypeMismatch);
+            };
+            Ok(SyncOpKind::TextDelta {
                 field: field.to_owned(),
-                ops: text_ops,
-            },
-        };
-        self.record_and_apply_local_op(&op, epoch_key)
+                ops: crdt.clone().delete_range(visible_pos, count),
+            })
+        })
     }
 
     /// Soft-deletes `record_id` (moves to Trash while preserving field contents & concurrent offline edits).
@@ -1257,16 +1243,9 @@ impl<S: CadenceStore> CadenceEngine<S> {
         epoch_key: &EpochKey,
         now_ms: u64,
     ) -> Result<EncryptedOpEnvelope, CadenceError> {
-        let hlc = self.clock.tick(now_ms)?;
-        let op = SyncOp {
-            opus_id: self.opus_id,
-            octave_id: self.octave_id,
-            record_id,
-            collection: collection.to_owned(),
-            hlc,
-            kind: SyncOpKind::SoftDelete,
-        };
-        self.record_and_apply_local_op(&op, epoch_key)
+        self.apply_local_edit(record_id, collection, epoch_key, now_ms, |_, _| {
+            Ok(SyncOpKind::SoftDelete)
+        })
     }
 
     /// Restores a previously soft-deleted record from Trash (unless permanently shredded).
@@ -1277,16 +1256,9 @@ impl<S: CadenceStore> CadenceEngine<S> {
         epoch_key: &EpochKey,
         now_ms: u64,
     ) -> Result<EncryptedOpEnvelope, CadenceError> {
-        let hlc = self.clock.tick(now_ms)?;
-        let op = SyncOp {
-            opus_id: self.opus_id,
-            octave_id: self.octave_id,
-            record_id,
-            collection: collection.to_owned(),
-            hlc,
-            kind: SyncOpKind::RestoreFromTrash,
-        };
-        self.record_and_apply_local_op(&op, epoch_key)
+        self.apply_local_edit(record_id, collection, epoch_key, now_ms, |_, _| {
+            Ok(SyncOpKind::RestoreFromTrash)
+        })
     }
 
     /// Permanently hard-deletes and crypto-shreds `record_id`, atomically purging prior encrypted
@@ -1298,16 +1270,9 @@ impl<S: CadenceStore> CadenceEngine<S> {
         epoch_key: &EpochKey,
         now_ms: u64,
     ) -> Result<EncryptedOpEnvelope, CadenceError> {
-        let hlc = self.clock.tick(now_ms)?;
-        let op = SyncOp {
-            opus_id: self.opus_id,
-            octave_id: self.octave_id,
-            record_id,
-            collection: collection.to_owned(),
-            hlc,
-            kind: SyncOpKind::ShredRecord,
-        };
-        self.record_and_apply_local_op(&op, epoch_key)
+        self.apply_local_edit(record_id, collection, epoch_key, now_ms, |_, _| {
+            Ok(SyncOpKind::ShredRecord)
+        })
     }
 
     /// Permanently crypto-shreds all `Trashed` records (optionally scoped to `collection` and/or
@@ -1331,16 +1296,11 @@ impl<S: CadenceStore> CadenceEngine<S> {
             })
             .map(|rec| (rec.record_id, rec.collection))
             .collect();
-        let count = targets.len();
-        if count == 0 {
-            return Ok(0);
-        }
         let mut uow = self.begin_unit_of_work(epoch_key, now_ms);
         for (id, col) in targets {
-            uow.shred_record(id, &col);
+            uow.shred_trashed_record(id, &col, older_than_ms);
         }
-        let _ = uow.save_changes()?;
-        Ok(count)
+        Ok(uow.save_changes()?.affected_records)
     }
 
     /// Loads and decrypts one materialized record (returns `None` if never created).
@@ -1378,6 +1338,9 @@ impl<S: CadenceStore> CadenceEngine<S> {
     }
 
     /// Synchronizes local encrypted ops with any blind [`SyncTransport`] (cloud relay or LAN peer).
+    ///
+    /// Use one relay or LAN host per database. An op counts as sent once any transport accepts it,
+    /// so a second one never receives it.
     pub fn sync_with<T: SyncTransport>(
         &mut self,
         transport: &T,
@@ -1554,16 +1517,38 @@ impl<S: CadenceStore> CadenceEngine<S> {
             .clock
             .receive(op.hlc, now_ms, self.max_clock_drift_ms)?;
 
-        // Check if record is already shredded locally without needing to decrypt a shredded row.
-        if let Some(row) = self.store.get_record_snapshot(op.record_id)?
-            && row.shredded
-            && !matches!(op.kind, SyncOpKind::ShredRecord)
-        {
-            return Ok(false);
+        for _ in 0..MAX_COMMIT_ATTEMPTS {
+            let row = self.store.get_record_snapshot(op.record_id)?;
+            // Check if record is already shredded locally without needing to decrypt a shredded row.
+            if row.as_ref().is_some_and(|row| row.shredded)
+                && !matches!(op.kind, SyncOpKind::ShredRecord)
+            {
+                return Ok(false);
+            }
+            let state = row
+                .as_ref()
+                .map(|row| self.open_snapshot_row(row, epoch_key))
+                .transpose()
+                .map_err(|err| match err {
+                    // The local snapshot is sealed under an epoch key that is not registered yet:
+                    // the remote op is fine and applies once the key is added, so surface a
+                    // dedicated quarantinable error instead of wedging every later sync.
+                    CadenceError::Fermata(FermataError::RecipientNotFound) => {
+                        CadenceError::LocalSnapshotKeyMissing
+                    }
+                    CadenceError::Storage(_) | CadenceError::Transport(_) => err,
+                    // An unreadable or undecodable local snapshot is this device's problem; never
+                    // misclassify it as a bad remote op.
+                    err => CadenceError::Storage(format!(
+                        "local snapshot unreadable under active epoch key or historical keyring: {err}"
+                    )),
+                })?;
+            match self.commit_op(env, &op, row, state, epoch_key, ChangeSource::RemoteSync) {
+                Err(CadenceError::StaleRevision) => {}
+                result => return result.map(|()| true),
+            }
         }
-
-        self.commit_op_and_snapshot_inner(env, &op, epoch_key, ChangeSource::RemoteSync, true)?;
-        Ok(true)
+        Err(CadenceError::StaleRevision)
     }
 
     /// Encrypts and broadcasts an ephemeral cursor/selection update over `SyncChannel::EphemeralPresence`.
@@ -1653,6 +1638,10 @@ impl<S: CadenceStore> CadenceEngine<S> {
             };
             let fetched = remote.fetch_blob_chunk(self.opus_id, self.octave_id, hash)?;
             if let Some(chunk) = &fetched {
+                // A bad chunk must never be cached, or an honest copy could not replace it.
+                if chunk.chunk_hash != *hash || blake3_hash(&chunk.fermata_envelope) != *hash {
+                    return Err(CadenceError::BlobIntegrityFailed);
+                }
                 self.store.save_blob_chunk(chunk)?;
             }
             Ok(fetched)
@@ -1824,77 +1813,74 @@ impl<S: CadenceStore> CadenceEngine<S> {
         Ok(true)
     }
 
-    fn record_and_apply_local_op(
+    /// Applies one local edit to the record as it is stored now.
+    ///
+    /// The op is dated after everything the record holds, even when an earlier run or another
+    /// device had a faster clock, or the stored value would silently win. It is stored only if no
+    /// other process changed the record meanwhile, else `edit` runs again on the new state.
+    fn apply_local_edit(
         &mut self,
-        op: &SyncOp,
-        epoch_key: &EpochKey,
-    ) -> Result<EncryptedOpEnvelope, CadenceError> {
-        let env = op.seal(epoch_key, PaddingProfile::Bucket256)?;
-        self.commit_op_and_snapshot(&env, op, epoch_key, ChangeSource::Local)?;
-        Ok(env)
-    }
-
-    fn load_or_init_record(
-        &self,
         record_id: RecordId,
         collection: &str,
-        hlc: Hlc,
         epoch_key: &EpochKey,
-    ) -> Result<RecordState, CadenceError> {
-        if let Some(existing) = self.get_record(record_id, epoch_key)? {
-            Ok(existing)
-        } else {
-            Ok(RecordState::new(
+        now_ms: u64,
+        edit: impl Fn(Option<&RecordState>, Hlc) -> Result<SyncOpKind, CadenceError>,
+    ) -> Result<EncryptedOpEnvelope, CadenceError> {
+        for _ in 0..MAX_COMMIT_ATTEMPTS {
+            let row = self.store.get_record_snapshot(record_id)?;
+            let state = row
+                .as_ref()
+                .map(|row| self.open_snapshot_row(row, epoch_key))
+                .transpose()?;
+            let mut hlc = self.tick_after(state.as_ref(), now_ms)?;
+            let kind = edit(state.as_ref(), hlc);
+            if matches!(kind, Ok(SyncOpKind::ShredRecord)) {
+                hlc = self.shred_time(now_ms);
+            }
+            if state.as_ref().is_some_and(RecordState::is_shredded)
+                && !matches!(kind, Ok(SyncOpKind::ShredRecord))
+            {
+                return Err(CadenceError::RecordShredded);
+            }
+            let op = SyncOp {
+                opus_id: self.opus_id,
+                octave_id: self.octave_id,
+                record_id,
+                collection: collection.to_owned(),
+                hlc,
+                kind: kind?,
+            };
+            let env = op.seal(epoch_key, PaddingProfile::Bucket256)?;
+            match self.commit_op(&env, &op, row, state, epoch_key, ChangeSource::Local) {
+                Err(CadenceError::StaleRevision) => {}
+                result => return result.map(|()| env),
+            }
+        }
+        Err(CadenceError::StaleRevision)
+    }
+
+    /// Merges `op` into `state`, the opened form of `row`, and stores both. Fails with
+    /// [`CadenceError::StaleRevision`], storing nothing, when `row` is no longer the stored one.
+    fn commit_op(
+        &mut self,
+        env: &EncryptedOpEnvelope,
+        op: &SyncOp,
+        row: Option<StoredRecordRow>,
+        state: Option<RecordState>,
+        epoch_key: &EpochKey,
+        source: ChangeSource,
+    ) -> Result<(), CadenceError> {
+        let remote = source == ChangeSource::RemoteSync;
+        let expected = Revisions::from([(op.record_id, row)]);
+        let mut state = state.unwrap_or_else(|| {
+            RecordState::new(
                 self.opus_id,
                 self.octave_id,
-                record_id,
-                collection,
-                hlc,
-            ))
-        }
-    }
-
-    fn commit_op_and_snapshot(
-        &mut self,
-        env: &EncryptedOpEnvelope,
-        op: &SyncOp,
-        epoch_key: &EpochKey,
-        source: ChangeSource,
-    ) -> Result<(), CadenceError> {
-        self.commit_op_and_snapshot_inner(env, op, epoch_key, source, false)
-    }
-
-    fn commit_op_and_snapshot_inner(
-        &mut self,
-        env: &EncryptedOpEnvelope,
-        op: &SyncOp,
-        epoch_key: &EpochKey,
-        source: ChangeSource,
-        local_decrypt_is_storage_err: bool,
-    ) -> Result<(), CadenceError> {
-        let mut state = match self.load_or_init_record(
-            op.record_id,
-            &op.collection,
-            op.hlc,
-            epoch_key,
-        ) {
-            Ok(s) => s,
-            Err(err) if !local_decrypt_is_storage_err => return Err(err),
-            Err(CadenceError::Fermata(FermataError::RecipientNotFound)) => {
-                // The local snapshot is sealed under an epoch key that is not registered yet:
-                // the remote op is fine and applies once the key is added, so surface a
-                // dedicated quarantinable error instead of wedging every later sync.
-                return Err(CadenceError::LocalSnapshotKeyMissing);
-            }
-            Err(err @ (CadenceError::Storage(_) | CadenceError::Transport(_))) => return Err(err),
-            Err(err) => {
-                // An unreadable or undecodable local snapshot is this device's problem; never
-                // misclassify it as a bad remote op.
-                return Err(CadenceError::Storage(format!(
-                    "local snapshot unreadable under active epoch key or historical keyring: {err}"
-                )));
-            }
-        };
+                op.record_id,
+                &op.collection,
+                op.hlc,
+            )
+        });
 
         let (kind, changed_fields) = match &op.kind {
             SyncOpKind::SetField {
@@ -1934,7 +1920,7 @@ impl<S: CadenceStore> CadenceEngine<S> {
 
         let row = match encode_snapshot_row(&state, epoch_key) {
             Ok(r) => r,
-            Err(err) if local_decrypt_is_storage_err => {
+            Err(err) if remote => {
                 // The remote op is valid; it just cannot be merged into this record right now.
                 // A record grown past what a snapshot can hold keeps the op quarantined; any
                 // other re-seal failure is a failure of this device.
@@ -1949,7 +1935,7 @@ impl<S: CadenceStore> CadenceEngine<S> {
             }
             Err(err) => return Err(err),
         };
-        if !local_decrypt_is_storage_err
+        if !remote
             && matches!(
                 op.kind,
                 SyncOpKind::SetField { .. } | SyncOpKind::TextDelta { .. }
@@ -1966,6 +1952,7 @@ impl<S: CadenceStore> CadenceEngine<S> {
             &purges,
             core::slice::from_ref(env),
             core::slice::from_ref(&row),
+            &expected,
         )?;
         // `commit_batch` already deleted quarantined envelopes for shredded records atomically;
         // a second fallible store call here could report failure after a successful commit.

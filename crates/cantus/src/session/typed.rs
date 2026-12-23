@@ -135,9 +135,13 @@ impl<'a> Session<'a> {
             }
             Change::Trash => work.soft_delete_entity::<T>(id),
             Change::Restore => work.restore_entity::<T>(id),
-            Change::Shred => work.shred_entity::<T>(id),
+            Change::Shred => work.shred_trashed_record(id, T::COLLECTION, None),
         };
         let summary = work.save_changes()?;
+        if summary.affected_records == 0 && matches!(change, Change::Shred) {
+            // Another process restored it meanwhile.
+            return Err(Error::NotFound);
+        }
         Ok(CommitReceipt {
             transaction_id,
             affected_ids: if summary.affected_records == 0 {

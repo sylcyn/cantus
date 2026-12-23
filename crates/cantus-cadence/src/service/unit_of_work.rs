@@ -14,7 +14,8 @@ use crate::domain::text_crdt::{TextCrdt, TextOp};
 use crate::error::CadenceError;
 use crate::ports::store::CadenceStore;
 use crate::service::engine::{
-    CadenceEngine, encode_snapshot_row, ensure_local_snapshot_fits, is_scalar_onto_text,
+    CadenceEngine, MAX_COMMIT_ATTEMPTS, encode_snapshot_row, ensure_local_snapshot_fits,
+    is_scalar_onto_text,
 };
 use crate::service::hooks::{ChangeEvent, ChangeKind, ChangeSource};
 
@@ -47,6 +48,8 @@ enum PendingMutation {
     Shred {
         record_id: RecordId,
         collection: String,
+        /// Shred only a record that went to the trash by this time.
+        trashed_by_ms: Option<u64>,
     },
 }
 
@@ -70,6 +73,8 @@ pub struct UnitOfWork<'a, S: CadenceStore> {
     epoch_key: &'a EpochKey,
     now_ms: u64,
     pending: Vec<PendingMutation>,
+    /// Records as read while staging. A commit needs them unchanged.
+    loaded: Revisions,
 }
 
 impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
@@ -83,6 +88,7 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
             epoch_key,
             now_ms,
             pending: Vec::new(),
+            loaded: Revisions::new(),
         }
     }
 
@@ -176,6 +182,24 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
         self.pending.push(PendingMutation::Shred {
             record_id,
             collection: collection.to_owned(),
+            trashed_by_ms: None,
+        });
+        self
+    }
+
+    /// Like [`Self::shred_record`], but leaves the record alone unless it is still in the trash,
+    /// since `older_than_ms` if given, when the batch is saved. Another process may have restored
+    /// it since it was listed.
+    pub fn shred_trashed_record(
+        &mut self,
+        record_id: RecordId,
+        collection: &str,
+        older_than_ms: Option<u64>,
+    ) -> &mut Self {
+        self.pending.push(PendingMutation::Shred {
+            record_id,
+            collection: collection.to_owned(),
+            trashed_by_ms: Some(older_than_ms.unwrap_or(u64::MAX)),
         });
         self
     }
@@ -197,12 +221,19 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
             return Ok(SaveSummary::default());
         }
         let mutations = core::mem::take(&mut self.pending);
-        let result = self.commit_mutations(&mutations, |store, batch, _| {
-            if batch.operations.is_empty() && batch.snapshots.is_empty() {
-                return Ok(());
+        let mut result = Err(CadenceError::StaleRevision);
+        for _ in 0..MAX_COMMIT_ATTEMPTS {
+            result = self.commit_mutations(&mutations, |store, batch, _, loaded| {
+                if batch.operations.is_empty() && batch.snapshots.is_empty() {
+                    return Ok(());
+                }
+                store.commit_batch(batch.purges, batch.operations, batch.snapshots, loaded)
+            });
+            // Another process changed a record meanwhile: stage the edits again on top of it.
+            if !matches!(result, Err(CadenceError::StaleRevision)) {
+                break;
             }
-            store.commit_batch(batch.purges, batch.operations, batch.snapshots)
-        });
+        }
         if result.is_err() {
             self.pending = mutations;
         }
@@ -221,7 +252,7 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
         S: AtomicOutboxStore,
     {
         let mutations = core::mem::take(&mut self.pending);
-        self.commit_mutations(&mutations, |store, batch, staged| {
+        self.commit_mutations(&mutations, |store, batch, staged, _| {
             let changes: Vec<_> = staged
                 .values()
                 .map(|r| (&r.state, r.changed_fields.as_slice()))
@@ -235,8 +266,14 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
     fn commit_mutations<E: From<CadenceError>>(
         &mut self,
         mutations: &[PendingMutation],
-        commit: impl FnOnce(&S, Batch<'_>, &BTreeMap<RecordId, StagedRecord>) -> Result<(), E>,
+        commit: impl FnOnce(
+            &S,
+            Batch<'_>,
+            &BTreeMap<RecordId, StagedRecord>,
+            &Revisions,
+        ) -> Result<(), E>,
     ) -> Result<SaveSummary, E> {
+        self.loaded.clear();
         let mut staged: BTreeMap<RecordId, StagedRecord> = BTreeMap::new();
         let mut envelopes: Vec<EncryptedOpEnvelope> = Vec::new();
         let mut purges: Vec<RecordId> = Vec::new();
@@ -269,6 +306,7 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
                 snapshots: &snapshots,
             },
             &staged,
+            &self.loaded,
         )?;
         // Nothing fallible may run past this point: `commit_batch` has durably committed (and
         // already deleted quarantined envelopes for shredded records in the same transaction), so
@@ -300,14 +338,20 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
     }
 
     fn load_staged_or_store(
-        &self,
+        &mut self,
         staged: &BTreeMap<RecordId, StagedRecord>,
         record_id: RecordId,
     ) -> Result<Option<RecordState>, CadenceError> {
         if let Some(entry) = staged.get(&record_id) {
             return Ok(Some(entry.state.clone()));
         }
-        self.engine.get_record(record_id, self.epoch_key)
+        let row = self.engine.store().get_record_snapshot(record_id)?;
+        let state = row
+            .as_ref()
+            .map(|row| self.engine.open_snapshot_row(row, self.epoch_key))
+            .transpose()?;
+        self.loaded.entry(record_id).or_insert(row);
+        Ok(state)
     }
 
     fn apply_pending_mutation(
@@ -359,15 +403,28 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
             PendingMutation::Shred {
                 record_id,
                 collection,
-            } => self.stage_lifecycle(
-                *record_id,
-                collection,
-                &SyncOpKind::ShredRecord,
-                ChangeKind::Shredded,
-                staged,
-                envelopes,
-                purges,
-            ),
+                trashed_by_ms,
+            } => {
+                if let Some(cutoff) = trashed_by_ms {
+                    let due = self
+                        .load_staged_or_store(staged, *record_id)?
+                        .filter(RecordState::is_trashed)
+                        .and_then(|state| state.trashed_at)
+                        .is_some_and(|at| at.physical_ms <= *cutoff);
+                    if !due {
+                        return Ok(());
+                    }
+                }
+                self.stage_lifecycle(
+                    *record_id,
+                    collection,
+                    &SyncOpKind::ShredRecord,
+                    ChangeKind::Shredded,
+                    staged,
+                    envelopes,
+                    purges,
+                )
+            }
         }
     }
 
@@ -463,7 +520,7 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
                         _ => value.clone(),
                     };
                     let base_hlc = existing_cell.map(|c| c.updated_at);
-                    let hlc = self.engine.tick_clock(self.now_ms)?;
+                    let hlc = self.engine.tick_after(state_opt.as_ref(), self.now_ms)?;
                     let state = state_opt.get_or_insert_with(|| {
                         RecordState::new(
                             self.engine.opus_id(),
@@ -573,7 +630,7 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
             return Ok(None);
         }
 
-        let hlc = self.engine.tick_clock(self.now_ms)?;
+        let hlc = self.engine.tick_after(state_opt.as_ref(), self.now_ms)?;
         // Bounded hierarchical (char -> line -> word) Myers LCS diff preserves untouched RGA
         // CharIds so distant edits (even alongside a large paste) in a single whole-entity save
         // still merge cleanly with concurrent remote edits in the unchanged regions.
@@ -621,20 +678,27 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
         envelopes: &mut Vec<EncryptedOpEnvelope>,
         purges: &mut Vec<RecordId>,
     ) -> Result<(), CadenceError> {
-        let hlc = self.engine.tick_clock(self.now_ms)?;
-        let mut state = self
-            .load_staged_or_store(staged, record_id)?
-            .unwrap_or_else(|| {
-                RecordState::new(
-                    self.engine.opus_id(),
-                    self.engine.octave_id(),
-                    record_id,
-                    collection,
-                    hlc,
-                )
-            });
+        let stored = self.load_staged_or_store(staged, record_id)?;
+        let shred = matches!(op_kind, SyncOpKind::ShredRecord);
+        if !shred && stored.as_ref().is_some_and(RecordState::is_shredded) {
+            return Err(CadenceError::RecordShredded);
+        }
+        let hlc = if shred {
+            self.engine.shred_time(self.now_ms)
+        } else {
+            self.engine.tick_after(stored.as_ref(), self.now_ms)?
+        };
+        let mut state = stored.unwrap_or_else(|| {
+            RecordState::new(
+                self.engine.opus_id(),
+                self.engine.octave_id(),
+                record_id,
+                collection,
+                hlc,
+            )
+        });
 
-        if matches!(op_kind, SyncOpKind::ShredRecord) {
+        if shred {
             envelopes.retain(|env| env.record_id != record_id);
             if !purges.contains(&record_id) {
                 purges.push(record_id);

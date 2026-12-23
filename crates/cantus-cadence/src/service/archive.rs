@@ -22,6 +22,7 @@ use crate::domain::blobs::EncryptedBlobChunk;
 use crate::domain::ops::SyncOp;
 use crate::domain::record::{ConflictPolicy, FieldValue, RecordState};
 use crate::error::CadenceError;
+use crate::outbox::Revisions;
 use crate::ports::store::CadenceStore;
 use crate::service::engine::{CadenceEngine, encode_snapshot_row};
 
@@ -362,21 +363,23 @@ pub(crate) fn import_octave_archive<S: CadenceStore>(
     // A shred is permanent. An older archive must not restore its ops, nor purge the shred op
     // itself while it may still be waiting for the relay.
     let mut already_shredded = BTreeSet::new();
+    let mut expected = Revisions::new();
     for mut incoming in imported_records {
-        if engine
-            .store()
-            .get_record_snapshot(incoming.record_id)?
-            .is_some_and(|row| row.shredded)
-        {
+        let row = engine.store().get_record_snapshot(incoming.record_id)?;
+        if row.as_ref().is_some_and(|row| row.shredded) {
             already_shredded.insert(incoming.record_id);
             continue;
         }
         incoming.opus_id = engine.opus_id();
         incoming.octave_id = engine.octave_id();
-        let final_state = match engine.get_record(incoming.record_id, target_epoch_key)? {
-            Some(existing) => merge_record_states(existing, incoming),
+        let id = incoming.record_id;
+        let final_state = match &row {
+            Some(row) => {
+                merge_record_states(engine.open_snapshot_row(row, target_epoch_key)?, incoming)
+            }
             None => incoming,
         };
+        expected.insert(id, row);
         if final_state.is_shredded() {
             purges.push(final_state.record_id);
         }
@@ -398,7 +401,7 @@ pub(crate) fn import_octave_archive<S: CadenceStore>(
 
     engine
         .store()
-        .commit_batch(&purges, &re_sealed_ops, &snapshot_rows)?;
+        .commit_batch(&purges, &re_sealed_ops, &snapshot_rows, &expected)?;
     // Records are committed even if a subsequent attachment write fails.
     for state in &merged_states {
         engine.update_index_for_record(state);

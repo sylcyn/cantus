@@ -168,7 +168,7 @@ where
 {
     let expected_len =
         usize::try_from(manifest.total_len).map_err(|_| CadenceError::InvalidOperation)?;
-    let mut out = Vec::with_capacity(expected_len);
+    let mut out = Vec::new();
 
     for (idx, expected_hash) in manifest.chunk_hashes.iter().enumerate() {
         let chunk =
@@ -186,6 +186,9 @@ where
         let mut pt = VaultEnvelope::open_with_epoch(&ctx, &chunk.fermata_envelope, epoch_key)?;
         out.extend_from_slice(&pt);
         cantus_tonic::secret::zeroize_slice(&mut pt);
+        if out.len() > expected_len {
+            return Err(CadenceError::BlobIntegrityFailed);
+        }
     }
 
     if out.len() != expected_len || blake3_hash(&out) != manifest.plaintext_hash {

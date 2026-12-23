@@ -106,7 +106,11 @@ impl Session<'_> {
                 ImportMode::Merge,
                 now,
             )
-            .map_err(|_| Error::Recovery)?;
+            .map_err(|e| match e {
+                // Another process wrote meanwhile. The archive is fine and nothing was stored.
+                cantus_cadence::CadenceError::StaleRevision => Error::StaleRevision,
+                _ => Error::Recovery,
+            })?;
         drop(protection);
         Ok(summary.imported_records as u64)
     }

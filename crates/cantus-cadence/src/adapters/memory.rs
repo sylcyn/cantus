@@ -212,17 +212,14 @@ impl CadenceStore for MemoryCadenceStore {
         purges: &[RecordId],
         ops: &[EncryptedOpEnvelope],
         snapshots: &[StoredRecordRow],
+        expected: &Revisions,
     ) -> Result<(), CadenceError> {
-        let mut s = self.write()?;
-        apply_batch(
-            &mut s,
-            Batch {
-                purges,
-                operations: ops,
-                snapshots,
-            },
-        );
-        Ok(())
+        let batch = Batch {
+            purges,
+            operations: ops,
+            snapshots,
+        };
+        self.commit_with_intents(batch, expected, &[], 0)
     }
 
     fn save_quarantined_op(&self, item: &QuarantinedOpEnvelope) -> Result<bool, CadenceError> {
@@ -233,9 +230,14 @@ impl CadenceStore for MemoryCadenceStore {
             item.envelope.op_id,
         );
         if let Some(existing) = s.quarantined.get_mut(&key) {
-            // A replay keeps the first-seen time so it cannot postpone expiry forever.
-            existing.reason.clone_from(&item.reason);
-            existing.evictable = item.evictable;
+            if existing.envelope.fermata_envelope == item.envelope.fermata_envelope {
+                // A replay keeps the first-seen time so it cannot postpone expiry forever.
+                existing.reason.clone_from(&item.reason);
+                existing.evictable = item.evictable;
+            } else if existing.evictable && !item.evictable {
+                // Junk that copied this op's ID never keeps the genuine op out.
+                existing.clone_from(item);
+            }
             return Ok(true);
         }
         let in_scope = |(oid, oct, _): &(OpusId, OctaveId, OpId)| {

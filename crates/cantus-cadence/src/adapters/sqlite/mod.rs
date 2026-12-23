@@ -4,7 +4,9 @@
 pub mod migrations;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use cantus_tonic::hlc::HLC_ENCODED_LEN;
 use cantus_tonic::{DeviceId, Hlc, MigrationReport, OctaveId, OpusId, RecordFilter, RecordId};
@@ -25,6 +27,9 @@ pub type SharedSqliteConnection = Arc<Mutex<Connection>>;
 /// SQLite-backed implementation of [`CadenceStore`].
 pub struct SqliteCadenceStore {
     conn: SharedSqliteConnection,
+    /// Shredded ciphertext may still be in the database files. Starts true, in case an earlier run
+    /// ended before it was cleared.
+    checkpoint_due: AtomicBool,
 }
 
 impl SqliteCadenceStore {
@@ -33,18 +38,17 @@ impl SqliteCadenceStore {
     /// A database file that does not exist yet is created with owner-only permissions.
     pub fn open_file(path: impl AsRef<Path>) -> Result<Self, CadenceError> {
         let path = path.as_ref();
-        if !path.exists() {
-            // An empty file is a valid new SQLite database; creating it here first means it is
-            // never readable by other local users, whatever the process umask or directory ACL.
-            cantus_tonic::os_security::write_owner_only_file(path, &[]).map_err(|e| {
-                CadenceError::Storage(format!("creating owner-only database file failed: {e}"))
-            })?;
-        }
+        // An empty file is a valid new SQLite database. Creating it here keeps this file private
+        // whatever the process umask or directory ACL.
+        cantus_tonic::os_security::ensure_owner_only_file(path).map_err(|e| {
+            CadenceError::Storage(format!("creating owner-only database file failed: {e}"))
+        })?;
         let mut conn = Connection::open(path).map_err(|e| CadenceError::Storage(e.to_string()))?;
         enable_secure_delete(&conn)?;
         migrations::run_migrations(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            checkpoint_due: AtomicBool::new(true),
         })
     }
 
@@ -56,6 +60,7 @@ impl SqliteCadenceStore {
         migrations::run_migrations(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            checkpoint_due: AtomicBool::new(true),
         })
     }
 
@@ -69,7 +74,10 @@ impl SqliteCadenceStore {
             enable_secure_delete(&guard)?;
             migrations::run_migrations(&mut guard)?;
         }
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            checkpoint_due: AtomicBool::new(true),
+        })
     }
 
     /// Returns a cloned handle to the underlying shared SQLite connection.
@@ -543,23 +551,34 @@ impl CadenceStore for SqliteCadenceStore {
         purges: &[RecordId],
         ops: &[EncryptedOpEnvelope],
         snapshots: &[StoredRecordRow],
+        expected: &Revisions,
     ) -> Result<(), CadenceError> {
-        let mut conn = self.lock_conn()?;
-        let tx = conn.transaction().map_err(map_sql_err)?;
-        apply_batch(
-            &tx,
-            Batch {
-                purges,
-                operations: ops,
-                snapshots,
-            },
-        )?;
-        tx.commit().map_err(map_sql_err)
+        let batch = Batch {
+            purges,
+            operations: ops,
+            snapshots,
+        };
+        self.commit_with_intents(batch, expected, &[], 0)
     }
 
     fn save_quarantined_op(&self, item: &QuarantinedOpEnvelope) -> Result<bool, CadenceError> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction().map_err(map_sql_err)?;
+        if !item.evictable {
+            // Junk that copied this op's ID never keeps the genuine op out.
+            tx.execute(
+                "DELETE FROM cadence_quarantined_ops
+                 WHERE opus_id = ?1 AND octave_id = ?2 AND op_id = ?3 AND evictable = 1
+                   AND fermata_envelope <> ?4",
+                params![
+                    item.envelope.opus_id.as_bytes().as_slice(),
+                    item.envelope.octave_id.as_bytes().as_slice(),
+                    item.envelope.op_id.as_bytes().as_slice(),
+                    item.envelope.fermata_envelope.as_slice(),
+                ],
+            )
+            .map_err(map_sql_err)?;
+        }
         let exists: i64 = tx
             .query_row(
                 "SELECT COUNT(*) FROM cadence_quarantined_ops
@@ -613,7 +632,8 @@ impl CadenceStore for SqliteCadenceStore {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(opus_id, octave_id, op_id) DO UPDATE SET
                reason = excluded.reason,
-               evictable = excluded.evictable",
+               evictable = excluded.evictable
+             WHERE fermata_envelope = excluded.fermata_envelope",
             params![
                 item.envelope.opus_id.as_bytes().as_slice(),
                 item.envelope.octave_id.as_bytes().as_slice(),
@@ -833,6 +853,7 @@ fn snapshot(
     }
 }
 
+/// Returns whether a purge removed any ciphertext.
 fn apply_batch(
     tx: &Connection,
     Batch {
@@ -840,18 +861,30 @@ fn apply_batch(
         operations: ops,
         snapshots,
     }: Batch<'_>,
-) -> Result<(), CadenceError> {
+) -> Result<bool, CadenceError> {
+    let mut removed = false;
     for rec_id in purges {
-        tx.execute(
-            "DELETE FROM cadence_ops WHERE record_id = ?1",
-            params![rec_id.as_bytes().as_slice()],
-        )
-        .map_err(map_sql_err)?;
-        tx.execute(
-            "DELETE FROM cadence_quarantined_ops WHERE record_id = ?1",
-            params![rec_id.as_bytes().as_slice()],
-        )
-        .map_err(map_sql_err)?;
+        removed |= tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM cadence_records WHERE record_id = ?1 AND shredded = 0)",
+                params![rec_id.as_bytes().as_slice()],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(map_sql_err)?;
+        removed |= tx
+            .execute(
+                "DELETE FROM cadence_ops WHERE record_id = ?1",
+                params![rec_id.as_bytes().as_slice()],
+            )
+            .map_err(map_sql_err)?
+            > 0;
+        removed |= tx
+            .execute(
+                "DELETE FROM cadence_quarantined_ops WHERE record_id = ?1",
+                params![rec_id.as_bytes().as_slice()],
+            )
+            .map_err(map_sql_err)?
+            > 0;
     }
     for op in ops {
         let _ = exec_save_op(tx, op)?;
@@ -860,7 +893,19 @@ fn apply_batch(
         exec_save_snapshot(tx, row)?;
     }
 
-    Ok(())
+    Ok(removed)
+}
+
+/// Clears superseded pages from the write-ahead log and the main file. Returns `false`, without
+/// waiting, when another connection is in the way.
+fn checkpoint(conn: &Connection) -> rusqlite::Result<bool> {
+    let wait: u32 = conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
+    conn.busy_timeout(Duration::ZERO)?;
+    let blocked = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+        row.get::<_, bool>(0)
+    });
+    conn.busy_timeout(Duration::from_millis(wait.into()))?;
+    Ok(!blocked?)
 }
 
 fn create_outbox(m: &mut MigrationBuilder) {
@@ -911,7 +956,7 @@ impl AtomicOutboxStore for SqliteCadenceStore {
                 return Err(CadenceError::OutboxFull);
             }
         }
-        apply_batch(&tx, batch)?;
+        let removed = apply_batch(&tx, batch)?;
         for intent in intents {
             let inserted = tx
                 .execute(
@@ -931,7 +976,14 @@ impl AtomicOutboxStore for SqliteCadenceStore {
                 return Err(CadenceError::InvalidOperation);
             }
         }
-        tx.commit().map_err(map_sql_err)
+        tx.commit().map_err(map_sql_err)?;
+        if removed || self.checkpoint_due.load(Ordering::Relaxed) {
+            // The write is already stored, so a checkpoint that can't run now is not an error. The
+            // next commit tries again.
+            let done = checkpoint(&conn).unwrap_or(false);
+            self.checkpoint_due.store(!done, Ordering::Relaxed);
+        }
+        Ok(())
     }
     fn pending_summary(&self) -> Result<(usize, Option<u64>), CadenceError> {
         self.lock_conn()?

@@ -7,6 +7,7 @@ use cantus_tonic::{OctaveId, OpusId, RecordFilter, RecordId};
 use crate::domain::blobs::EncryptedBlobChunk;
 use crate::domain::ops::{EncryptedOpEnvelope, OpId};
 use crate::error::CadenceError;
+use crate::outbox::Revisions;
 
 /// Stored local record row pairing minimal query-index columns with an encrypted `Fermata` snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,42 +157,24 @@ pub trait CadenceStore {
     /// (callers rely on this instead of issuing a separate, non-atomic
     /// [`Self::purge_quarantined_for_record`] after the commit).
     ///
-    /// Concrete database adapters override this to run inside a single native transaction.
+    /// Fails with [`CadenceError::StaleRevision`], writing nothing, unless every record in
+    /// `expected` is still stored exactly as given. Check and write in one transaction, so another
+    /// process cannot change a record in between.
     fn commit_batch(
         &self,
         purges: &[RecordId],
         ops: &[EncryptedOpEnvelope],
         snapshots: &[StoredRecordRow],
-    ) -> Result<(), CadenceError> {
-        for rec_id in purges {
-            self.purge_record_ops(*rec_id)?;
-            let scope = ops
-                .iter()
-                .find(|op| op.record_id == *rec_id)
-                .map(|op| (op.opus_id, op.octave_id))
-                .or_else(|| {
-                    snapshots
-                        .iter()
-                        .find(|row| row.record_id == *rec_id)
-                        .map(|row| (row.opus_id, row.octave_id))
-                });
-            if let Some((opus_id, octave_id)) = scope {
-                let _ = self.purge_quarantined_for_record(opus_id, octave_id, *rec_id)?;
-            }
-        }
-        for op in ops {
-            let _ = self.save_op(op)?;
-        }
-        for row in snapshots {
-            self.save_record_snapshot(row)?;
-        }
-        Ok(())
-    }
+        expected: &Revisions,
+    ) -> Result<(), CadenceError>;
 
     /// Persists an unopenable or clock-skewed remote op envelope for bounded per-Octave retry.
     ///
     /// Returns `Ok(true)` if inserted/updated, or `Ok(false)` if this `(opus_id, octave_id)`
     /// quarantine is already at capacity (leaving existing potentially-decryptable ops intact).
+    ///
+    /// A genuine op replaces a different, [`QuarantinedOpEnvelope::evictable`] envelope that
+    /// copied its ID. A copy never replaces or relabels a genuine one.
     ///
     /// Implementations MUST keep the original `quarantined_at_ms` when the envelope is already
     /// quarantined, cap each scope at [`MAX_PERSISTED_QUARANTINE`] entries, and make room for a
