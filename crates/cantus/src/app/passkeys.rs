@@ -1,10 +1,9 @@
 //! Local, password-authorized passkey management. Prompts never run under a store lock.
 use super::{App, Grant, Records, unlock};
 use crate::{Config, Credentials, Error, RecordId, Session, UserId, config::Adapter};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use cantus_clef::{
     ClefService, ClefStore, derive_passkey_prf_kek,
-    webauthn::{Assertion, Credential, RelyingParty},
+    webauthn::{Assertion, Credential, RelyingParty, client_data},
 };
 use cantus_fermata::{
     EnvelopeContext, PaddingProfile, UserMasterKey, VaultEnvelope, VaultRecipient, kdf_derive_key,
@@ -15,9 +14,9 @@ use cantus_tonic::SecretBytes;
 /// Enrolled methods, independent of the session profile and build capabilities.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignInMethod {
-    /// The workspace password.
+    /// The account password.
     Password,
-    /// A local credential identified by its user-facing label.
+    /// A passkey identified by its user-facing label.
     Passkey(String),
 }
 
@@ -43,6 +42,17 @@ pub struct PasskeyResponse {
     pub prf: SecretBytes,
 }
 
+impl PasskeyResponse {
+    pub(crate) fn secret(&self) -> Result<&[u8; 32], Error> {
+        self.prf
+            .as_slice()
+            .try_into()
+            .ok()
+            .filter(|prf| *prf != &[0; 32])
+            .ok_or(Error::MissingPrf)
+    }
+}
+
 /// Trusted local platform boundary. Require resident ES256 credentials, user
 /// verification, no identifying attestation and PRF support. Respect exclusions.
 pub trait PasskeyPrompt {
@@ -55,11 +65,12 @@ pub trait PasskeyPrompt {
         json: &[u8],
         exclude: &[&[u8]],
     ) -> Result<PasskeyCreation, Error>;
-    /// Sign the challenge and evaluate the PRF with the supplied input.
+    /// Sign the challenge and evaluate the PRF with the supplied input. Offer only the credentials
+    /// in `allow`. When it is empty, let the user pick any passkey they have for `domain`.
     fn get(
         &self,
         domain: &str,
-        id: &[u8],
+        allow: &[&[u8]],
         json: &[u8],
         salt: &[u8; 32],
     ) -> Result<PasskeyResponse, Error>;
@@ -93,25 +104,18 @@ pub(crate) struct Material {
 }
 
 impl Config {
-    /// Configure the stable, application-controlled RP host for local passkeys.
+    /// Set the stable domain that this app's passkeys belong to. For Echo accounts the relay must be
+    /// configured with the same one.
     pub fn passkey_domain(mut self, domain: &str) -> Result<Self, Error> {
         RelyingParty::new(domain).map_err(|_| Error::InvalidScope)?;
         self.domain = Some(domain.to_owned());
         Ok(self)
     }
 
-    fn rp(&self) -> Result<(&str, RelyingParty), Error> {
+    pub(crate) fn rp(&self) -> Result<(&str, RelyingParty), Error> {
         let domain = self.domain.as_deref().ok_or(Error::InvalidScope)?;
         Ok((domain, RelyingParty::new(domain)?))
     }
-}
-
-fn client_data(kind: &str, domain: &str, challenge: &[u8; 32]) -> String {
-    // The RP constructor restricts domain to lowercase DNS names.
-    format!(
-        r#"{{"type":"webauthn.{kind}","challenge":"{}","origin":"https://{domain}","crossOrigin":false}}"#,
-        B64.encode(challenge)
-    )
 }
 
 impl Entry {
@@ -147,17 +151,8 @@ impl Entry {
     ) -> Result<(Vec<u8>, Material), Error> {
         let pending = rp.authenticate(None, (c.clock)()?)?;
         let json = client_data("get", &self.domain, pending.challenge());
-        let response = prompt.get(&self.domain, &self.id, json.as_bytes(), &self.salt)?;
-        if response.prf.as_slice().iter().all(|byte| *byte == 0) {
-            return Err(Error::MissingPrf);
-        }
-        let key = derive_passkey_prf_kek(
-            response
-                .prf
-                .as_slice()
-                .try_into()
-                .map_err(|_| Error::MissingPrf)?,
-        )?;
+        let response = prompt.get(&self.domain, &[&self.id], json.as_bytes(), &self.salt)?;
+        let key = derive_passkey_prf_kek(response.secret()?)?;
         let ctx = self.context(c);
         // The registration binds the first assertion. A later assertion must
         // independently decrypt the same verification state and payload.
@@ -355,11 +350,7 @@ impl App {
     ) -> Result<(), Error> {
         let c = &self.config;
         let (domain, rp) = c.rp()?;
-        if label.is_empty()
-            || label.trim() != label
-            || label.len() > 64
-            || label.chars().any(char::is_control)
-        {
+        if !valid_label(label) {
             return Err(Error::InvalidField);
         }
         let registry = self.registry()?;
@@ -467,6 +458,13 @@ impl App {
     }
 }
 
+pub(crate) fn valid_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.trim() == label
+        && label.len() <= 64
+        && !label.chars().any(char::is_control)
+}
+
 fn fresh(start: u64, now: u64) -> Result<(), Error> {
     if now.checked_sub(start).is_some_and(|age| age < 300_000) {
         Ok(())
@@ -476,9 +474,14 @@ fn fresh(start: u64, now: u64) -> Result<(), Error> {
 }
 
 impl Session<'_> {
-    /// List enrolled local methods for this live session.
+    /// List the ways to sign in to this account. An Echo session asks the relay, so it must be
+    /// online.
     pub fn sign_in_methods(&self) -> Result<Vec<SignInMethod>, Error> {
         self.now()?;
+        #[cfg(feature = "echo")]
+        if let Some(online) = &self.online {
+            return online.sign_in_methods();
+        }
         let app = self.local_app.ok_or(Error::UnsupportedOperation)?;
         let mut entries = app.registry()?.entries;
         entries.sort_by(|a, b| a.label.cmp(&b.label));

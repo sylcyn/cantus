@@ -460,11 +460,8 @@ fn echo_restart_with_toml_config_and_sealed_keys_preserves_identities_and_tokens
 
 #[allow(clippy::too_many_lines)]
 #[test]
-fn live_mode3_remote_blind_registration_passkey_and_signed_roster_rpcs() -> Result<(), EchoError> {
-    use cantus_clef::{
-        GroupRecord, PasskeyAssertion, PasskeyCredentialRecord, RosterEventKind, SignedRosterEvent,
-        build_passkey_transcript, unwrap_umk_with_passkey_prf, wrap_umk_with_passkey_prf,
-    };
+fn live_mode3_remote_blind_registration_and_signed_roster_rpcs() -> Result<(), EchoError> {
+    use cantus_clef::{GroupRecord, RosterEventKind, SignedRosterEvent};
     use cantus_tonic::GroupId;
 
     let t0: u64 = 1_766_000_000_000;
@@ -555,62 +552,15 @@ fn live_mode3_remote_blind_registration_passkey_and_signed_roster_rpcs() -> Resu
         .is_err()
     );
 
-    // 2. Authenticate Bob first via OPAQUE, then register a Passkey with WebAuthn PRF vault unlock
-    //    over TCP and perform passwordless login!
+    // 2. Authenticate Bob via OPAQUE.
     let (bob_pending, bob_ke1) = PendingPasswordLogin::start(b"Remote!Password99#Valid")?;
     let bob_ch = client.begin_password_login(opus, &Username::parse("remote_bob")?, &bob_ke1)?;
     let (bob_proof, _) = bob_pending.finish_with_floor(&bob_ch, None, FAST_ARGON2)?;
     let bob_sess = client.finish_password_login(&bob_proof)?;
 
-    let pk_kp = SigningKeyPair::generate()?;
-    let prf_output = random_array::<32>()?;
-    let prf_wrapped = wrap_umk_with_passkey_prf(
-        opus,
-        octave,
-        registered.user_id,
-        &registered.master_key,
-        &prf_output,
-    )?;
-    let cred_id = b"passkey-bob-001".to_vec();
-    client.register_passkey(
-        &bob_sess.token,
-        &PasskeyCredentialRecord {
-            credential_id: cred_id.clone(),
-            user_id: registered.user_id,
-            rp_id: "cantus.home".to_owned(),
-            public_key: pk_kp.verifying_key(),
-            sign_count: 1,
-            prf_wrapped_umk: Some(prf_wrapped),
-            created_at_ms: t0 + 10,
-        },
-    )?;
-
-    let pk_ch = client.begin_passkey_login(&cred_id)?;
-    let client_nonce = random_array::<32>()?;
-    let transcript = build_passkey_transcript("cantus.home", &pk_ch, &client_nonce, 2)?;
-    let sig = pk_kp.sign(&transcript)?;
-    let pk_sess = client.finish_passkey_login(&PasskeyAssertion {
-        credential_id: cred_id,
-        challenge_id: pk_ch.challenge_id,
-        client_nonce,
-        sign_count: 2,
-        signature: sig,
-    })?;
-    pk_sess
+    bob_sess
         .token
         .verify(&info.authority_verifying_key, t0 + 35)?;
-    let enc_umk = pk_sess
-        .encrypted_umk
-        .ok_or_else(|| EchoError::Protocol("missing prf_wrapped_umk".to_owned()))?;
-    let unlocked =
-        unwrap_umk_with_passkey_prf(opus, octave, registered.user_id, &enc_umk, &prf_output)?;
-    assert_eq!(
-        unlocked.derive_app_key(opus, octave, "notes")?.key_id(),
-        registered
-            .master_key
-            .derive_app_key(opus, octave, "notes")?
-            .key_id()
-    );
 
     // 3. Remote Admin-signed Group Creation & Roster Fetch over encrypted TCP!
     let group_id = GroupId::from_bytes(random_array::<16>()?);
@@ -888,18 +838,13 @@ fn live_echo_watcher_delivers_non_blocking_push_events_and_stops_cleanly() -> Re
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
 #[test]
-fn echo_client_requires_pinned_key_by_default_and_passkey_rpc_enforces_auth_and_uniqueness()
--> Result<(), EchoError> {
-    use cantus_clef::PasskeyCredentialRecord;
-
+fn echo_client_requires_pinned_key_by_default() -> Result<(), EchoError> {
     let mut echo = EchoServer::builder()
         .bind("127.0.0.1:0")
         .with_sqlite_in_memory()
         .with_argon2_params(FAST_ARGON2)
         .start()?;
-    let opus = OpusId::DEFAULT;
     let t0: u64 = 1_767_200_000_000;
     echo.clef().bootstrap_default_workspace(t0)?;
 
@@ -920,101 +865,6 @@ fn echo_client_requires_pinned_key_by_default_and_passkey_rpc_enforces_auth_and_
     );
     drop(tofu_client);
 
-    // 2. Register two users over pinned connection and prove Bob cannot attach/overwrite Alice's passkey!
-    let client = EchoClient::builder()
-        .connect_to(echo.local_addr())
-        .expect_server_key(echo.node_verifying_key())
-        .connect()?;
-
-    let alice_name = Username::parse("pin_alice")?;
-    let bob_name = Username::parse("pin_bob")?;
-    let invite_a = echo.issue_registration_invite(opus, OctaveId::DEFAULT, 60_000)?;
-    let invite_b = echo.issue_registration_invite(opus, OctaveId::DEFAULT, 60_000)?;
-    let reg_a = enrol(
-        &client,
-        &RegisterUserRequest::new(alice_name.clone(), "Pinned!Alice99#Ok"),
-        FAST_ARGON2,
-        Some(invite_a),
-        t0,
-    )?;
-    let reg_b = enrol(
-        &client,
-        &RegisterUserRequest::new(bob_name.clone(), "Pinned!Bob88#Ok"),
-        FAST_ARGON2,
-        Some(invite_b),
-        t0 + 1,
-    )?;
-
-    let alice_client = EchoClient::builder()
-        .connect_to(echo.local_addr())
-        .expect_server_key(echo.node_verifying_key())
-        .connect()?;
-    let (pa, ke1_a) = PendingPasswordLogin::start(b"Pinned!Alice99#Ok")?;
-    let ch_a = alice_client.begin_password_login(opus, &alice_name, &ke1_a)?;
-    let (alice_proof, _) = pa.finish_with_floor(&ch_a, None, FAST_ARGON2)?;
-    let sess_a = alice_client.finish_password_login(&alice_proof)?;
-
-    let (pb, ke1_b) = PendingPasswordLogin::start(b"Pinned!Bob88#Ok")?;
-    let ch_b = client.begin_password_login(opus, &bob_name, &ke1_b)?;
-    let (bob_proof, _) = pb.finish_with_floor(&ch_b, None, FAST_ARGON2)?;
-    let sess_b = client.finish_password_login(&bob_proof)?;
-
-    let alice_passkey = PasskeyCredentialRecord {
-        credential_id: b"alice-unique-cred".to_vec(),
-        user_id: reg_a.user_id,
-        rp_id: "cantus.local".to_owned(),
-        public_key: SigningKeyPair::generate()?.verifying_key(),
-        sign_count: 1,
-        prf_wrapped_umk: None,
-        created_at_ms: t0 + 30,
-    };
-
-    // Bob's valid session token CANNOT register a passkey on Alice's user_id!
-    assert!(
-        client
-            .register_passkey(&sess_b.token, &alice_passkey)
-            .is_err()
-    );
-
-    // Alice's bearer token alone is not enough to add a credential: a connection that merely
-    // resumed her session (as any local app holding the token could) is refused, and so is
-    // Bob's connection presenting her token.
-    let resumed = EchoClient::builder()
-        .connect_to(echo.local_addr())
-        .expect_server_key(echo.node_verifying_key())
-        .connect()?;
-    resumed.authenticate_session(&sess_a.token)?;
-    assert!(
-        resumed
-            .register_passkey(&sess_a.token, &alice_passkey)
-            .is_err()
-    );
-    assert!(
-        client
-            .register_passkey(&sess_a.token, &alice_passkey)
-            .is_err()
-    );
-    assert_eq!(echo.clef().list_passkeys(reg_a.user_id)?.len(), 0);
-
-    // Alice registers cleanly on the connection she logged in on, then a duplicate
-    // credential_id fails!
-    alice_client.register_passkey(&sess_a.token, &alice_passkey)?;
-    assert!(
-        alice_client
-            .register_passkey(&sess_a.token, &alice_passkey)
-            .is_err()
-    );
-
-    // Even Bob registering a passkey on his own account with Alice's credential_id is rejected!
-    let hijack = PasskeyCredentialRecord {
-        user_id: reg_b.user_id,
-        ..alice_passkey
-    };
-    assert!(client.register_passkey(&sess_b.token, &hijack).is_err());
-
-    drop(resumed);
-    drop(alice_client);
-    drop(client);
     echo.shutdown();
     Ok(())
 }
@@ -1279,6 +1129,7 @@ fn echo_budgets_unauthenticated_login_begins_per_peer_for_password_and_passkey()
         .bind("127.0.0.1:0")
         .with_sqlite_in_memory()
         .with_argon2_params(FAST_ARGON2)
+        .with_passkey_domain("example.test")
         .start()?;
     let opus = OpusId::DEFAULT;
     let t0: u64 = 1_767_500_000_000;
@@ -1289,18 +1140,6 @@ fn echo_budgets_unauthenticated_login_begins_per_peer_for_password_and_passkey()
         &RegisterUserRequest::new(username.clone(), "Budget!Pass99#Ok"),
         t0,
     )?;
-    let cred_id = b"budget-passkey".to_vec();
-    echo.clef()
-        .register_passkey(&cantus_clef::PasskeyCredentialRecord {
-            credential_id: cred_id.clone(),
-            user_id: user.user_id,
-            rp_id: "cantus.local".to_owned(),
-            public_key: SigningKeyPair::generate()?.verifying_key(),
-            sign_count: 1,
-            prf_wrapped_umk: None,
-            created_at_ms: t0,
-        })?;
-
     let connect = || {
         EchoClient::builder()
             .connect_to(echo.local_addr())
@@ -1323,7 +1162,7 @@ fn echo_budgets_unauthenticated_login_begins_per_peer_for_password_and_passkey()
             let (_p, flood_ke1) = PendingPasswordLogin::start(b"irrelevant")?;
             flooder.begin_password_login(opus, &ghost, &flood_ke1)?;
         } else {
-            flooder.begin_passkey_login(&cred_id)?;
+            flooder.begin_passkey_login()?;
         }
     }
     let (_p, flood_ke1) = PendingPasswordLogin::start(b"irrelevant")?;
@@ -1332,7 +1171,7 @@ fn echo_budgets_unauthenticated_login_begins_per_peer_for_password_and_passkey()
         Err(EchoError::Protocol(msg)) if msg.contains("too many")
     ));
     assert!(matches!(
-        flooder.begin_passkey_login(&cred_id),
+        flooder.begin_passkey_login(),
         Err(EchoError::Protocol(msg)) if msg.contains("too many")
     ));
 

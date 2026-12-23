@@ -6,12 +6,12 @@ mod tests;
 
 #[cfg(windows)]
 #[allow(clippy::unnecessary_wraps)]
-fn platform() -> Result<&'static dyn PasskeyPrompt, Failure> {
+pub(crate) fn platform() -> Result<&'static dyn PasskeyPrompt, Failure> {
     Ok(&cantus::WindowsPasskeys)
 }
 
 #[cfg(not(windows))]
-fn platform() -> Result<&'static dyn PasskeyPrompt, Failure> {
+pub(crate) fn platform() -> Result<&'static dyn PasskeyPrompt, Failure> {
     Err(Error::UnsupportedFeature.into())
 }
 

@@ -90,9 +90,9 @@ fn create_credential_tables(m: &mut MigrationBuilder) {
             .not_null()
             .references("clef_users", "user_id", OnDelete::Cascade);
         t.text("rp_id").not_null();
-        t.blob("public_key").not_null();
-        t.int64("sign_count").not_null().default_int(0);
-        t.blob("prf_wrapped_umk").nullable();
+        t.blob("verification_state").not_null();
+        t.blob("sealed_master_key").not_null();
+        t.blob("sealed_label").not_null();
         t.int64("created_at_ms").not_null();
     });
     m.create_index(
@@ -153,23 +153,6 @@ fn create_recovery_tables(m: &mut MigrationBuilder) {
 }
 
 fn create_challenge_tables(m: &mut MigrationBuilder) {
-    m.create_table("clef_login_challenges", |t| {
-        t.blob("challenge_id").primary_key();
-        t.blob("user_id")
-            .not_null()
-            .references("clef_users", "user_id", OnDelete::Cascade);
-        t.blob("opus_id").not_null();
-        t.blob("octave_id").not_null();
-        t.blob("pw_salt").not_null();
-        t.int64("argon2_memory_kib").not_null();
-        t.int64("argon2_iterations").not_null();
-        t.int64("argon2_lanes").not_null();
-        t.blob("server_nonce").not_null();
-        t.int64("session_generation").not_null();
-        t.int64("expires_at_ms").not_null();
-        t.blob("client_tag_hash").nullable();
-    });
-
     m.create_table("clef_opaque_challenges", |t| {
         t.blob("challenge_id").primary_key();
         t.blob("user_id").not_null();
@@ -180,16 +163,6 @@ fn create_challenge_tables(m: &mut MigrationBuilder) {
         t.int64("expires_at_ms").not_null();
         t.blob("client_tag_hash").nullable();
     });
-    m.create_index(
-        "idx_clef_login_challenges_expires",
-        "clef_login_challenges",
-        &["expires_at_ms"],
-    );
-    m.create_index(
-        "idx_clef_login_challenges_pair",
-        "clef_login_challenges",
-        &["user_id", "client_tag_hash", "expires_at_ms"],
-    );
     m.create_index(
         "idx_clef_opaque_challenges_expires",
         "clef_opaque_challenges",
@@ -252,10 +225,7 @@ pub fn down(m: &mut MigrationBuilder) {
     m.drop_table("clef_groups");
     m.drop_index("idx_clef_opaque_challenges_pair");
     m.drop_index("idx_clef_opaque_challenges_expires");
-    m.drop_index("idx_clef_login_challenges_pair");
-    m.drop_index("idx_clef_login_challenges_expires");
     m.drop_table("clef_opaque_challenges");
-    m.drop_table("clef_login_challenges");
     m.drop_table("clef_security_events");
     m.drop_index("idx_clef_recovery_receipts_user");
     m.drop_table("clef_recovery_receipts");

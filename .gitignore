@@ -21,6 +21,7 @@
 !/examples/tasks/Cargo.toml
 !/examples/tasks/README.md
 !/examples/tasks/src/
+!/examples/tasks/src/**/
 !/examples/tasks/src/**/*.rs
 !/examples/tasks/tests/
 !/examples/tasks/tests/**/

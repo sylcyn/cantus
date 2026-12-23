@@ -8,7 +8,7 @@
 //! workspace. Its recovery file is a separate [`EchoRecoveryKit`], saved by [`Replica::enroll`]
 //! and used by [`Replica::recover_with_kit`].
 //!
-//! - `passkeys` verifies local credentials. `windows-passkeys` adds the native prompt.
+//! - `passkeys` signs in with passkeys, locally and, with `echo`, to a relay. `windows-passkeys` adds the native prompt.
 //! - `sqlite` persists a workspace and adds encrypted record archives.
 //! - `echo` signs in to a pinned relay and syncs independent devices.
 //! - `ipc` borrows an app-scoped grant from a local identity broker.
@@ -44,6 +44,8 @@ pub use cantus_clef::{RecoveryPurpose, RecoveryReceipt, SecurityEvent};
 pub use cantus_echo::{EchoKitFile, EchoRecoveryKit, KitStore, RecoveryStatus};
 #[cfg(any(feature = "ipc", feature = "echo"))]
 pub use cantus_fermata::VerifyingKey;
+#[cfg(all(feature = "echo", feature = "passkeys"))]
+pub use remote::passkeys::Approval;
 #[cfg(feature = "echo")]
 pub use remote::{EchoTarget, Enrolled};
 #[cfg(feature = "sqlite")]

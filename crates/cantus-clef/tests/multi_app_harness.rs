@@ -1,14 +1,12 @@
 //! Milestone 2 verification harness: two independent apps ("todo" and "contacts") sharing one
-//! zero-knowledge `Clef` account offline via `LocalIdentityBroker`, plus TOTP MFA, Passkey PRF,
+//! zero-knowledge `Clef` account offline via `LocalIdentityBroker`, plus TOTP MFA,
 //! Admin-signed Group Epoch rotation, Octave Admin Escrow, Personal Recovery Kits, and SQLite.
 
 use cantus_clef::{
     AttributeValue, ClefError, ClefService, ClefStore, CreateGroupRequest, LocalIdentityBroker,
-    LoginProof, MemoryClefStore, OctaveId, OpaqueLoginFinish, OpusId, PasskeyAssertion,
-    PasskeyCredentialRecord, PasswordPolicy, PendingPasswordLogin, RegisterUserRequest,
-    RosterEventKind, TotpConfig, UserId, UserProfile, Username, build_passkey_transcript,
-    replay_and_verify_roster, unwrap_epoch_key_grant, unwrap_umk_with_passkey_prf,
-    wrap_umk_with_passkey_prf,
+    LoginProof, MemoryClefStore, OctaveId, OpaqueLoginFinish, OpusId, PasswordPolicy,
+    PendingPasswordLogin, RegisterUserRequest, RosterEventKind, TotpConfig, UserId, UserProfile,
+    Username, replay_and_verify_roster, unwrap_epoch_key_grant,
 };
 use cantus_fermata::{
     Argon2Params, EnvelopeContext, EpochKey, FermataError, HybridKeyPair, PaddingProfile,
@@ -32,7 +30,7 @@ fn build_service<S: ClefStore>(store: S) -> Result<ClefService<S>, ClefError> {
     Ok(svc)
 }
 
-/// Runs the full multi-app To-do + Contacts + TOTP + Passkey + Escrow + Recovery scenario
+/// Runs the full multi-app To-do + Contacts + TOTP + Escrow + Recovery scenario
 /// against any `ClefStore` adapter (`MemoryClefStore` or `SqliteClefStore`).
 #[allow(clippy::too_many_lines)]
 fn run_full_multi_app_scenario<S: ClefStore>(store: S) -> Result<(), ClefError> {
@@ -152,59 +150,6 @@ fn run_full_multi_app_scenario<S: ClefStore>(store: S) -> Result<(), ClefError> 
     assert_eq!(
         VaultEnvelope::open_with_app(&contact_ctx, &sealed_contact, &todo_grant.app_key),
         Err(FermataError::RecipientNotFound)
-    );
-
-    // 5. Passkey + PRF passwordless login unlocks the exact same UserMasterKey
-    let passkey_kp = SigningKeyPair::generate()?;
-    let prf_output = random_array::<32>()?;
-    let prf_wrapped = wrap_umk_with_passkey_prf(
-        OpusId::DEFAULT,
-        OctaveId::DEFAULT,
-        alice.user_id,
-        &alice.master_key,
-        &prf_output,
-    )?;
-    let cred_id = b"passkey-cred-01".to_vec();
-    svc.register_passkey(&PasskeyCredentialRecord {
-        credential_id: cred_id.clone(),
-        user_id: alice.user_id,
-        rp_id: "cantus.local".to_owned(),
-        public_key: passkey_kp.verifying_key(),
-        sign_count: 1,
-        prf_wrapped_umk: Some(prf_wrapped),
-        created_at_ms: login_time_ms,
-    })?;
-
-    let pk_ch = svc.begin_passkey_login(&cred_id, login_time_ms + 1_000)?;
-    let pk_nonce = random_array::<32>()?;
-    let pk_transcript = build_passkey_transcript("cantus.local", &pk_ch, &pk_nonce, 2)?;
-    let pk_sig = passkey_kp.sign(&pk_transcript)?;
-    let pk_session = svc.finish_passkey_login(
-        &PasskeyAssertion {
-            credential_id: cred_id,
-            challenge_id: pk_ch.challenge_id,
-            client_nonce: pk_nonce,
-            sign_count: 2,
-            signature: pk_sig,
-        },
-        login_time_ms + 1_000,
-    )?;
-    let prf_blob = pk_session
-        .encrypted_umk
-        .as_deref()
-        .ok_or(ClefError::PasskeyInvalid)?;
-    let pk_umk = unwrap_umk_with_passkey_prf(
-        OpusId::DEFAULT,
-        OctaveId::DEFAULT,
-        alice.user_id,
-        prf_blob,
-        &prf_output,
-    )?;
-    assert_eq!(
-        pk_umk
-            .derive_app_key(OpusId::DEFAULT, OctaveId::DEFAULT, "contacts")?
-            .key_id(),
-        contacts_grant.app_key.key_id()
     );
 
     // 6. Multi-Octave Enterprise Company Setup + Octave Admin Escrow + Signed Group Epoch Rotation
@@ -490,8 +435,8 @@ fn shared_sqlite_db_coexists_with_app_migrations_and_supports_rollback() -> Resu
 #[test]
 fn clef_schema_snapshot_describes_all_tables_and_indexes() -> Result<(), ClefError> {
     let snap = cantus_clef::adapters::migrations::schema_snapshot()?;
-    assert_eq!(snap.tables().len(), 15);
-    assert_eq!(snap.indexes().len(), 9);
+    assert_eq!(snap.tables().len(), 14);
+    assert_eq!(snap.indexes().len(), 7);
     assert!(snap.tables().contains_key("clef_opuses"));
     assert!(snap.tables().contains_key("clef_octaves"));
     assert!(snap.tables().contains_key("clef_users"));
@@ -741,20 +686,6 @@ fn run_day2_lifecycle_suite<S: ClefStore>(svc: &ClefService<S>) -> Result<(), Cl
     svc.set_user_disabled(reg.user_id, false)?;
     svc.verify_session_token(&sess3.token, t0 + 3_600)?;
 
-    // 7. Passkey list + remove!
-    let pk_kp = SigningKeyPair::generate()?;
-    svc.register_passkey(&PasskeyCredentialRecord {
-        credential_id: b"pk-remove-me".to_vec(),
-        user_id: reg.user_id,
-        rp_id: "cantus.local".to_owned(),
-        public_key: pk_kp.verifying_key(),
-        sign_count: 1,
-        prf_wrapped_umk: None,
-        created_at_ms: t0,
-    })?;
-    assert_eq!(svc.list_passkeys(reg.user_id)?.len(), 1);
-    assert!(svc.remove_passkey(reg.user_id, b"pk-remove-me")?);
-    assert_eq!(svc.list_passkeys(reg.user_id)?.len(), 0);
     Ok(())
 }
 
@@ -827,8 +758,7 @@ fn run_security_hardening_suite<S: cantus_clef::ClefStore>(
     );
     svc.set_user_disabled(bob.user_id, false)?;
 
-    // 2. Authenticated passkey registration enforces ownership AND rejects duplicate credential_id!
-    //    Default `finish()` enforces `Argon2Params::MIN_PRODUCTION` and rejects downgraded FAST_ARGON2!
+    // 2. Default `finish()` enforces `Argon2Params::MIN_PRODUCTION` and rejects downgraded FAST_ARGON2!
     let (pending_floor, ke1_floor) = PendingPasswordLogin::start(b"Hardened!Alice99#Ok")?;
     let ch_floor = svc.begin_login(OpusId::DEFAULT, &alice_name, &ke1_floor, t0 + 28)?;
     assert_eq!(
@@ -840,40 +770,7 @@ fn run_security_hardening_suite<S: cantus_clef::ClefStore>(
     let (pending_a, ke1_a) = PendingPasswordLogin::start(b"Hardened!Alice99#Ok")?;
     let ch_a = svc.begin_login(OpusId::DEFAULT, &alice_name, &ke1_a, t0 + 30)?;
     let (proof_a, _) = pending_a.finish_with_floor(&ch_a, None, FAST_ARGON2)?;
-    let sess_a = svc.finish_password_login(&proof_a, t0 + 40)?;
-
-    let pk_kp = SigningKeyPair::generate()?;
-    let alice_pk = PasskeyCredentialRecord {
-        credential_id: b"shared-cred-id".to_vec(),
-        user_id: alice.user_id,
-        rp_id: "cantus.local".to_owned(),
-        public_key: pk_kp.verifying_key(),
-        sign_count: 1,
-        prf_wrapped_umk: None,
-        created_at_ms: t0 + 45,
-    };
-    svc.register_passkey_authenticated(&sess_a.token, &alice_pk, t0 + 45)?;
-
-    // Duplicate credential_id MUST fail with AlreadyExists (cannot overwrite existing passkey!).
-    assert_eq!(
-        svc.register_passkey_authenticated(&sess_a.token, &alice_pk, t0 + 50),
-        Err(ClefError::AlreadyExists)
-    );
-
-    // Alice's session token CANNOT register a passkey onto Bob's account!
-    let forged_bob_pk = PasskeyCredentialRecord {
-        credential_id: b"forged-bob-cred".to_vec(),
-        user_id: bob.user_id,
-        rp_id: "cantus.local".to_owned(),
-        public_key: pk_kp.verifying_key(),
-        sign_count: 1,
-        prf_wrapped_umk: None,
-        created_at_ms: t0 + 55,
-    };
-    assert_eq!(
-        svc.register_passkey_authenticated(&sess_a.token, &forged_bob_pk, t0 + 55),
-        Err(ClefError::Unauthorized)
-    );
+    svc.finish_password_login(&proof_a, t0 + 40)?;
 
     // 3. Per-account rate limiting blocks brute force after 5 failed OPAQUE KE3 attempts,
     //    then clears after the lockout window and resets on successful authentication.
@@ -1195,41 +1092,10 @@ fn run_login_abuse_suite<S: ClefStore>(svc: &ClefService<S>) -> Result<(), ClefE
     let sess = svc.finish_password_login_for_client(&proof, Some(victim_ip), t0 + 100)?;
     assert_eq!(sess.token.claims.user_id, victim.user_id);
 
-    // 2. Same for Passkey challenges, with the client tag threaded through.
-    let passkey_kp = SigningKeyPair::generate()?;
-    let cred_id = b"abuse-passkey-01".to_vec();
-    svc.register_passkey(&PasskeyCredentialRecord {
-        credential_id: cred_id.clone(),
-        user_id: victim.user_id,
-        rp_id: "cantus.local".to_owned(),
-        public_key: passkey_kp.verifying_key(),
-        sign_count: 1,
-        prf_wrapped_umk: None,
-        created_at_ms: t0,
-    })?;
-    let pk_ch = svc.begin_passkey_login_for_client(&cred_id, Some(victim_ip), t0 + 200)?;
-    for i in 0..24u64 {
-        svc.begin_passkey_login_for_client(&cred_id, Some(&flood_ip), t0 + 210 + i)?;
-    }
-    let nonce = random_array::<32>()?;
-    let transcript = build_passkey_transcript("cantus.local", &pk_ch, &nonce, 2)?;
-    let pk_sess = svc.finish_passkey_login_for_client(
-        &PasskeyAssertion {
-            credential_id: cred_id.clone(),
-            challenge_id: pk_ch.challenge_id,
-            client_nonce: nonce,
-            sign_count: 2,
-            signature: passkey_kp.sign(&transcript)?,
-        },
-        Some(victim_ip),
-        t0 + 300,
-    )?;
-    assert_eq!(pk_sess.token.claims.user_id, victim.user_id);
-
-    // 3. Begin budget: the flooding client (48 begins so far) runs out of begins within the
+    // 2. Begin budget: the flooding client (24 begins so far) runs out of begins within the
     //    window; other clients are unaffected.
     let mut refused_at = None;
-    for i in 0..32u64 {
+    for i in 0..40u64 {
         let (_p, flood_ke1) = PendingPasswordLogin::start(b"irrelevant")?;
         if let Err(e) = svc.begin_login_by_lookup_hash_for_client(
             OpusId::DEFAULT,
@@ -1239,15 +1105,11 @@ fn run_login_abuse_suite<S: ClefStore>(svc: &ClefService<S>) -> Result<(), ClefE
             t0 + 400 + i,
         ) {
             assert_eq!(e, ClefError::RateLimited);
-            refused_at = Some(48 + i);
+            refused_at = Some(24 + i);
             break;
         }
     }
     assert_eq!(refused_at, Some(60), "begin budget is 60 per client window");
-    assert_eq!(
-        svc.begin_passkey_login_for_client(&cred_id, Some(&flood_ip), t0 + 500),
-        Err(ClefError::RateLimited)
-    );
     let (_p, ok_ke1) = PendingPasswordLogin::start(password.as_bytes())?;
     svc.begin_login_by_lookup_hash_for_client(
         OpusId::DEFAULT,
@@ -1256,35 +1118,6 @@ fn run_login_abuse_suite<S: ClefStore>(svc: &ClefService<S>) -> Result<(), ClefE
         Some(victim_ip),
         t0 + 500,
     )?;
-
-    // 4. Passkey failures are scoped per client: an abusive client locks only itself out.
-    let pk_attacker_ip = client_ip(201);
-    for i in 0..5u64 {
-        let ch = svc.begin_passkey_login_for_client(
-            &cred_id,
-            Some(&pk_attacker_ip),
-            t0 + 1_000 + i * 10,
-        )?;
-        assert_eq!(
-            svc.finish_passkey_login_for_client(
-                &PasskeyAssertion {
-                    credential_id: cred_id.clone(),
-                    challenge_id: ch.challenge_id,
-                    client_nonce: [0u8; 32],
-                    sign_count: 9,
-                    signature: passkey_kp.sign(b"not the transcript")?,
-                },
-                Some(&pk_attacker_ip),
-                t0 + 1_005 + i * 10,
-            ),
-            Err(ClefError::PasskeyInvalid)
-        );
-    }
-    assert_eq!(
-        svc.begin_passkey_login_for_client(&cred_id, Some(&pk_attacker_ip), t0 + 2_000),
-        Err(ClefError::RateLimited)
-    );
-    svc.begin_passkey_login_for_client(&cred_id, Some(victim_ip), t0 + 2_000)?;
 
     // 5. Unknown accounts are rate limited exactly like real ones from the same client.
     let ghost_hash = Username::parse("abuse_ghost")?.lookup_hash(OpusId::DEFAULT);
@@ -1400,28 +1233,6 @@ fn clef_sqlite_challenge_tables_work_matched_and_bounded() -> Result<(), ClefErr
         svc.finish_password_login(&forged_proof(fake.challenge_id), t0 + 1),
         Err(ClefError::AuthenticationFailed)
     );
-
-    // Passkey challenges are purged on insert once expired.
-    let user = svc.register_user(
-        &RegisterUserRequest::new(Username::parse("bounded_user")?, "Bounded!User99#Ok"),
-        t0,
-    )?;
-    let cred_id = b"bounded-passkey".to_vec();
-    svc.register_passkey(&PasskeyCredentialRecord {
-        credential_id: cred_id.clone(),
-        user_id: user.user_id,
-        rp_id: "cantus.local".to_owned(),
-        public_key: SigningKeyPair::generate()?.verifying_key(),
-        sign_count: 1,
-        prf_wrapped_umk: None,
-        created_at_ms: t0,
-    })?;
-    for i in 0..4u64 {
-        svc.begin_passkey_login(&cred_id, t0 + i)?;
-    }
-    assert_eq!(count("clef_login_challenges")?, 4);
-    svc.begin_passkey_login(&cred_id, t0 + 300_000)?;
-    assert_eq!(count("clef_login_challenges")?, 1);
 
     // Global cap: the table is filled by one (untagged) flood. That tag is refused more
     // challenges, while a different client still gets one by displacing the flood's oldest row.
@@ -1709,40 +1520,6 @@ fn second_factor_failures_lock_the_account_with_escalation_across_client_tags()
     Ok(())
 }
 
-#[test]
-fn unknown_passkey_credential_gets_an_indistinguishable_challenge() -> Result<(), ClefError> {
-    let svc = build_service(MemoryClefStore::new())?;
-    let t0: u64 = 1_773_000_000_000;
-    let first =
-        svc.begin_passkey_login_for_client(b"no-such-credential", Some(b"192.0.2.1"), t0)?;
-    let second =
-        svc.begin_passkey_login_for_client(b"no-such-credential", Some(b"192.0.2.1"), t0 + 1)?;
-    assert_eq!(first.user_id, second.user_id);
-    assert_eq!(first.opus_id, OpusId::DEFAULT);
-    assert_ne!(first.challenge_id, second.challenge_id);
-    let other = svc.begin_passkey_login(b"another-missing-credential", t0)?;
-    assert_ne!(other.user_id, first.user_id);
-
-    // The fake challenge can never be finished.
-    let kp = SigningKeyPair::generate()?;
-    let transcript = build_passkey_transcript("cantus.local", &first, &[7u8; 32], 2)?;
-    assert_eq!(
-        svc.finish_passkey_login(
-            &PasskeyAssertion {
-                challenge_id: first.challenge_id,
-                credential_id: b"no-such-credential".to_vec(),
-                client_nonce: [7u8; 32],
-                sign_count: 2,
-                signature: kp.sign(&transcript)?,
-            },
-            t0 + 2,
-        )
-        .err(),
-        Some(ClefError::PasskeyInvalid)
-    );
-    Ok(())
-}
-
 #[cfg(feature = "sqlite")]
 #[test]
 fn fake_login_reports_argon2_params_of_stored_credentials() -> Result<(), ClefError> {
@@ -1891,51 +1668,5 @@ fn group_rosters_only_admit_users_of_the_groups_own_octave() -> Result<(), ClefE
         Err(ClefError::RosterChainInvalid)
     ));
     assert_eq!(svc.store().list_user_groups(victim.user_id)?.len(), 0);
-    Ok(())
-}
-
-fn run_passkey_sign_count_only_rises<S: ClefStore>(svc: &ClefService<S>) -> Result<(), ClefError> {
-    let t0: u64 = 1_774_000_000_000;
-    let name = Username::parse("sign_count_user")?;
-    let user = svc.register_user(&RegisterUserRequest::new(name, "Counter!Pass99#Ok"), t0)?;
-    let cred_id = b"pk-sign-count".to_vec();
-    svc.register_passkey(&PasskeyCredentialRecord {
-        credential_id: cred_id.clone(),
-        user_id: user.user_id,
-        rp_id: "cantus.local".to_owned(),
-        public_key: SigningKeyPair::generate()?.verifying_key(),
-        sign_count: 1,
-        prf_wrapped_umk: None,
-        created_at_ms: t0,
-    })?;
-    let stored = |svc: &ClefService<S>| -> Result<u32, ClefError> {
-        Ok(svc
-            .store()
-            .get_passkey(&cred_id)?
-            .ok_or(ClefError::NotFound)?
-            .sign_count)
-    };
-
-    // Two logins validated against count 1 finish out of order: 10 first, then 6.
-    assert!(svc.store().update_passkey_sign_count(&cred_id, 10)?);
-    assert!(!svc.store().update_passkey_sign_count(&cred_id, 6)?);
-    assert!(!svc.store().update_passkey_sign_count(&cred_id, 10)?);
-    assert_eq!(stored(svc)?, 10);
-    assert!(svc.store().update_passkey_sign_count(&cred_id, 11)?);
-    assert_eq!(stored(svc)?, 11);
-    assert!(matches!(
-        svc.store().update_passkey_sign_count(b"pk-missing", 5),
-        Err(ClefError::NotFound)
-    ));
-    Ok(())
-}
-
-#[test]
-fn passkey_sign_count_never_moves_backwards_memory_and_sqlite() -> Result<(), ClefError> {
-    run_passkey_sign_count_only_rises(&build_service(MemoryClefStore::new())?)?;
-    #[cfg(feature = "sqlite")]
-    run_passkey_sign_count_only_rises(&build_service(
-        cantus_clef::SqliteClefStore::open_in_memory()?,
-    )?)?;
     Ok(())
 }

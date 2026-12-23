@@ -3,11 +3,11 @@
 use cantus_cadence::{SyncWireRequest, SyncWireResponse};
 use cantus_clef::{
     AuthenticatedSession, BlindRegistrationPayload, BlindRegistrationStartRequest,
-    BlindRegistrationStartResponse, GroupRecord, IdentityToken, LoginChallenge, LoginProof,
+    BlindRegistrationStartResponse, GroupRecord, IdentityToken, LoginProof, MAX_PASSKEYS_PER_USER,
     OpaqueLoginChallenge, OpaqueLoginFinish, OpaqueLoginRequest, OpaqueLoginResponse,
     OpaqueRegistrationRecord, OpaqueRegistrationRequest, OpaqueRegistrationResponse,
-    PasskeyAssertion, PasskeyCredentialRecord, PasswordCredentialRecord, RecoveryPurpose,
-    RecoveryReceipt, SecurityEvent, SignedRosterEvent, UserRecord,
+    PasskeyRegistration, PasswordCredentialRecord, RecoveryPurpose, RecoveryReceipt, SecurityEvent,
+    SignedRosterEvent, UserRecord,
 };
 use cantus_fermata::{Argon2Params, HybridPublicKey, VerifyingKey};
 use cantus_tonic::codec::{WireDecoder, WireEncoder};
@@ -16,7 +16,7 @@ use cantus_tonic::{DeviceId, GroupId, OctaveId, OpusId, UserId};
 use crate::error::EchoError;
 
 const ECHO_MAGIC: &[u8; 4] = b"CNBK";
-const ECHO_WIRE_VERSION: u8 = 3;
+const ECHO_WIRE_VERSION: u8 = 4;
 
 const REQ_SERVER_INFO: u8 = 0x01;
 const REQ_SYNC: u8 = 0x02;
@@ -26,10 +26,14 @@ const REQ_AUTHENTICATE_SESSION: u8 = 0x05;
 const REQ_BEGIN_LOGIN: u8 = 0x10;
 const REQ_FINISH_LOGIN: u8 = 0x11;
 const REQ_BEGIN_BLIND_REGISTRATION: u8 = 0x12;
-const REQ_REGISTER_PASSKEY: u8 = 0x13;
+const REQ_BEGIN_PASSKEY_REGISTRATION: u8 = 0x13;
 const REQ_BEGIN_PASSKEY_LOGIN: u8 = 0x14;
 const REQ_FINISH_PASSKEY_LOGIN: u8 = 0x15;
 const REQ_FINISH_BLIND_REGISTRATION: u8 = 0x16;
+const REQ_STAGE_PASSKEY: u8 = 0x17;
+const REQ_ACTIVATE_PASSKEY: u8 = 0x18;
+const REQ_LIST_PASSKEYS: u8 = 0x19;
+const REQ_REMOVE_PASSKEY: u8 = 0x1a;
 const REQ_COMMIT_GROUP_CREATE: u8 = 0x20;
 const REQ_COMMIT_ROSTER_UPDATE: u8 = 0x21;
 const REQ_LIST_GROUP_ROSTER: u8 = 0x22;
@@ -44,10 +48,11 @@ const RESP_SERVER_INFO: u8 = 0x81;
 const RESP_SYNC: u8 = 0x82;
 const RESP_OK_EMPTY: u8 = 0x83;
 const RESP_WATCH_UPDATE: u8 = 0x84;
-const RESP_LOGIN_CHALLENGE: u8 = 0x90;
+const RESP_PASSKEY_CHALLENGE: u8 = 0x90;
 const RESP_AUTH_SESSION: u8 = 0x91;
 const RESP_OPAQUE_LOGIN_CHALLENGE: u8 = 0x92;
 const RESP_BLIND_REGISTRATION_START: u8 = 0x93;
+const RESP_PASSKEYS: u8 = 0x94;
 const RESP_GROUP_ROSTER: u8 = 0xa0;
 const RESP_PROOF_CHALLENGE: u8 = 0xb0;
 const RESP_RECOVERY_AUTHORISED: u8 = 0xb1;
@@ -86,6 +91,30 @@ pub struct ProofChallenge {
     pub nonce: [u8; 32],
     /// Server time at which it stops working.
     pub expires_at_ms: u64,
+}
+
+/// What an authenticator returned for one assertion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasskeyProof {
+    /// Selected credential.
+    pub credential_id: Vec<u8>,
+    /// Account the credential belongs to, as the authenticator reports it.
+    pub user_handle: Vec<u8>,
+    /// Client data JSON that was signed.
+    pub client_data: Vec<u8>,
+    /// Authenticator data that was signed.
+    pub authenticator_data: Vec<u8>,
+    /// DER-encoded ES256 signature.
+    pub signature: Vec<u8>,
+}
+
+/// One of the account's passkeys. Only the client can open the label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasskeySummary {
+    /// Authenticator-assigned credential ID.
+    pub credential_id: Vec<u8>,
+    /// Label as the client sealed it.
+    pub sealed_label: Vec<u8>,
 }
 
 /// What a [`EchoRequest::BeginRecoveryProof`] challenge may be used for.
@@ -276,23 +305,22 @@ pub enum EchoRequest {
     },
     /// Enrolment and recovery events of the signed-in account.
     ListSecurityEvents,
-    /// Registers a Passkey public credential (and optional PRF-wrapped UMK), requiring
-    /// a valid, non-revoked [`IdentityToken`] proving ownership of `passkey.user_id`.
-    RegisterPasskey {
-        /// Authenticated caller session token whose `user_id` must match `passkey.user_id`.
-        session_token: IdentityToken,
-        /// Passkey public credential record to register.
-        passkey: PasskeyCredentialRecord,
-    },
-    /// Passwordless Passkey login Step 1 from `credential_id`.
-    BeginPasskeyLogin {
-        /// Passkey authenticator credential ID.
+    /// Start creating a passkey. Needs a login on this connection in the last five minutes.
+    BeginPasskeyRegistration,
+    /// Submit the created credential. Nothing is stored until it is activated.
+    StagePasskey(Box<PasskeyRegistration>),
+    /// Prove the staged credential can sign in, then store it.
+    ActivatePasskey(Box<PasskeyProof>),
+    /// Start a sign-in with whichever passkey the user picks.
+    BeginPasskeyLogin,
+    /// Finish the sign-in this connection began.
+    FinishPasskeyLogin(Box<PasskeyProof>),
+    /// List the account's passkeys.
+    ListPasskeys,
+    /// Remove a passkey and end the account's sessions. Needs a login like registration.
+    RemovePasskey {
+        /// Credential to remove.
         credential_id: Vec<u8>,
-    },
-    /// Passwordless Passkey login Step 2 verifying signature and monotonic counter.
-    FinishPasskeyLogin {
-        /// Signed Passkey assertion.
-        assertion: PasskeyAssertion,
     },
     /// Commits a client-signed `seq == 1` cryptographic group creation event.
     ///
@@ -334,8 +362,10 @@ pub enum EchoResponse {
     OkEmpty,
     /// Push / long-poll wake-up event for an `Octave`.
     WatchUpdate(OctaveWatchEvent),
-    /// One-time Passkey login challenge.
-    LoginChallenge(LoginChallenge),
+    /// Nonce for the passkey step this connection began. The client derives the challenge.
+    PasskeyChallenge([u8; 32]),
+    /// The account's passkeys, oldest first.
+    Passkeys(Vec<PasskeySummary>),
     /// RFC 9807 `OPAQUE` password login challenge (`KE2`, or fake `KE2` for unknown/disabled accounts).
     OpaqueLoginChallenge(Box<OpaqueLoginChallenge>),
     /// RFC 9807 `OPAQUE` registration OPRF evaluation response.
@@ -426,6 +456,25 @@ fn decode_candidate(dec: &mut WireDecoder<'_>) -> Result<RecoveryCandidate, Echo
     Ok(RecoveryCandidate {
         locator: read_fixed(dec, "locator")?,
         envelope: dec.read_bytes()?.to_vec(),
+    })
+}
+
+fn encode_passkey_proof(enc: &mut WireEncoder, proof: &PasskeyProof) -> Result<(), EchoError> {
+    enc.write_bytes(&proof.credential_id)?;
+    enc.write_bytes(&proof.user_handle)?;
+    enc.write_bytes(&proof.client_data)?;
+    enc.write_bytes(&proof.authenticator_data)?;
+    enc.write_bytes(&proof.signature)?;
+    Ok(())
+}
+
+fn decode_passkey_proof(dec: &mut WireDecoder<'_>) -> Result<PasskeyProof, EchoError> {
+    Ok(PasskeyProof {
+        credential_id: dec.read_bytes()?.to_vec(),
+        user_handle: dec.read_bytes()?.to_vec(),
+        client_data: dec.read_bytes()?.to_vec(),
+        authenticator_data: dec.read_bytes()?.to_vec(),
+        signature: dec.read_bytes()?.to_vec(),
     })
 }
 
@@ -804,37 +853,28 @@ impl EchoRequest {
                     None => enc.write_bool(false),
                 }
             }
-            Self::RegisterPasskey {
-                session_token,
-                passkey: pk,
-            } => {
-                enc.write_u8(REQ_REGISTER_PASSKEY);
-                enc.write_bytes(&session_token.to_bytes()?)?;
-                enc.write_bytes(&pk.credential_id)?;
-                enc.write_id16(pk.user_id.as_bytes());
-                enc.write_str(&pk.rp_id)?;
-                enc.write_bytes(pk.public_key.as_bytes())?;
-                enc.write_u32(pk.sign_count);
-                match &pk.prf_wrapped_umk {
-                    Some(w) => {
-                        enc.write_bool(true);
-                        enc.write_bytes(w)?;
-                    }
-                    None => enc.write_bool(false),
-                }
-                enc.write_u64(pk.created_at_ms);
+            Self::BeginPasskeyRegistration => enc.write_u8(REQ_BEGIN_PASSKEY_REGISTRATION),
+            Self::StagePasskey(request) => {
+                enc.write_u8(REQ_STAGE_PASSKEY);
+                enc.write_bytes(&request.credential_id)?;
+                enc.write_bytes(&request.client_data)?;
+                enc.write_bytes(&request.attestation)?;
+                enc.write_bytes(&request.sealed_master_key)?;
+                enc.write_bytes(&request.sealed_label)?;
             }
-            Self::BeginPasskeyLogin { credential_id } => {
-                enc.write_u8(REQ_BEGIN_PASSKEY_LOGIN);
-                enc.write_bytes(credential_id)?;
+            Self::ActivatePasskey(proof) => {
+                enc.write_u8(REQ_ACTIVATE_PASSKEY);
+                encode_passkey_proof(&mut enc, proof)?;
             }
-            Self::FinishPasskeyLogin { assertion } => {
+            Self::BeginPasskeyLogin => enc.write_u8(REQ_BEGIN_PASSKEY_LOGIN),
+            Self::FinishPasskeyLogin(proof) => {
                 enc.write_u8(REQ_FINISH_PASSKEY_LOGIN);
-                enc.write_bytes(&assertion.credential_id)?;
-                enc.write_bytes(&assertion.challenge_id)?;
-                enc.write_bytes(&assertion.client_nonce)?;
-                enc.write_u32(assertion.sign_count);
-                enc.write_bytes(&assertion.signature)?;
+                encode_passkey_proof(&mut enc, proof)?;
+            }
+            Self::ListPasskeys => enc.write_u8(REQ_LIST_PASSKEYS),
+            Self::RemovePasskey { credential_id } => {
+                enc.write_u8(REQ_REMOVE_PASSKEY);
+                enc.write_bytes(credential_id)?;
             }
             Self::CommitGroupCreate { group, event } => {
                 enc.write_u8(REQ_COMMIT_GROUP_CREATE);
@@ -1008,51 +1048,25 @@ impl EchoRequest {
                 signature: read_fixed(&mut dec, "signature")?,
             },
             REQ_LIST_SECURITY_EVENTS => Self::ListSecurityEvents,
-            REQ_REGISTER_PASSKEY => {
-                let session_token = IdentityToken::from_bytes(dec.read_bytes()?)?;
-                let credential_id = dec.read_bytes()?.to_vec();
-                let user_id = UserId::from_bytes(dec.read_id16()?);
-                let rp_id = dec.read_str()?.to_owned();
-                let pk_bytes = read_fixed::<32>(&mut dec, "passkey pk")?;
-                let sign_count = dec.read_u32()?;
-                let prf_wrapped_umk = if dec.read_bool()? {
-                    Some(dec.read_bytes()?.to_vec())
-                } else {
-                    None
-                };
-                let created_at_ms = dec.read_u64()?;
-                Self::RegisterPasskey {
-                    session_token,
-                    passkey: PasskeyCredentialRecord {
-                        credential_id,
-                        user_id,
-                        rp_id,
-                        public_key: VerifyingKey::from_bytes(pk_bytes),
-                        sign_count,
-                        prf_wrapped_umk,
-                        created_at_ms,
-                    },
-                }
+            REQ_BEGIN_PASSKEY_REGISTRATION => Self::BeginPasskeyRegistration,
+            REQ_STAGE_PASSKEY => Self::StagePasskey(Box::new(PasskeyRegistration {
+                credential_id: dec.read_bytes()?.to_vec(),
+                client_data: dec.read_bytes()?.to_vec(),
+                attestation: dec.read_bytes()?.to_vec(),
+                sealed_master_key: dec.read_bytes()?.to_vec(),
+                sealed_label: dec.read_bytes()?.to_vec(),
+            })),
+            REQ_ACTIVATE_PASSKEY => {
+                Self::ActivatePasskey(Box::new(decode_passkey_proof(&mut dec)?))
             }
-            REQ_BEGIN_PASSKEY_LOGIN => Self::BeginPasskeyLogin {
+            REQ_BEGIN_PASSKEY_LOGIN => Self::BeginPasskeyLogin,
+            REQ_FINISH_PASSKEY_LOGIN => {
+                Self::FinishPasskeyLogin(Box::new(decode_passkey_proof(&mut dec)?))
+            }
+            REQ_LIST_PASSKEYS => Self::ListPasskeys,
+            REQ_REMOVE_PASSKEY => Self::RemovePasskey {
                 credential_id: dec.read_bytes()?.to_vec(),
             },
-            REQ_FINISH_PASSKEY_LOGIN => {
-                let credential_id = dec.read_bytes()?.to_vec();
-                let challenge_id = read_fixed::<16>(&mut dec, "challenge_id")?;
-                let client_nonce = read_fixed::<32>(&mut dec, "client_nonce")?;
-                let sign_count = dec.read_u32()?;
-                let signature = read_fixed::<64>(&mut dec, "passkey sig")?;
-                Self::FinishPasskeyLogin {
-                    assertion: PasskeyAssertion {
-                        credential_id,
-                        challenge_id,
-                        client_nonce,
-                        sign_count,
-                        signature,
-                    },
-                }
-            }
             REQ_COMMIT_GROUP_CREATE => Self::CommitGroupCreate {
                 group: decode_group_record(&mut dec)?,
                 event: SignedRosterEvent::from_bytes(dec.read_bytes()?)?,
@@ -1102,18 +1116,19 @@ impl EchoResponse {
                 enc.write_bool(ev.has_new_presence);
                 enc.write_bool(ev.timed_out);
             }
-            Self::LoginChallenge(ch) => {
-                enc.write_u8(RESP_LOGIN_CHALLENGE);
-                enc.write_bytes(&ch.challenge_id)?;
-                enc.write_id16(ch.user_id.as_bytes());
-                enc.write_id16(ch.opus_id.as_bytes());
-                enc.write_id16(ch.octave_id.as_bytes());
-                enc.write_bytes(&ch.pw_salt)?;
-                enc.write_u32(ch.argon2_params.memory_kib);
-                enc.write_u32(ch.argon2_params.iterations);
-                enc.write_u32(ch.argon2_params.lanes);
-                enc.write_bytes(&ch.server_nonce)?;
-                enc.write_u64(ch.expires_at_ms);
+            Self::PasskeyChallenge(nonce) => {
+                enc.write_u8(RESP_PASSKEY_CHALLENGE);
+                enc.write_bytes(nonce)?;
+            }
+            Self::Passkeys(passkeys) => {
+                enc.write_u8(RESP_PASSKEYS);
+                let count = u32::try_from(passkeys.len())
+                    .map_err(|_| EchoError::Protocol("too many passkeys".to_owned()))?;
+                enc.write_array_header(count);
+                for passkey in passkeys {
+                    enc.write_bytes(&passkey.credential_id)?;
+                    enc.write_bytes(&passkey.sealed_label)?;
+                }
             }
             Self::OpaqueLoginChallenge(ch) => {
                 enc.write_u8(RESP_OPAQUE_LOGIN_CHALLENGE);
@@ -1211,30 +1226,21 @@ impl EchoResponse {
                 has_new_presence: dec.read_bool()?,
                 timed_out: dec.read_bool()?,
             }),
-            RESP_LOGIN_CHALLENGE => {
-                let challenge_id = read_fixed::<16>(&mut dec, "challenge_id")?;
-                let user_id = UserId::from_bytes(dec.read_id16()?);
-                let opus_id = OpusId::from_bytes(dec.read_id16()?);
-                let octave_id = OctaveId::from_bytes(dec.read_id16()?);
-                let pw_salt = read_fixed::<16>(&mut dec, "pw_salt")?;
-                let argon2_params = Argon2Params {
-                    memory_kib: dec.read_u32()?,
-                    iterations: dec.read_u32()?,
-                    lanes: dec.read_u32()?,
-                };
-                let server_nonce = read_fixed::<32>(&mut dec, "server_nonce")?;
-                let expires_at_ms = dec.read_u64()?;
-                Self::LoginChallenge(LoginChallenge {
-                    challenge_id,
-                    user_id,
-                    opus_id,
-                    octave_id,
-                    pw_salt,
-                    argon2_params,
-                    server_nonce,
-                    session_generation: 0,
-                    expires_at_ms,
-                })
+            RESP_PASSKEY_CHALLENGE => Self::PasskeyChallenge(read_fixed(&mut dec, "nonce")?),
+            RESP_PASSKEYS => {
+                let count = dec.enter_array()? as usize;
+                if count > MAX_PASSKEYS_PER_USER {
+                    return Err(EchoError::Protocol("too many passkeys".to_owned()));
+                }
+                let mut passkeys = Vec::with_capacity(count);
+                for _ in 0..count {
+                    passkeys.push(PasskeySummary {
+                        credential_id: dec.read_bytes()?.to_vec(),
+                        sealed_label: dec.read_bytes()?.to_vec(),
+                    });
+                }
+                dec.exit_array();
+                Self::Passkeys(passkeys)
             }
             RESP_OPAQUE_LOGIN_CHALLENGE => {
                 Self::OpaqueLoginChallenge(Box::new(decode_opaque_challenge(&mut dec)?))

@@ -156,13 +156,16 @@ impl PasskeyPrompt for WindowsPasskeys {
     fn get(
         &self,
         domain: &str,
-        id: &[u8],
+        allow: &[&[u8]],
         json: &[u8],
         salt: &[u8; 32],
     ) -> Result<PasskeyResponse, Error> {
         let client = client(json)?;
         let domain = wide(domain)?;
-        let mut credential = descriptor(id)?;
+        let mut ids = allow
+            .iter()
+            .map(|id| descriptor(id))
+            .collect::<Result<Vec<_>, _>>()?;
         let mut input = WEBAUTHN_HMAC_SECRET_SALT {
             cbFirst: 32,
             pbFirst: salt.as_ptr().cast_mut(),
@@ -177,8 +180,12 @@ impl PasskeyPrompt for WindowsPasskeys {
             dwTimeoutMilliseconds: 115_000,
             dwUserVerificationRequirement: WEBAUTHN_USER_VERIFICATION_REQUIREMENT_REQUIRED,
             CredentialList: WEBAUTHN_CREDENTIALS {
-                cCredentials: 1,
-                pCredentials: &raw mut credential,
+                cCredentials: len(ids.len())?,
+                pCredentials: if ids.is_empty() {
+                    ptr::null_mut()
+                } else {
+                    ids.as_mut_ptr()
+                },
             },
             pHmacSecretSaltValues: &raw mut salts,
             ..Default::default()

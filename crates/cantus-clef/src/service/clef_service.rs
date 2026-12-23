@@ -14,10 +14,10 @@ use cantus_tonic::secret::zeroize_slice;
 use cantus_tonic::{GroupId, OctaveId, OpusId, RecordId, SecretBytes, UserId};
 
 use crate::domain::auth::{
-    BlindRegistrationStartRequest, BlindRegistrationStartResponse, LoginChallenge, LoginProof,
-    OpaqueLoginChallenge, PasskeyAssertion, PasskeyCredentialRecord, PasswordCredentialRecord,
-    StoredOpaqueChallenge, TotpCredentialRecord, build_passkey_transcript,
-    derive_vault_kek_from_export_key, opaque_credential_id, umk_envelope_context,
+    BlindRegistrationStartRequest, BlindRegistrationStartResponse, LoginProof,
+    OpaqueLoginChallenge, PasskeyCredentialRecord, PasswordCredentialRecord, StoredOpaqueChallenge,
+    TotpCredentialRecord, derive_vault_kek_from_export_key, opaque_credential_id,
+    umk_envelope_context,
 };
 use crate::domain::entities::{
     GroupRecord, OctaveRecord, OpusRecord, UserProfile, UserRecord, Username,
@@ -33,7 +33,8 @@ use crate::domain::totp::{TotpConfig, TotpSecret};
 use crate::error::ClefError;
 use crate::ports::store::ClefStore;
 
-const DEFAULT_TOKEN_TTL_MS: u64 = 60 * 60 * 1_000; // 1 hour
+/// How long an identity token lasts unless the authority sets another time.
+pub const DEFAULT_TOKEN_TTL_MS: u64 = 60 * 60 * 1_000; // 1 hour
 const DEFAULT_CHALLENGE_TTL_MS: u64 = 2 * 60 * 1_000; // 2 minutes
 const DEFAULT_MAX_AUTH_FAILURES: u32 = 5;
 const DEFAULT_AUTH_RATE_WINDOW_MS: u64 = 60 * 1_000; // 1 minute
@@ -262,7 +263,7 @@ impl RateBucketMap {
     }
 }
 
-struct AuthRateLimiter {
+pub(super) struct AuthRateLimiter {
     /// Per-`(user, client)` failures (per-user when no client tag is supplied).
     user_buckets: RateBucketMap,
     /// Per-client failures across all accounts.
@@ -359,21 +360,29 @@ impl AuthRateLimiter {
         )
     }
 
-    fn check_client_allowed(&self, client_tag: &[u8], now_ms: u64) -> Result<(), ClefError> {
+    pub(super) fn check_client_allowed(
+        &self,
+        client_tag: &[u8],
+        now_ms: u64,
+    ) -> Result<(), ClefError> {
         self.client_buckets
             .check_allowed(Self::client_key(client_tag), now_ms)
     }
 
     /// Charges one unauthenticated login begin to `client_tag`'s budget, refusing it once the
     /// budget for the current window is spent.
-    fn charge_login_begin(&self, client_tag: &[u8], now_ms: u64) -> Result<(), ClefError> {
+    pub(super) fn charge_login_begin(
+        &self,
+        client_tag: &[u8],
+        now_ms: u64,
+    ) -> Result<(), ClefError> {
         let key = Self::client_key(client_tag);
         self.begin_budget.check_allowed(key, now_ms)?;
         self.begin_budget.record_failure(key, now_ms);
         Ok(())
     }
 
-    fn check_user_or_pair_allowed(
+    pub(super) fn check_user_or_pair_allowed(
         &self,
         user_id: UserId,
         client_tag: Option<&[u8]>,
@@ -385,12 +394,12 @@ impl AuthRateLimiter {
             .check_allowed(Self::scoped_user_key(user_id, client_tag), now_ms)
     }
 
-    fn record_client_failure(&self, client_tag: &[u8], now_ms: u64) {
+    pub(super) fn record_client_failure(&self, client_tag: &[u8], now_ms: u64) {
         self.client_buckets
             .record_failure(Self::client_key(client_tag), now_ms);
     }
 
-    fn record_user_and_client_failure(
+    pub(super) fn record_user_and_client_failure(
         &self,
         user_id: UserId,
         client_tag: Option<&[u8]>,
@@ -416,7 +425,7 @@ impl AuthRateLimiter {
 
     /// Clears the per-`(user, client)` bucket after a successful login. The aggregate account
     /// bucket is deliberately left alone so the owner logging in does not refund an attacker.
-    fn reset_user_or_pair(&self, user_id: UserId, client_tag: Option<&[u8]>) {
+    pub(super) fn reset_user_or_pair(&self, user_id: UserId, client_tag: Option<&[u8]>) {
         self.user_buckets
             .reset(Self::scoped_user_key(user_id, client_tag));
     }
@@ -760,7 +769,7 @@ pub struct RotatedGroupEpoch {
 
 /// Clean Architecture Application Service for `cantus-clef`.
 pub struct ClefService<S: ClefStore> {
-    store: S,
+    pub(super) store: S,
     authority_keypair: SigningKeyPair,
     totp_seal_key: EpochKey,
     opaque_setup: Option<OpaqueServerSetup>,
@@ -769,7 +778,7 @@ pub struct ClefService<S: ClefStore> {
     totp_config: TotpConfig,
     token_ttl_ms: u64,
     token_audience: Option<String>,
-    rate_limiter: AuthRateLimiter,
+    pub(super) rate_limiter: AuthRateLimiter,
     /// `(refreshed_at_ms, census)` cache of [`ClefStore::count_password_argon2_params`].
     argon2_census: Mutex<Option<(u64, Argon2Census)>>,
 }
@@ -1708,248 +1717,6 @@ impl<S: ClefStore> ClefService<S> {
         Ok(code.keyed_digest(&key, &ctx))
     }
 
-    /// Registers a Passkey credential locally (Mode 1 embedded calls).
-    ///
-    /// Rejects empty or duplicate `credential_id` values with [`ClefError::PasskeyInvalid`] or
-    /// [`ClefError::AlreadyExists`] so existing passkeys cannot be silently overwritten.
-    /// Network callers must use [`Self::register_passkey_authenticated`].
-    pub fn register_passkey(&self, passkey: &PasskeyCredentialRecord) -> Result<(), ClefError> {
-        let user = self
-            .store
-            .get_user(passkey.user_id)?
-            .ok_or(ClefError::NotFound)?;
-        self.save_passkey_at(passkey, user.revision)
-    }
-
-    fn save_passkey_at(
-        &self,
-        passkey: &PasskeyCredentialRecord,
-        revision: u64,
-    ) -> Result<(), ClefError> {
-        if passkey.credential_id.is_empty() {
-            return Err(ClefError::PasskeyInvalid);
-        }
-        self.store.save_passkey(passkey, revision)
-    }
-
-    /// Registers a Passkey credential strictly after verifying that `session_token` is
-    /// a valid, non-revoked session belonging to `passkey.user_id`.
-    ///
-    /// Rejects duplicate `credential_id` values with [`ClefError::AlreadyExists`].
-    pub fn register_passkey_authenticated(
-        &self,
-        session_token: &IdentityToken,
-        passkey: &PasskeyCredentialRecord,
-        now_ms: u64,
-    ) -> Result<(), ClefError> {
-        let user = self.session_user(session_token, now_ms)?;
-        if user.user_id != passkey.user_id {
-            return Err(ClefError::Unauthorized);
-        }
-        self.save_passkey_at(passkey, user.revision)
-    }
-
-    /// Issues a one-time [`LoginChallenge`] directly from a Passkey `credential_id` for
-    /// passwordless discoverable login without supplying a username.
-    ///
-    /// Unknown credential ids and disabled accounts receive a challenge indistinguishable from a
-    /// real one (it always fails at [`Self::finish_passkey_login`]), preventing credential-id and
-    /// account-status enumeration.
-    pub fn begin_passkey_login(
-        &self,
-        credential_id: &[u8],
-        now_ms: u64,
-    ) -> Result<LoginChallenge, ClefError> {
-        self.begin_passkey_login_for_client(credential_id, None, now_ms)
-    }
-
-    /// Peer-aware variant of [`Self::begin_passkey_login`]: when `client_tag` (e.g., remote peer
-    /// IP bytes) is supplied, rate limits apply per `(user_id, client_tag)` AND per `client_tag`,
-    /// and the client's begins are budgeted, exactly as for
-    /// [`Self::begin_login_by_lookup_hash_for_client`].
-    pub fn begin_passkey_login_for_client(
-        &self,
-        credential_id: &[u8],
-        client_tag: Option<&[u8]>,
-        now_ms: u64,
-    ) -> Result<LoginChallenge, ClefError> {
-        if let Some(tag) = client_tag {
-            self.rate_limiter.check_client_allowed(tag, now_ms)?;
-            self.rate_limiter.charge_login_begin(tag, now_ms)?;
-        }
-        let user = match self.store.get_passkey(credential_id)? {
-            Some(passkey) => self.store.get_user(passkey.user_id)?,
-            None => None,
-        };
-        // Unknown credential id or disabled account: issue a challenge for an identity
-        // derived from the server secret and the credential id (stable across repeated
-        // queries). It is stored and limited like a real one and can never pass `finish`.
-        let (user_id, opus_id, octave_id, session_generation) =
-            if let Some(u) = user.filter(|u| !u.disabled) {
-                (u.user_id, u.opus_id, u.octave_id, u.session_generation)
-            } else {
-                let (user_id, opus_id, octave_id) = self.fake_passkey_identity(credential_id)?;
-                (user_id, opus_id, octave_id, 0)
-            };
-        self.rate_limiter
-            .check_user_or_pair_allowed(user_id, client_tag, now_ms)?;
-        let challenge = LoginChallenge {
-            challenge_id: random_array::<16>()?,
-            user_id,
-            opus_id,
-            octave_id,
-            pw_salt: [0u8; 16],
-            argon2_params: self.argon2_params,
-            server_nonce: random_array::<32>()?,
-            session_generation,
-            expires_at_ms: now_ms.saturating_add(DEFAULT_CHALLENGE_TTL_MS),
-        };
-        self.store.save_challenge(
-            &challenge,
-            client_tag.map(challenge_client_hash).as_ref(),
-            now_ms,
-        )?;
-        Ok(challenge)
-    }
-
-    fn fake_passkey_identity(
-        &self,
-        credential_id: &[u8],
-    ) -> Result<(UserId, OpusId, OctaveId), ClefError> {
-        let digest = self.with_resolved_opaque_setup(|setup| {
-            let mut seed_in =
-                Vec::with_capacity(setup.oprf_seed_bytes().len() + credential_id.len());
-            seed_in.extend_from_slice(setup.oprf_seed_bytes());
-            seed_in.extend_from_slice(credential_id);
-            let digest = kdf_derive_key("cantus.clef.v1.passkey.fake-identity", &seed_in);
-            zeroize_slice(&mut seed_in);
-            Ok(digest)
-        })?;
-        let mut uid_bytes = [0u8; 16];
-        uid_bytes.copy_from_slice(&digest[..16]);
-        let mut opus_pick = [0u8; 8];
-        opus_pick.copy_from_slice(&digest[16..24]);
-        let mut octave_pick = [0u8; 8];
-        octave_pick.copy_from_slice(&digest[24..32]);
-
-        let mut opus_ids: Vec<OpusId> = self
-            .store
-            .list_opuses()?
-            .iter()
-            .map(|o| o.opus_id)
-            .collect();
-        opus_ids.sort_unstable();
-        let opus_id = u64::try_from(opus_ids.len())
-            .ok()
-            .filter(|len| *len > 0)
-            .and_then(|len| usize::try_from(u64::from_be_bytes(opus_pick) % len).ok())
-            .and_then(|idx| opus_ids.get(idx))
-            .copied()
-            .unwrap_or(OpusId::DEFAULT);
-        let mut octave_ids: Vec<OctaveId> = self
-            .store
-            .list_octaves(opus_id)?
-            .iter()
-            .map(|o| o.octave_id)
-            .collect();
-        octave_ids.sort_unstable();
-        Ok((
-            UserId::from_bytes(uid_bytes),
-            opus_id,
-            pick_fake_octave(&octave_ids, u64::from_be_bytes(octave_pick)),
-        ))
-    }
-
-    /// Completes passwordless Passkey login, validating monotonic `sign_count` and releasing any
-    /// PRF-wrapped `UserMasterKey`.
-    pub fn finish_passkey_login(
-        &self,
-        assertion: &PasskeyAssertion,
-        now_ms: u64,
-    ) -> Result<AuthenticatedSession, ClefError> {
-        self.finish_passkey_login_for_client(assertion, None, now_ms)
-    }
-
-    /// Peer-aware variant of [`Self::finish_passkey_login`]: scopes rate-limit accounting to
-    /// `(user_id, client_tag)` and `client_tag` when `client_tag` is provided.
-    pub fn finish_passkey_login_for_client(
-        &self,
-        assertion: &PasskeyAssertion,
-        client_tag: Option<&[u8]>,
-        now_ms: u64,
-    ) -> Result<AuthenticatedSession, ClefError> {
-        if let Some(tag) = client_tag {
-            self.rate_limiter.check_client_allowed(tag, now_ms)?;
-        }
-        let Some(challenge) = self.store.take_challenge(&assertion.challenge_id)? else {
-            if let Some(tag) = client_tag {
-                self.rate_limiter.record_client_failure(tag, now_ms);
-            }
-            return Err(ClefError::PasskeyInvalid);
-        };
-        self.rate_limiter
-            .check_user_or_pair_allowed(challenge.user_id, client_tag, now_ms)?;
-        if now_ms >= challenge.expires_at_ms {
-            self.rate_limiter
-                .record_user_and_client_failure(challenge.user_id, client_tag, now_ms);
-            return Err(ClefError::PasskeyInvalid);
-        }
-
-        let Some(passkey) = self.store.get_passkey(&assertion.credential_id)? else {
-            self.rate_limiter
-                .record_user_and_client_failure(challenge.user_id, client_tag, now_ms);
-            return Err(ClefError::PasskeyInvalid);
-        };
-        if passkey.user_id != challenge.user_id || assertion.sign_count <= passkey.sign_count {
-            self.rate_limiter
-                .record_user_and_client_failure(challenge.user_id, client_tag, now_ms);
-            return Err(ClefError::PasskeyInvalid);
-        }
-
-        let transcript = build_passkey_transcript(
-            &passkey.rp_id,
-            &challenge,
-            &assertion.client_nonce,
-            assertion.sign_count,
-        )?;
-        if passkey
-            .public_key
-            .verify(&transcript, &assertion.signature)
-            .is_err()
-        {
-            self.rate_limiter
-                .record_user_and_client_failure(challenge.user_id, client_tag, now_ms);
-            return Err(ClefError::PasskeyInvalid);
-        }
-
-        let user = self
-            .store
-            .get_user(passkey.user_id)?
-            .ok_or(ClefError::PasskeyInvalid)?;
-        if user.disabled || user.session_generation != challenge.session_generation {
-            return Err(ClefError::PasskeyInvalid);
-        }
-
-        // A concurrent login may have stored a higher counter since the check above.
-        if !self
-            .store
-            .update_passkey_sign_count(&passkey.credential_id, assertion.sign_count)?
-        {
-            self.rate_limiter
-                .record_user_and_client_failure(challenge.user_id, client_tag, now_ms);
-            return Err(ClefError::PasskeyInvalid);
-        }
-        self.rate_limiter
-            .reset_user_or_pair(challenge.user_id, client_tag);
-        let token = self.issue_identity_token(&user, now_ms)?;
-
-        Ok(AuthenticatedSession {
-            token,
-            encrypted_umk: passkey.prf_wrapped_umk,
-            credential_version: 0,
-        })
-    }
-
     /// Offline account recovery: unwraps the user's `UserMasterKey` using their Personal
     /// [`RecoveryKit`], validates `new_password`, and rotates the `OPAQUE` password credential.
     pub fn recover_account_with_kit(
@@ -2343,7 +2110,7 @@ impl<S: ClefStore> ClefService<S> {
         self.issue_identity_token(&user, now_ms)
     }
 
-    fn issue_identity_token(
+    pub(super) fn issue_identity_token(
         &self,
         user: &UserRecord,
         now_ms: u64,

@@ -409,6 +409,10 @@ pub struct EchoConfig {
     pub auth_timeout_secs: u64,
     /// Most bytes of ops and blob chunks one user may have stored on the relay.
     pub max_stored_bytes_per_user: u64,
+    /// Domain that passkeys belong to. Apps must be built for the same one, and changing it makes
+    /// existing passkeys unusable. `None` refuses passkeys.
+    // ponytail: one domain per relay. Key it by Opus if apps ever share a relay.
+    pub passkey_domain: Option<String>,
 }
 
 impl Default for EchoConfig {
@@ -427,6 +431,7 @@ impl Default for EchoConfig {
             idle_timeout_secs: 5 * 60,
             auth_timeout_secs: 60,
             max_stored_bytes_per_user: DEFAULT_USER_STORAGE_QUOTA_BYTES,
+            passkey_domain: None,
         }
     }
 }
@@ -441,6 +446,10 @@ impl EchoConfig {
         let key_line = match &self.key_file {
             Some(p) => format!("key_file = \"{}\"", escape_toml_str(&p.to_string_lossy())),
             None => "# key_file = \"cantus-echo.keys\"".to_owned(),
+        };
+        let passkey_line = match &self.passkey_domain {
+            Some(domain) => format!("passkey_domain = \"{}\"", escape_toml_str(domain)),
+            None => "# passkey_domain = \"example.com\"".to_owned(),
         };
         let policy_str = match self.password_policy {
             PasswordPolicyPreset::Standard => "standard",
@@ -465,7 +474,8 @@ impl EchoConfig {
              handshake_timeout_secs = {}\n\
              idle_timeout_secs = {}\n\
              auth_timeout_secs = {}\n\
-             max_stored_bytes_per_user = {}\n",
+             max_stored_bytes_per_user = {}\n\
+             {passkey_line}\n",
             escape_toml_str(&self.bind),
             self.io_timeout_secs,
             self.allow_plaintext_dev,
@@ -534,6 +544,10 @@ impl EchoConfig {
                     } else {
                         Some(PathBuf::from(s))
                     };
+                }
+                "passkey_domain" => {
+                    let domain = parse_toml_string(val, line_idx + 1)?;
+                    cfg.passkey_domain = (!domain.is_empty()).then_some(domain);
                 }
                 "io_timeout_secs" => cfg.io_timeout_secs = parse_toml_int(key, val, line_idx + 1)?,
                 "handshake_timeout_secs" => {
@@ -683,9 +697,14 @@ mod tests {
             idle_timeout_secs: 90,
             auth_timeout_secs: 20,
             max_stored_bytes_per_user: 1_000_000,
+            passkey_domain: Some("example.test".to_owned()),
         };
         let toml = cfg.to_toml_string();
         assert_eq!(EchoConfig::from_toml_str(&toml)?, cfg);
+        assert_eq!(
+            EchoConfig::from_toml_str(&EchoConfig::default().to_toml_string())?,
+            EchoConfig::default()
+        );
         // Connection limits keep their defaults when a config file does not mention them.
         let minimal = EchoConfig::from_toml_str("[echo]\nbind = \"127.0.0.1:1\"\n")?;
         assert_eq!(

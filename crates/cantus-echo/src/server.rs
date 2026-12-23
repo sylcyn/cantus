@@ -16,6 +16,7 @@ use cantus_cadence::{
     MAX_WIRE_FRAME_LEN, SyncTransport, SyncWireRequest, SyncWireResponse, dispatch_sync_request,
     write_length_prefixed,
 };
+use cantus_clef::webauthn::{RelyingParty, TTL_MS};
 use cantus_clef::{
     BlindRegistrationPayload, ClefError, ClefService, ClefStore, IdentityClaims,
     MAX_TOKEN_CLOCK_SKEW_MS, PasswordPolicy, RecoveryReceipt, RecoveryRecord, SecurityEvent,
@@ -35,6 +36,7 @@ use crate::protocol::{
 use crate::storage::{DEFAULT_USER_STORAGE_QUOTA_BYTES, EchoRelayStore};
 
 mod desk;
+mod passkeys;
 
 /// Handshake prologue separating `cantus-echo` connections from LAN P2P or other channels.
 pub const ECHO_CHANNEL_PROLOGUE: &[u8] = b"cantus.echo.v1";
@@ -85,6 +87,12 @@ impl PeerRates {
                 *uses >= self.limit && now_ms.saturating_sub(*start) < self.window_ms
             })
         })
+    }
+
+    fn forget(&self, tag: &[u8]) {
+        if let Ok(mut map) = self.windows.lock() {
+            map.remove(tag);
+        }
     }
 
     fn count(&self, tag: &[u8], now_ms: u64) {
@@ -301,6 +309,7 @@ pub struct EchoServerBuilder {
     handshake_timeout: Duration,
     frame_timeout: Duration,
     auth_timeout: Duration,
+    passkey_domain: Option<String>,
     user_storage_quota: u64,
     registration_policy: RegistrationPolicy,
     allow_member_registration: bool,
@@ -396,6 +405,7 @@ impl EchoServerBuilder {
         self.idle_timeout = Duration::from_secs(config.idle_timeout_secs.max(1));
         self.auth_timeout = Duration::from_secs(config.auth_timeout_secs.max(1));
         self.user_storage_quota = config.max_stored_bytes_per_user;
+        self.passkey_domain.clone_from(&config.passkey_domain);
         self
     }
 
@@ -519,6 +529,14 @@ impl EchoServerBuilder {
         self
     }
 
+    /// Accepts passkeys that belong to `domain`, for example `"example.com"` (refused by default).
+    /// Apps must be built for the same domain. Changing it makes existing passkeys unusable.
+    #[must_use]
+    pub fn with_passkey_domain(mut self, domain: impl Into<String>) -> Self {
+        self.passkey_domain = Some(domain.into());
+        self
+    }
+
     /// Lets an authenticated member register further users into their own `Octave` without an
     /// invite (`false` by default, so invites are the only way into an existing `Octave`). Even
     /// when enabled, the member must have logged in on the same connection within the last
@@ -552,6 +570,12 @@ impl EchoServerBuilder {
     /// the running [`EchoServer`].
     #[allow(clippy::too_many_lines)]
     pub fn start(self) -> Result<EchoServer, EchoError> {
+        let passkeys = self
+            .passkey_domain
+            .as_deref()
+            .map(RelyingParty::new)
+            .transpose()
+            .map_err(|_| EchoError::Config("invalid passkey domain".to_owned()))?;
         let shared_conn = match self.sqlite_target {
             SqliteTarget::InMemory => EchoRelayStore::open_in_memory_connection()?,
             SqliteTarget::File(ref path) => EchoRelayStore::open_file_connection(path)?,
@@ -617,6 +641,11 @@ impl EchoServerBuilder {
             handshake_timeout: self.handshake_timeout,
             frame_timeout: self.frame_timeout,
             auth_timeout: self.auth_timeout,
+            passkeys,
+            passkey_removals: PeerRates::new(
+                passkeys::MAX_REMOVALS_PER_WINDOW,
+                passkeys::REMOVAL_WINDOW_MS,
+            ),
         });
 
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -736,7 +765,7 @@ impl Drop for ConnGuard {
 
 /// Per-connection authentication state.
 #[derive(Default)]
-struct ConnSession {
+struct ConnSession<'a> {
     /// Claims of the session this connection is acting under.
     claims: Option<IdentityClaims>,
     /// `(user, session generation, server time)` of the last password or Passkey login completed
@@ -746,9 +775,13 @@ struct ConnSession {
     proof: Option<desk::HeldProof>,
     /// Enrolment or recovery this connection opened. It is cancelled when the connection ends.
     operation: Option<[u8; 16]>,
+    /// The one passkey step this connection has begun.
+    passkey: Option<passkeys::Held<'a>>,
+    /// Whether it ever began a passkey sign-in, which earns it one longer login limit.
+    passkey_login: bool,
 }
 
-impl ConnSession {
+impl ConnSession<'_> {
     fn set_login(&mut self, claims: IdentityClaims, now_ms: u64) {
         self.login = Some((claims.user_id, claims.session_generation, now_ms));
         self.claims = Some(claims);
@@ -781,8 +814,8 @@ struct EchoSharedState {
     watch_hub: Arc<OctaveWatchHub>,
     reg_gate: PeerRates,
     recovery: Arc<desk::RecoveryDesk>,
-    /// Requests share it and an account recovery takes it alone, so no request can check a
-    /// session before a recovery and act on it afterwards.
+    /// Requests share it. A recovery or passkey removal takes it alone, so no request can check a
+    /// session before it ends and act on it afterwards.
     sessions: RwLock<()>,
     on_security_event: Option<SecurityEventHook>,
     security: TransportSecurity,
@@ -795,6 +828,9 @@ struct EchoSharedState {
     handshake_timeout: Duration,
     frame_timeout: Duration,
     auth_timeout: Duration,
+    /// Set when this relay accepts passkeys.
+    passkeys: Option<RelyingParty>,
+    passkey_removals: PeerRates,
 }
 
 impl EchoSharedState {
@@ -953,11 +989,11 @@ fn handle_connection(
     result
 }
 
-fn serve_connection(
+fn serve_connection<'a>(
     mut stream: TcpStream,
-    state: &EchoSharedState,
+    state: &'a EchoSharedState,
     peer_tag: &[u8],
-    conn: &mut ConnSession,
+    conn: &mut ConnSession<'a>,
 ) -> Result<(), EchoError> {
     let accepted_at = Instant::now();
     let _ = stream.set_write_timeout(Some(state.io_timeout));
@@ -997,7 +1033,10 @@ fn serve_connection(
         .require_session_auth
         .then(|| last_complete + state.auth_timeout);
     loop {
-        let unauthenticated_deadline = auth_deadline.filter(|_| conn.claims.is_none());
+        // A phone prompt can take minutes, so beginning a passkey sign-in extends the limit once.
+        let unauthenticated_deadline = auth_deadline
+            .filter(|_| conn.claims.is_none())
+            .map(|d| d + Duration::from_millis(if conn.passkey_login { TTL_MS } else { 0 }));
         let idle_deadline = last_complete + state.idle_timeout;
         let Some(req_frame) = read_frame_bounded(
             &mut stream,
@@ -1075,7 +1114,7 @@ enum RegistrationGrant {
 /// Never writes anything: invites are only consumed when a registration commits.
 fn authorize_registration(
     state: &EchoSharedState,
-    conn: &ConnSession,
+    conn: &ConnSession<'_>,
     invite_token: Option<&[u8; 32]>,
     opus_id: OpusId,
     octave_id: OctaveId,
@@ -1302,9 +1341,9 @@ fn handle_watch_octave(
 }
 
 #[allow(clippy::too_many_lines)]
-fn dispatch_echo_bytes(
-    state: &EchoSharedState,
-    conn: &mut ConnSession,
+fn dispatch_echo_bytes<'a>(
+    state: &'a EchoSharedState,
+    conn: &mut ConnSession<'a>,
     peer_tag: Option<&[u8]>,
     req_bytes: &[u8],
 ) -> EchoResponse {
@@ -1313,10 +1352,14 @@ fn dispatch_echo_bytes(
         Err(e) => return EchoResponse::Error(e.to_string()),
     };
 
-    // A recovery commit waits for running requests and holds back new ones. Long polls take the
-    // gate themselves, so they never hold it while waiting. A commit without an operation is
-    // refused anyway, so it must not hold anyone up.
-    let commits = matches!(req, EchoRequest::CommitRecovery { .. }) && conn.operation.is_some();
+    // A recovery commit or a passkey removal waits for running requests and holds back new ones.
+    // Long polls take the gate themselves, so they never hold it while waiting. One that is
+    // refused anyway must not hold anyone up.
+    let commits = match req {
+        EchoRequest::CommitRecovery { .. } => conn.operation.is_some(),
+        EchoRequest::RemovePasskey { .. } => conn.login.is_some(),
+        _ => false,
+    };
     let _exclusive = commits.then(|| {
         state
             .sessions
@@ -1518,49 +1561,30 @@ fn dispatch_echo_bytes(
                 Err(e) => EchoResponse::Error(e.to_string()),
             }
         }
-        EchoRequest::RegisterPasskey {
-            session_token,
-            passkey,
-        } => {
-            // A bearer token alone (which other local apps may hold) cannot add credentials:
-            // the account owner must have just logged in on this very connection.
-            if state.require_session_auth
-                && !conn.has_fresh_login(&session_token.claims, server_now_ms)
-            {
-                return EchoResponse::Error(
-                    "unauthorized: registering a passkey requires a login on this connection \
-                     within the last 5 minutes"
-                        .to_owned(),
-                );
-            }
-            match state
-                .clef
-                .register_passkey_authenticated(&session_token, &passkey, server_now_ms)
-            {
-                Ok(()) => EchoResponse::OkEmpty,
-                Err(e) => EchoResponse::Error(e.to_string()),
-            }
+        EchoRequest::BeginPasskeyRegistration => {
+            passkeys::begin_registration(state, conn, server_now_ms)
+                .unwrap_or_else(EchoResponse::Error)
         }
-        EchoRequest::BeginPasskeyLogin { credential_id } => {
-            match state
-                .clef
-                .begin_passkey_login_for_client(&credential_id, peer_tag, server_now_ms)
-            {
-                Ok(ch) => EchoResponse::LoginChallenge(ch),
-                Err(e) => EchoResponse::Error(e.to_string()),
-            }
+        EchoRequest::StagePasskey(request) => passkeys::stage(state, conn, *request, server_now_ms)
+            .unwrap_or_else(EchoResponse::Error),
+        EchoRequest::ActivatePasskey(proof) => {
+            passkeys::activate(state, conn, &proof, server_now_ms)
+                .unwrap_or_else(EchoResponse::Error)
         }
-        EchoRequest::FinishPasskeyLogin { assertion } => {
-            match state
-                .clef
-                .finish_passkey_login_for_client(&assertion, peer_tag, server_now_ms)
-            {
-                Ok(session) => {
-                    conn.set_login(session.token.claims.clone(), server_now_ms);
-                    EchoResponse::AuthenticatedSession(session)
-                }
-                Err(e) => EchoResponse::Error(e.to_string()),
-            }
+        EchoRequest::BeginPasskeyLogin => {
+            passkeys::begin_login(state, conn, peer_tag, server_now_ms)
+                .unwrap_or_else(EchoResponse::Error)
+        }
+        EchoRequest::FinishPasskeyLogin(proof) => {
+            passkeys::finish_login(state, conn, peer_tag, &proof, server_now_ms)
+                .unwrap_or_else(EchoResponse::Error)
+        }
+        EchoRequest::ListPasskeys => {
+            passkeys::list(state, conn).unwrap_or_else(EchoResponse::Error)
+        }
+        EchoRequest::RemovePasskey { credential_id } => {
+            passkeys::remove(state, conn, &credential_id, server_now_ms)
+                .unwrap_or_else(EchoResponse::Error)
         }
         EchoRequest::CommitGroupCreate { group, event } => {
             let claims =
@@ -1700,6 +1724,7 @@ impl EchoServer {
             handshake_timeout: Duration::from_secs(DEFAULT_HANDSHAKE_TIMEOUT_SECS),
             frame_timeout: Duration::from_secs(DEFAULT_FRAME_TIMEOUT_SECS),
             auth_timeout: Duration::from_secs(DEFAULT_AUTH_TIMEOUT_SECS),
+            passkey_domain: None,
             user_storage_quota: DEFAULT_USER_STORAGE_QUOTA_BYTES,
             registration_policy: RegistrationPolicy::InviteOnly,
             allow_member_registration: false,

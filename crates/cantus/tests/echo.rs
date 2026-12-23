@@ -5,7 +5,7 @@ use cantus::{
     FieldValue, OctaveId, OpusId, RecordId, RecoveryPurpose, RecoveryStatus, Session,
     SessionProfile,
 };
-use cantus_echo::{EchoKeyBundle, EchoServer};
+use cantus_echo::{EchoKeyBundle, EchoServer, EchoServerBuilder};
 use std::{
     cell::Cell,
     fs,
@@ -64,8 +64,16 @@ impl Device {
     }
 }
 
+#[cfg(feature = "passkeys")]
+#[path = "echo/passkeys.rs"]
+mod passkeys;
+
 fn relay() -> Result<(EchoServer, EchoTarget)> {
-    let server = EchoServer::builder().start()?;
+    start(EchoServer::builder())
+}
+
+fn start(builder: EchoServerBuilder) -> Result<(EchoServer, EchoTarget)> {
+    let server = builder.start()?;
     server.clef().bootstrap_default_workspace(now()?)?;
     let target = EchoTarget {
         address: server.local_addr(),

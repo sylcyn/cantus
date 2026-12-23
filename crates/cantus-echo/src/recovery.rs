@@ -565,7 +565,7 @@ impl NewPassword<'_> {
 
 impl EchoClient {
     /// Pins of this connection. Recovery and enrolment need a key pinned before connecting.
-    fn pins(&self) -> Result<Pins, EchoError> {
+    pub(crate) fn pins(&self) -> Result<Pins, EchoError> {
         let node = self.pinned_key().ok_or_else(|| {
             EchoError::Config("accounts need a connection with a pinned server key".to_owned())
         })?;

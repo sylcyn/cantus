@@ -36,11 +36,10 @@ pub use cantus_fermata::{
 };
 pub use cantus_tonic::{GroupId, OctaveId, OpusId, UserId};
 pub use domain::auth::{
-    BlindRegistrationStartRequest, BlindRegistrationStartResponse, LoginChallenge, LoginProof,
-    MAX_PASSKEYS_PER_USER, OpaqueLoginChallenge, PasskeyAssertion, PasskeyCredentialRecord,
-    PasswordCredentialRecord, PendingPasswordLogin, StoredOpaqueChallenge, TotpCredentialRecord,
-    build_passkey_transcript, derive_passkey_prf_kek, opaque_credential_id,
-    unwrap_umk_with_passkey_prf, wrap_umk_with_passkey_prf,
+    BlindRegistrationStartRequest, BlindRegistrationStartResponse, LoginProof,
+    MAX_PASSKEYS_PER_USER, OpaqueLoginChallenge, PasskeyCredentialRecord, PasswordCredentialRecord,
+    PendingPasswordLogin, StoredOpaqueChallenge, TotpCredentialRecord, derive_passkey_prf_kek,
+    opaque_credential_id,
 };
 pub use domain::entities::{
     AttributeValue, GroupRecord, OctaveRecord, OpusRecord, UserProfile, UserRecord, Username,
@@ -65,8 +64,11 @@ pub use federation::{
 pub use ports::store::ClefStore;
 pub use service::clef_service::{
     AuthenticatedSession, BlindRegistrationPayload, ClefService, CreateGroupRequest, CreatedGroup,
-    OpaqueRegistrationClient, RegisterUserRequest, RegisteredUser, RotatedGroupEpoch,
+    DEFAULT_TOKEN_TTL_MS, OpaqueRegistrationClient, RegisterUserRequest, RegisteredUser,
+    RotatedGroupEpoch,
 };
+#[cfg(feature = "webauthn")]
+pub use service::passkeys::{PasskeyCandidate, PasskeyRegistration};
 pub use service::recovery::{PasswordReplacement, open_credential_master_key};
 
 /// Operating mode for the `Clef` identity provider.

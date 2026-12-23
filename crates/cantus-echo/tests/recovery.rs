@@ -15,10 +15,9 @@ use cantus_cadence::{
     SyncTransport, read_length_prefixed, read_length_prefixed_limited, write_length_prefixed,
 };
 use cantus_clef::{
-    AuthenticatedSession, ClefStore, OctaveId, OpusId, PasskeyAssertion, PasskeyCredentialRecord,
-    PasswordCredentialRecord, PasswordPolicy, PendingPasswordLogin, RecoveryAccount,
-    RecoveryPurpose, RegisterUserRequest, SecurityEvent, SharedSqliteConnection,
-    TotpCredentialRecord, UserId, UserRecord, Username, build_passkey_transcript,
+    AuthenticatedSession, ClefStore, OctaveId, OpusId, PasswordCredentialRecord, PasswordPolicy,
+    PendingPasswordLogin, RecoveryAccount, RecoveryPurpose, RegisterUserRequest, SecurityEvent,
+    SharedSqliteConnection, TotpCredentialRecord, UserId, UserRecord, Username,
 };
 use cantus_echo::server::ECHO_CHANNEL_PROLOGUE;
 use cantus_echo::{
@@ -29,6 +28,10 @@ use cantus_fermata::{
     Argon2Params, ChannelResponder, FermataError, SigningKeyPair, UserMasterKey, random_array,
 };
 use cantus_tonic::SecretBytes;
+use passkeys::authenticator::Authenticator;
+
+#[path = "recovery/passkeys.rs"]
+mod passkeys;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -83,6 +86,7 @@ impl Relay {
             .with_shared_sqlite(Arc::clone(db))
             .with_key_bundle(EchoKeyBundle::from_canonical_bytes(keys)?)
             .with_argon2_params(FAST)
+            .with_passkey_domain(passkeys::DOMAIN)
             .with_clock(move || clock.load(Ordering::SeqCst))
             .on_security_event(move |user, event| lock(&events).push((user, event)))
             .start()?)
@@ -356,30 +360,14 @@ fn recovery_keeps_the_account_and_ends_old_access() -> Result<()> {
     let stale = relay.connect()?;
     let challenge = stale.begin_password_login(OpusId::DEFAULT, &Username::parse("ada")?, &ke1)?;
     let (stale_proof, _) = pending.finish_with_floor(&challenge, None, FAST)?;
-    let authenticator = SigningKeyPair::generate()?;
-    old.register_passkey(
-        &session.token,
-        &PasskeyCredentialRecord {
-            credential_id: vec![4; 16],
-            user_id: user.user_id,
-            rp_id: "example.test".to_owned(),
-            public_key: authenticator.verifying_key(),
-            sign_count: 0,
-            prf_wrapped_umk: None,
-            created_at_ms: T0,
-        },
-    )?;
+    let mut key = Authenticator::new(4, false);
+    passkeys::add(&old, &mut key, user.user_id)?;
     let passkey = relay.connect()?;
-    let challenge = passkey.begin_passkey_login(&[4; 16])?;
-    let client_nonce = random_array()?;
-    let transcript = build_passkey_transcript("example.test", &challenge, &client_nonce, 1)?;
-    let assertion = PasskeyAssertion {
-        credential_id: vec![4; 16],
-        challenge_id: challenge.challenge_id,
-        client_nonce,
-        sign_count: 1,
-        signature: authenticator.sign(&transcript)?,
-    };
+    let assertion = passkeys::proof(&mut key, user.user_id, &passkey.begin_passkey_login()?);
+    // A second passkey is one step from being stored.
+    let mut late = Authenticator::new(5, false);
+    let staged = passkeys::stage(&old, &late, user.user_id)?;
+    let staged = passkeys::proof(&mut late, user.user_id, &staged);
 
     let mut next = Memory::default();
     let receipt = thread::scope(|scope| -> Result<_> {
@@ -410,23 +398,11 @@ fn recovery_keeps_the_account_and_ends_old_access() -> Result<()> {
             .is_err()
     );
     assert!(stale.finish_password_login(&stale_proof).is_err());
-    assert!(passkey.finish_passkey_login(&assertion).is_err());
+    assert!(passkey.finish_passkey_login(assertion).is_err());
     assert!(old.security_events().is_err());
-    assert!(
-        old.register_passkey(
-            &session.token,
-            &PasskeyCredentialRecord {
-                credential_id: vec![5; 16],
-                user_id: user.user_id,
-                rp_id: "example.test".to_owned(),
-                public_key: authenticator.verifying_key(),
-                sign_count: 0,
-                prf_wrapped_umk: None,
-                created_at_ms: T0,
-            }
-        )
-        .is_err()
-    );
+    assert!(old.activate_passkey(staged).is_err());
+    assert!(old.begin_passkey_registration(user.user_id).is_err());
+    assert_eq!(relay.server.clef().list_passkeys(user.user_id)?, []);
     assert!(login(&relay.connect()?, "ada", OLD).is_err());
 
     let client = relay.connect()?;
@@ -1065,23 +1041,10 @@ fn a_password_thief_cannot_keep_the_owner_from_recovering() -> Result<()> {
     let relay = Relay::start()?;
     let (user, kit) = enrol(&relay, "ada")?;
     let thief = relay.connect()?;
-    let (session, _) = login(&thief, "ada", OLD)?;
-    let add = |tag: u8| {
-        thief.register_passkey(
-            &session.token,
-            &PasskeyCredentialRecord {
-                credential_id: vec![tag; 16],
-                user_id: user.user_id,
-                rp_id: "example.test".to_owned(),
-                public_key: kit.node(),
-                sign_count: 0,
-                prf_wrapped_umk: None,
-                created_at_ms: T0,
-            },
-        )
-    };
+    login(&thief, "ada", OLD)?;
+    let add = |tag: u8| passkeys::add(&thief, &mut Authenticator::new(tag, false), user.user_id);
     // Every accepted passkey makes a recovery in progress stale, so the relay must stop somewhere.
-    let accepted = (0..=u8::MAX).take_while(|tag| add(*tag).is_ok()).count();
+    let accepted = (1..=u8::MAX).take_while(|tag| add(*tag).is_ok()).count();
     assert_eq!(accepted, cantus_clef::MAX_PASSKEYS_PER_USER);
     let revision = |relay: &Relay| -> Result<Option<u64>> {
         Ok(relay.snapshot(user.user_id)?.user.map(|u| u.revision))
@@ -1089,8 +1052,29 @@ fn a_password_thief_cannot_keep_the_owner_from_recovering() -> Result<()> {
     let full = revision(&relay)?;
     assert!(add(200).is_err());
     assert_eq!(revision(&relay)?, full);
+    // Removals make room and also count as changes, so they have a limit of their own.
+    let remove = |tag: u8| -> Result<()> {
+        let client = relay.connect()?;
+        login(&client, "ada", OLD)?;
+        Ok(client.remove_passkey(&Authenticator::new(tag, false).id(user.user_id.as_bytes()))?)
+    };
+    let removed = (1..=u8::MAX).take_while(|tag| remove(*tag).is_ok()).count();
+    assert_eq!(removed, 10);
+    relay.advance(60 * MINUTE - 1);
+    assert!(remove(11).is_err());
+    relay.advance(1);
+    let spent = (11..=u8::MAX)
+        .take_while(|tag| remove(*tag).is_ok())
+        .count();
+    assert_eq!(spent, 10);
     recover_into(&relay.connect()?, &kit, "ada", &mut Memory::default())?;
     assert!(add(201).is_err());
+    // The owner can change passkeys at once.
+    let owner = relay.connect()?;
+    login(&owner, "ada", NEW)?;
+    let mut key = Authenticator::new(1, false);
+    passkeys::add(&owner, &mut key, user.user_id)?;
+    owner.remove_passkey(&key.id(user.user_id.as_bytes()))?;
     Ok(())
 }
 
@@ -1159,8 +1143,8 @@ fn accounts_need_an_encrypted_relay_with_sessions() -> Result<()> {
     let mut old = EchoRequest::ServerInfo.encode()?;
     // Each number follows a one-byte tag, so the version sits before the request tag and number.
     let version = old.len() - 3;
-    assert_eq!(old[version], 3);
-    old[version] = 2;
+    assert_eq!(old[version], 4);
+    old[version] = 3;
     assert!(EchoRequest::decode(&old).is_err());
     Ok(())
 }

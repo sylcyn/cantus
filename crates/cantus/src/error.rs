@@ -11,6 +11,8 @@ pub enum Error {
     MissingPrf,
     /// The user cancelled the prompt or the authenticator was unavailable.
     PasskeyPrompt,
+    /// This device holds no offline access for that sign-in method. Sign in online first.
+    NoOfflineAccess,
     /// Transport failed. Reconnect without changing the trusted identity.
     RelayUnavailable,
     /// The pinned channel could not be verified. Check the endpoint and pin out of band.
@@ -96,6 +98,7 @@ impl fmt::Display for Error {
         f.write_str(match self {
             Self::MissingPrf => "passkey provider did not return the required PRF output",
             Self::PasskeyPrompt => "passkey prompt cancelled or unavailable",
+            Self::NoOfflineAccess => "no offline access on this device, sign in online first",
             Self::RelayUnavailable => "Echo transport unavailable",
             Self::RelayIdentity => "Echo identity verification failed",
             Self::Relay => "Echo request rejected",

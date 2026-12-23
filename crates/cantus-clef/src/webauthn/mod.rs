@@ -8,7 +8,7 @@
 //! separate client-side PRF unlock and the application's other factor checks.
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-use cantus_fermata::random_array;
+use cantus_fermata::{kdf_derive_key, random_array};
 use passkey_auth::{
     AuthenticationResponse, AuthenticationState, Challenge, PasskeyCredential,
     RegistrationResponse, RegistrationState, Webauthn,
@@ -16,7 +16,12 @@ use passkey_auth::{
 
 use crate::{ClefError, UserId};
 
-const TTL_MS: u64 = 120_000;
+/// How long an assertion ceremony stays open. The exact limit is too late.
+pub const TTL_MS: u64 = 120_000;
+/// The same for a creation. A client may ask for one assertion before it reports the creation, so
+/// there is time for two prompts.
+pub const CREATE_TTL_MS: u64 = 2 * TTL_MS;
+const BOUND_CHALLENGE_CTX: &str = "cantus.clef.v1.webauthn.bound-challenge";
 const MAX_ID: usize = 1023;
 const MAX_CLIENT_DATA: usize = 1024;
 const MAX_ATTESTATION: usize = 16_384;
@@ -51,6 +56,11 @@ impl RelyingParty {
                 .require_user_handle(true)
                 .strict_base64(true),
         ))
+    }
+
+    /// The configured RP ID.
+    pub fn domain(&self) -> &str {
+        self.0.rp_id()
     }
 
     /// Restore an authenticated record. Never take verification state from a prompt.
@@ -119,10 +129,38 @@ struct Pending<'a> {
     nonce: [u8; 32],
 }
 
+/// The client JSON a native app signs. `kind` is `create` or `get`, and `domain` must have been
+/// accepted by [`RelyingParty::new`], which leaves nothing to escape.
+pub fn client_data(kind: &str, domain: &str, challenge: &[u8; 32]) -> String {
+    format!(
+        r#"{{"type":"webauthn.{kind}","challenge":"{}","origin":"https://{domain}","crossOrigin":false}}"#,
+        B64.encode(challenge)
+    )
+}
+
+/// What the authenticator signs when a ceremony is bound to `context`. Both sides compute it from
+/// the nonce and their own idea of the context, so a challenge can't be passed on elsewhere.
+pub fn bound_challenge(nonce: &[u8; 32], context: &[u8]) -> [u8; 32] {
+    kdf_derive_key(BOUND_CHALLENGE_CTX, &[nonce.as_slice(), context].concat())
+}
+
 impl Pending<'_> {
-    fn validate(&self, id: &[u8], json: &[u8], now: u64) -> Result<Challenge, ClefError> {
+    /// Expect a signature over the bound challenge and hand out the nonce it came from.
+    fn bind(&mut self, context: &[u8]) -> [u8; 32] {
+        let nonce = self.nonce;
+        self.nonce = bound_challenge(&nonce, context);
+        nonce
+    }
+
+    fn validate(
+        &self,
+        id: &[u8],
+        json: &[u8],
+        now: u64,
+        limit: u64,
+    ) -> Result<Challenge, ClefError> {
         require(
-            now.checked_sub(self.issued).is_some_and(|age| age < TTL_MS)
+            now.checked_sub(self.issued).is_some_and(|age| age < limit)
                 && (1..=MAX_ID).contains(&id.len())
                 && (1..=MAX_CLIENT_DATA).contains(&json.len()),
         )?;
@@ -177,6 +215,11 @@ impl Credential {
         self.owner
     }
 
+    /// Relying party it was created for.
+    pub fn domain(&self) -> &str {
+        &self.domain
+    }
+
     /// Last accepted signature counter. Zero denotes a counterless credential.
     pub fn counter(&self) -> u32 {
         self.key.counter
@@ -184,6 +227,11 @@ impl Credential {
 }
 
 impl Registration<'_> {
+    /// Bind the ceremony with [`bound_challenge`]. Send the returned nonce instead of the challenge.
+    pub fn bind(&mut self, context: &[u8]) -> [u8; 32] {
+        self.pending.bind(context)
+    }
+
     /// Fresh challenge for the creation prompt.
     pub fn challenge(&self) -> &[u8; 32] {
         &self.pending.nonce
@@ -198,7 +246,7 @@ impl Registration<'_> {
         attestation: &[u8],
         now_ms: u64,
     ) -> Result<Credential, ClefError> {
-        let challenge = self.pending.validate(id, json, now_ms)?;
+        let challenge = self.pending.validate(id, json, now_ms, CREATE_TTL_MS)?;
         require((1..=MAX_ATTESTATION).contains(&attestation.len()))?;
         let rp = &self.pending.rp.0;
         let state = RegistrationState {
@@ -255,6 +303,11 @@ pub struct Authentication<'a> {
 }
 
 impl Authentication<'_> {
+    /// Bind the ceremony with [`bound_challenge`]. Send the returned nonce instead of the challenge.
+    pub fn bind(&mut self, context: &[u8]) -> [u8; 32] {
+        self.pending.bind(context)
+    }
+
     /// Fresh challenge for the assertion prompt.
     pub fn challenge(&self) -> &[u8; 32] {
         &self.pending.nonce
@@ -269,9 +322,9 @@ impl Authentication<'_> {
         assertion: &Assertion<'_>,
         now_ms: u64,
     ) -> Result<UserId, ClefError> {
-        let challenge = self
-            .pending
-            .validate(assertion.id, assertion.client_data_json, now_ms)?;
+        let challenge =
+            self.pending
+                .validate(assertion.id, assertion.client_data_json, now_ms, TTL_MS)?;
         let rp = &self.pending.rp.0;
         let auth = assertion.authenticator_data;
         require(

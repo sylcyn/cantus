@@ -4,22 +4,56 @@ use crate::{
     echo::reserve,
     task::Task,
 };
-use cantus::{Cantus, Config, Protection, RecoveryKitFile, Session};
+use cantus::{Approval, Cantus, Config, Credentials, Error, Protection, RecoveryKitFile, Session};
 use std::path::Path;
 
+/// Commands that take either sign-in method. The rest need the password.
 pub(crate) fn execute(
     config: Config,
     directory: &Path,
-    user: &str,
+    approval: Approval<'_>,
     request: Request,
 ) -> Result<(), Failure> {
-    if let Request::WithPasskey(label, command) = request {
-        return crate::passkeys::run(&config, &label, command);
+    match request {
+        Request::Connect(target) => crate::echo::connect(config, target, approval),
+        Request::Sync(target) => crate::echo::sync(config, target, approval),
+        Request::EchoPasskeys(target) => crate::echo::passkeys(config, target, approval),
+        Request::AddEchoPasskey(label, target) => crate::echo::add_passkey(
+            config,
+            target,
+            approval,
+            &label,
+            crate::passkeys::platform()?,
+        ),
+        Request::RemoveEchoPasskey(label, target) => {
+            crate::echo::remove_passkey(config, target, approval, &label)
+        }
+        other @ (Request::Run(_) | Request::Backup(_) | Request::Import(_))
+            if config.is_replica()? =>
+        {
+            let mut replica = config.replica()?;
+            replica.register_schema(Task::schema()?)?;
+            local(
+                match approval {
+                    Approval::Password(login) => replica.login_offline(login)?,
+                    Approval::Passkey(prompt) => replica.login_offline_with_passkey(prompt)?,
+                },
+                other,
+            )
+        }
+        other => match approval {
+            Approval::Password(login) => with_password(config, directory, login, other),
+            Approval::Passkey(_) => Err(Error::UnsupportedOperation.into()),
+        },
     }
-    if let Request::ReconcileEcho(target) = request {
-        return crate::echo::reconcile(config, target);
-    }
-    let login = cli::credentials(user)?;
+}
+
+fn with_password(
+    config: Config,
+    directory: &Path,
+    login: Credentials,
+    request: Request,
+) -> Result<(), Failure> {
     match request {
         Request::AddPasskey(label) => crate::passkeys::add(&config, login, &label)?,
         Request::RemovePasskey(label) => {
@@ -66,29 +100,21 @@ pub(crate) fn execute(
         Request::RecoverEcho(target, out) => {
             crate::echo::recover(config, target, login, reserve(directory, &out)?)?;
         }
-        Request::Connect(target) => crate::echo::connect(config, target, login)?,
-        Request::Sync(target) => crate::echo::sync(config, target, login)?,
         other => {
-            if config.is_replica()? {
-                let mut replica = config.replica()?;
-                replica.register_schema(Task::schema()?)?;
-                local(replica.login_offline(login)?, other)?;
-            } else {
-                let mut app = config.open()?;
-                app.register_schema(Task::schema()?)?;
-                let status = matches!(other, Request::Run(Command::Status));
-                local(app.login(login)?, other)?;
-                if status {
-                    let confirmed = app.recovery_kit_confirmed()?;
-                    println!(
-                        "Recovery kit: {}",
-                        if confirmed {
-                            "Confirmed"
-                        } else {
-                            "Not confirmed"
-                        }
-                    );
-                }
+            let mut app = config.open()?;
+            app.register_schema(Task::schema()?)?;
+            let status = matches!(other, Request::Run(Command::Status));
+            local(app.login(login)?, other)?;
+            if status {
+                let confirmed = app.recovery_kit_confirmed()?;
+                println!(
+                    "Recovery kit: {}",
+                    if confirmed {
+                        "Confirmed"
+                    } else {
+                        "Not confirmed"
+                    }
+                );
             }
         }
     }

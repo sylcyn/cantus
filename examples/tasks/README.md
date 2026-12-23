@@ -68,7 +68,7 @@ Edits through the session update the page automatically. Use `refresh` for chang
 Each device has its own directory and signs in for itself. Nothing is copied between them. Start a relay in a second terminal with a passphrase in `CANTUS_KEY_PASSPHRASE`. It prints a `client pin`. Pass that key to each device through a trusted channel.
 
 ~~~bash
-cargo run --locked -p cantus-echo -- serve --db echo.sqlite --keys echo.keys --key-passphrase-env CANTUS_KEY_PASSPHRASE
+cargo run --locked -p cantus-echo -- serve --db echo.sqlite --keys echo.keys --key-passphrase-env CANTUS_KEY_PASSPHRASE --passkey-domain cantus-tasks.test
 ~~~
 
 Register once with an invite and save the recovery file outside the workspace, then sign in from every other device. The CLI reads the password on the first line and any second secret on the next. The user defaults to `local`. Change it with `--user NAME` after `--workspace`.
@@ -159,6 +159,28 @@ $password | & $tasks --workspace $workspace passkey-add Desk
 $password | & $tasks --workspace $workspace passkey-remove Desk
 ~~~
 
-Choose the same provider for creation and two verification prompts. Enrolment requires a discoverable ES256 credential, user verification and repeatable PRF output. Try Windows Hello on this device, a compatible security key or a phone via QR. Each `--passkey` command starts a new process without a password. The password still works for local administration. Echo login remains separate.
+Choose the same provider for creation and two verification prompts. Enrolment requires a discoverable ES256 credential, user verification and repeatable PRF output. Try Windows Hello on this device, a compatible security key or a phone via QR. Each `--passkey` command starts a new process without a password. The password still works for local administration.
 
 If interrupted, run `passkeys` with the password first. If the new label is missing, delete only the unused credential for that label and RP in the provider, then retry. Removing a local enrolment leaves the provider entry and other devices alone. Existing open sessions keep their grants until lock or expiry.
+
+## Echo passkeys on Windows
+
+One passkey can sign in to your Echo account from any device, without a username. Follow [Devices and sync](#devices-and-sync) first, because the relay must run with `--passkey-domain cantus-tasks.test`. Set `$address` and `$pin` to its address and client pin, `$laptop` to the first device's directory and `$new` to a fresh one. Use a security key or a phone via QR, since a Windows Hello passkey normally stays on one PC.
+
+~~~powershell
+$tasks = ".\target\debug\cantus-tasks.exe"
+$password | & $tasks --workspace $laptop passkey-add Phone $address $pin
+& $tasks --workspace $new --echo-passkey connect $address $pin
+& $tasks --workspace $new --echo-passkey sync $address $pin
+& $tasks --workspace $new --echo-passkey list
+& $tasks --workspace $new --echo-passkey passkey-add Hello $address $pin
+& $tasks --workspace $new --echo-passkey connect $address $pin
+& $tasks --workspace $new --echo-passkey passkeys $address $pin
+& $tasks --workspace $new --echo-passkey passkey-remove Phone $address $pin
+~~~
+
+The second `connect` lets Hello work offline on this PC. Adding a passkey while signed in with another shows four prompts: one to approve the change, one to create the passkey and two to check it.
+
+- **Offline access** belongs to one passkey on one device. It starts at that passkey's last online sign-in there and ends when that sign-in would have. Nothing done offline extends it.
+- **Removing a passkey** ends every online session of the account and this device's offline access for it. Another device that used it can still read and write offline until its own access ends. Then delete the credential at its provider.
+- **Labels** are encrypted, so the relay can't read them. The provider can.

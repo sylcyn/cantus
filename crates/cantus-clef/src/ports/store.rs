@@ -4,8 +4,7 @@ use cantus_fermata::Argon2Params;
 use cantus_tonic::{GroupId, OctaveId, OpusId, UserId};
 
 use crate::domain::auth::{
-    LoginChallenge, PasskeyCredentialRecord, PasswordCredentialRecord, StoredOpaqueChallenge,
-    TotpCredentialRecord,
+    PasskeyCredentialRecord, PasswordCredentialRecord, StoredOpaqueChallenge, TotpCredentialRecord,
 };
 use crate::domain::entities::{GroupRecord, OctaveRecord, OpusRecord, UserRecord};
 use crate::domain::recovery::{
@@ -27,7 +26,7 @@ pub const MAX_CHALLENGES_PER_CLIENT_UNDER_PRESSURE: usize = 8;
 /// Domain-oriented persistence port for `cantus-clef`.
 ///
 /// Implementations guarantee atomicity on aggregate-level operations (`create_user_with_password`,
-/// `take_challenge`, `save_group_with_event`, `commit_roster_event`) without exposing SQL or ORM
+/// `take_opaque_challenge`, `save_group_with_event`, `commit_roster_event`) without exposing SQL or ORM
 /// details to the domain or service layers.
 ///
 /// A method taking a `revision` changes how an account signs in. It fails with
@@ -160,17 +159,18 @@ pub trait ClefStore {
         &self,
         user_id: UserId,
     ) -> Result<Vec<PasskeyCredentialRecord>, ClefError>;
-    /// Raises the monotonic signature counter for a Passkey credential to `new_count`.
+    /// Replaces the verification state of a credential if `expected` is still stored.
     ///
-    /// The check and the write are one atomic step: returns `Ok(false)` and leaves the stored
-    /// counter unchanged when it is already `>= new_count` (for example, after a concurrent login
-    /// stored a higher value), and `Err(ClefError::NotFound)` when the credential does not exist.
-    fn update_passkey_sign_count(
+    /// Returns `Ok(false)` and changes nothing when another sign-in advanced it first or the
+    /// credential is gone.
+    fn advance_passkey(
         &self,
         credential_id: &[u8],
-        new_count: u32,
+        expected: &[u8; 82],
+        next: &[u8; 82],
     ) -> Result<bool, ClefError>;
-    /// Removes a Passkey credential owned by `user_id`, returning `true` if deleted.
+    /// Removes a Passkey credential owned by `user_id` and ends the account's earlier sessions,
+    /// returning `true` if deleted.
     fn delete_passkey(
         &self,
         user_id: UserId,
@@ -199,17 +199,6 @@ pub trait ClefStore {
     ) -> Result<Option<RecoveryReceipt>, ClefError>;
     /// Recent enrolment and recovery events of an account, oldest first.
     fn list_security_events(&self, user_id: UserId) -> Result<Vec<SecurityEvent>, ClefError>;
-
-    /// Stores a short-lived one-time Passkey login challenge, pruning expired challenges
-    /// (`<= now_ms`) and enforcing the bounds described on [`Self::save_opaque_challenge`].
-    fn save_challenge(
-        &self,
-        challenge: &LoginChallenge,
-        client_tag_hash: Option<&[u8; 32]>,
-        now_ms: u64,
-    ) -> Result<(), ClefError>;
-    /// Atomically removes and returns a one-time Passkey login challenge (preventing replay).
-    fn take_challenge(&self, challenge_id: &[u8; 16]) -> Result<Option<LoginChallenge>, ClefError>;
 
     /// Stores a short-lived one-time sealed `OPAQUE` server login state between `KE2` and `KE3`,
     /// pruning expired challenges (`<= now_ms`) and enforcing two bounds:

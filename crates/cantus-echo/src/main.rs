@@ -1,7 +1,7 @@
 //! `cantus-echo` CLI — Standalone blind identity node and encrypted sync relay executable.
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -24,7 +24,7 @@ fn print_usage() {
          USAGE:\n  \
            cantus-echo --version | -V\n  \
            cantus-echo init-config [--out cantus-echo.toml]\n  \
-           cantus-echo serve [--config <toml>] [--bind 127.0.0.1:7443] [--db <path>] [--keys <path>] [--key-passphrase-env <VAR>] [--allow-plaintext-dev]\n  \
+           cantus-echo serve [--config <toml>] [--bind 127.0.0.1:7443] [--db <path>] [--keys <path>] [--key-passphrase-env <VAR>] [--passkey-domain <domain>] [--allow-plaintext-dev]\n  \
            cantus-echo mint-invite --db <path> [--opus <hex>] [--octave <hex>] [--ttl-secs 86400]\n  \
            cantus-echo migrate-status --db <path>"
     );
@@ -69,6 +69,21 @@ fn require_key_file_for_persistent_db(cfg: &EchoConfig) -> Result<(), String> {
     Ok(())
 }
 
+fn load_keys(path: &Path, passphrase_env: Option<&str>) -> Result<EchoKeyBundle, String> {
+    let Some(name) = passphrase_env else {
+        eprintln!(
+            "warning: loading unsealed echo key bundle from {} (protected only by OS file permissions); \
+             pass --key-passphrase-env <VAR> to encrypt keys at rest with Argon2id + Fermata",
+            path.display()
+        );
+        return EchoKeyBundle::load_or_create_unsealed(path).map_err(|e| e.to_string());
+    };
+    let pass =
+        std::env::var(name).map_err(|_| format!("passphrase env var '{name}' is not set"))?;
+    EchoKeyBundle::load_or_create_sealed(path, pass.as_bytes(), Argon2Params::INTERACTIVE)
+        .map_err(|e| e.to_string())
+}
+
 fn cmd_serve(args: &[String]) -> Result<(), String> {
     let mut config_path: Option<PathBuf> = None;
     let mut bind_override: Option<String> = None;
@@ -76,6 +91,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let mut keys_override: Option<PathBuf> = None;
     let mut passphrase_env: Option<String> = None;
     let mut allow_plaintext_dev: Option<bool> = None;
+    let mut passkey_domain: Option<String> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -98,6 +114,10 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             }
             "--key-passphrase-env" => {
                 passphrase_env = Some(next_flag_value(args, i, "--key-passphrase-env")?);
+                i += 2;
+            }
+            "--passkey-domain" => {
+                passkey_domain = Some(next_flag_value(args, i, "--passkey-domain")?);
                 i += 2;
             }
             "--allow-plaintext-dev" => {
@@ -127,6 +147,9 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     if let Some(keys) = keys_override {
         cfg.key_file = Some(keys);
     }
+    if passkey_domain.is_some() {
+        cfg.passkey_domain = passkey_domain;
+    }
     if let Some(plain) = allow_plaintext_dev {
         cfg.allow_plaintext_dev = plain;
     }
@@ -134,24 +157,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
 
     let mut builder = EchoServer::builder().with_config(&cfg);
     if let Some(ref key_path) = cfg.key_file {
-        let bundle = if let Some(ref env_name) = passphrase_env {
-            let pass = std::env::var(env_name)
-                .map_err(|_| format!("passphrase env var '{env_name}' is not set"))?;
-            EchoKeyBundle::load_or_create_sealed(
-                key_path,
-                pass.as_bytes(),
-                Argon2Params::INTERACTIVE,
-            )
-            .map_err(|e| e.to_string())?
-        } else {
-            eprintln!(
-                "warning: loading unsealed echo key bundle from {} (protected only by OS file permissions); \
-                 pass --key-passphrase-env <VAR> to encrypt keys at rest with Argon2id + Fermata",
-                key_path.display()
-            );
-            EchoKeyBundle::load_or_create_unsealed(key_path).map_err(|e| e.to_string())?
-        };
-        builder = builder.with_key_bundle(bundle);
+        builder = builder.with_key_bundle(load_keys(key_path, passphrase_env.as_deref())?);
     }
 
     let server = builder.start().map_err(|e| e.to_string())?;

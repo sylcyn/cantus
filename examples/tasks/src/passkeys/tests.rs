@@ -1,19 +1,23 @@
 //! Test-only authenticator. Signs the exact client bytes with a disposable
 //! ES256 test key. The child process never reads a password or inherits a session.
+#[path = "../../../../crates/cantus-clef/tests/support/authenticator.rs"]
+mod authenticator;
+mod echo;
+
 use super::{Config, Error, PasskeyPrompt, run_with};
 use crate::{
     commands::{Command, View},
     task::Task,
 };
+use authenticator::Authenticator;
 use cantus::PasskeySecret as SecretBytes;
 use cantus::{
     Cantus, Credentials, DeviceId, MemoryStore, PasskeyCreation, PasskeyResponse, SignInMethod,
     new_record_id,
 };
-use p256::ecdsa::{Signature, SigningKey, signature::Signer};
 use sha2::{Digest, Sha256};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     env, fs,
     path::{Path, PathBuf},
     process::{Command as Process, Stdio},
@@ -29,6 +33,8 @@ fn login() -> Result<Credentials, Error> {
 
 struct Prompt {
     device: u8,
+    key: RefCell<Authenticator>,
+    owner: Cell<Option<[u8; 16]>>,
     count: Cell<u32>,
     fail: Option<u32>,
 }
@@ -37,23 +43,11 @@ impl Prompt {
     fn new(device: u8) -> Self {
         Self {
             device,
+            key: RefCell::new(Authenticator::new(device, device == 1)),
+            owner: Cell::new(None),
             count: Cell::new(0),
             fail: None,
         }
-    }
-    fn signing(&self) -> Result<SigningKey, Error> {
-        SigningKey::from_slice(&[self.device; 32]).map_err(|_| Error::PasskeyPrompt)
-    }
-    fn header(&self, domain: &str, flags: u8) -> Vec<u8> {
-        let mut auth = Sha256::digest(domain.as_bytes()).to_vec();
-        auth.push(flags);
-        let counter = if self.device == 1 {
-            self.count.get()
-        } else {
-            0
-        };
-        auth.extend(counter.to_be_bytes());
-        auth
     }
 }
 
@@ -66,29 +60,20 @@ impl PasskeyPrompt for Prompt {
         _: &[u8],
         exclude: &[&[u8]],
     ) -> Result<PasskeyCreation, Error> {
-        let id = [&[self.device][..], user].concat();
+        let key = self.key.borrow();
+        let id = key.id(user);
         if exclude.contains(&id.as_slice()) {
             return Err(Error::PasskeyPrompt);
         }
-        let mut data = self.header(domain, 0x45);
-        data.extend([0; 16]);
-        data.extend([0, 17]);
-        data.extend(&id);
-        let point = self.signing()?.verifying_key().to_sec1_point(false);
-        data.extend([0xa5, 1, 2, 3, 0x26, 0x20, 1, 0x21, 0x58, 32]);
-        data.extend(&point.as_bytes()[1..33]);
-        data.extend([0x22, 0x58, 32]);
-        data.extend(&point.as_bytes()[33..]);
-        let mut attestation = b"\xa3\x63fmt\x64none\x67attStmt\xa0\x68authData\x58".to_vec();
-        attestation.push(u8::try_from(data.len()).map_err(|_| Error::InvalidField)?);
-        attestation.extend(data);
+        self.owner.set(Some(*user));
+        let attestation = key.create(domain, user);
         Ok(PasskeyCreation { id, attestation })
     }
 
     fn get(
         &self,
         domain: &str,
-        id: &[u8],
+        allow: &[&[u8]],
         json: &[u8],
         salt: &[u8; 32],
     ) -> Result<PasskeyResponse, Error> {
@@ -96,10 +81,12 @@ impl PasskeyPrompt for Prompt {
         if self.fail == Some(self.count.get()) {
             return Err(Error::PasskeyPrompt);
         }
-        let data = self.header(domain, 5);
-        let mut msg = data.clone();
-        msg.extend(Sha256::digest(json));
-        let signature: Signature = self.signing()?.sign(&msg);
+        // Local sign-in names one credential. The tests also ask another device to answer for it.
+        let user = match allow {
+            [] => self.owner.get().ok_or(Error::PasskeyPrompt)?,
+            [first, ..] => first[1..].try_into().map_err(|_| Error::InvalidField)?,
+        };
+        let mut key = self.key.borrow_mut();
         let mut secret = Sha256::new();
         secret.update([self.device]);
         secret.update(salt);
@@ -111,11 +98,14 @@ impl PasskeyPrompt for Prompt {
         } else {
             SecretBytes::from_vec(secret.finalize().to_vec())
         };
+        let signed = key.sign(domain, json);
         Ok(PasskeyResponse {
-            id: id.to_vec(),
-            user: id[1..].to_vec(),
-            data,
-            signature: signature.to_der().as_bytes().to_vec(),
+            id: allow
+                .first()
+                .map_or_else(|| key.id(&user), |id| id.to_vec()),
+            user: user.to_vec(),
+            data: signed.data,
+            signature: signed.signature,
             prf,
         })
     }
@@ -185,7 +175,7 @@ fn exercise(c: &Config) -> Test {
     let mut app = c.open()?;
     app.register_schema(Task::schema()?)?;
     assert!(app.login_with_passkey("key", &phone).is_err());
-    key.count.set(1);
+    key.key.borrow_mut().counter = Some(1);
     assert!(app.login_with_passkey("key", &key).is_err());
     let session = app.login_with_passkey("key", &key)?;
     assert_eq!(

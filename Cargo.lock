@@ -97,7 +97,6 @@ dependencies = [
 name = "cantus"
 version = "0.1.0"
 dependencies = [
- "base64",
  "cantus-cadence",
  "cantus-clef",
  "cantus-echo",
@@ -105,7 +104,9 @@ dependencies = [
  "cantus-keysig",
  "cantus-score",
  "cantus-tonic",
+ "p256",
  "rusqlite",
+ "sha2",
  "windows-sys",
 ]
 
@@ -126,9 +127,11 @@ dependencies = [
  "base64",
  "cantus-fermata",
  "cantus-tonic",
+ "p256",
  "passkey-auth",
  "proptest",
  "rusqlite",
+ "sha2",
 ]
 
 [[package]]
@@ -139,7 +142,9 @@ dependencies = [
  "cantus-clef",
  "cantus-fermata",
  "cantus-tonic",
+ "p256",
  "rusqlite",
+ "sha2",
 ]
 
 [[package]]

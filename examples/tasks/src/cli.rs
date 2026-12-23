@@ -12,10 +12,12 @@ use std::{
 
 pub(crate) const HELP: &str = "Usage: cantus-tasks [--workspace DIR] [--user NAME] COMMAND
 
-  passkey-add LABEL         Register and test a new local passkey (requires password)
-  passkey-remove LABEL      Remove one enrolment (requires password)
-  passkeys                  List enrolled sign-in methods
+  passkey-add LABEL [ADDR PIN]      Register and test a passkey, on this device or on Echo
+  passkey-remove LABEL [ADDR PIN]   Remove a passkey from this device or from Echo
+  passkeys [ADDR PIN]               List sign-in methods
   --passkey LABEL COMMAND   Run a local task command or passkeys without a password
+  --echo-passkey COMMAND    Use any Echo passkey in place of the password, for connect, sync,
+                            passkeys, passkey-add, passkey-remove and offline commands
 
   connect ADDR PIN          Sign in to pinned Echo
   connect ADDR PIN --register --kit-out NEW_FILE
@@ -43,13 +45,16 @@ pub(crate) const HELP: &str = "Usage: cantus-tasks [--workspace DIR] [--user NAM
   restore ID                Restore a trashed task
   delete ID                 Permanently delete a trashed task
 
-Unless using --passkey, pipe one password line on standard input. The directory defaults to the current directory.
+Unless using a passkey, pipe one password line on standard input. The directory defaults to the current directory.
 Keep recovery files outside the workspace. Anyone with an Echo recovery file can take over the account.";
 
 pub(crate) enum Request {
     Help,
     AddPasskey(String),
     RemovePasskey(String),
+    AddEchoPasskey(String, EchoTarget),
+    RemoveEchoPasskey(String, EchoTarget),
+    EchoPasskeys(EchoTarget),
     WithPasskey(String, Command),
     Init(PathBuf),
     ConfirmKit,
@@ -225,9 +230,17 @@ fn target(address: &str, pin: &str) -> Result<EchoTarget, Failure> {
     })
 }
 
-pub(crate) fn request() -> Result<(PathBuf, String, Request), Failure> {
+/// The command line. `echo_passkey` replaces the password line.
+pub(crate) struct Invocation {
+    pub directory: PathBuf,
+    pub user: String,
+    pub echo_passkey: bool,
+    pub request: Request,
+}
+
+pub(crate) fn invocation() -> Result<Invocation, Failure> {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
-    let (dir, args) = match args.as_slice() {
+    let (directory, args) = match args.as_slice() {
         [flag, path, rest @ ..] if flag == "--workspace" => (PathBuf::from(path), rest),
         rest => (PathBuf::from("."), rest),
     };
@@ -239,7 +252,18 @@ pub(crate) fn request() -> Result<(PathBuf, String, Request), Failure> {
         [flag, user, rest @ ..] if flag == "--user" => (user.clone(), rest),
         other => ("local".to_owned(), other),
     };
+    let (echo_passkey, args) = match args {
+        [flag, rest @ ..] if flag == "--echo-passkey" => (true, rest),
+        rest => (false, rest),
+    };
     let request = match args {
+        [v, label, addr, pin] if v == "passkey-add" => {
+            Request::AddEchoPasskey(label.clone(), target(addr, pin)?)
+        }
+        [v, label, addr, pin] if v == "passkey-remove" => {
+            Request::RemoveEchoPasskey(label.clone(), target(addr, pin)?)
+        }
+        [v, addr, pin] if v == "passkeys" => Request::EchoPasskeys(target(addr, pin)?),
         [v, label] if v == "passkey-add" => Request::AddPasskey(label.clone()),
         [v, label] if v == "passkey-remove" => Request::RemovePasskey(label.clone()),
         [v, label, rest @ ..] if v == "--passkey" => {
@@ -272,7 +296,12 @@ pub(crate) fn request() -> Result<(PathBuf, String, Request), Failure> {
         [v, addr, pin] if v == "sync" => Request::Sync(target(addr, pin)?),
         other => Request::Run(parse(other)?),
     };
-    Ok((dir, user, request))
+    Ok(Invocation {
+        directory,
+        user,
+        echo_passkey,
+        request,
+    })
 }
 
 impl Failure {

@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::adapters::migrations::{MIGRATION_COMPONENT, MIGRATIONS};
 use crate::domain::auth::{
-    LoginChallenge, MAX_PASSKEYS_PER_USER, PasskeyCredentialRecord, PasswordCredentialRecord,
+    MAX_PASSKEYS_PER_USER, PasskeyCredentialRecord, PasswordCredentialRecord,
     StoredOpaqueChallenge, TotpCredentialRecord,
 };
 use crate::domain::entities::{GroupRecord, OctaveRecord, OpusRecord, UserRecord};
@@ -430,6 +430,35 @@ fn insert_user_with_password(
     )
     .map_err(map_sql_err)?;
     Ok(())
+}
+
+/// `column` is a fixed name chosen by the caller, never input.
+fn load_passkeys(
+    conn: &Connection,
+    column: &str,
+    value: &[u8],
+) -> Result<Vec<PasskeyCredentialRecord>, ClefError> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT credential_id, user_id, rp_id, verification_state, sealed_master_key, sealed_label, created_at_ms
+             FROM clef_passkey_credentials WHERE {column} = ?1 ORDER BY created_at_ms ASC"
+        ))
+        .map_err(map_sql_err)?;
+    let mut rows = stmt.query(params![value]).map_err(map_sql_err)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().map_err(map_sql_err)? {
+        let bytes = |i: usize| row.get::<_, Vec<u8>>(i).map_err(map_sql_err);
+        out.push(PasskeyCredentialRecord {
+            credential_id: bytes(0)?,
+            user_id: UserId::from_bytes(to_arr(&bytes(1)?)?),
+            rp_id: row.get(2).map_err(map_sql_err)?,
+            verification_state: to_arr(&bytes(3)?)?,
+            sealed_master_key: bytes(4)?,
+            sealed_label: bytes(5)?,
+            created_at_ms: i64_to_u64(row.get(6).map_err(map_sql_err)?),
+        });
+    }
+    Ok(out)
 }
 
 /// Advance an account's revision if `expected` is still current.
@@ -1248,15 +1277,15 @@ impl ClefStore for SqliteClefStore {
         let tx = conn.savepoint().map_err(map_sql_err)?;
         tx.execute(
             "INSERT INTO clef_passkey_credentials (
-                credential_id, user_id, rp_id, public_key, sign_count, prf_wrapped_umk, created_at_ms
+                credential_id, user_id, rp_id, verification_state, sealed_master_key, sealed_label, created_at_ms
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 passkey.credential_id.as_slice(),
                 passkey.user_id.as_bytes().as_slice(),
                 passkey.rp_id.as_str(),
-                passkey.public_key.as_bytes().as_slice(),
-                i64::from(passkey.sign_count),
-                passkey.prf_wrapped_umk.as_deref(),
+                passkey.verification_state.as_slice(),
+                passkey.sealed_master_key.as_slice(),
+                passkey.sealed_label.as_slice(),
                 u64_to_i64(passkey.created_at_ms),
             ],
         )
@@ -1279,110 +1308,31 @@ impl ClefStore for SqliteClefStore {
         &self,
         credential_id: &[u8],
     ) -> Result<Option<PasskeyCredentialRecord>, ClefError> {
-        let conn = self.lock_conn()?;
-        let row_opt = conn
-            .query_row(
-                "SELECT credential_id, user_id, rp_id, public_key, sign_count, prf_wrapped_umk, created_at_ms
-                 FROM clef_passkey_credentials WHERE credential_id = ?1",
-                params![credential_id],
-                |row| {
-                    Ok((
-                        row.get::<_, Vec<u8>>(0)?,
-                        row.get::<_, Vec<u8>>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, Vec<u8>>(3)?,
-                        row.get::<_, i64>(4)?,
-                        row.get::<_, Option<Vec<u8>>>(5)?,
-                        row.get::<_, i64>(6)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(map_sql_err)?;
-
-        let Some((cid, uid_b, rp_id, pk_b, count, prf_umk, created)) = row_opt else {
-            return Ok(None);
-        };
-        Ok(Some(PasskeyCredentialRecord {
-            credential_id: cid,
-            user_id: UserId::from_bytes(to_arr::<16>(&uid_b)?),
-            rp_id,
-            public_key: VerifyingKey::from_bytes(to_arr::<32>(&pk_b)?),
-            sign_count: u32_from_i64(count)?,
-            prf_wrapped_umk: prf_umk,
-            created_at_ms: i64_to_u64(created),
-        }))
+        Ok(load_passkeys(&*self.lock_conn()?, "credential_id", credential_id)?.pop())
     }
 
     fn list_user_passkeys(
         &self,
         user_id: UserId,
     ) -> Result<Vec<PasskeyCredentialRecord>, ClefError> {
-        let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT credential_id, user_id, rp_id, public_key, sign_count, prf_wrapped_umk, created_at_ms
-                 FROM clef_passkey_credentials WHERE user_id = ?1 ORDER BY created_at_ms ASC",
-            )
-            .map_err(map_sql_err)?;
-        let rows = stmt
-            .query_map(params![user_id.as_bytes().as_slice()], |row| {
-                Ok((
-                    row.get::<_, Vec<u8>>(0)?,
-                    row.get::<_, Vec<u8>>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, Vec<u8>>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, Option<Vec<u8>>>(5)?,
-                    row.get::<_, i64>(6)?,
-                ))
-            })
-            .map_err(map_sql_err)?;
-
-        let mut out = Vec::new();
-        for item in rows {
-            let (cid, uid_b, rp_id, pk_b, count, prf_umk, created) = item.map_err(map_sql_err)?;
-            out.push(PasskeyCredentialRecord {
-                credential_id: cid,
-                user_id: UserId::from_bytes(to_arr::<16>(&uid_b)?),
-                rp_id,
-                public_key: VerifyingKey::from_bytes(to_arr::<32>(&pk_b)?),
-                sign_count: u32_from_i64(count)?,
-                prf_wrapped_umk: prf_umk,
-                created_at_ms: i64_to_u64(created),
-            });
-        }
-        Ok(out)
+        load_passkeys(&*self.lock_conn()?, "user_id", user_id.as_bytes())
     }
 
-    fn update_passkey_sign_count(
+    fn advance_passkey(
         &self,
         credential_id: &[u8],
-        new_count: u32,
+        expected: &[u8; 82],
+        next: &[u8; 82],
     ) -> Result<bool, ClefError> {
-        let conn = self.lock_conn()?;
-        let changed = conn
+        let changed = self
+            .lock_conn()?
             .execute(
-                "UPDATE clef_passkey_credentials SET sign_count = ?2
-                 WHERE credential_id = ?1 AND sign_count < ?2",
-                params![credential_id, i64::from(new_count)],
+                "UPDATE clef_passkey_credentials SET verification_state = ?3
+                 WHERE credential_id = ?1 AND verification_state = ?2",
+                params![credential_id, expected.as_slice(), next.as_slice()],
             )
             .map_err(map_sql_err)?;
-        if changed > 0 {
-            return Ok(true);
-        }
-        let exists: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM clef_passkey_credentials WHERE credential_id = ?1)",
-                params![credential_id],
-                |row| row.get(0),
-            )
-            .map_err(map_sql_err)?;
-        if exists {
-            Ok(false)
-        } else {
-            Err(ClefError::NotFound)
-        }
+        Ok(changed == 1)
     }
 
     fn delete_passkey(
@@ -1403,6 +1353,12 @@ impl ClefStore for SqliteClefStore {
             return Ok(false);
         }
         advance_revision(&tx, user_id, revision)?;
+        // Never above the revision, which was just checked.
+        tx.execute(
+            "UPDATE clef_users SET session_generation = session_generation + 1 WHERE user_id = ?1",
+            params![user_id.as_bytes().as_slice()],
+        )
+        .map_err(map_sql_err)?;
         tx.commit().map_err(map_sql_err)?;
         Ok(true)
     }
@@ -1441,7 +1397,6 @@ impl ClefStore for SqliteClefStore {
             "clef_totp_credentials",
             "clef_totp_recovery_codes",
             "clef_passkey_credentials",
-            "clef_login_challenges",
             "clef_opaque_challenges",
         ] {
             tx.execute(
@@ -1505,104 +1460,6 @@ impl ClefStore for SqliteClefStore {
             })
         })
         .collect()
-    }
-
-    fn save_challenge(
-        &self,
-        challenge: &LoginChallenge,
-        client_tag_hash: Option<&[u8; 32]>,
-        now_ms: u64,
-    ) -> Result<(), ClefError> {
-        let mut conn = self.lock_conn()?;
-        let tx = conn.transaction().map_err(map_sql_err)?;
-        make_challenge_room(
-            &tx,
-            "clef_login_challenges",
-            challenge.user_id,
-            client_tag_hash,
-            now_ms,
-        )?;
-        tx.execute(
-            "INSERT INTO clef_login_challenges (
-                challenge_id, user_id, opus_id, octave_id, pw_salt,
-                argon2_memory_kib, argon2_iterations, argon2_lanes, server_nonce, expires_at_ms,
-                client_tag_hash, session_generation
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![
-                challenge.challenge_id.as_slice(),
-                challenge.user_id.as_bytes().as_slice(),
-                challenge.opus_id.as_bytes().as_slice(),
-                challenge.octave_id.as_bytes().as_slice(),
-                challenge.pw_salt.as_slice(),
-                i64::from(challenge.argon2_params.memory_kib),
-                i64::from(challenge.argon2_params.iterations),
-                i64::from(challenge.argon2_params.lanes),
-                challenge.server_nonce.as_slice(),
-                u64_to_i64(challenge.expires_at_ms),
-                client_tag_hash.map(<[u8; 32]>::as_slice),
-                u64_to_i64(challenge.session_generation),
-            ],
-        )
-        .map_err(map_sql_err)?;
-        tx.commit().map_err(map_sql_err)?;
-        Ok(())
-    }
-
-    fn take_challenge(&self, challenge_id: &[u8; 16]) -> Result<Option<LoginChallenge>, ClefError> {
-        let mut conn = self.lock_conn()?;
-        let tx = conn.transaction().map_err(map_sql_err)?;
-        let row_opt = tx
-            .query_row(
-                "SELECT challenge_id, user_id, opus_id, octave_id, pw_salt,
-                        argon2_memory_kib, argon2_iterations, argon2_lanes, server_nonce, expires_at_ms,
-                        session_generation
-                 FROM clef_login_challenges WHERE challenge_id = ?1",
-                params![challenge_id.as_slice()],
-                |row| {
-                    Ok((
-                        row.get::<_, Vec<u8>>(0)?,
-                        row.get::<_, Vec<u8>>(1)?,
-                        row.get::<_, Vec<u8>>(2)?,
-                        row.get::<_, Vec<u8>>(3)?,
-                        row.get::<_, Vec<u8>>(4)?,
-                        row.get::<_, i64>(5)?,
-                        row.get::<_, i64>(6)?,
-                        row.get::<_, i64>(7)?,
-                        row.get::<_, Vec<u8>>(8)?,
-                        row.get::<_, i64>(9)?,
-                        row.get::<_, i64>(10)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(map_sql_err)?;
-
-        let Some((cid, uid, oid, oct, salt, mem, iter, lanes, nonce, exp, generation)) = row_opt
-        else {
-            return Ok(None);
-        };
-        tx.execute(
-            "DELETE FROM clef_login_challenges WHERE challenge_id = ?1",
-            params![challenge_id.as_slice()],
-        )
-        .map_err(map_sql_err)?;
-        tx.commit().map_err(map_sql_err)?;
-
-        Ok(Some(LoginChallenge {
-            challenge_id: to_arr::<16>(&cid)?,
-            user_id: UserId::from_bytes(to_arr::<16>(&uid)?),
-            opus_id: OpusId::from_bytes(to_arr::<16>(&oid)?),
-            octave_id: OctaveId::from_bytes(to_arr::<16>(&oct)?),
-            pw_salt: to_arr::<16>(&salt)?,
-            argon2_params: Argon2Params {
-                memory_kib: u32_from_i64(mem)?,
-                iterations: u32_from_i64(iter)?,
-                lanes: u32_from_i64(lanes)?,
-            },
-            server_nonce: to_arr::<32>(&nonce)?,
-            session_generation: i64_to_u64(generation),
-            expires_at_ms: i64_to_u64(exp),
-        }))
     }
 
     fn save_opaque_challenge(

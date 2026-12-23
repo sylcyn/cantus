@@ -175,7 +175,7 @@ pub(super) fn protected(state: &EchoSharedState) -> bool {
     state.security == TransportSecurity::FermataChannel && state.require_session_auth
 }
 
-fn pins(state: &EchoSharedState) -> Pins {
+pub(super) fn pins(state: &EchoSharedState) -> Pins {
     Pins {
         node: state.node_identity.verifying_key(),
         authority: state.clef.authority_verifying_key(),
@@ -190,7 +190,7 @@ fn challenge(now_ms: u64, ttl_ms: u64) -> Result<ProofChallenge, EchoError> {
 }
 
 /// Each connection works on one operation. A new one cancels the last.
-fn replace_operation(state: &EchoSharedState, conn: &mut ConnSession, id: [u8; 16]) {
+fn replace_operation(state: &EchoSharedState, conn: &mut ConnSession<'_>, id: [u8; 16]) {
     if let Some(old) = conn.operation.replace(id) {
         state.recovery.cancel(&old);
     }
@@ -198,7 +198,7 @@ fn replace_operation(state: &EchoSharedState, conn: &mut ConnSession, id: [u8; 1
 
 pub(super) fn begin_enrolment(
     state: &EchoSharedState,
-    conn: &mut ConnSession,
+    conn: &mut ConnSession<'_>,
     request: BlindRegistrationStartRequest,
     invite: Option<&[u8; 32]>,
     operation: [u8; 16],
@@ -262,7 +262,7 @@ pub(super) struct Enrolment {
 
 pub(super) fn finish_enrolment(
     state: &EchoSharedState,
-    conn: &mut ConnSession,
+    conn: &mut ConnSession<'_>,
     request: &Enrolment,
     now_ms: u64,
 ) -> EchoResponse {
@@ -407,7 +407,7 @@ fn settle(
 
 pub(super) fn begin_proof(
     state: &EchoSharedState,
-    conn: &mut ConnSession,
+    conn: &mut ConnSession<'_>,
     peer_tag: Option<&[u8]>,
     purpose: ProofPurpose,
     operation: [u8; 16],
@@ -432,7 +432,7 @@ pub(super) fn begin_proof(
 }
 
 /// Use up the connection's challenge.
-fn take_proof(conn: &mut ConnSession, purpose: ProofPurpose, now_ms: u64) -> Option<HeldProof> {
+fn take_proof(conn: &mut ConnSession<'_>, purpose: ProofPurpose, now_ms: u64) -> Option<HeldProof> {
     conn.proof.take().filter(|held| {
         held.purpose == purpose && held.issued_ms <= now_ms && now_ms < held.proof.expires_at_ms
     })
@@ -440,7 +440,7 @@ fn take_proof(conn: &mut ConnSession, purpose: ProofPurpose, now_ms: u64) -> Opt
 
 pub(super) fn authorise(
     state: &EchoSharedState,
-    conn: &mut ConnSession,
+    conn: &mut ConnSession<'_>,
     peer_tag: Option<&[u8]>,
     next_key: VerifyingKey,
     password: &OpaqueRegistrationRequest,
@@ -538,7 +538,7 @@ fn prove_current(
 
 pub(super) fn stage(
     state: &EchoSharedState,
-    conn: &ConnSession,
+    conn: &ConnSession<'_>,
     credential: PasswordCredentialRecord,
     recovery: RecoveryCandidate,
     trial: &OpaqueLoginRequest,
@@ -630,7 +630,7 @@ fn stage_operation(
 /// The caller holds the server's gate exclusively, so no protected request overlaps the commit.
 pub(super) fn commit(
     state: &EchoSharedState,
-    conn: &mut ConnSession,
+    conn: &mut ConnSession<'_>,
     peer_tag: Option<&[u8]>,
     trial: &OpaqueLoginFinish,
     [current_signature, next_signature]: [&[u8; 64]; 2],
@@ -660,6 +660,8 @@ pub(super) fn commit(
     match settle(state, &id, committed) {
         Settled::Committed(receipt) => {
             drop(operations);
+            // A password thief may have used these up. The owner starts afresh.
+            state.passkey_removals.forget(receipt.user_id.as_bytes());
             state.notify(&receipt);
             EchoResponse::RecoveryStatus(RecoveryStatus::Committed {
                 receipt,
@@ -716,7 +718,7 @@ fn approved<'a>(
 
 pub(super) fn reconcile(
     state: &EchoSharedState,
-    conn: &mut ConnSession,
+    conn: &mut ConnSession<'_>,
     signature: &[u8; 64],
     now_ms: u64,
 ) -> EchoResponse {

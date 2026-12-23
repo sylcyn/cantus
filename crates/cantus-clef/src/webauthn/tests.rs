@@ -89,8 +89,8 @@ fn registration_binds_origin_type_challenge_id_and_expiry() {
         let json = creation(pending.challenge()).replace(from, to);
         pending.finish(id, json.as_bytes(), data, now)
     };
-    assert!(register(ID, &att, "", "", START + TTL_MS - 1).is_ok());
-    assert!(register(ID, &att, "", "", START + TTL_MS).is_err());
+    assert!(register(ID, &att, "", "", START + CREATE_TTL_MS - 1).is_ok());
+    assert!(register(ID, &att, "", "", START + CREATE_TTL_MS).is_err());
     assert!(register(ID, &att, "create", "get", START).is_err());
     assert!(register(ID, &att, "example.test", "other.test", START).is_err());
     assert!(register(ID, &att, "challenge", "different", START).is_err());

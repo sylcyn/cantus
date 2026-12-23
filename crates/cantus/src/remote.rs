@@ -4,19 +4,28 @@ use crate::{
     session::Records, sqlite::wrapping_key,
 };
 use cantus_clef::{
-    ClefError, ClefService, IdentityToken, MemoryClefStore, PasswordPolicy, PendingPasswordLogin,
-    RecoveryReceipt, RegisterUserRequest, SecurityEvent,
+    ClefError, ClefService, DEFAULT_TOKEN_TTL_MS, IdentityToken, MemoryClefStore, PasswordPolicy,
+    PendingPasswordLogin, RecoveryReceipt, RegisterUserRequest, SecurityEvent,
 };
 use cantus_echo::{EchoClient, EchoError, EchoRecoveryKit, KitStore, NewPassword, RecoveryStatus};
 use cantus_fermata::{
     EpochKey, KeyId, PaddingProfile, UserMasterKey, VaultEnvelope, VaultRecipient, random_array,
 };
-use cantus_tonic::{SecretBytes, UserId};
+use cantus_tonic::{SecretBytes, UserId, secret::zeroize_slice};
 use std::net::SocketAddr;
+
+#[cfg(feature = "passkeys")]
+pub(crate) mod passkeys;
+
+/// Whether the connection was lost, so the relay may or may not have acted.
+fn lost(error: &EchoError) -> bool {
+    use cantus_cadence::CadenceError::Transport;
+    matches!(error, EchoError::Io(_) | EchoError::Cadence(Transport(_)))
+}
 
 fn relay_error(error: EchoError) -> Error {
     match error {
-        EchoError::Io(_) => Error::RelayUnavailable,
+        _ if lost(&error) => Error::RelayUnavailable,
         EchoError::Fermata(cantus_fermata::FermataError::HandshakeFailed) => Error::RelayIdentity,
         EchoError::Clef(e @ ClefError::PasswordPolicyViolation(_)) => Error::Identity(e),
         EchoError::KitStorage => Error::KitStorage,
@@ -40,6 +49,8 @@ pub struct EchoTarget {
 pub(crate) struct Online {
     client: EchoClient,
     token: IdentityToken,
+    #[cfg(feature = "passkeys")]
+    labels: passkeys::Labels,
 }
 impl Online {
     pub(crate) fn check(&self) -> Result<(), Error> {
@@ -57,6 +68,15 @@ pub struct Enrolled<'a> {
     pub receipt: RecoveryReceipt,
 }
 
+/// A verified online login. Holds the master key, so it must not outlive the call that made it.
+struct Account {
+    client: EchoClient,
+    token: IdentityToken,
+    master: UserMasterKey,
+    node: VerifyingKey,
+    authority: VerifyingKey,
+}
+
 /// A verified login that has not been saved on this device yet.
 struct SignedIn {
     grant: Grant,
@@ -72,6 +92,55 @@ fn dial(target: EchoTarget) -> Result<EchoClient, Error> {
         .map_err(relay_error)
 }
 
+/// Connect and learn the authority key from the pinned relay.
+fn dial_authority(target: EchoTarget) -> Result<(EchoClient, VerifyingKey), Error> {
+    let client = dial(target)?;
+    let info = client.server_info().map_err(relay_error)?;
+    if info.node_verifying_key != target.node {
+        return Err(Error::RelayIdentity);
+    }
+    Ok((client, info.authority_verifying_key))
+}
+
+fn login_error(error: &EchoError) -> Error {
+    if lost(error) {
+        return Error::RelayUnavailable;
+    }
+    Error::AuthenticationFailed
+}
+
+impl Account {
+    /// What a device stays bound to.
+    fn identity(&self, key: &EpochKey) -> Vec<u8> {
+        [
+            self.node.as_bytes().as_slice(),
+            self.authority.as_bytes(),
+            self.token.claims.user_id.as_bytes(),
+            key.key_id().as_bytes(),
+        ]
+        .concat()
+    }
+
+    /// Reduce the login to what a session may keep.
+    fn into_parts(self, config: &Config) -> Result<(Grant, Online, Vec<u8>), Error> {
+        let key = config.app_key(&self.master)?;
+        let identity = self.identity(&key);
+        let grant = Grant {
+            key,
+            user: self.token.claims.user_id,
+            expires: self.token.claims.expires_at_ms,
+        };
+        let online = Online {
+            #[cfg(feature = "passkeys")]
+            labels: passkeys::Labels::new(&self)?,
+            client: self.client,
+            token: self.token,
+        };
+        online.check()?;
+        Ok((grant, online, identity))
+    }
+}
+
 impl Credentials {
     fn text(&self) -> Result<&str, Error> {
         std::str::from_utf8(self.password.as_slice()).map_err(|_| Error::AuthenticationFailed)
@@ -85,12 +154,27 @@ impl Config {
             .as_epoch_key()?)
     }
 
-    fn sign_in(&self, target: EchoTarget, credentials: &Credentials) -> Result<SignedIn, Error> {
-        let client = dial(target)?;
-        let info = client.server_info().map_err(relay_error)?;
-        if info.node_verifying_key != target.node {
-            return Err(Error::RelayIdentity);
+    /// Offline access ends when the token does, so the relay must not choose a longer life for it.
+    fn verify_token(&self, token: &IdentityToken, authority: &VerifyingKey) -> Result<(), Error> {
+        let claims = &token.claims;
+        if claims.expires_at_ms.saturating_sub(claims.issued_at_ms) > DEFAULT_TOKEN_TTL_MS {
+            return Err(ClefError::TokenInvalid.into());
         }
+        Ok(token.verify_for_scope_and_audience(
+            authority,
+            self.opus,
+            self.octave,
+            cantus_echo::server::ECHO_TOKEN_AUDIENCE,
+            (self.clock)()?,
+        )?)
+    }
+
+    fn password_account(
+        &self,
+        target: EchoTarget,
+        credentials: &Credentials,
+    ) -> Result<Account, Error> {
+        let (client, authority) = dial_authority(target)?;
         let (pending, request) = PendingPasswordLogin::start(credentials.password.as_slice())?;
         let challenge = client
             .begin_password_login(self.opus, &credentials.user, &request)
@@ -100,35 +184,22 @@ impl Config {
             .map_err(|_| Error::AuthenticationFailed)?;
         let session = client
             .finish_password_login(&proof)
-            .map_err(|err| match err {
-                EchoError::Io(_) => Error::RelayUnavailable,
-                _ => Error::AuthenticationFailed,
-            })?;
-        session.token.verify_for_scope_and_audience(
-            &info.authority_verifying_key,
-            self.opus,
-            self.octave,
-            cantus_echo::server::ECHO_TOKEN_AUDIENCE,
-            (self.clock)()?,
-        )?;
-        let master = ClefService::<MemoryClefStore>::unwrap_session_master_key(&session, &kek)?;
-        let grant = Grant {
-            key: self.app_key(&master)?,
-            user: session.token.claims.user_id,
-            expires: session.token.claims.expires_at_ms,
-        };
-        let online = Online {
+            .map_err(|e| login_error(&e))?;
+        self.verify_token(&session.token, &authority)?;
+        Ok(Account {
             client,
+            master: ClefService::<MemoryClefStore>::unwrap_session_master_key(&session, &kek)?,
             token: session.token,
-        };
-        online.check()?;
-        let binding = seal(
-            self,
-            credentials,
-            &grant,
-            target.node,
-            info.authority_verifying_key,
-        )?;
+            node: target.node,
+            authority,
+        })
+    }
+
+    fn sign_in(&self, target: EchoTarget, credentials: &Credentials) -> Result<SignedIn, Error> {
+        let (grant, online, identity) = self
+            .password_account(target, credentials)?
+            .into_parts(self)?;
+        let binding = seal(self, credentials, &grant, identity)?;
         Ok(SignedIn {
             grant,
             online,
@@ -163,7 +234,7 @@ impl Replica {
                 .enrol_account(&request, &NewPassword::new(&policy), Some(invite), now, kit)
                 .map_err(relay_error)
         });
-        cantus_tonic::secret::zeroize_slice(&mut request.password.into_bytes());
+        zeroize_slice(&mut request.password.into_bytes());
         let created = created?;
         let signed_in = self
             .config
@@ -185,18 +256,24 @@ impl Replica {
         })
     }
 
+    /// The account already on this device, which must belong to `target`.
+    fn pinned(&self, target: EchoTarget) -> Result<Option<Binding>, Error> {
+        let previous = self.binding(2)?;
+        match &previous {
+            Some(old) if old.identity.get(..32) != Some(target.node.as_bytes()) => {
+                Err(Error::RelayIdentity)
+            }
+            _ => Ok(previous),
+        }
+    }
+
     /// Authenticate against the pinned relay and refresh the personal offline lease.
     pub fn login_remote(
         &mut self,
         target: EchoTarget,
         credentials: Credentials,
     ) -> Result<Session<'_>, Error> {
-        let previous = self.binding(2)?;
-        if let Some(old) = &previous
-            && old.identity.get(..32) != Some(target.node.as_bytes())
-        {
-            return Err(Error::RelayIdentity);
-        }
+        let previous = self.pinned(target)?;
         let signed_in = self.config.sign_in(target, &credentials)?;
         drop(credentials);
         self.attach(signed_in, previous.as_ref())
@@ -208,9 +285,13 @@ impl Replica {
         previous: Option<&Binding>,
     ) -> Result<Session<'_>, Error> {
         self.bind(&login.binding, previous)?;
-        let mut session = Session::new(&self.config, login.grant, self.records()?);
+        self.online_session(login.grant, login.online)
+    }
+
+    fn online_session(&self, grant: Grant, online: Online) -> Result<Session<'_>, Error> {
+        let mut session = Session::new(&self.config, grant, self.records()?);
         session.profile = crate::SessionProfile::EchoOnline;
-        session.online = Some(login.online);
+        session.online = Some(online);
         session.now()?;
         Ok(session)
     }
@@ -279,40 +360,24 @@ impl Replica {
     /// remote login refreshes the cached lease.
     pub fn login_offline(&mut self, credentials: Credentials) -> Result<Session<'_>, Error> {
         let b = self.binding(2)?.ok_or(Error::MissingStore)?;
+        if b.sealed.is_empty() {
+            return Err(Error::NoOfflineAccess);
+        }
         let config = &self.config;
         let (ctx, wrapping) = wrapping_key(config, &credentials, b.salt)?;
         let raw = SecretBytes::from_vec(
             VaultEnvelope::open_with_epoch(&ctx, &b.sealed, &wrapping)
                 .map_err(|_| Error::AuthenticationFailed)?,
         );
-        let bytes = raw.as_slice();
-        if b.identity.len() != 96
-            || bytes.get(40..) != Some(context(config, &credentials, &b.identity).as_slice())
-        {
-            return Err(Error::ScopeMismatch);
-        }
-        let expires = u64::from_be_bytes(
-            bytes[32..40]
-                .try_into()
-                .map_err(|_| Error::UnsupportedLayout)?,
-        );
-        if (config.clock)()? >= expires {
-            return Err(Error::Expired);
-        }
-        let user = UserId::from_bytes(
-            b.identity[64..80]
-                .try_into()
-                .map_err(|_| Error::UnsupportedLayout)?,
-        );
-        let id = KeyId::from_bytes(
-            b.identity[80..]
-                .try_into()
-                .map_err(|_| Error::UnsupportedLayout)?,
-        );
-        let key = EpochKey::from_bytes(id, 0, SecretBytes::from_vec(bytes[..32].to_vec()))?;
+        let account = context(config, &credentials, &b.identity);
+        let grant = open_lease(config, raw.as_slice(), &b.identity, &account)?;
         self.bind(&b, Some(&b))?;
         drop(credentials);
-        let mut session = Session::new(&self.config, Grant { key, user, expires }, self.records()?);
+        self.offline_session(grant)
+    }
+
+    fn offline_session(&self, grant: Grant) -> Result<Session<'_>, Error> {
+        let mut session = Session::new(&self.config, grant, self.records()?);
         session.profile = crate::SessionProfile::EchoOffline;
         Ok(session)
     }
@@ -328,31 +393,61 @@ fn context(config: &Config, credentials: &Credentials, identity: &[u8]) -> Vec<u
     .concat()
 }
 
+/// A lease is the app key, its expiry and the account it was made for.
+fn lease(grant: &Grant, account: &[u8]) -> SecretBytes {
+    let mut raw = SecretBytes::zeroed(40 + account.len());
+    let bytes = raw.as_mut_slice();
+    bytes[..32].copy_from_slice(grant.key.as_bytes());
+    bytes[32..40].copy_from_slice(&grant.expires.to_be_bytes());
+    bytes[40..].copy_from_slice(account);
+    raw
+}
+
+fn open_lease(
+    config: &Config,
+    bytes: &[u8],
+    identity: &[u8],
+    account: &[u8],
+) -> Result<Grant, Error> {
+    if identity.len() != 96 || bytes.get(40..) != Some(account) {
+        return Err(Error::ScopeMismatch);
+    }
+    let expires = u64::from_be_bytes(
+        bytes[32..40]
+            .try_into()
+            .map_err(|_| Error::UnsupportedLayout)?,
+    );
+    if (config.clock)()? >= expires {
+        return Err(Error::Expired);
+    }
+    let part = |range: std::ops::Range<usize>| -> Result<[u8; 16], Error> {
+        identity[range]
+            .try_into()
+            .map_err(|_| Error::UnsupportedLayout)
+    };
+    Ok(Grant {
+        key: EpochKey::from_bytes(
+            KeyId::from_bytes(part(80..96)?),
+            0,
+            SecretBytes::from_vec(bytes[..32].to_vec()),
+        )?,
+        user: UserId::from_bytes(part(64..80)?),
+        expires,
+    })
+}
+
 fn seal(
     config: &Config,
     credentials: &Credentials,
     grant: &Grant,
-    node: VerifyingKey,
-    authority: VerifyingKey,
+    identity: Vec<u8>,
 ) -> Result<Binding, Error> {
-    let identity = [
-        node.as_bytes().as_slice(),
-        authority.as_bytes(),
-        grant.user.as_bytes(),
-        grant.key.key_id().as_bytes(),
-    ]
-    .concat();
-    let suffix = context(config, credentials, &identity);
-    let mut raw = SecretBytes::zeroed(40 + suffix.len());
-    let bytes = raw.as_mut_slice();
-    bytes[..32].copy_from_slice(grant.key.as_bytes());
-    bytes[32..40].copy_from_slice(&grant.expires.to_be_bytes());
-    bytes[40..].copy_from_slice(&suffix);
+    let raw = lease(grant, &context(config, credentials, &identity));
     let salt = random_array()?;
     let (ctx, wrapping) = wrapping_key(config, credentials, salt)?;
     let sealed = VaultEnvelope::seal(
         &ctx,
-        bytes,
+        raw.as_slice(),
         &[VaultRecipient::Epoch(&wrapping)],
         PaddingProfile::Bucket256,
     )?;

@@ -16,6 +16,8 @@ cantus-fermata = { workspace = true }
 rusqlite = { workspace = true, optional = true }
 
 [dev-dependencies]
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
+sha2 = "0.11"
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 
 [features]

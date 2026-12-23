@@ -7,7 +7,7 @@ use cantus_fermata::Argon2Params;
 use cantus_tonic::{GroupId, OctaveId, OpusId, UserId};
 
 use crate::domain::auth::{
-    LoginChallenge, MAX_PASSKEYS_PER_USER, PasskeyCredentialRecord, PasswordCredentialRecord,
+    MAX_PASSKEYS_PER_USER, PasskeyCredentialRecord, PasswordCredentialRecord,
     StoredOpaqueChallenge, TotpCredentialRecord,
 };
 use crate::domain::entities::{GroupRecord, OctaveRecord, OpusRecord, UserRecord};
@@ -109,7 +109,6 @@ struct InnerState {
     totp: BTreeMap<UserId, TotpCredentialRecord>,
     totp_recovery_codes: BTreeMap<UserId, Vec<[u8; 32]>>,
     passkeys: BTreeMap<Vec<u8>, PasskeyCredentialRecord>,
-    challenges: BTreeMap<[u8; 16], (LoginChallenge, ClientTagHash)>,
     opaque_challenges: BTreeMap<[u8; 16], (StoredOpaqueChallenge, ClientTagHash)>,
     recovery: BTreeMap<UserId, RecoveryRecord>,
     receipts: BTreeMap<[u8; 16], RecoveryReceipt>,
@@ -499,20 +498,21 @@ impl ClefStore for MemoryClefStore {
             .collect())
     }
 
-    fn update_passkey_sign_count(
+    fn advance_passkey(
         &self,
         credential_id: &[u8],
-        new_count: u32,
+        expected: &[u8; 82],
+        next: &[u8; 82],
     ) -> Result<bool, ClefError> {
         let mut s = self.write_state()?;
-        let rec = s
+        let Some(record) = s
             .passkeys
             .get_mut(credential_id)
-            .ok_or(ClefError::NotFound)?;
-        if new_count <= rec.sign_count {
+            .filter(|p| p.verification_state == *expected)
+        else {
             return Ok(false);
-        }
-        rec.sign_count = new_count;
+        };
+        record.verification_state = *next;
         Ok(true)
     }
 
@@ -528,6 +528,10 @@ impl ClefStore for MemoryClefStore {
             .is_some_and(|pk| pk.user_id == user_id)
         {
             s.advance_revision(user_id, revision)?;
+            if let Some(user) = s.users.get_mut(&user_id) {
+                // Never above the revision, which was just checked.
+                user.session_generation += 1;
+            }
             s.passkeys.remove(credential_id);
             Ok(true)
         } else {
@@ -584,7 +588,6 @@ impl ClefStore for MemoryClefStore {
         s.totp.remove(&id);
         s.totp_recovery_codes.remove(&id);
         s.passkeys.retain(|_, p| p.user_id != id);
-        s.challenges.retain(|_, (c, _)| c.user_id != id);
         s.opaque_challenges.retain(|_, (c, _)| c.user_id != id);
         s.put_recovery(&transition.recovery, &receipt);
         Ok(receipt)
@@ -604,34 +607,6 @@ impl ClefStore for MemoryClefStore {
             .get(&user_id)
             .cloned()
             .unwrap_or_default())
-    }
-
-    fn save_challenge(
-        &self,
-        challenge: &LoginChallenge,
-        client_tag_hash: Option<&[u8; 32]>,
-        now_ms: u64,
-    ) -> Result<(), ClefError> {
-        let mut s = self.write_state()?;
-        let client = client_tag_hash.copied();
-        make_room(
-            &mut s.challenges,
-            |(c, tag)| (c.user_id, *tag, c.expires_at_ms),
-            challenge.user_id,
-            client,
-            now_ms,
-        )?;
-        s.challenges
-            .insert(challenge.challenge_id, (challenge.clone(), client));
-        Ok(())
-    }
-
-    fn take_challenge(&self, challenge_id: &[u8; 16]) -> Result<Option<LoginChallenge>, ClefError> {
-        Ok(self
-            .write_state()?
-            .challenges
-            .remove(challenge_id)
-            .map(|(c, _)| c))
     }
 
     fn save_opaque_challenge(

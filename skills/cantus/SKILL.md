@@ -32,7 +32,7 @@ Tell the user before building if the request needs one of these. Offer the neare
 
 - **Shared workspaces.** The facade seals records under a key personal to one account. Two accounts cannot share records through it.
 - **Recovery.** A local account has a printable recovery kit. An Echo account has a private recovery file. Both reset a lost password. Neither restores unsynced data from a lost device, so sync often or keep a backup. Echo recovery refuses accounts with TOTP.
-- **Passkeys.** Local WebAuthn requires a trusted prompt and repeatable PRF output. Use [setup](references/start.md) for Windows. Browser handoff and Echo passkey login remain unavailable through the facade.
+- **Passkeys.** Local workspaces and Echo accounts accept passkeys through a trusted prompt with repeatable PRF output. The password stays and can't be removed. Use [setup](references/start.md#passkeys) for Windows. Browser handoff is unavailable. Echo refuses accounts with TOTP.
 - **Groups and roles.** Governed sessions assert only the local user. The host must resolve “finance users” to user IDs in the policy.
 - **Governed sync.** Governed sessions cannot sync, back up or permanently delete. Policy limits that session, not the store beneath it.
 - **Untrusted members.** Changes are not signed by their author. Sync only with devices and relays the user trusts.

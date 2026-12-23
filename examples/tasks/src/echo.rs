@@ -1,8 +1,11 @@
 //! Echo accounts: create, sign in, sync, recover and settle an unknown outcome.
-use crate::cli::{self, Failure};
+use crate::{
+    cli::{self, Failure},
+    commands::{self, Command},
+};
 use cantus::{
-    Config, Credentials, EchoKitFile, EchoRecoveryKit, EchoTarget, Error, RecoveryPurpose,
-    RecoveryStatus, Session,
+    Approval, Config, Credentials, EchoKitFile, EchoRecoveryKit, EchoTarget, Error, PasskeyPrompt,
+    RecoveryPurpose, RecoveryStatus, Replica, Session,
 };
 use std::{
     path::Path,
@@ -22,26 +25,81 @@ pub(crate) fn reserve(workspace: &Path, out: &Path) -> Result<EchoKitFile, Failu
     EchoKitFile::reserve(out).map_err(|_| Failure::KitDestination)
 }
 
+fn sign_in<'a>(
+    replica: &'a mut Replica,
+    target: EchoTarget,
+    approval: Approval<'_>,
+) -> Result<Session<'a>, Failure> {
+    let session = match approval {
+        Approval::Password(login) => replica.login_remote(target, login)?,
+        Approval::Passkey(prompt) => replica.login_remote_with_passkey(target, prompt)?,
+    };
+    notice(&session)?;
+    Ok(session)
+}
+
 pub(crate) fn connect(
     config: Config,
     target: EchoTarget,
-    login: Credentials,
+    approval: Approval<'_>,
 ) -> Result<(), Failure> {
     let mut replica = config.replica()?;
-    let session = replica.login_remote(target, login)?;
-    notice(&session)?;
-    session.lock();
+    sign_in(&mut replica, target, approval)?.lock();
     println!("Connected.");
     Ok(())
 }
 
-pub(crate) fn sync(config: Config, target: EchoTarget, login: Credentials) -> Result<(), Failure> {
+pub(crate) fn passkeys(
+    config: Config,
+    target: EchoTarget,
+    approval: Approval<'_>,
+) -> Result<(), Failure> {
+    let mut replica = config.replica()?;
+    let mut session = sign_in(&mut replica, target, approval)?;
+    Ok(commands::execute(&mut session, Command::Passkeys)?)
+}
+
+pub(crate) fn add_passkey(
+    config: Config,
+    target: EchoTarget,
+    approval: Approval<'_>,
+    label: &str,
+    prompt: &dyn PasskeyPrompt,
+) -> Result<(), Failure> {
+    eprintln!("Create one passkey, then approve two checks on the same device.");
+    if let Err(error) = config
+        .replica()?
+        .add_passkey(target, approval, label, prompt)
+    {
+        eprintln!("If your provider created a new credential, check passkeys before removing it.");
+        return Err(error.into());
+    }
+    println!("Passkey verified and saved. Sign in with it once online to use it offline.");
+    Ok(())
+}
+
+pub(crate) fn remove_passkey(
+    config: Config,
+    target: EchoTarget,
+    approval: Approval<'_>,
+    label: &str,
+) -> Result<(), Failure> {
+    config.replica()?.remove_passkey(target, approval, label)?;
+    println!("Passkey removed and all online sessions ended. Delete it at its provider too.");
+    println!("Another device that used it can still work offline until its access expires.");
+    Ok(())
+}
+
+pub(crate) fn sync(
+    config: Config,
+    target: EchoTarget,
+    approval: Approval<'_>,
+) -> Result<(), Failure> {
     if !config.is_replica()? {
         return Err(Error::UnsupportedOperation.into());
     }
     let mut replica = config.replica()?;
-    let mut session = replica.login_remote(target, login)?;
-    notice(&session)?;
+    let mut session = sign_in(&mut replica, target, approval)?;
     let summary = session.sync()?;
     println!(
         "pushed={} applied={} skipped={} rejected={} quarantined={} retry_failures={} more_pending={}",

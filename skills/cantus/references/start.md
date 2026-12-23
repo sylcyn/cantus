@@ -30,6 +30,10 @@ cargo test --locked -p cantus-clef --features sqlite --test multi_app_harness mu
 
 Expect both store cases to pass. For a persistent app, also verify that reopening finds the original workspace and that failed login creates no replacement account.
 
-### Local passkeys
+### Passkeys
 
-Enable `cantus/windows-passkeys` for the Windows prompt or `cantus/passkeys` for a trusted host adapter. Set `Config::passkey_domain` to the same controlled DNS host at creation and reopen. With a fresh password check, use `app.add_passkey(credentials, label, &WindowsPasskeys)` or `app.remove_passkey(credentials, label)`. After restart use `app.login_with_passkey(label, &WindowsPasskeys)` and read `session.sign_in_methods()`. Keep the password and kit paths. Never transmit PRF outputs. See [Tasks](../../../examples/tasks/README.md#local-passkeys-on-windows) for provider cleanup. Verify with `cargo test --locked -p cantus-tasks --bin cantus-tasks passkeys::tests` and report physical provider checks separately.
+Enable `cantus/windows-passkeys` for the Windows prompt or `cantus/passkeys` for a trusted host adapter. Set `Config::passkey_domain` to the same controlled DNS host at creation and reopen. With a fresh password check, use `app.add_passkey(credentials, label, &WindowsPasskeys)` or `app.remove_passkey(credentials, label)`. After restart use `app.login_with_passkey(label, &WindowsPasskeys)` and read `session.sign_in_methods()`. Keep the password and kit paths. Never transmit PRF outputs.
+
+For an Echo account, start the relay with the same domain (`serve --passkey-domain`) and use a replica. `replica.add_passkey(target, approval, label, prompt)` and `remove_passkey(target, approval, label)` take `Approval::Password` or `Approval::Passkey`. `login_remote_with_passkey(target, prompt)` works on a new device without a username. After that, `login_offline_with_passkey(prompt)` works there until the original expiry. On `Error::NoOfflineAccess`, sign in online. Tell the user that removing a passkey ends online sessions at once but not offline access another device already has.
+
+See [Tasks](../../../examples/tasks/README.md#local-passkeys-on-windows) for provider cleanup. Verify with `cargo test --locked -p cantus-tasks --bin cantus-tasks passkeys::tests` and report physical provider checks separately.

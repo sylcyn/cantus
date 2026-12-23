@@ -16,9 +16,9 @@ use cantus_cadence::{
     read_length_prefixed, read_length_prefixed_limited, write_length_prefixed,
 };
 use cantus_clef::{
-    AuthenticatedSession, GroupRecord, IdentityToken, LoginChallenge, LoginProof,
-    OpaqueLoginChallenge, OpaqueLoginRequest, PasskeyAssertion, PasskeyCredentialRecord,
-    SignedRosterEvent, Username, VerifiedRosterState, replay_and_verify_roster_pinned,
+    AuthenticatedSession, GroupRecord, IdentityToken, LoginProof, OpaqueLoginChallenge,
+    OpaqueLoginRequest, SignedRosterEvent, Username, VerifiedRosterState,
+    replay_and_verify_roster_pinned,
 };
 use cantus_fermata::{ChannelInitiator, SigningKeyPair, TransportSession, VerifyingKey};
 use cantus_tonic::{DeviceId, GroupId, OctaveId, OpusId, RecordId};
@@ -391,51 +391,6 @@ impl EchoClient {
             EchoResponse::AuthenticatedSession(sess) => Ok(sess),
             _ => Err(EchoError::Protocol(
                 "unexpected FinishPasswordLogin response".to_owned(),
-            )),
-        }
-    }
-
-    /// Registers a Passkey public credential over encrypted TCP using an authenticated
-    /// `session_token` belonging to `passkey.user_id`.
-    pub fn register_passkey(
-        &self,
-        session_token: &IdentityToken,
-        passkey: &PasskeyCredentialRecord,
-    ) -> Result<(), EchoError> {
-        match self.rpc(&EchoRequest::RegisterPasskey {
-            session_token: session_token.clone(),
-            passkey: passkey.clone(),
-        })? {
-            EchoResponse::OkEmpty => Ok(()),
-            _ => Err(EchoError::Protocol(
-                "unexpected RegisterPasskey response".to_owned(),
-            )),
-        }
-    }
-
-    /// Begins passwordless discoverable Passkey login over encrypted TCP.
-    pub fn begin_passkey_login(&self, credential_id: &[u8]) -> Result<LoginChallenge, EchoError> {
-        match self.rpc(&EchoRequest::BeginPasskeyLogin {
-            credential_id: credential_id.to_vec(),
-        })? {
-            EchoResponse::LoginChallenge(ch) => Ok(ch),
-            _ => Err(EchoError::Protocol(
-                "unexpected BeginPasskeyLogin response".to_owned(),
-            )),
-        }
-    }
-
-    /// Completes passwordless Passkey login over encrypted TCP.
-    pub fn finish_passkey_login(
-        &self,
-        assertion: &PasskeyAssertion,
-    ) -> Result<AuthenticatedSession, EchoError> {
-        match self.rpc(&EchoRequest::FinishPasskeyLogin {
-            assertion: assertion.clone(),
-        })? {
-            EchoResponse::AuthenticatedSession(sess) => Ok(sess),
-            _ => Err(EchoError::Protocol(
-                "unexpected FinishPasskeyLogin response".to_owned(),
             )),
         }
     }

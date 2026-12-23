@@ -11,9 +11,13 @@ publish.workspace = true
 [dependencies]
 cantus-tonic = { workspace = true }
 cantus-fermata = { workspace = true }
-cantus-clef = { workspace = true, features = ["sqlite"] }
+cantus-clef = { workspace = true, features = ["sqlite", "webauthn"] }
 cantus-cadence = { workspace = true, features = ["sqlite", "lan-p2p"] }
 rusqlite = { workspace = true }
+
+[dev-dependencies]
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
+sha2 = "0.11"
 
 [lints]
 workspace = true

@@ -8,8 +8,7 @@ use cantus_tonic::{OctaveId, OpusId, UserId};
 use proptest::prelude::*;
 
 use super::auth::{
-    LoginChallenge, PasskeyCredentialRecord, PasswordCredentialRecord, StoredOpaqueChallenge,
-    TotpCredentialRecord,
+    PasskeyCredentialRecord, PasswordCredentialRecord, StoredOpaqueChallenge, TotpCredentialRecord,
 };
 use super::entities::{OctaveRecord, OpusRecord, UserRecord};
 use super::recovery::{
@@ -114,9 +113,9 @@ fn passkey() -> PasskeyCredentialRecord {
         credential_id: vec![8; 16],
         user_id: USER,
         rp_id: "example.test".to_owned(),
-        public_key: key(8),
-        sign_count: 0,
-        prf_wrapped_umk: None,
+        verification_state: [8; 82],
+        sealed_master_key: vec![8],
+        sealed_label: vec![8],
         created_at_ms: T0,
     }
 }
@@ -205,21 +204,6 @@ fn recovery_replaces_every_sign_in_method_once() -> Result<()> {
         store.save_passkey(&passkey(), revision(store)?)?;
         store.enroll_totp_credential(&totp(false), revision(store)?)?;
         store.replace_totp_recovery_codes(USER, &[[1; 32]], revision(store)?)?;
-        store.save_challenge(
-            &LoginChallenge {
-                challenge_id: [3; 16],
-                user_id: USER,
-                opus_id: OpusId::DEFAULT,
-                octave_id: OctaveId::DEFAULT,
-                pw_salt: [0; 16],
-                argon2_params: Argon2Params::INTERACTIVE,
-                server_nonce: [0; 32],
-                session_generation: 0,
-                expires_at_ms: T0 + TTL,
-            },
-            None,
-            T0,
-        )?;
         store.save_opaque_challenge(
             &StoredOpaqueChallenge {
                 challenge_id: [4; 16],
@@ -259,7 +243,6 @@ fn recovery_replaces_every_sign_in_method_once() -> Result<()> {
         assert_eq!(store.get_passkey(&passkey().credential_id)?, None);
         assert_eq!(store.get_totp_credential(USER)?, None);
         assert_eq!(store.count_totp_recovery_codes(USER)?, 0);
-        assert_eq!(store.take_challenge(&[3; 16])?, None);
         assert_eq!(store.take_opaque_challenge(&[4; 16])?, None);
         assert_eq!(store.find_recovery_account(&[1; 32])?, None);
         assert_eq!(store.list_security_events(USER)?.len(), 2);
@@ -486,7 +469,8 @@ fn step() -> impl Strategy<Value = Step> {
 struct Expected {
     /// Raised by every accepted write.
     writes: u64,
-    recoveries: u64,
+    /// Recoveries and passkey removals. Each ends earlier sessions.
+    endings: u64,
     disabled: bool,
     totp_enabled: bool,
     /// Each prepared change with the write count it was based on.
@@ -524,7 +508,7 @@ fn run(store: &dyn ClefStore, user: &UserRecord, steps: &[Step]) -> Result<Vec<S
                 assert_eq!(result.is_ok(), allowed, "{step:?}");
                 if allowed {
                     model.active_tag = change.recovery.locator[0];
-                    model.recoveries += 1;
+                    model.endings += 1;
                 }
                 allowed
             }
@@ -541,7 +525,11 @@ fn run(store: &dyn ClefStore, user: &UserRecord, steps: &[Step]) -> Result<Vec<S
                 assert_eq!(result.is_ok(), before.passkey.is_none());
                 result.is_ok()
             }
-            Step::RemovePasskey => store.delete_passkey(USER, &passkey().credential_id, rev)?,
+            Step::RemovePasskey => {
+                let removed = store.delete_passkey(USER, &passkey().credential_id, rev)?;
+                model.endings += u64::from(removed);
+                removed
+            }
             Step::Totp(enabled) => {
                 store.save_totp_credential(&totp(enabled), rev)?;
                 model.totp_enabled = enabled;
@@ -561,7 +549,7 @@ fn run(store: &dyn ClefStore, user: &UserRecord, steps: &[Step]) -> Result<Vec<S
         }
         let user = after.user.as_ref().ok_or("no user")?;
         assert_eq!(user.revision > rev, accepted, "{step:?}");
-        assert_eq!(user.session_generation, model.recoveries);
+        assert_eq!(user.session_generation, model.endings);
         assert_eq!(after.recovery.iter().flatten().count(), 1);
         trace.push(after);
     }

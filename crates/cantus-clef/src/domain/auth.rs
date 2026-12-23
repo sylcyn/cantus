@@ -9,10 +9,8 @@
 use cantus_fermata::{
     Argon2Params, EnvelopeContext, EpochKey, KeyId, OpaqueClientLogin, OpaqueLoginFinish,
     OpaqueLoginRequest, OpaqueLoginResponse, OpaqueRegistrationRecord, OpaqueRegistrationRequest,
-    OpaqueRegistrationResponse, PaddingProfile, UserMasterKey, VaultEnvelope, VaultRecipient,
-    VerifyingKey, kdf_derive_key,
+    OpaqueRegistrationResponse, kdf_derive_key,
 };
-use cantus_tonic::codec::WireEncoder;
 use cantus_tonic::secret::zeroize_slice;
 use cantus_tonic::{OctaveId, OpusId, RecordId, SecretBytes, UserId};
 
@@ -24,7 +22,6 @@ pub const MAX_PASSKEYS_PER_USER: usize = 32;
 
 const OPAQUE_VAULT_KEK_CTX: &str = "cantus.clef.v1.opaque.vault-kek";
 const OPAQUE_VAULT_KEK_ID_CTX: &str = "cantus.clef.v1.opaque.vault-kek-id";
-const PASSKEY_CHALLENGE_DOMAIN: &[u8] = b"cantus.clef.v1.passkey-assertion";
 const PASSKEY_PRF_CTX: &str = "cantus.clef.v1.passkey-prf-kek";
 const PASSKEY_PRF_ID_CTX: &str = "cantus.clef.v1.passkey-prf-kek-id";
 
@@ -249,29 +246,6 @@ impl LoginProof {
     }
 }
 
-/// Short-lived challenge issued by the authority during Step 1 of Passkey login.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LoginChallenge {
-    /// Unique 16-byte challenge identifier.
-    pub challenge_id: [u8; 16],
-    /// Target user identifier.
-    pub user_id: UserId,
-    /// Owning `Opus` identifier.
-    pub opus_id: OpusId,
-    /// Owning `Octave` identifier.
-    pub octave_id: OctaveId,
-    /// Reserved salt field (zeroed for Passkey challenges).
-    pub pw_salt: [u8; 16],
-    /// Server `Argon2id` preset metadata.
-    pub argon2_params: Argon2Params,
-    /// Fresh 32-byte server challenge nonce.
-    pub server_nonce: [u8; 32],
-    /// Account session generation when the challenge was issued. Not sent to clients.
-    pub session_generation: u64,
-    /// Challenge expiration timestamp in Unix milliseconds.
-    pub expires_at_ms: u64,
-}
-
 /// Persisted TOTP multi-factor record (shared secret sealed under a vault/broker key).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TotpCredentialRecord {
@@ -285,61 +259,23 @@ pub struct TotpCredentialRecord {
     pub enabled: bool,
 }
 
-/// Persisted Passkey credential supporting passwordless login and optional PRF vault unlock.
-///
-/// This is not `WebAuthn`. The key signs [`build_passkey_transcript`], never `authenticatorData`
-/// and `clientDataJSON`, so a browser or platform authenticator cannot complete this login.
+/// An active passkey. The relay can verify its signatures but can't open either sealed value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PasskeyCredentialRecord {
     /// Authenticator-assigned credential ID.
     pub credential_id: Vec<u8>,
     /// Owning user identifier.
     pub user_id: UserId,
-    /// Relying Party identifier (e.g., `"cantus.local"` or company domain).
+    /// Relying party the credential was created for.
     pub rp_id: String,
-    /// `Ed25519` (COSE `-8`) public verifying key for the passkey authenticator.
-    pub public_key: VerifyingKey,
-    /// Monotonic signature counter for cloned-authenticator detection.
-    pub sign_count: u32,
-    /// Optional `UserMasterKey` sealed with a key derived from the authenticator's WebAuthn PRF output.
-    pub prf_wrapped_umk: Option<Vec<u8>>,
+    /// Public key, signature counter and backup eligibility.
+    pub verification_state: [u8; 82],
+    /// Master key sealed by the client under this credential's PRF output.
+    pub sealed_master_key: Vec<u8>,
+    /// Label sealed by the client under a key derived from the master key.
+    pub sealed_label: Vec<u8>,
     /// Creation timestamp in Unix milliseconds.
     pub created_at_ms: u64,
-}
-
-/// Client assertion submitted for Passkey authentication.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PasskeyAssertion {
-    /// Credential ID selected by the authenticator.
-    pub credential_id: Vec<u8>,
-    /// Identifier matching the issued challenge.
-    pub challenge_id: [u8; 16],
-    /// Fresh 32-byte client nonce.
-    pub client_nonce: [u8; 32],
-    /// Authenticator-reported monotonic signature counter.
-    pub sign_count: u32,
-    /// Signature over the canonical passkey challenge transcript.
-    pub signature: [u8; 64],
-}
-
-/// Builds the canonical transcript signed by a Passkey authenticator.
-pub fn build_passkey_transcript(
-    rp_id: &str,
-    challenge: &LoginChallenge,
-    client_nonce: &[u8; 32],
-    sign_count: u32,
-) -> Result<Vec<u8>, ClefError> {
-    let mut enc = WireEncoder::with_capacity(192);
-    enc.write_bytes(PASSKEY_CHALLENGE_DOMAIN)?;
-    enc.write_str(rp_id)?;
-    enc.write_bytes(&challenge.challenge_id)?;
-    enc.write_id16(challenge.opus_id.as_bytes());
-    enc.write_id16(challenge.octave_id.as_bytes());
-    enc.write_id16(challenge.user_id.as_bytes());
-    enc.write_bytes(&challenge.server_nonce)?;
-    enc.write_bytes(client_nonce)?;
-    enc.write_u32(sign_count);
-    Ok(enc.finish())
 }
 
 /// Derives a symmetric `EpochKey` from a 32-byte WebAuthn PRF extension output for passwordless vault unlock.
@@ -355,36 +291,4 @@ pub fn derive_passkey_prf_kek(prf_output: &[u8; 32]) -> Result<EpochKey, ClefErr
     );
     zeroize_slice(&mut kek);
     Ok(res?)
-}
-
-/// Wraps a [`UserMasterKey`] with a WebAuthn PRF output so a Passkey can unlock the E2EE vault offline.
-pub fn wrap_umk_with_passkey_prf(
-    opus_id: OpusId,
-    octave_id: OctaveId,
-    user_id: UserId,
-    umk: &UserMasterKey,
-    prf_output: &[u8; 32],
-) -> Result<Vec<u8>, ClefError> {
-    let kek = derive_passkey_prf_kek(prf_output)?;
-    let ctx = umk_envelope_context(opus_id, octave_id, user_id, 0);
-    Ok(VaultEnvelope::seal(
-        &ctx,
-        umk.as_bytes(),
-        &[VaultRecipient::Epoch(&kek)],
-        PaddingProfile::Bucket256,
-    )?)
-}
-
-/// Unwraps a [`UserMasterKey`] using the authenticator's WebAuthn PRF output.
-pub fn unwrap_umk_with_passkey_prf(
-    opus_id: OpusId,
-    octave_id: OctaveId,
-    user_id: UserId,
-    wrapped: &[u8],
-    prf_output: &[u8; 32],
-) -> Result<UserMasterKey, ClefError> {
-    let kek = derive_passkey_prf_kek(prf_output)?;
-    let ctx = umk_envelope_context(opus_id, octave_id, user_id, 0);
-    let raw = VaultEnvelope::open_with_epoch(&ctx, wrapped, &kek)?;
-    Ok(UserMasterKey::from_bytes(SecretBytes::from_vec(raw))?)
 }
