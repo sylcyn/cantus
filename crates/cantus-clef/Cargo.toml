@@ -13,6 +13,9 @@ cantus-tonic = { workspace = true }
 cantus-fermata = { workspace = true }
 rusqlite = { workspace = true, optional = true }
 
+[dev-dependencies]
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+
 [features]
 default = []
 sqlite = ["dep:rusqlite"]
