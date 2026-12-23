@@ -1,6 +1,7 @@
 use crate::{
     commands::{Command, View},
     task::Task,
+    vault::Action,
 };
 use cantus::{Credentials, EchoTarget, Error, RecordId, RecoveryKit, VerifyingKey, new_record_id};
 use std::{
@@ -18,6 +19,13 @@ pub(crate) const HELP: &str = "Usage: cantus-tasks [--workspace DIR] [--user NAM
   --passkey LABEL COMMAND   Run a local task command or passkeys without a password
   --echo-passkey COMMAND    Use any Echo passkey in place of the password, for connect, sync,
                             passkeys, passkey-add, passkey-remove and offline commands
+
+  --vault COMMAND           Use a vault with no account, protected by your Windows sign-in:
+      init --kit-out PATH | --device-only
+                            Without a kit, losing the Windows key loses the tasks for good
+      replace-kit --kit-out PATH, recover --kit-out PATH (reads the kit), check-kit (reads the kit)
+      backup FILE, import-backup FILE, restore-backup FILE --kit-out PATH | --device-only
+      watch, status, add, describe, list, complete, trash, restore and delete, as below
 
   connect ADDR PIN          Sign in to pinned Echo
   connect ADDR PIN --register --kit-out NEW_FILE
@@ -45,11 +53,12 @@ pub(crate) const HELP: &str = "Usage: cantus-tasks [--workspace DIR] [--user NAM
   restore ID                Restore a trashed task
   delete ID                 Permanently delete a trashed task
 
-Unless using a passkey, pipe one password line on standard input. The directory defaults to the current directory.
+Unless using a passkey or a vault, pipe one password line on standard input. The directory defaults to the current directory.
 Keep recovery files outside the workspace. Anyone with an Echo recovery file can take over the account.";
 
 pub(crate) enum Request {
     Help,
+    Vault(Action),
     AddPasskey(String),
     RemovePasskey(String),
     AddEchoPasskey(String, EchoTarget),
@@ -230,6 +239,30 @@ fn target(address: &str, pin: &str) -> Result<EchoTarget, Failure> {
     })
 }
 
+fn vault(args: &[String]) -> Result<Action, Failure> {
+    Ok(match args {
+        [v, flag, out] if v == "init" && flag == "--kit-out" => Action::Init(Some(out.into())),
+        [v, flag] if v == "init" && flag == "--device-only" => Action::Init(None),
+        [v, flag, out] if v == "replace-kit" && flag == "--kit-out" => {
+            Action::ReplaceKit(out.into())
+        }
+        [v, flag, out] if v == "recover" && flag == "--kit-out" => Action::Recover(out.into()),
+        [v] if v == "check-kit" => Action::CheckKit,
+        [v, path] if v == "backup" => Action::Backup(path.into()),
+        [v, path] if v == "import-backup" => Action::Import(path.into()),
+        [v, path, flag, out] if v == "restore-backup" && flag == "--kit-out" => {
+            Action::Restore(path.into(), Some(out.into()))
+        }
+        [v, path, flag] if v == "restore-backup" && flag == "--device-only" => {
+            Action::Restore(path.into(), None)
+        }
+        other => match parse(other)? {
+            Command::Passkeys => return Err(Failure::Usage),
+            command => Action::Run(command),
+        },
+    })
+}
+
 /// The command line. `echo_passkey` replaces the password line.
 pub(crate) struct Invocation {
     pub directory: PathBuf,
@@ -248,6 +281,16 @@ pub(crate) fn invocation() -> Result<Invocation, Failure> {
         .iter()
         .map(|v| v.to_str().map(str::to_owned).ok_or(Failure::Usage))
         .collect::<Result<Vec<_>, _>>()?;
+    if let [flag, rest @ ..] = args.as_slice()
+        && flag == "--vault"
+    {
+        return Ok(Invocation {
+            directory,
+            user: String::new(),
+            echo_passkey: false,
+            request: Request::Vault(vault(rest)?),
+        });
+    }
     let (user, args) = match args.as_slice() {
         [flag, user, rest @ ..] if flag == "--user" => (user.clone(), rest),
         other => ("local".to_owned(), other),
@@ -326,7 +369,7 @@ impl Failure {
                 1
             }
             Self::Password => {
-                eprintln!("Pipe a password on standard input.");
+                eprintln!("Pipe the password, passphrase or kit on standard input.");
                 2
             }
             Self::Workspace(error) => {

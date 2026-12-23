@@ -8,7 +8,7 @@ Trace one action, such as editing a task offline and reconnecting. For each boun
 
 | Decision | Question to resolve |
 | --- | --- |
-| Identity | Embedded Clef, shared IPC or remote identity? Which apps and OS accounts trust one another? |
+| Identity | No account (a vault), embedded Clef, shared IPC or remote identity? Which apps and OS accounts trust one another? |
 | Storage | Which records persist locally? How are concurrent edits, old records and restore handled? |
 | Sync | Which devices work offline? Which metadata is visible to Echo? |
 | Access | Where does the application enforce Keysig decisions? What happens when policy is stale? |

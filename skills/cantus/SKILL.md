@@ -13,7 +13,7 @@ Default to `auto`. Select the smallest set of modes that produces the requested 
 
 | Mode | Use for | Read |
 | --- | --- | --- |
-| `start` | Project setup, store selection, provisioning | [Setup](references/start.md) |
+| `start` | Project setup, store selection, provisioning, vaults with no account | [Setup](references/start.md) |
 | `identity` | Login, app grants, shared local identity | [Setup](references/start.md) |
 | `data` | Typed fields, queries, batches, concurrent edits | [Data](references/data.md) |
 | `recovery` | Backups, archives, restore, recovery material | [Data](references/data.md) |
@@ -32,6 +32,7 @@ Tell the user before building if the request needs one of these. Offer the neare
 
 - **Shared workspaces.** The facade seals records under a key personal to one account. Two accounts cannot share records through it.
 - **Recovery.** A local account has a printable recovery kit. An Echo account has a private recovery file. Both reset a lost password and remove every passkey, so offer to add them again. Neither restores unsynced data from a lost device, so sync often or keep a backup. Echo recovery refuses accounts with TOTP.
+- **Vaults.** A vault needs no account, but only Windows can protect its key today. It cannot sync, share or apply a policy, and other programs run by the same user can open it. Offer a kit first. `DeviceOnly` can lose the data for good.
 - **Passkeys.** Local workspaces and Echo accounts accept passkeys through a trusted prompt with repeatable PRF output. The password stays and can't be removed. Use [setup](references/start.md#passkeys) for Windows. Browser handoff is unavailable. Echo refuses accounts with TOTP.
 - **Groups and roles.** Governed sessions assert only the local user. The host must resolve “finance users” to user IDs in the policy.
 - **Governed sync.** Governed sessions cannot sync, back up or permanently delete. Policy limits that session, not the store beneath it.

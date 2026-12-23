@@ -1,5 +1,9 @@
-use crate::{cli, commands, task::Task};
-use cantus::{Error, Session, WatchUpdate};
+use crate::{
+    cli,
+    commands::{self, Store},
+    task::Task,
+};
+use cantus::{Error, WatchUpdate};
 use std::{
     io::{self, BufRead, Write},
     sync::mpsc::{self, RecvTimeoutError},
@@ -44,14 +48,14 @@ impl Page {
     }
 }
 
-pub(crate) fn run(session: &mut Session<'_>) -> Result<(), Error> {
-    let plan = session
-        .query::<Task>()
+pub(crate) fn run(store: &mut impl Store) -> Result<(), Error> {
+    let plan = store
+        .tasks()
         .where_eq("done", false)
         .order_by_desc("priority")
         .take(20)
         .into_watch_plan()?;
-    let (initial, mut watch) = session.subscribe(plan)?;
+    let (initial, mut watch) = store.subscribe(plan)?;
     let mut page = Page::default();
     page.apply(initial);
     let (tx, rx) = mpsc::sync_channel(1);
@@ -68,11 +72,11 @@ pub(crate) fn run(session: &mut Session<'_>) -> Result<(), Error> {
             Ok(line) => match line?.trim() {
                 "quit" => break,
                 "refresh" => {
-                    page.apply(session.refresh(&mut watch)?);
+                    page.apply(store.refresh(&mut watch)?);
                     continue;
                 }
                 line => match cli::watch_command(line) {
-                    Ok(command) => commands::execute(session, command)?,
+                    Ok(command) => commands::execute(store, command)?,
                     Err(_) => {
                         eprintln!(
                             "Expected add NAME, complete ID, trash ID, restore ID, delete ID, list, status, refresh or quit."
@@ -83,10 +87,10 @@ pub(crate) fn run(session: &mut Session<'_>) -> Result<(), Error> {
             Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }
-        if let Some(change) = session.poll(&mut watch)?
+        if let Some(change) = store.poll(&mut watch)?
             && !page.apply(change)
         {
-            page.apply(session.refresh(&mut watch)?);
+            page.apply(store.refresh(&mut watch)?);
         }
     }
     watch.close();

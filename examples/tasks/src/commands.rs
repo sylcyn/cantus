@@ -1,5 +1,8 @@
 use crate::task::Task;
-use cantus::{Error, Metric, RecordId, Session, Status, SyncAttempt};
+use cantus::{
+    CommitReceipt, Error, Metric, Query, RecordId, Session, SignInMethod, Status, SyncAttempt,
+    Vault, Watch, WatchPlan, WatchUpdate,
+};
 
 pub(crate) enum Command {
     Passkeys,
@@ -21,48 +24,114 @@ pub(crate) enum View {
     Trash,
 }
 
-pub(crate) fn execute(session: &mut Session<'_>, command: Command) -> Result<(), Error> {
+/// What the commands need from an account session or a vault.
+pub(crate) trait Store {
+    fn sign_in_methods(&self) -> Result<Vec<SignInMethod>, Error>;
+    fn status(&self) -> Result<Status, Error>;
+    fn tasks(&self) -> Query<'_, '_, Task>;
+    fn load(&self, id: RecordId) -> Result<Task, Error>;
+    fn save(&mut self, task: &Task) -> Result<CommitReceipt, Error>;
+    fn trash(&mut self, id: RecordId) -> Result<CommitReceipt, Error>;
+    fn restore(&mut self, id: RecordId) -> Result<CommitReceipt, Error>;
+    fn delete(&mut self, id: RecordId) -> Result<CommitReceipt, Error>;
+    fn subscribe(
+        &mut self,
+        plan: WatchPlan<Task>,
+    ) -> Result<(WatchUpdate<Task>, Watch<Task>), Error>;
+    fn poll(&mut self, watch: &mut Watch<Task>) -> Result<Option<WatchUpdate<Task>>, Error>;
+    fn refresh(&mut self, watch: &mut Watch<Task>) -> Result<WatchUpdate<Task>, Error>;
+}
+macro_rules! store {
+    ($ty:ty, |$this:ident| $methods:expr) => {
+        impl Store for $ty {
+            fn sign_in_methods(&self) -> Result<Vec<SignInMethod>, Error> {
+                let $this = self;
+                $methods
+            }
+            fn status(&self) -> Result<Status, Error> {
+                self.status()
+            }
+            fn tasks(&self) -> Query<'_, '_, Task> {
+                self.query()
+            }
+            fn load(&self, id: RecordId) -> Result<Task, Error> {
+                self.find(id)?.ok_or(Error::NotFound)
+            }
+            fn save(&mut self, task: &Task) -> Result<CommitReceipt, Error> {
+                self.save(task)
+            }
+            fn trash(&mut self, id: RecordId) -> Result<CommitReceipt, Error> {
+                self.soft_delete::<Task>(id)
+            }
+            fn restore(&mut self, id: RecordId) -> Result<CommitReceipt, Error> {
+                self.restore::<Task>(id)
+            }
+            fn delete(&mut self, id: RecordId) -> Result<CommitReceipt, Error> {
+                self.shred::<Task>(id)
+            }
+            fn subscribe(
+                &mut self,
+                plan: WatchPlan<Task>,
+            ) -> Result<(WatchUpdate<Task>, Watch<Task>), Error> {
+                self.subscribe(plan)
+            }
+            fn poll(
+                &mut self,
+                watch: &mut Watch<Task>,
+            ) -> Result<Option<WatchUpdate<Task>>, Error> {
+                self.poll(watch)
+            }
+            fn refresh(&mut self, watch: &mut Watch<Task>) -> Result<WatchUpdate<Task>, Error> {
+                self.refresh(watch)
+            }
+        }
+    };
+}
+store!(Session<'_>, |s| s.sign_in_methods());
+store!(Vault, |_v| Err(Error::UnsupportedOperation));
+
+pub(crate) fn execute(store: &mut impl Store, command: Command) -> Result<(), Error> {
     match command {
         Command::Passkeys => {
-            for method in session.sign_in_methods()? {
+            for method in store.sign_in_methods()? {
                 match method {
-                    cantus::SignInMethod::Password => println!("Password"),
-                    cantus::SignInMethod::Passkey(label) => println!("Passkey: {label}"),
+                    SignInMethod::Password => println!("Password"),
+                    SignInMethod::Passkey(label) => println!("Passkey: {label}"),
                 }
             }
         }
-        Command::Watch => crate::watch::run(session)?,
-        Command::Status => render_status(session.status()?),
+        Command::Watch => crate::watch::run(store)?,
+        Command::Status => render_status(store.status()?),
         Command::Add(task) => {
-            session.save(&task)?;
+            store.save(&task)?;
             println!("{}", task.id);
         }
-        Command::List(view) => list(session, view)?,
+        Command::List(view) => list(store, view)?,
         Command::Describe(id, text) => {
-            let mut task = session.find::<Task>(id)?.ok_or(Error::NotFound)?;
+            let mut task = store.load(id)?;
             task.description = text;
-            session.save(&task)?;
+            store.save(&task)?;
         }
         Command::Complete(id) => {
-            let mut task = session.find::<Task>(id)?.ok_or(Error::NotFound)?;
+            let mut task = store.load(id)?;
             task.done = true;
-            session.save(&task)?;
+            store.save(&task)?;
         }
         Command::Trash(id) => {
-            session.soft_delete::<Task>(id)?;
+            store.trash(id)?;
         }
         Command::Restore(id) => {
-            session.restore::<Task>(id)?;
+            store.restore(id)?;
         }
         Command::Delete(id) => {
-            session.shred::<Task>(id)?;
+            store.delete(id)?;
         }
     }
     Ok(())
 }
 
-fn list(session: &Session<'_>, view: View) -> Result<(), Error> {
-    let query = session.query::<Task>().order_by_desc("priority");
+fn list(store: &impl Store, view: View) -> Result<(), Error> {
+    let query = store.tasks().order_by_desc("priority");
     let tasks = match view {
         View::Open => query.where_eq("done", false),
         View::All => query,

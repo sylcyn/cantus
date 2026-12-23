@@ -13,7 +13,7 @@ use std::{
 };
 
 /// Losing the device must not lose the file too, so it can't go inside the workspace.
-pub(crate) fn reserve(workspace: &Path, out: &Path) -> Result<EchoKitFile, Failure> {
+pub(crate) fn outside(workspace: &Path, out: &Path) -> Result<(), Failure> {
     let parent = out
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -22,6 +22,11 @@ pub(crate) fn reserve(workspace: &Path, out: &Path) -> Result<EchoKitFile, Failu
     if real(parent)?.starts_with(real(workspace)?) {
         return Err(Failure::KitDestination);
     }
+    Ok(())
+}
+
+pub(crate) fn reserve(workspace: &Path, out: &Path) -> Result<EchoKitFile, Failure> {
+    outside(workspace, out)?;
     EchoKitFile::reserve(out).map_err(|_| Failure::KitDestination)
 }
 

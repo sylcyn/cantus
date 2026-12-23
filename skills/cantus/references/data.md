@@ -14,10 +14,10 @@ Decide which concurrent edits must survive. Keep ordinary fields and collaborati
 
 Register one [descriptor](../../../examples/tasks/src/task.rs) per mapped collection with `app.register_schema(Task::schema()?)?` before login on each open. Without a descriptor the existing names apply. Use logical names in queries, `index_field::<Task>("title")`, watches and policies. `stored_as("name")` keeps the physical key. `default_if_missing(false)` applies only to absent cells. Declare optional fields with `.optional("due")` and `Option<T>`. Load before editing to preserve untouched defaults.
 
-Finish a declarative query with `take(n).into_watch_plan()?` and subscribe on the active session. Each session supports 32 watches with pages of 1–256 rows. Apply the initial reset, then poll after edits and while idle. Remove, upsert and reorder on a delta. Call `refresh` if generations diverge or another process writes. On any poll error clear the view. Close or drop unused handles.
+Finish a declarative query with `take(n).into_watch_plan()?` and subscribe on the active session. Each session or vault supports 32 watches with pages of 1–256 rows. Apply the initial reset, then poll after edits and while idle. Remove, upsert and reorder on a delta. Call `refresh` if generations diverge or another process writes. On any poll error clear the view. Close or drop unused handles.
 
 ~~~sh
-cargo test --locked -p cantus --all-features --lib session::watch
+cargo test --locked -p cantus --all-features --lib data::watch
 cargo test --locked -p cantus-tasks --test mapping
 cargo test --locked -p cantus-cadence --features sqlite --test entity_and_query_suite
 ~~~
@@ -26,7 +26,7 @@ With `cantus/sqlite`, use `session.backup`, `Cantus::restore_into_empty` and `se
 
 Permanent deletion takes two steps, `soft_delete` then `shred`. Archives made earlier still contain the record.
 
-To reset a forgotten local password, call `App::recover` with the recovery kit. Reserve a new `RecoveryKitFile` outside the workspace before rotation. Save the replacement there and confirm it. Tasks requires `--kit-out PATH`. Restoring an archive also returns a new kit. For an Echo account use `Replica::recover_with_kit` with an `EchoRecoveryKit` and a fresh `EchoKitFile`, then `login_remote`. After `Error::OutcomeUnknown`, keep both files and call `reconcile_recovery` with the new one. The [device test](../../../examples/tasks/tests/devices.rs) shows both. See the [kit test](../../../examples/tasks/tests/workflow.rs). Confirm who holds the recovery material without requesting its contents. Exercise a synthetic round trip first.
+To reset a forgotten local password, call `App::recover` with the recovery kit. Reserve a new `RecoveryKitFile` outside the workspace before rotation. Save the replacement there and confirm it. Tasks requires `--kit-out PATH`. Restoring an archive also returns a new kit. A vault has its own kit, see [no account](start.md#no-account). For an Echo account use `Replica::recover_with_kit` with an `EchoRecoveryKit` and a fresh `EchoKitFile`, then `login_remote`. After `Error::OutcomeUnknown`, keep both files and call `reconcile_recovery` with the new one. The [device test](../../../examples/tasks/tests/devices.rs) shows both. See the [kit test](../../../examples/tasks/tests/workflow.rs). Confirm who holds the recovery material without requesting its contents. Exercise a synthetic round trip first.
 
 ~~~sh
 cargo run --locked -p cantus-cadence --example search_backup_and_gfs

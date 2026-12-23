@@ -4,6 +4,7 @@ mod commands;
 mod echo;
 mod passkeys;
 mod task;
+mod vault;
 mod watch;
 mod workspace;
 
@@ -23,6 +24,10 @@ fn run() -> Result<(), Failure> {
     if matches!(call.request, Request::Help) {
         println!("{}", cli::HELP);
         return Ok(());
+    }
+    // A vault has no account, so nothing below this line applies to it.
+    if let Request::Vault(action) = call.request {
+        return vault::run(&call.directory, action);
     }
     let config =
         Cantus::local("org.example.tasks").local_sqlite(call.directory.join("tasks.sqlite"))?;

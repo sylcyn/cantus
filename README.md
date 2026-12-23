@@ -21,6 +21,12 @@ cargo run --locked -p cantus --features sqlite --example local_workspace -- path
 
 Use a new path on a local filesystem that supports hard links for each independent run. A local workspace is one encrypted store and the account that owns it. Creating one returns that account's recovery kit. Save it, since a forgotten password cannot be reset without it. Accounts on an Echo relay use a separate private [recovery file](examples/tasks/README.md#recover-an-echo-account). Reopen the same store to test persistence within a run.
 
+An app that needs no account can use a [vault](examples/tasks/README.md#a-vault-with-no-account) instead. The user's Windows sign-in opens it without a password, and the build leaves out the account crates:
+
+```toml
+cantus = { path = "crates/cantus", default-features = false, features = ["windows-protection"] }
+```
+
 Use Rust 1.100.1 or newer. The first example merges concurrent edits from two simulated devices in memory. The second demonstrates typed records and queries. Neither requires a running server.
 
 ```sh
@@ -32,7 +38,7 @@ cargo run --locked -p cantus-cadence --example typed_entities_and_queries
 
 | Crate | Purpose |
 | --- | --- |
-| [Cantus](crates/cantus) | Application facade for memory or SQLite, with optional Echo sync, local IPC and governance |
+| [Cantus](crates/cantus) | Application facade for accounts or account-free vaults, with optional Echo sync, local IPC and governance |
 | [Tonic](crates/cantus-tonic) | Typed IDs, logical clocks, codecs, secret storage and migrations |
 | [Fermata](crates/cantus-fermata) | Encryption, recovery, password protocols and authenticated channels |
 | [Clef](crates/cantus-clef) | Local, shared-device and remote identity, sessions and app grants |

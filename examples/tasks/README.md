@@ -1,6 +1,6 @@
 # Cantus Tasks
 
-A personal, offline-first CLI. It depends only on `cantus` with the `sqlite`, `echo` and `windows-passkeys` features. Use disposable data on a local filesystem that supports hard links. Sync through Echo is optional. There is no audit delivery.
+A personal, offline-first CLI. It depends only on `cantus` with the `sqlite`, `echo`, `windows-passkeys` and `windows-protection` features. Use disposable data on a local filesystem that supports hard links. Sync through Echo is optional. There is no audit delivery.
 
 Run `cargo run --locked -p cantus-tasks -- --help` from the repository root to explore the commands. This Bash example reads a password silently once and pipes it to each process. Use a long, mixed-case test password with digits and punctuation. Task arguments and list output are visible to your shell.
 
@@ -54,6 +54,29 @@ unset password
 ~~~
 
 This kit works for local workspaces only. An Echo account has its own [recovery file](#recover-an-echo-account).
+
+## A vault with no account
+
+On Windows, `--vault` keeps tasks in an encrypted store with no account, password or network. It is protected by your Windows sign-in, so commands never ask for anything. Put `--vault` right after `--workspace`.
+
+~~~powershell
+$tasks = ".\target\debug\cantus-tasks.exe"
+$dir = (New-Item -ItemType Directory (Join-Path $env:TEMP "tasks-$(New-Guid)")).FullName
+$kits = (New-Item -ItemType Directory (Join-Path $env:TEMP "kits-$(New-Guid)")).FullName
+& $tasks --workspace $dir --vault init --kit-out "$kits\first"
+& $tasks --workspace $dir --vault add "Private note"
+& $tasks --workspace $dir --vault list
+& $tasks --workspace $dir --vault replace-kit --kit-out "$kits\second"
+Get-Content "$kits\second" | & $tasks --workspace $dir --vault check-kit
+~~~
+
+- **What it stops.** Other Windows users, and anyone who only has a copy of `tasks.sqlite`.
+- **What it does not stop.** Other programs you run, administrators and malware on the PC can open it. A roaming Windows profile can carry the key to another PC.
+- **Keep the kit.** Losing your Windows profile, or an administrator resetting your password, can lose the key for good. `recover --kit-out PATH` reads the current kit, protects the vault with the Windows account you are using now and saves a new kit. It needs `tasks.sqlite` too, so a kit does not replace a backup.
+- **No kit.** `init --device-only` skips it. If Windows then loses the key, only a separate backup brings the tasks back.
+- **If a kit command fails,** keep both files. `check-kit` tells you which one opens the vault.
+
+`backup`, `import-backup` and `restore-backup` read only the archive passphrase. Use them to move tasks between a vault and an account. An account and a vault cannot share a directory, and a vault cannot sync or use passkeys. Other systems refuse `--vault`. See [vault](src/vault.rs) for the code and the [process test](tests/vault.rs) for the whole workflow.
 
 ## Watch and status
 

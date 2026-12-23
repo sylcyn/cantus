@@ -10,6 +10,25 @@ For a single-user app, start with the [local facade](../../../crates/cantus/exam
 cargo run --locked -p cantus --example local_workspace
 ~~~
 
+### No account
+
+If the app never signs anyone in, use a vault. Turn off default features and enable `cantus/windows-protection`. Check that `cargo tree -e normal,build` in the app lists no `cantus-clef`.
+
+- Build a `VaultConfig` with `Cantus::vault(name).sqlite(path).device_protected(WindowsKeyProtector::current_user())`.
+- Call `create` once with `VaultRecovery::WithKit(VaultKitFile::create(path)?)`, with the kit outside the app's data folder. Use `DeviceOnly` only if the user accepts permanent loss.
+- Call `open` on later launches. Never fall back to `create` after a failed open.
+- On `Error::ProtectorUnavailable` or a new PC, ask for the kit and call `recover`, which saves a replacement kit. After any error keep both kits and use `verify_kit` to see which one works.
+- Tell the user it is protected by their Windows sign-in, and that other programs they run could still open it.
+
+A `Vault` has the same record methods as a session. A trusted host can implement `KeyProtector` for another system. Never ship one that keeps the key in the file or the app. Follow [Tasks](../../../examples/tasks/src/vault.rs).
+
+~~~sh
+cargo test --locked -p cantus --no-default-features --features windows-protection
+cargo test --locked -p cantus-tasks --test vault
+~~~
+
+### Shared identity
+
 For a shared identity, use `cantus/ipc` and [the scoped broker test](../../../crates/cantus/tests/ipc.rs). Pass an app descriptor and trusted authority to `replica.attach_ipc`. A sibling descriptor must fail and a locked broker must stop access.
 
 ~~~sh
