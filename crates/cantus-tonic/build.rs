@@ -1,39 +1,8 @@
 //! Build script for `cantus-tonic`: stamps monotonic 4-part build numbers and short git SHA.
 
 use std::env;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-fn find_git_dir(start: &Path) -> Option<PathBuf> {
-    let mut current = Some(start);
-    while let Some(dir) = current {
-        let candidate = dir.join(".git");
-        if candidate.is_dir() {
-            return Some(candidate);
-        }
-        current = dir.parent();
-    }
-    None
-}
-
-fn emit_git_rerun_hints(git_dir: &Path) {
-    let head_path = git_dir.join("HEAD");
-    if !head_path.exists() {
-        return;
-    }
-    println!("cargo::rerun-if-changed={}", head_path.display());
-
-    if let Ok(head_contents) = fs::read_to_string(&head_path) {
-        let trimmed = head_contents.trim();
-        if let Some(rel_ref) = trimmed.strip_prefix("ref: ") {
-            let ref_path = git_dir.join(rel_ref.trim());
-            if ref_path.exists() {
-                println!("cargo::rerun-if-changed={}", ref_path.display());
-            }
-        }
-    }
-}
 
 fn run_git(repo_dir: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
@@ -94,17 +63,16 @@ fn main() {
 
     let manifest_dir =
         env::var_os("CARGO_MANIFEST_DIR").map_or_else(|| PathBuf::from("."), PathBuf::from);
-    let repo_dir = find_git_dir(&manifest_dir)
-        .and_then(|git_dir| {
-            emit_git_rerun_hints(&git_dir);
-            git_dir.parent().map(Path::to_path_buf)
-        })
-        .unwrap_or(manifest_dir);
+    // Git appends to this log on every commit and checkout, also in a linked worktree. If the file
+    // is missing, Cargo runs this script on every build.
+    if let Some(log) = run_git(&manifest_dir, &["rev-parse", "--git-path", "logs/HEAD"]) {
+        println!("cargo::rerun-if-changed={log}");
+    }
 
     let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_owned());
     let core_triplet = strip_semver_suffix(&pkg_version);
-    let build_number = resolve_build_number(&repo_dir);
-    let git_sha = resolve_git_sha(&repo_dir);
+    let build_number = resolve_build_number(&manifest_dir);
+    let git_sha = resolve_git_sha(&manifest_dir);
 
     let four_part = format!("{core_triplet}.{build_number}");
     let informational = format!("{pkg_version}+{build_number}.{git_sha}");
