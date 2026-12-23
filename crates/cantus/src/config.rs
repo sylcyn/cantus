@@ -1,12 +1,7 @@
-use crate::{App, DeviceId, Error, OctaveId, OpusId, app::MemoryStore};
+use crate::{App, Cantus, DeviceId, Error, OctaveId, OpusId, app::MemoryStore, data::Schemas};
 use cantus_clef::Username;
 use cantus_tonic::SecretBytes;
-use std::{
-    fmt,
-    path::PathBuf,
-    rc::Rc,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{fmt, path::PathBuf, rc::Rc};
 
 /// Local username and password. Consumed by provisioning, login or recovery.
 pub struct Credentials {
@@ -124,8 +119,6 @@ impl Capabilities {
         }
     }
 }
-/// Entry point for local applications.
-pub struct Cantus;
 impl Cantus {
     /// Start a private in-memory workspace in the default organisation and tenant.
     /// Select a stable device ID before creating or opening it.
@@ -133,18 +126,13 @@ impl Cantus {
         Config {
             #[cfg(feature = "passkeys")]
             domain: None,
-            schemas: std::collections::BTreeMap::new(),
+            schemas: Schemas::default(),
             namespace: namespace.into(),
             opus: OpusId::DEFAULT,
             octave: OctaveId::DEFAULT,
             device: DeviceId::from_bytes([0; 16]),
             adapter: Adapter::Memory(MemoryStore::default()),
-            clock: Rc::new(|| {
-                let elapsed = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_err(|_| Error::Clock)?;
-                u64::try_from(elapsed.as_millis()).map_err(|_| Error::Clock)
-            }),
+            clock: Rc::new(crate::data::system_clock),
         }
     }
 }
@@ -159,7 +147,7 @@ pub(crate) enum Adapter {
 pub struct Config {
     #[cfg(feature = "passkeys")]
     pub(crate) domain: Option<String>,
-    pub(crate) schemas: std::collections::BTreeMap<&'static str, crate::EntitySchema>,
+    pub(crate) schemas: Schemas,
     pub(crate) namespace: String,
     pub(crate) opus: OpusId,
     pub(crate) octave: OctaveId,
@@ -168,15 +156,6 @@ pub struct Config {
     pub(crate) clock: Rc<dyn Fn() -> Result<u64, Error>>,
 }
 impl Config {
-    pub(crate) fn schema<T: crate::CantusEntity>(
-        &self,
-    ) -> Result<Option<&crate::EntitySchema>, Error> {
-        let schema = self.schemas.get(T::COLLECTION);
-        if let Some(s) = schema {
-            s.check::<T>()?;
-        }
-        Ok(schema)
-    }
     /// Select a single-device SQLite workspace, reusing the device in its scope.
     /// For a new path, generate a device for creation. To pin an independently
     /// managed device instead, use [`Self::sqlite`] and [`Self::device`].
@@ -225,13 +204,7 @@ impl Config {
         if self.device.is_nil()
             || self.opus.is_nil()
             || self.octave.is_nil()
-            || self.namespace.len() > 255
-            || self.namespace.split('.').any(|part| {
-                part.is_empty()
-                    || !part
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-            })
+            || !crate::data::valid_namespace(&self.namespace)
         {
             return Err(Error::InvalidScope);
         }

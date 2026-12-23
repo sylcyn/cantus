@@ -1,40 +1,19 @@
-use crate::{Config, ConflictPolicy, Error, FieldValue, RecordId, UserId, app::Grant};
-use cantus_cadence::{CadenceEngine, MemoryCadenceStore, RecordState};
+use crate::{
+    Config, Error, Status, UserId,
+    app::Grant,
+    data::{
+        DataAccess, Records, record_api,
+        status::Metric,
+        watch::{Access, Watches, watch_api},
+    },
+};
 #[cfg(feature = "governance")]
 pub(crate) mod governed;
-macro_rules! read_engine {
-    ($session:expr,$name:ident,$body:expr) => {
-        match &$session.records {
-            crate::session::Records::Memory(cell) => {
-                let $name = &*cell.borrow();
-                $body
-            }
-            #[cfg(feature = "sqlite")]
-            crate::session::Records::Sqlite(cell) => {
-                let $name = &*cell.borrow();
-                $body
-            }
-        }
-    };
-}
 #[cfg(test)]
 mod mapping_tests;
 #[cfg(feature = "sqlite")]
-pub(crate) mod recovery;
-pub(crate) mod status;
-mod typed;
-pub(crate) mod watch;
-use std::{
-    cell::{Cell, RefCell},
-    fmt,
-};
-pub use typed::{AuditStatus, CommitReceipt, Query};
-
-pub(crate) enum Records<'a> {
-    Memory(&'a RefCell<CadenceEngine<MemoryCadenceStore>>),
-    #[cfg(feature = "sqlite")]
-    Sqlite(&'a RefCell<CadenceEngine<cantus_cadence::SqliteCadenceStore>>),
-}
+mod recovery;
+use std::{cell::Cell, fmt};
 
 /// An authenticated local grant. Dropping it releases its application key.
 pub struct Session<'a> {
@@ -49,20 +28,12 @@ pub struct Session<'a> {
     #[cfg(feature = "ipc")]
     pub(crate) broker: Option<crate::replica::Broker>,
     expired: Cell<bool>,
-    watches: Vec<watch::Entry>,
+    pub(crate) watches: Watches,
 }
 
 impl fmt::Debug for Session<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Session([REDACTED])")
-    }
-}
-
-fn resolve(field: &str) -> Result<&str, Error> {
-    if field.trim().is_empty() {
-        Err(Error::InvalidField)
-    } else {
-        Ok(field)
     }
 }
 
@@ -111,7 +82,7 @@ impl<'a> Session<'a> {
             #[cfg(feature = "ipc")]
             broker: None,
             expired: Cell::new(false),
-            watches: Vec::new(),
+            watches: Watches::default(),
         }
     }
     pub(crate) fn now(&self) -> Result<u64, Error> {
@@ -130,6 +101,40 @@ impl<'a> Session<'a> {
         }
         Ok(now)
     }
+    /// Check that this grant is still valid, then lend the records for one operation.
+    pub(crate) fn data(&self) -> Result<DataAccess<'_>, Error> {
+        let now = self.now()?;
+        Ok(DataAccess {
+            schemas: &self.config.schemas,
+            key: &self.grant.key,
+            records: self.records,
+            now,
+        })
+    }
+    /// An app that borrows its identity from a broker cannot export or import.
+    #[cfg(feature = "sqlite")]
+    fn archives(&self) -> Result<DataAccess<'_>, Error> {
+        let data = self.data()?;
+        #[cfg(feature = "ipc")]
+        if self.broker.is_some() {
+            return Err(Error::UnsupportedOperation);
+        }
+        Ok(data)
+    }
+    const fn replica(&self) -> bool {
+        matches!(
+            self.profile,
+            SessionProfile::EchoOnline | SessionProfile::EchoOffline
+        )
+    }
+    pub(crate) const fn watches(&self) -> &Watches {
+        &self.watches
+    }
+    /// Count active conflicts and report operational state.
+    pub fn status(&self) -> Result<Status, Error> {
+        let data = self.data()?;
+        data.status(&Access::ALL, true, Metric::Disabled, self.replica())
+    }
     /// Return the identity of a live session.
     pub fn user_id(&self) -> Result<UserId, Error> {
         self.now()?;
@@ -139,84 +144,6 @@ impl<'a> Session<'a> {
     #[must_use]
     pub const fn expires_at_ms(&self) -> u64 {
         self.grant.expires
-    }
-    /// Index a logical field for active equality filters. The index is local.
-    pub fn index_field<T: crate::CantusEntity>(&mut self, field: &str) -> Result<(), Error> {
-        self.now()?;
-        let name = match self.config.schema::<T>()? {
-            Some(s) => s.resolve(field)?,
-            None => resolve(field)?,
-        };
-        match &self.records {
-            Records::Memory(e) => {
-                e.borrow_mut()
-                    .index_field(T::COLLECTION, name, &self.grant.key)?
-            }
-            #[cfg(feature = "sqlite")]
-            Records::Sqlite(e) => {
-                e.borrow_mut()
-                    .index_field(T::COLLECTION, name, &self.grant.key)?
-            }
-        };
-        Ok(())
-    }
-
-    /// Read a field from an active record in this workspace.
-    pub fn field(&self, id: RecordId, field: &str) -> Result<Option<FieldValue>, Error> {
-        self.now()?;
-        let name = resolve(field)?;
-        let row: Option<RecordState> = match &self.records {
-            Records::Memory(engine) => engine.borrow().get_record(id, &self.grant.key)?,
-            #[cfg(feature = "sqlite")]
-            Records::Sqlite(engine) => engine.borrow().get_record(id, &self.grant.key)?,
-        };
-        let Some(row) = row.filter(|r| !r.is_trashed()) else {
-            return Ok(None);
-        };
-        let schema = self.config.schemas.get(row.collection.as_str());
-        if let Some(s) = schema {
-            s.resolve(name)?;
-        }
-        Ok(cantus_cadence::EntityReader::mapped(&row, schema)
-            .value(name)
-            .cloned())
-    }
-    /// Commit one scalar change through Cadence with explicit conflict semantics.
-    pub fn set_field(
-        &mut self,
-        id: RecordId,
-        collection: &str,
-        field: &str,
-        value: FieldValue,
-        policy: ConflictPolicy,
-    ) -> Result<(), Error> {
-        let now = self.now()?;
-        let name = match self.config.schemas.get(collection) {
-            Some(s) => s.resolve_scalar(field, &value)?,
-            None => resolve(field)?,
-        };
-        match &mut self.records {
-            Records::Memory(engine) => engine.borrow_mut().set_field(
-                id,
-                collection,
-                name,
-                value,
-                policy,
-                &self.grant.key,
-                now,
-            )?,
-            #[cfg(feature = "sqlite")]
-            Records::Sqlite(engine) => engine.borrow_mut().set_field(
-                id,
-                collection,
-                name,
-                value,
-                policy,
-                &self.grant.key,
-                now,
-            )?,
-        };
-        Ok(())
     }
     /// Consume the grant. This cannot revoke previously returned data.
     ///
@@ -228,3 +155,7 @@ impl<'a> Session<'a> {
     /// ```
     pub fn lock(self) {}
 }
+record_api!(Session<'a>, ['a], 'a, crate::data::typed::Origin::Session);
+watch_api!(Session<'_>, watches, |s| s
+    .data()
+    .map(|data| (data, Access::ALL)));

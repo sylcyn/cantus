@@ -1,7 +1,7 @@
 //! Independent personal Echo logins. Only a time-limited app key is cached.
 use crate::{
-    Config, Credentials, Error, Replica, Session, VerifyingKey, app::Grant, replica::Binding,
-    session::Records, sqlite::wrapping_key,
+    Config, Credentials, Error, Replica, Session, VerifyingKey, app::Grant, data::Records,
+    replica::Binding, sqlite::wrapping_key,
 };
 use cantus_clef::{
     ClefError, ClefService, DEFAULT_TOKEN_TTL_MS, IdentityToken, MemoryClefStore, PasswordPolicy,

@@ -5,7 +5,7 @@ mod passkeys;
 use crate::{
     Config, Credentials, Error, RecordId, RecoveryKit,
     app::{self, Grant},
-    session::Records,
+    data::{Records, archive::Staging},
 };
 use cantus_cadence::{CadenceEngine, SqliteCadenceStore};
 use cantus_clef::{ClefService, SharedSqliteConnection, SqliteClefStore, Username};
@@ -18,8 +18,7 @@ use rusqlite::{Connection, OpenFlags, params};
 
 use std::{
     cell::RefCell,
-    fs,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex},
 };
 
@@ -57,7 +56,8 @@ fn row(db: &Connection, config: &Config) -> Result<Row, Error> {
     let (scope, row) = db
         .query_row(
             "SELECT scope,salt,sealed,kit_confirmed FROM cantus_local
- WHERE singleton=1 AND version=1",
+ WHERE singleton=1 AND version=1
+ AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='cantus_vault')",
             [],
             |row| {
                 Ok((
@@ -215,13 +215,6 @@ fn locked(db: &SharedSqliteConnection) -> Result<std::sync::MutexGuard<'_, Conne
     db.lock().map_err(|_| Error::UnsupportedLayout)
 }
 
-pub(crate) struct Staging(pub PathBuf);
-impl Drop for Staging {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
 pub(crate) fn create(
     path: &Path,
     config: &Config,
@@ -265,14 +258,7 @@ pub(crate) fn create(
         }
         kit
     };
-    // A no-replace link also rejects a competing creator that won the race.
-    fs::hard_link(&temp.0, path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::AlreadyExists {
-            Error::AlreadyProvisioned
-        } else {
-            e.into()
-        }
-    })?;
+    temp.publish(path)?;
     Ok(kit)
 }
 

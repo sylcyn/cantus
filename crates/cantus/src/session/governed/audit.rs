@@ -31,7 +31,7 @@ impl Governance {
 }
 
 impl GovernedSession<'_> {
-    pub(in crate::session) fn attempt(&self, action: &str) {
+    pub(crate) fn attempt(&self, action: &str) {
         if let Ok(now) = (self.inner.config.clock)() {
             self.rules.attempt(action, Some(self.inner.grant.user), now);
         } else {

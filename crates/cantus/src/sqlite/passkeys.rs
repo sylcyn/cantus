@@ -118,10 +118,7 @@ impl Disk {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        Cantus,
-        sqlite::{Staging, create},
-    };
+    use crate::{Cantus, data::archive::Staging, sqlite::create};
 
     #[test]
     fn stale_removal_and_interrupted_activation_are_atomic() -> Result<(), Error> {

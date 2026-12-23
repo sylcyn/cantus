@@ -53,7 +53,7 @@ impl Transaction<'_> {
             return Err(Error::UnsupportedOperation);
         }
         self.failed = true;
-        if let Some(schema) = self.config.schema::<T>()?
+        if let Some(schema) = self.config.schemas.of::<T>()?
             && let Operation::Save(writer) = &mut operation
         {
             writer.map_fields(schema)?;

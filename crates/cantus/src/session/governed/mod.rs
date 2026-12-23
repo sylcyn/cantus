@@ -1,6 +1,13 @@
 //! Policy-checked single-user operations. Raw data access is deliberately absent.
-use super::{AuditStatus, CommitReceipt, Session};
-use crate::{App, CantusEntity, Credentials, Error, RecordId, UserId};
+use super::Session;
+use crate::{
+    App, AuditStatus, CantusEntity, CommitReceipt, Credentials, Error, RecordId, UserId,
+    data::{
+        DataAccess,
+        status::Metric,
+        watch::{Access, Watches, watch_api},
+    },
+};
 use cantus_cadence::{CadenceEngine, outbox::AtomicOutboxStore};
 pub use cantus_score::ScoreLogger;
 pub use policy::{Condition, Policy, PolicyEngine, PolicySource, PolicyStatement};
@@ -9,9 +16,9 @@ use std::{cell::Cell, collections::BTreeMap, rc::Rc};
 macro_rules! with_engine {
     ($session:expr, $engine:ident, $body:expr) => {
         match &$session.inner.records {
-            crate::session::Records::Memory($engine) => $body,
+            crate::data::Records::Memory($engine) => $body,
             #[cfg(feature = "sqlite")]
-            crate::session::Records::Sqlite($engine) => $body,
+            crate::data::Records::Sqlite($engine) => $body,
         }
     };
 }
@@ -174,6 +181,30 @@ impl GovernedSession<'_> {
                     .is_allowed()))
     }
 
+    /// Lend the records with what the current policy lets this user read.
+    pub(crate) fn data(&self) -> Result<(DataAccess<'_>, Access), Error> {
+        let policy = self.policy()?;
+        let user = self.inner.grant.user;
+        let access = Access::limited(policy.revision, move |row, schema| {
+            policy.allows(user, "read", row, &[], schema)
+        });
+        Ok((self.inner.data()?, access))
+    }
+    const fn watches(&self) -> &Watches {
+        &self.inner.watches
+    }
+    /// Workspace metrics require an explicit `workspace:status` grant.
+    pub fn status(&self) -> Result<crate::Status, Error> {
+        let (data, access) = self.data()?;
+        let allowed = self.can_inspect()?;
+        let audit = if allowed {
+            Metric::Value(self.backlog()?.remaining)
+        } else {
+            Metric::Unavailable
+        };
+        data.status(&access, allowed, audit, self.inner.replica())
+    }
+
     /// Index a logical field without exposing the number of stored records.
     pub fn index_field<T: CantusEntity>(&mut self, field: &str) -> Result<(), Error> {
         self.policy()?;
@@ -197,3 +228,4 @@ impl GovernedSession<'_> {
         self.inner.lock();
     }
 }
+watch_api!(GovernedSession<'_>, watches, |s| s.data());

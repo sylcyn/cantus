@@ -2,7 +2,7 @@
 pub(crate) mod passkeys;
 use crate::{
     Capabilities, Config, Credentials, Error, RecoveryKit, Session, UserId, config::Adapter,
-    session::Records,
+    data::Records,
 };
 use cantus_cadence::{CadenceEngine, MemoryCadenceStore};
 use cantus_clef::{
@@ -56,7 +56,7 @@ impl App {
     /// Register one local descriptor per collection before login. The
     /// session borrows the app exclusively, freezing its mapping until lock.
     pub fn register_schema(&mut self, schema: crate::EntitySchema) -> Result<(), Error> {
-        self.config.register(schema)
+        self.config.schemas.register(schema)
     }
 
     pub(crate) fn create(
@@ -365,16 +365,4 @@ pub(crate) fn authenticate<S: ClefStore>(
         user: claims.user_id,
         expires: claims.expires_at_ms,
     })
-}
-
-impl Config {
-    pub(crate) fn register(&mut self, schema: crate::EntitySchema) -> Result<(), Error> {
-        if self.schemas.contains_key(schema.collection()) {
-            return Err(schema
-                .error(schema.collection(), crate::SchemaIssue::EntityMismatch)
-                .into());
-        }
-        self.schemas.insert(schema.collection(), schema);
-        Ok(())
-    }
 }

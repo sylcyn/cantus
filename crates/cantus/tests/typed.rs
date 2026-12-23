@@ -1,4 +1,5 @@
 //! Public typed session contract.
+#![cfg(feature = "identity")]
 use cantus::{
     AuditStatus, Cantus, Credentials, DeviceId, Error, RecordId, cantus_entity, new_record_id,
 };

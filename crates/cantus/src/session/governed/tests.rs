@@ -468,7 +468,7 @@ fn status_and_watch_respect_revocation() -> Test {
     }
     peer.sync_with(&relay, "peer", &seed.grant.key, NOW + 2)?;
     match &seed.records {
-        crate::session::Records::Memory(e) => {
+        crate::data::Records::Memory(e) => {
             e.borrow_mut()
                 .sync_with(&relay, "test", &seed.grant.key, NOW + 3)?;
         }

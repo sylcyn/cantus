@@ -6,7 +6,8 @@
 //! * **Windows**: Dynamic current-user SID extraction (`OpenProcessToken` + `GetTokenInformation`)
 //!   and an explicit owner plus Protected Owner-Only DACL (`O:<USER_SID>D:P(A;;GA;;;<USER_SID>)`)
 //!   applied atomically to both NTFS files (`write_owner_only_file`) and Named Pipes
-//!   (`OwnerOnlySecurityDescriptor`).
+//!   (`OwnerOnlySecurityDescriptor`). Small secrets can be sealed by the current user's Windows
+//!   sign-in (`windows::protect_for_user`).
 //! * **Other targets**: [`write_owner_only_file`] fails with [`io::ErrorKind::Unsupported`]
 //!   rather than writing a file with default permissions.
 
@@ -263,6 +264,35 @@ pub mod windows {
         ) -> i32;
     }
 
+    /// Win32 `CRYPT_INTEGER_BLOB`.
+    #[repr(C)]
+    struct DataBlob {
+        len: u32,
+        data: *mut u8,
+    }
+
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CryptProtectData(
+            data_in: *const DataBlob,
+            description: *const u16,
+            entropy: *const DataBlob,
+            reserved: *mut c_void,
+            prompt: *mut c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            data_in: *const DataBlob,
+            description: *mut *mut u16,
+            entropy: *const DataBlob,
+            reserved: *mut c_void,
+            prompt: *mut c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
     #[link(name = "advapi32")]
     unsafe extern "system" {
         fn OpenProcessToken(
@@ -440,6 +470,84 @@ pub mod windows {
             }
             Ok(dacl)
         }
+    }
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 1;
+
+    /// Output that Windows allocated. Wiped before it is freed, on every path.
+    struct SystemBlob(DataBlob);
+    impl SystemBlob {
+        const fn empty() -> Self {
+            Self(DataBlob {
+                len: 0,
+                data: null_mut(),
+            })
+        }
+        const fn bytes(&mut self) -> &mut [u8] {
+            if self.0.data.is_null() {
+                return &mut [];
+            }
+            // SAFETY: Windows returned `len` initialised bytes here, and only `drop` frees them.
+            unsafe { core::slice::from_raw_parts_mut(self.0.data, self.0.len as usize) }
+        }
+    }
+    impl Drop for SystemBlob {
+        fn drop(&mut self) {
+            crate::secret::zeroize_slice(self.bytes());
+            // SAFETY: `data` is null or came from the DPAPI call, which documents `LocalFree`.
+            unsafe { LocalFree(self.0.data.cast::<c_void>()) };
+        }
+    }
+
+    fn input(bytes: &[u8]) -> io::Result<DataBlob> {
+        Ok(DataBlob {
+            len: u32::try_from(bytes.len()).map_err(|_| io::ErrorKind::InvalidInput)?,
+            data: bytes.as_ptr().cast_mut(),
+        })
+    }
+
+    /// Seal a small secret so that only the current Windows user can open it, normally on this
+    /// computer. Any program that user runs can open it too. Never shows a prompt.
+    pub fn protect_for_user(secret: &[u8]) -> io::Result<Vec<u8>> {
+        let (data, mut sealed) = (input(secret)?, SystemBlob::empty());
+        // SAFETY: `data` points to `secret`, which Windows only reads and which outlives the call.
+        // The other pointers may be null. `sealed` owns whatever is returned.
+        let ok = unsafe {
+            CryptProtectData(
+                &raw const data,
+                core::ptr::null(),
+                core::ptr::null(),
+                null_mut(),
+                null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &raw mut sealed.0,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(sealed.bytes().to_vec())
+    }
+
+    /// Open what [`protect_for_user`] sealed. Never shows a prompt.
+    pub fn unprotect_for_user(sealed: &[u8]) -> io::Result<crate::SecretBytes> {
+        let (data, mut secret) = (input(sealed)?, SystemBlob::empty());
+        // SAFETY: As in `protect_for_user`. A null description means none is returned.
+        let ok = unsafe {
+            CryptUnprotectData(
+                &raw const data,
+                null_mut(),
+                core::ptr::null(),
+                null_mut(),
+                null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &raw mut secret.0,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(crate::SecretBytes::from_vec(secret.bytes().to_vec()))
     }
 
     /// Queries the current process token and returns the active Windows user's string SID.
@@ -890,6 +998,20 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sign_in_seals_and_opens_a_secret() -> io::Result<()> {
+        let sealed = windows::protect_for_user(&[7; 32])?;
+        assert!(!sealed.windows(8).any(|part| part == [7; 8]));
+        assert_eq!(windows::unprotect_for_user(&sealed)?.as_slice(), [7; 32]);
+        let mut damaged = sealed.clone();
+        *damaged.last_mut().ok_or(io::ErrorKind::InvalidData)? ^= 1;
+        assert!(windows::unprotect_for_user(&damaged).is_err());
+        assert!(windows::unprotect_for_user(&sealed[..sealed.len() - 1]).is_err());
+        assert!(windows::unprotect_for_user(&[]).is_err());
         Ok(())
     }
 }

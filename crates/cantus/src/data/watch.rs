@@ -1,10 +1,9 @@
-//! Session-owned page state. Handles retain neither a session nor records.
-use super::Session;
-use crate::{CantusEntity, Error, RecordId};
-#[cfg(feature = "governance")]
-use crate::{GovernedSession, Policy, UserId};
+//! Page state owned by a session or vault. Handles retain neither their owner nor records.
+use super::DataAccess;
+use crate::{CantusEntity, EntitySchema, Error, RecordId};
 use cantus_cadence::{RecordState, service::watch::RecordPlan};
 use std::{
+    cell::RefCell,
     marker::PhantomData,
     rc::{Rc, Weak},
 };
@@ -12,40 +11,37 @@ use std::{
 const MAX_WATCHES: usize = 32;
 const MAX_ROWS: usize = 256;
 
-pub(super) enum Access {
-    Personal,
-    #[cfg(feature = "governance")]
-    Governed(Rc<Policy>, UserId),
+type Filter = Box<dyn Fn(&RecordState, Option<&EntitySchema>) -> bool>;
+
+/// Which rows the caller may see, and the revision of the rules that say so.
+pub(crate) struct Access {
+    revision: u64,
+    filter: Option<Filter>,
 }
 impl Access {
-    pub(super) fn personal(s: &Session<'_>) -> Result<Self, Error> {
-        s.now()?;
-        Ok(Self::Personal)
-    }
+    /// The owner of the store sees every row that still exists.
+    pub const ALL: Self = Self {
+        revision: 0,
+        filter: None,
+    };
     #[cfg(feature = "governance")]
-    pub(super) fn governed(s: &GovernedSession<'_>) -> Result<Self, Error> {
-        Ok(Self::Governed(s.policy()?, s.inner.grant.user))
-    }
-    pub(super) fn visible(&self, row: &RecordState, schema: Option<&crate::EntitySchema>) -> bool {
-        match self {
-            Self::Personal => {
-                let _ = schema;
-                !row.is_shredded()
-            }
-            #[cfg(feature = "governance")]
-            Self::Governed(policy, user) => policy.allows(*user, "read", row, &[], schema),
+    pub fn limited(
+        revision: u64,
+        filter: impl Fn(&RecordState, Option<&EntitySchema>) -> bool + 'static,
+    ) -> Self {
+        Self {
+            revision,
+            filter: Some(Box::new(filter)),
         }
     }
-    fn revision(&self) -> u64 {
-        match self {
-            Self::Personal => 0,
-            #[cfg(feature = "governance")]
-            Self::Governed(policy, _) => policy.revision,
-        }
+    pub(super) fn visible(&self, row: &RecordState, schema: Option<&EntitySchema>) -> bool {
+        self.filter
+            .as_ref()
+            .map_or_else(|| !row.is_shredded(), |allowed| allowed(row, schema))
     }
 }
 
-/// Owned declarative selection. Rebinds to the subscribing session's permissions.
+/// Owned declarative selection. Rebinds to the subscriber's permissions.
 pub struct WatchPlan<T> {
     pub(super) raw: RecordPlan,
     entity: PhantomData<fn() -> T>,
@@ -100,7 +96,7 @@ pub enum WatchUpdate<T> {
 }
 
 type Revision = (RecordId, [u8; 32]);
-pub(super) struct Entry {
+pub(crate) struct Entry {
     token: Weak<()>,
     plan: RecordPlan,
     engine: u64,
@@ -110,6 +106,8 @@ pub(super) struct Entry {
     #[cfg(test)]
     scanned: usize,
 }
+/// The open pages of one session or vault.
+pub(crate) type Watches = RefCell<Vec<Entry>>;
 
 fn revisions(rows: &[RecordState]) -> Result<Vec<Revision>, Error> {
     // An older remote operation can change a field without advancing the row HLC.
@@ -123,35 +121,35 @@ fn revisions(rows: &[RecordState]) -> Result<Vec<Revision>, Error> {
         .collect()
 }
 
-impl Session<'_> {
-    fn register<T: CantusEntity>(
-        &mut self,
+impl DataAccess<'_> {
+    pub fn subscribe<T: CantusEntity>(
+        &self,
+        watches: &Watches,
         plan: WatchPlan<T>,
         access: &Access,
     ) -> Result<(WatchUpdate<T>, Watch<T>), Error> {
-        self.watches.retain(|w| w.token.strong_count() != 0);
-        if self.watches.len() >= MAX_WATCHES || !matches!(plan.raw.limit(), Some(1..=MAX_ROWS)) {
+        let mut watches = watches.borrow_mut();
+        watches.retain(|w| w.token.strong_count() != 0);
+        if watches.len() >= MAX_WATCHES || !matches!(plan.raw.limit(), Some(1..=MAX_ROWS)) {
             return Err(Error::WatchLimit);
         }
         let token = Rc::new(());
-        let schema = self.config.schema::<T>()?;
+        let schema = self.schemas.of::<T>()?;
         read_engine!(self, engine, {
-            let (states, scanned) =
-                plan.raw
-                    .execute_mapped(engine, &self.grant.key, schema, |r| {
-                        access.visible(r, schema)
-                    })?;
+            let (states, scanned) = plan
+                .raw
+                .execute_mapped(engine, self.key, schema, |r| access.visible(r, schema))?;
             let _ = scanned;
             let page = revisions(&states)?;
             let rows = states
                 .iter()
                 .map(|r| engine.hydrate_mapped(r, schema))
                 .collect::<Result<_, _>>()?;
-            self.watches.push(Entry {
+            watches.push(Entry {
                 token: Rc::downgrade(&token),
                 plan: plan.raw,
                 engine: engine.generation(),
-                policy: access.revision(),
+                policy: access.revision,
                 generation: 0,
                 page,
                 #[cfg(test)]
@@ -170,41 +168,33 @@ impl Session<'_> {
         })
     }
 
-    fn advance<T: CantusEntity>(
-        &mut self,
+    pub fn advance<T: CantusEntity>(
+        &self,
+        watches: &Watches,
         watch: &Watch<T>,
         access: &Access,
         force: bool,
     ) -> Result<Option<WatchUpdate<T>>, Error> {
         let token = watch.token.as_ref().ok_or(Error::InvalidWatch)?;
-        let entry = self
-            .watches
+        let mut watches = watches.borrow_mut();
+        let entry = watches
             .iter_mut()
             .find(|w| std::ptr::eq(w.token.as_ptr(), Rc::as_ptr(token)))
             .ok_or(Error::InvalidWatch)?;
-        let schema = self.config.schema::<T>()?;
+        let schema = self.schemas.of::<T>()?;
         if force {
-            match &self.records {
-                super::Records::Memory(e) => e
-                    .borrow_mut()
-                    .refresh_indexes(T::COLLECTION, &self.grant.key)?,
-                #[cfg(feature = "sqlite")]
-                super::Records::Sqlite(e) => e
-                    .borrow_mut()
-                    .refresh_indexes(T::COLLECTION, &self.grant.key)?,
-            }
+            write_engine!(self, engine, {
+                engine.refresh_indexes(T::COLLECTION, self.key)?;
+            });
         }
         read_engine!(self, engine, {
-            let reset = force || access.revision() != entry.policy;
+            let reset = force || access.revision != entry.policy;
             if !reset && entry.engine == engine.generation() {
                 return Ok(None);
             }
-            let (states, scanned) =
-                entry
-                    .plan
-                    .execute_mapped(engine, &self.grant.key, schema, |r| {
-                        access.visible(r, schema)
-                    })?;
+            let (states, scanned) = entry
+                .plan
+                .execute_mapped(engine, self.key, schema, |r| access.visible(r, schema))?;
             let _ = scanned;
             #[cfg(test)]
             {
@@ -250,45 +240,51 @@ impl Session<'_> {
             entry.page = next;
             entry.generation = to;
             entry.engine = engine.generation();
-            entry.policy = access.revision();
+            entry.policy = access.revision;
             Ok(Some(update))
         })
     }
 }
 
+/// Live pages for a type with `watches` and a method that checks access and says what is visible.
 macro_rules! watch_api {
-    ($ty:ident,$access:ident,$session:ident) => {
-        impl $ty<'_> {
+    ($ty:ty, $watches:ident, |$this:ident| $open:expr) => {
+        impl $ty {
             /// Capture a page and register at one engine generation. Limit 32
-            /// live handles per session, each with explicit `take(1..=256)`.
-            pub fn subscribe<T: CantusEntity>(
+            /// live handles per session or vault, each with explicit `take(1..=256)`.
+            pub fn subscribe<T: crate::CantusEntity>(
                 &mut self,
-                plan: WatchPlan<T>,
-            ) -> Result<(WatchUpdate<T>, Watch<T>), Error> {
-                let access = Access::$access(self)?;
-                self.$session().register(plan, &access)
+                plan: crate::WatchPlan<T>,
+            ) -> Result<(crate::WatchUpdate<T>, crate::Watch<T>), crate::Error> {
+                let $this = &*self;
+                let (data, access) = $open?;
+                data.subscribe($this.$watches(), plan, &access)
             }
             /// Check access even when clean. Poll errors are terminal. Clear
             /// the rendered page before reporting the error.
-            pub fn poll<T: CantusEntity>(
+            pub fn poll<T: crate::CantusEntity>(
                 &mut self,
-                watch: &mut Watch<T>,
-            ) -> Result<Option<WatchUpdate<T>>, Error> {
-                let result =
-                    Access::$access(self).and_then(|a| self.$session().advance(watch, &a, false));
-                if result.is_err() {
-                    watch.close();
-                }
-                result
+                watch: &mut crate::Watch<T>,
+            ) -> Result<Option<crate::WatchUpdate<T>>, crate::Error> {
+                self.step(watch, false)
             }
             /// Force a snapshot after an external write or dropped delta.
-            pub fn refresh<T: CantusEntity>(
+            pub fn refresh<T: crate::CantusEntity>(
                 &mut self,
-                watch: &mut Watch<T>,
-            ) -> Result<WatchUpdate<T>, Error> {
-                let result = Access::$access(self)
-                    .and_then(|a| self.$session().advance(watch, &a, true))
-                    .and_then(|v| v.ok_or(Error::InvalidWatch));
+                watch: &mut crate::Watch<T>,
+            ) -> Result<crate::WatchUpdate<T>, crate::Error> {
+                let update = self.step(watch, true)?;
+                update.ok_or(crate::Error::InvalidWatch)
+            }
+            fn step<T: crate::CantusEntity>(
+                &self,
+                watch: &mut crate::Watch<T>,
+                force: bool,
+            ) -> Result<Option<crate::WatchUpdate<T>>, crate::Error> {
+                let $this = self;
+                let result = $open.and_then(|(data, access)| {
+                    data.advance($this.$watches(), watch, &access, force)
+                });
                 if result.is_err() {
                     watch.close();
                 }
@@ -297,20 +293,7 @@ macro_rules! watch_api {
         }
     };
 }
-impl<'a> Session<'a> {
-    fn local_mut(&mut self) -> &mut Session<'a> {
-        self
-    }
-}
-watch_api!(Session, personal, local_mut);
-#[cfg(feature = "governance")]
-impl<'a> GovernedSession<'a> {
-    fn local_mut(&mut self) -> &mut Session<'a> {
-        &mut self.inner
-    }
-}
-#[cfg(feature = "governance")]
-watch_api!(GovernedSession, governed, local_mut);
+pub(crate) use watch_api;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "identity"))]
 mod tests;

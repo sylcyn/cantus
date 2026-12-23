@@ -1,6 +1,8 @@
 //! SQLite profiles with an external identity authority.
 use crate::{
-    Config, EntitySchema, Error, RecordId, config::Adapter, session::Records, sqlite::Staging,
+    Config, EntitySchema, Error, RecordId,
+    config::Adapter,
+    data::{Records, archive::Staging},
 };
 use cantus_cadence::{CadenceEngine, SqliteCadenceStore};
 use rusqlite::{Connection, OpenFlags, params};
@@ -65,7 +67,7 @@ impl std::fmt::Debug for Replica {
 impl Replica {
     /// Install a mapping before sign-in.
     pub fn register_schema(&mut self, schema: EntitySchema) -> Result<(), Error> {
-        self.config.register(schema)
+        self.config.schemas.register(schema)
     }
     pub(crate) fn path(&self) -> Result<&Path, Error> {
         match &self.config.adapter {
@@ -80,7 +82,8 @@ impl Replica {
         }
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let (scope, kind): (String, i64) = db.query_row(
-            "SELECT scope,version FROM cantus_local WHERE singleton=1",
+            "SELECT scope,version FROM cantus_local WHERE singleton=1
+ AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='cantus_vault')",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;

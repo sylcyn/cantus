@@ -1,6 +1,6 @@
 [package]
 name = "cantus"
-description = "Local application sessions over Clef and Cadence."
+description = "Local application sessions and account-free vaults over Clef and Cadence."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,7 +14,7 @@ cantus-keysig = { workspace = true, optional = true }
 cantus-score = { workspace = true, optional = true }
 cantus-tonic.workspace = true
 cantus-fermata.workspace = true
-cantus-clef.workspace = true
+cantus-clef = { workspace = true, optional = true }
 cantus-cadence.workspace = true
 rusqlite = { workspace = true, optional = true }
 
@@ -22,13 +22,23 @@ rusqlite = { workspace = true, optional = true }
 windows-sys = { version = "0.61", optional = true, features = ["Win32_Networking_WindowsWebServices", "Win32_UI_WindowsAndMessaging"] }
 
 [features]
-default = []
-passkeys = ["cantus-clef/webauthn"]
+default = ["identity"]
+# Accounts, sign-in and sessions.
+identity = ["dep:cantus-clef"]
+passkeys = ["identity", "cantus-clef/webauthn"]
 windows-passkeys = ["passkeys", "dep:windows-sys"]
-echo = ["sqlite", "dep:cantus-echo"]
-ipc = ["sqlite"]
-governance = ["dep:cantus-keysig", "dep:cantus-score"]
-sqlite = ["dep:rusqlite", "cantus-clef/sqlite", "cantus-cadence/sqlite"]
+echo = ["identity", "sqlite", "dep:cantus-echo"]
+ipc = ["identity", "sqlite"]
+governance = ["identity", "dep:cantus-keysig", "dep:cantus-score"]
+# Storage only. Pair it with `identity` or `vault`.
+sqlite = ["dep:rusqlite", "cantus-cadence/sqlite", "cantus-clef?/sqlite"]
+# Encrypted storage with no account. Needs a host key protector.
+vault = ["sqlite"]
+windows-protection = ["vault"]
+
+[[example]]
+name = "local_workspace"
+required-features = ["identity"]
 
 [dev-dependencies]
 p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }

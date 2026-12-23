@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Cantus, Credentials, DeviceId, cantus_entity};
+use crate::{Cantus, Credentials, DeviceId, Session, cantus_entity};
 
 #[derive(Debug, PartialEq, Eq)]
 struct Row {
@@ -56,7 +56,8 @@ fn refresh_measurements() -> Result<(), Error> {
             }
         }
         times.sort_unstable();
-        let state = &s.watches[0];
+        let watches = s.watches.borrow();
+        let state = &watches[0];
         assert_eq!(state.scanned, count as usize);
         println!(
             "rows={count} scanned={} p50_us={} p95_us={} retained_revision_bytes={} entry_bytes={} handle_bytes={}",
@@ -346,9 +347,9 @@ fn write_memory<R>(
     f: impl FnOnce(&mut CadenceEngine<MemoryCadenceStore>) -> R,
 ) -> R {
     match &s.records {
-        super::super::Records::Memory(e) => f(&mut e.borrow_mut()),
+        crate::data::Records::Memory(e) => f(&mut e.borrow_mut()),
         #[cfg(feature = "sqlite")]
-        super::super::Records::Sqlite(_) => unreachable!(),
+        crate::data::Records::Sqlite(_) => unreachable!(),
     }
 }
 

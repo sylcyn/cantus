@@ -3,7 +3,7 @@ impl<'a> GovernedSession<'a> {
     /// Missing and hidden records have identical public results.
     pub fn find<T: CantusEntity>(&self, id: RecordId) -> Result<Option<T>, Error> {
         let result = self.policy().and_then(|policy| {
-            let schema = self.inner.config.schema::<T>()?;
+            let schema = self.inner.config.schemas.of::<T>()?;
             with_engine!(self, e, {
                 let engine = e.borrow();
                 let row = engine.get_record(id, &self.inner.grant.key)?;
@@ -25,9 +25,7 @@ impl<'a> GovernedSession<'a> {
 
     /// A fresh read plan. Permissions are evaluated when executed.
     pub fn query<T: CantusEntity>(&self) -> GovernedQuery<'_, 'a, T> {
-        let mut query = self.inner.query::<T>();
-        query.governed = Some(self);
-        query
+        crate::Query::new(crate::data::typed::Origin::Governed(self))
     }
 }
 

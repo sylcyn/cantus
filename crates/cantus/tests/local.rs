@@ -1,4 +1,5 @@
 //! Local profile public contract tests.
+#![cfg(feature = "identity")]
 use cantus::{
     Cantus, Config, ConflictPolicy, Credentials, DeviceId, Error, FieldValue, MemoryStore,
     RecordId, RecoveryKit, Storage,

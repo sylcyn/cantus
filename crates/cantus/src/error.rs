@@ -1,4 +1,5 @@
 use cantus_cadence::CadenceError;
+#[cfg(feature = "identity")]
 use cantus_clef::ClefError;
 use cantus_fermata::FermataError;
 use std::fmt;
@@ -48,7 +49,7 @@ pub enum Error {
     Denied,
     /// Missing, incompatible or expired policy.
     PolicyUnavailable,
-    /// Record or policy changed.
+    /// The record, policy or vault protection changed meanwhile.
     StaleRevision,
     /// Unsupported governed operation.
     UnsupportedOperation,
@@ -59,6 +60,9 @@ pub enum Error {
     /// Invalid governance configuration.
     InvalidGovernance,
 
+    /// The host could not protect or release the vault key. If this lasts, recover with the vault
+    /// kit.
+    ProtectorUnavailable,
     /// Invalid namespace, workspace or device.
     InvalidScope,
     /// Expected a persisted workspace.
@@ -83,6 +87,7 @@ pub enum Error {
     InvalidField,
     /// The host clock cannot provide a valid timestamp.
     Clock,
+    #[cfg(feature = "identity")]
     /// Identity provisioning or verification failed.
     Identity(ClefError),
     /// A local record operation failed.
@@ -122,12 +127,13 @@ impl fmt::Display for Error {
             Self::WatchLimit => "watch requires a bounded page and an available subscription slot",
             Self::Denied => "permission denied",
             Self::PolicyUnavailable => "missing, incompatible or expired policy",
-            Self::StaleRevision => "record or policy changed",
+            Self::StaleRevision => "the record, policy or vault protection changed meanwhile",
             Self::UnsupportedOperation => "operation unavailable for this session",
             Self::AuditUnavailable => "audit destination unavailable",
             Self::OutboxFull => "audit queue full",
             Self::InvalidGovernance => "invalid governance configuration",
 
+            Self::ProtectorUnavailable => "the vault key could not be protected or released here",
             Self::InvalidScope => "invalid workspace scope",
             Self::MissingStore => "workspace does not exist",
             Self::NotFound => "record not found",
@@ -140,8 +146,11 @@ impl fmt::Display for Error {
             Self::Expired => "session expired",
             Self::InvalidField => "invalid field name",
             Self::Clock => "invalid clock",
+            #[cfg(feature = "identity")]
             Self::Identity(ClefError::PasswordPolicyViolation(_)) => "password is too weak",
+            #[cfg(feature = "identity")]
             Self::Identity(ClefError::PasskeyInvalid) => "passkey response refused",
+            #[cfg(feature = "identity")]
             Self::Identity(_) => "identity operation failed",
             Self::Data(_) => "record operation failed",
             Self::Protection(_) => "key operation failed",
@@ -156,6 +165,7 @@ impl std::error::Error for Error {
         match self {
             Self::Schema(e) => Some(e),
             Self::NeedsLogin(e) | Self::NeedsBinding(e) => Some(e),
+            #[cfg(feature = "identity")]
             Self::Identity(e) => Some(e),
             Self::Data(e) => Some(e),
             Self::Protection(e) => Some(e),
@@ -176,6 +186,7 @@ macro_rules! from_error {
     };
 }
 from_error!(crate::SchemaError, Schema);
+#[cfg(feature = "identity")]
 from_error!(ClefError, Identity);
 impl From<CadenceError> for Error {
     fn from(value: CadenceError) -> Self {

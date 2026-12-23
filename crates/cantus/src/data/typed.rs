@@ -1,5 +1,5 @@
 use super::watch::{Access, WatchPlan};
-use super::{Records, Session, resolve};
+use super::{DataAccess, resolve};
 use crate::{CantusEntity, Error, FieldValue, IntoFieldValue, RecordId};
 use cantus_cadence::{CadenceEngine, CadenceStore, RecordFilter};
 use std::marker::PhantomData;
@@ -35,15 +35,12 @@ enum Change<'a, T> {
     Shred,
 }
 
-impl<'a> Session<'a> {
-    /// Find an active entity in its mapped collection.
+impl DataAccess<'_> {
     pub fn find<T: CantusEntity>(&self, id: RecordId) -> Result<Option<T>, Error> {
-        self.now()?;
-        let key = &self.grant.key;
-        let schema = self.config.schema::<T>()?;
+        let schema = self.schemas.of::<T>()?;
         read_engine!(self, engine, {
             engine
-                .get_record(id, key)?
+                .get_record(id, self.key)?
                 .filter(|r| r.collection == T::COLLECTION && r.matches_filter(RecordFilter::Active))
                 .map(|r| engine.hydrate_mapped(&r, schema))
                 .transpose()
@@ -51,43 +48,19 @@ impl<'a> Session<'a> {
         })
     }
 
-    /// Start an active-only query. Expiry is checked at execution.
-    pub fn query<T: CantusEntity>(&self) -> Query<'_, 'a, T> {
-        Query {
-            session: self,
-            #[cfg(feature = "governance")]
-            governed: None,
-            skip: 0,
-            take: None,
-            filter: RecordFilter::Active,
-            predicates: Vec::new(),
-            sorts: Vec::new(),
-            entity: PhantomData,
-        }
-    }
-
-    /// Insert or diff an active entity against its latest load or save in this engine.
-    /// Keep one editable copy per ID. Load existing records before editing.
-    pub fn save<T: CantusEntity>(&mut self, entity: &T) -> Result<CommitReceipt, Error> {
+    pub fn save<T: CantusEntity>(&self, entity: &T) -> Result<CommitReceipt, Error> {
         self.commit(entity.record_id(), &Change::Save(entity))
     }
 
-    /// Move an active entity to the trash.
-    pub fn soft_delete<T: CantusEntity>(&mut self, id: RecordId) -> Result<CommitReceipt, Error> {
+    pub fn soft_delete<T: CantusEntity>(&self, id: RecordId) -> Result<CommitReceipt, Error> {
         self.commit::<T>(id, &Change::Trash)
     }
 
-    /// Return a trashed entity to the active collection.
-    pub fn restore<T: CantusEntity>(&mut self, id: RecordId) -> Result<CommitReceipt, Error> {
+    pub fn restore<T: CantusEntity>(&self, id: RecordId) -> Result<CommitReceipt, Error> {
         self.commit::<T>(id, &Change::Restore)
     }
 
-    /// Permanently delete a trashed entity. This cannot be undone.
-    ///
-    /// Active entities return [`Error::NotFound`], so trash first. Late edits from other
-    /// devices are dropped and the next sync asks the relay to purge its copies. Archives
-    /// made earlier keep theirs.
-    pub fn shred<T: CantusEntity>(&mut self, id: RecordId) -> Result<CommitReceipt, Error> {
+    pub fn shred<T: CantusEntity>(&self, id: RecordId) -> Result<CommitReceipt, Error> {
         self.commit::<T>(id, &Change::Shred)
     }
 
@@ -96,25 +69,18 @@ impl<'a> Session<'a> {
         id: RecordId,
         change: &Change<'_, T>,
     ) -> Result<CommitReceipt, Error> {
-        let now = self.now()?;
-        match &self.records {
-            Records::Memory(engine) => self.apply(&mut engine.borrow_mut(), now, id, change),
-            #[cfg(feature = "sqlite")]
-            Records::Sqlite(engine) => self.apply(&mut engine.borrow_mut(), now, id, change),
-        }
+        write_engine!(self, engine, self.apply(engine, id, change))
     }
 
     fn apply<T: CantusEntity, S: CadenceStore>(
         &self,
         engine: &mut CadenceEngine<S>,
-        now: u64,
         id: RecordId,
         change: &Change<'_, T>,
     ) -> Result<CommitReceipt, Error> {
-        let schema = self.config.schema::<T>()?;
-        let key = &self.grant.key;
+        let schema = self.schemas.of::<T>()?;
         // Lifecycle operations must never create a placeholder or cross collections.
-        match engine.get_record(id, key)? {
+        match engine.get_record(id, self.key)? {
             Some(row)
                 if row.collection == T::COLLECTION
                     && !row.is_shredded()
@@ -123,7 +89,7 @@ impl<'a> Session<'a> {
             _ => return Err(Error::NotFound),
         }
         let transaction_id = cantus_fermata::random_array()?;
-        let mut work = engine.begin_unit_of_work(key, now);
+        let mut work = engine.begin_unit_of_work(self.key, self.now);
         match change {
             Change::Save(entity) => {
                 let mut writer = cantus_cadence::EntityWriter::new();
@@ -154,12 +120,37 @@ impl<'a> Session<'a> {
     }
 }
 
-/// A typed query scoped to one live session.
+/// The live handle a query belongs to. It checks access again when the query runs.
+#[derive(Clone, Copy)]
+pub(crate) enum Origin<'s, 'a> {
+    #[cfg(feature = "identity")]
+    Session(&'s crate::Session<'a>),
+    #[cfg(feature = "governance")]
+    Governed(&'s crate::GovernedSession<'a>),
+    #[cfg(feature = "vault")]
+    Vault(&'s crate::Vault, PhantomData<&'a ()>),
+}
+impl<'s> Origin<'s, '_> {
+    #[cfg(feature = "vault")]
+    pub const fn vault(vault: &'s crate::Vault) -> Self {
+        Self::Vault(vault, PhantomData)
+    }
+    fn open(self) -> Result<(DataAccess<'s>, Access), Error> {
+        match self {
+            #[cfg(feature = "identity")]
+            Self::Session(session) => Ok((session.data()?, Access::ALL)),
+            #[cfg(feature = "governance")]
+            Self::Governed(session) => session.data(),
+            #[cfg(feature = "vault")]
+            Self::Vault(vault, _) => Ok((vault.data()?, Access::ALL)),
+        }
+    }
+}
+
+/// A typed query scoped to one live session or vault.
 #[must_use]
 pub struct Query<'s, 'a, T> {
-    session: &'s Session<'a>,
-    #[cfg(feature = "governance")]
-    pub(super) governed: Option<&'s super::governed::GovernedSession<'a>>,
+    origin: Origin<'s, 'a>,
     skip: usize,
     take: Option<usize>,
     filter: RecordFilter,
@@ -168,7 +159,19 @@ pub struct Query<'s, 'a, T> {
     entity: PhantomData<T>,
 }
 
-impl<T: CantusEntity> Query<'_, '_, T> {
+impl<'s, 'a, T: CantusEntity> Query<'s, 'a, T> {
+    pub(crate) const fn new(origin: Origin<'s, 'a>) -> Self {
+        Self {
+            origin,
+            skip: 0,
+            take: None,
+            filter: RecordFilter::Active,
+            predicates: Vec::new(),
+            sorts: Vec::new(),
+            entity: PhantomData,
+        }
+    }
+
     /// Require equality on a stored field. All conditions must match.
     pub fn where_eq(mut self, field: &str, value: impl IntoFieldValue) -> Self {
         self.predicates
@@ -199,24 +202,17 @@ impl<T: CantusEntity> Query<'_, '_, T> {
         self
     }
 
-    fn access(&self) -> Result<Access, Error> {
-        #[cfg(feature = "governance")]
-        if let Some(g) = self.governed {
-            return Access::governed(g);
-        }
-        Access::personal(self.session)
-    }
     /// Compile a key-free plan. Subscription requires an explicit limit.
     pub fn into_watch_plan(self) -> Result<WatchPlan<T>, Error> {
-        self.access()?;
-        self.compile()
+        let (data, _) = self.origin.open()?;
+        self.compile(&data)
     }
 
-    fn compile(self) -> Result<WatchPlan<T>, Error> {
-        let schema = self.session.config.schema::<T>()?;
-        read_engine!(self.session, engine, {
+    fn compile(self, data: &DataAccess<'_>) -> Result<WatchPlan<T>, Error> {
+        let schema = data.schemas.of::<T>()?;
+        read_engine!(data, engine, {
             let mut q = engine
-                .query(T::COLLECTION, &self.session.grant.key)
+                .query(T::COLLECTION, data.key)
                 .with_filter(self.filter)
                 .skip(self.skip);
             if let Some(take) = self.take {
@@ -250,19 +246,15 @@ impl<T: CantusEntity> Query<'_, '_, T> {
         self.run(true).map(|(_, rows)| rows)
     }
     fn run(self, hydrate: bool) -> Result<(usize, Vec<T>), Error> {
-        let session = self.session;
-        #[cfg(feature = "governance")]
-        let governed = self.governed;
+        let origin = self.origin;
         let result = (|| {
-            let access = self.access()?;
-            let plan = self.compile()?;
-            let schema = session.config.schema::<T>()?;
-            read_engine!(session, engine, {
-                let (rows, _) =
-                    plan.raw
-                        .execute_mapped(engine, &session.grant.key, schema, |row| {
-                            access.visible(row, schema)
-                        })?;
+            let (data, access) = origin.open()?;
+            let plan = self.compile(&data)?;
+            let schema = data.schemas.of::<T>()?;
+            read_engine!(data, engine, {
+                let (rows, _) = plan
+                    .raw
+                    .execute_mapped(engine, data.key, schema, |row| access.visible(row, schema))?;
                 let count = rows.len();
                 let items = if hydrate {
                     rows.iter()
@@ -276,9 +268,9 @@ impl<T: CantusEntity> Query<'_, '_, T> {
         })();
         #[cfg(feature = "governance")]
         if result.is_err()
-            && let Some(g) = governed
+            && let Origin::Governed(session) = origin
         {
-            g.attempt("query.failed");
+            session.attempt("query.failed");
         }
         result
     }
