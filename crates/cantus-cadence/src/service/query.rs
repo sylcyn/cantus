@@ -2,6 +2,7 @@
 //! facades (`TypedCollection`, `TypedCollectionMut`), and device-local $O(1)$ equality indexes
 //! (`LocalFieldIndex`).
 
+use super::watch::RecordPlan;
 use core::cmp::Ordering;
 use core::marker::PhantomData;
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,6 +17,7 @@ use crate::ports::store::CadenceStore;
 use crate::service::engine::CadenceEngine;
 use crate::service::search::{SearchHit, SearchMode};
 use crate::service::unit_of_work::SaveSummary;
+use crate::{EntityReader, EntitySchema};
 
 /// Sort ordering for fluent query clauses (`order_by_asc` / `order_by_desc`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -118,6 +120,21 @@ pub(crate) struct LocalFieldIndex {
 }
 
 impl LocalFieldIndex {
+    pub(crate) fn contains_collection(&self, collection: &str) -> bool {
+        self.indexes.keys().any(|(col, _)| col == collection)
+    }
+
+    pub(crate) fn clear_collection(&mut self, collection: &str) {
+        for ((col, _), values) in &mut self.indexes {
+            if col == collection {
+                values.clear();
+            }
+        }
+        // Each record belongs to exactly one collection.
+        self.reverse
+            .retain(|_, entries| entries.first().is_some_and(|(col, _, _)| col != collection));
+    }
+
     pub(crate) fn register_field(&mut self, collection: &str, field: &str) {
         self.indexes
             .entry((collection.to_owned(), field.to_owned()))
@@ -186,7 +203,8 @@ impl LocalFieldIndex {
     }
 }
 
-enum FieldPredicate {
+#[derive(Clone)]
+pub(super) enum FieldPredicate {
     Eq(String, FieldValue),
     Ne(String, FieldValue),
     Gt(String, FieldValue),
@@ -205,7 +223,27 @@ enum FieldPredicate {
 }
 
 impl FieldPredicate {
-    fn matches(&self, rec: &RecordState) -> bool {
+    pub(super) fn field(&self) -> &str {
+        match self {
+            Self::Eq(f, _)
+            | Self::Ne(f, _)
+            | Self::Gt(f, _)
+            | Self::Gte(f, _)
+            | Self::Lt(f, _)
+            | Self::Lte(f, _)
+            | Self::Between(f, _, _)
+            | Self::Contains(f, _)
+            | Self::ContainsCi(f, _)
+            | Self::StartsWith(f, _)
+            | Self::EndsWith(f, _)
+            | Self::IsNull(f)
+            | Self::IsNotNull(f)
+            | Self::In(f, _)
+            | Self::NotIn(f, _) => f,
+        }
+    }
+
+    fn matches(&self, rec: &EntityReader<'_>) -> bool {
         match self {
             Self::Eq(f, target) => field_comparable(rec, f) == ComparableValue::from_field(target),
             Self::Ne(f, target) => field_comparable(rec, f) != ComparableValue::from_field(target),
@@ -218,7 +256,7 @@ impl FieldPredicate {
                 actual >= ComparableValue::from_field(low)
                     && actual <= ComparableValue::from_field(high)
             }
-            Self::Contains(f, sub) => match rec.fields.get(f).map(|c| &c.value) {
+            Self::Contains(f, sub) => match rec.value(f) {
                 Some(FieldValue::Text(s)) => s.contains(sub.as_str()),
                 Some(FieldValue::CollaborativeText(crdt)) => {
                     crdt.render_string().contains(sub.as_str())
@@ -226,7 +264,7 @@ impl FieldPredicate {
                 Some(FieldValue::TextList(items)) => items.iter().any(|s| s.contains(sub.as_str())),
                 _ => false,
             },
-            Self::ContainsCi(f, sub_lower) => match rec.fields.get(f).map(|c| &c.value) {
+            Self::ContainsCi(f, sub_lower) => match rec.value(f) {
                 Some(FieldValue::Text(s)) => s.to_lowercase().contains(sub_lower.as_str()),
                 Some(FieldValue::CollaborativeText(crdt)) => crdt
                     .render_string()
@@ -243,14 +281,8 @@ impl FieldPredicate {
             Self::EndsWith(f, suffix) => {
                 field_text(rec, f).is_some_and(|s| s.ends_with(suffix.as_str()))
             }
-            Self::IsNull(f) => matches!(
-                rec.fields.get(f).map(|c| &c.value),
-                None | Some(FieldValue::Null)
-            ),
-            Self::IsNotNull(f) => !matches!(
-                rec.fields.get(f).map(|c| &c.value),
-                None | Some(FieldValue::Null)
-            ),
+            Self::IsNull(f) => matches!(rec.value(f), None | Some(FieldValue::Null)),
+            Self::IsNotNull(f) => !matches!(rec.value(f), None | Some(FieldValue::Null)),
             Self::In(f, targets) => {
                 let actual = field_comparable(rec, f);
                 targets
@@ -267,21 +299,21 @@ impl FieldPredicate {
     }
 }
 
-fn field_comparable(rec: &RecordState, field: &str) -> ComparableValue {
-    rec.fields.get(field).map_or(ComparableValue::Null, |cell| {
-        ComparableValue::from_field(&cell.value)
-    })
+fn field_comparable(rec: &EntityReader<'_>, field: &str) -> ComparableValue {
+    rec.value(field)
+        .map_or(ComparableValue::Null, ComparableValue::from_field)
 }
 
-fn field_text(rec: &RecordState, field: &str) -> Option<String> {
-    match &rec.fields.get(field)?.value {
+fn field_text(rec: &EntityReader<'_>, field: &str) -> Option<String> {
+    match rec.value(field)? {
         FieldValue::Text(s) => Some(s.clone()),
         FieldValue::CollaborativeText(crdt) => Some(crdt.render_string()),
         _ => None,
     }
 }
 
-enum SortKey {
+#[derive(Clone)]
+pub(super) enum SortKey {
     Field(String, SortDirection),
     UpdatedAt(SortDirection),
 }
@@ -568,7 +600,43 @@ impl<'a, S: CadenceStore> RecordQuery<'a, S> {
         self
     }
 
-    fn load_candidates(&self) -> Result<Vec<RecordState>, CadenceError> {
+    /// Detach predicates, ordering and window without retaining an engine or key.
+    pub fn into_watch_plan(self) -> Result<RecordPlan, CadenceError> {
+        if !self.custom_predicates.is_empty() {
+            return Err(CadenceError::UnsupportedWatchPredicate);
+        }
+        Ok(RecordPlan {
+            collection: self.collection,
+            filter: self.filter,
+            predicates: self.predicates,
+            sorts: self.sorts,
+            skip: self.skip,
+            take: self.take,
+        })
+    }
+
+    pub(super) fn bind(
+        engine: &'a CadenceEngine<S>,
+        epoch_key: &'a EpochKey,
+        plan: &RecordPlan,
+    ) -> Self {
+        Self {
+            engine,
+            epoch_key,
+            collection: plan.collection.clone(),
+            filter: plan.filter,
+            predicates: plan.predicates.clone(),
+            custom_predicates: vec![],
+            sorts: plan.sorts.clone(),
+            skip: plan.skip,
+            take: plan.take,
+        }
+    }
+
+    fn load_candidates(
+        &self,
+        schema: Option<&EntitySchema>,
+    ) -> Result<Vec<RecordState>, CadenceError> {
         // Fast path: when querying active records in a named collection with an indexed `where_eq`,
         // intersect all indexed candidate ID sets and decrypt ONLY those matching rows!
         if self.filter == RecordFilter::Active
@@ -576,10 +644,21 @@ impl<'a, S: CadenceStore> RecordQuery<'a, S> {
         {
             let mut intersected: Option<BTreeSet<RecordId>> = None;
             for pred in &self.predicates {
-                if let FieldPredicate::Eq(field, val) = pred
-                    && let Some(ids) = self.engine.lookup_indexed_eq(col, field, val)
-                {
-                    let next: BTreeSet<RecordId> = ids.into_iter().collect();
+                if let FieldPredicate::Eq(field, val) = pred {
+                    let stored = schema.map_or(field.as_str(), |s| s.stored(field));
+                    let Some(ids) = self.engine.lookup_indexed_eq(col, stored, val) else {
+                        continue;
+                    };
+                    let mut next: BTreeSet<RecordId> = ids.into_iter().collect();
+                    // Physical indexes bucket missing cells with null. Include
+                    // those candidates and recheck them through the reader.
+                    if schema.and_then(|s| s.fallback(field)) == Some(val)
+                        && let Some(absent) =
+                            self.engine
+                                .lookup_indexed_eq(col, stored, &FieldValue::Null)
+                    {
+                        next.extend(absent);
+                    }
                     intersected = Some(match intersected {
                         Some(prev) => prev.intersection(&next).copied().collect(),
                         None => next,
@@ -606,24 +685,37 @@ impl<'a, S: CadenceStore> RecordQuery<'a, S> {
     /// Executes the query and returns all matching [`RecordState`]s after filtering, sorting,
     /// `skip`, and `take`.
     pub fn to_vec(self) -> Result<Vec<RecordState>, CadenceError> {
-        let mut results: Vec<RecordState> = self
-            .load_candidates()?
+        Ok(self.execute(None, |_| true)?.0)
+    }
+
+    pub(super) fn execute(
+        self,
+        schema: Option<&EntitySchema>,
+        visible: impl Fn(&RecordState) -> bool,
+    ) -> Result<(Vec<RecordState>, usize), CadenceError> {
+        let candidates = self.load_candidates(schema)?;
+        let scanned = candidates.len();
+        let mut results: Vec<RecordState> = candidates
             .into_iter()
             .filter(|rec| {
-                self.predicates.iter().all(|p| p.matches(rec))
+                self.predicates
+                    .iter()
+                    .all(|p| p.matches(&EntityReader::mapped(rec, schema)))
                     && self.custom_predicates.iter().all(|f| f(rec))
+                    && visible(rec)
             })
             .collect();
 
-        if !self.sorts.is_empty() {
-            results.sort_by(|a, b| compare_records(a, b, &self.sorts));
-        }
+        results.sort_by(|a, b| compare_records(a, b, &self.sorts, schema));
 
         let iter = results.into_iter().skip(self.skip);
-        Ok(match self.take {
-            Some(limit) => iter.take(limit).collect(),
-            None => iter.collect(),
-        })
+        Ok((
+            match self.take {
+                Some(limit) => iter.take(limit).collect(),
+                None => iter.collect(),
+            },
+            scanned,
+        ))
     }
 
     /// Returns the first matching record, or `Ok(None)` if empty (mirrors EF `FirstOrDefault`).
@@ -644,10 +736,12 @@ impl<'a, S: CadenceStore> RecordQuery<'a, S> {
     /// Returns the number of matching records (after predicates, ignoring `skip`/`take`).
     pub fn count(self) -> Result<usize, CadenceError> {
         Ok(self
-            .load_candidates()?
+            .load_candidates(None)?
             .into_iter()
             .filter(|rec| {
-                self.predicates.iter().all(|p| p.matches(rec))
+                self.predicates
+                    .iter()
+                    .all(|p| p.matches(&EntityReader::new(rec)))
                     && self.custom_predicates.iter().all(|f| f(rec))
             })
             .count())
@@ -740,11 +834,17 @@ impl<'a, S: CadenceStore> RecordQuery<'a, S> {
     }
 }
 
-fn compare_records(a: &RecordState, b: &RecordState, sorts: &[SortKey]) -> Ordering {
+fn compare_records(
+    a: &RecordState,
+    b: &RecordState,
+    sorts: &[SortKey],
+    schema: Option<&EntitySchema>,
+) -> Ordering {
     for key in sorts {
         let ord = match key {
             SortKey::Field(f, dir) => {
-                let c = field_comparable(a, f).cmp(&field_comparable(b, f));
+                let c = field_comparable(&EntityReader::mapped(a, schema), f)
+                    .cmp(&field_comparable(&EntityReader::mapped(b, schema), f));
                 if *dir == SortDirection::Desc {
                     c.reverse()
                 } else {
@@ -925,6 +1025,14 @@ impl<'a, S: CadenceStore, T: CantusEntity> TypedQuery<'a, S, T> {
     ) -> Self {
         self.inner = self.inner.where_not_in(field, values);
         self
+    }
+
+    /// Detach a typed declarative query. Arbitrary Rust closures cannot be replayed.
+    pub fn into_watch_plan(self) -> Result<RecordPlan, CadenceError> {
+        if !self.entity_predicates.is_empty() {
+            return Err(CadenceError::UnsupportedWatchPredicate);
+        }
+        self.inner.into_watch_plan()
     }
 
     /// Attaches a strongly-typed Rust predicate over the hydrated entity `&T`.

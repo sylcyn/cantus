@@ -1,6 +1,7 @@
 //! Batched atomic `UnitOfWork` with dirty-field diffing,
 //! single-transaction persistence, index maintenance, and post-commit change notifications.
 
+use crate::outbox::{AtomicOutboxStore, Batch, Intent, Revisions};
 use std::collections::BTreeMap;
 
 use cantus_fermata::{EpochKey, PaddingProfile};
@@ -96,9 +97,19 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
     pub fn save<T: CantusEntity>(&mut self, entity: &T) -> &mut Self {
         let mut writer = EntityWriter::new();
         entity.write_fields(&mut writer);
+        self.save_mapped(entity.record_id(), T::COLLECTION, writer)
+    }
+
+    /// Queue the output of a typed mapping captured before this unit of work.
+    pub fn save_mapped(
+        &mut self,
+        record_id: RecordId,
+        collection: &str,
+        writer: EntityWriter,
+    ) -> &mut Self {
         self.pending.push(PendingMutation::SaveFields {
-            record_id: entity.record_id(),
-            collection: T::COLLECTION.to_owned(),
+            record_id,
+            collection: collection.to_owned(),
             writes: writer.into_writes(),
             from_entity: true,
         });
@@ -186,17 +197,46 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
             return Ok(SaveSummary::default());
         }
         let mutations = core::mem::take(&mut self.pending);
-        let result = self.commit_mutations(&mutations);
+        let result = self.commit_mutations(&mutations, |store, batch, _| {
+            if batch.operations.is_empty() && batch.snapshots.is_empty() {
+                return Ok(());
+            }
+            store.commit_batch(batch.purges, batch.operations, batch.snapshots)
+        });
         if result.is_err() {
             self.pending = mutations;
         }
         result
     }
 
-    fn commit_mutations(
+    /// Consume a prepared unit, validate its final states and atomically enqueue
+    /// encrypted intents. The callback also sees successful no-ops (empty changes).
+    pub fn save_atomic<E: From<CadenceError>>(
+        mut self,
+        expected: &Revisions,
+        capacity: usize,
+        validate: impl FnOnce(&[(&RecordState, &[String])]) -> Result<Vec<Intent>, E>,
+    ) -> Result<SaveSummary, E>
+    where
+        S: AtomicOutboxStore,
+    {
+        let mutations = core::mem::take(&mut self.pending);
+        self.commit_mutations(&mutations, |store, batch, staged| {
+            let changes: Vec<_> = staged
+                .values()
+                .map(|r| (&r.state, r.changed_fields.as_slice()))
+                .collect();
+            let intents = validate(&changes)?;
+            store.commit_with_intents(batch, expected, &intents, capacity)?;
+            Ok(())
+        })
+    }
+
+    fn commit_mutations<E: From<CadenceError>>(
         &mut self,
         mutations: &[PendingMutation],
-    ) -> Result<SaveSummary, CadenceError> {
+        commit: impl FnOnce(&S, Batch<'_>, &BTreeMap<RecordId, StagedRecord>) -> Result<(), E>,
+    ) -> Result<SaveSummary, E> {
         let mut staged: BTreeMap<RecordId, StagedRecord> = BTreeMap::new();
         let mut envelopes: Vec<EncryptedOpEnvelope> = Vec::new();
         let mut purges: Vec<RecordId> = Vec::new();
@@ -212,10 +252,6 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
             )?;
         }
 
-        if envelopes.is_empty() && staged.is_empty() {
-            return Ok(SaveSummary::default());
-        }
-
         let mut snapshots = Vec::with_capacity(staged.len());
         for rec in staged.values() {
             let row = encode_snapshot_row(&rec.state, self.epoch_key)?;
@@ -225,9 +261,15 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
             snapshots.push(row);
         }
 
-        self.engine
-            .store()
-            .commit_batch(&purges, &envelopes, &snapshots)?;
+        commit(
+            self.engine.store(),
+            Batch {
+                purges: &purges,
+                operations: &envelopes,
+                snapshots: &snapshots,
+            },
+            &staged,
+        )?;
         // Nothing fallible may run past this point: `commit_batch` has durably committed (and
         // already deleted quarantined envelopes for shredded records in the same transaction), so
         // an `Err` here would restore `pending` and make a retry emit duplicate ops.
@@ -384,8 +426,8 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
         staged: &mut BTreeMap<RecordId, StagedRecord>,
         envelopes: &mut Vec<EncryptedOpEnvelope>,
     ) -> Result<(), CadenceError> {
-        let existing_opt = self.load_staged_or_store(staged, record_id)?;
-        if existing_opt.as_ref().is_some_and(RecordState::is_shredded) {
+        let mut state_opt = self.load_staged_or_store(staged, record_id)?;
+        if state_opt.as_ref().is_some_and(RecordState::is_shredded) {
             return Err(CadenceError::RecordShredded);
         }
         let (baseline, baseline_evicted) =
@@ -395,7 +437,6 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
             updates.entry(record_id).or_insert_with(|| baseline.clone());
         }
 
-        let mut state_opt = existing_opt;
         let mut last_hlc: Option<Hlc> = None;
         let mut changed_fields: Vec<String> = Vec::new();
 
@@ -414,6 +455,8 @@ impl<'a, S: CadenceStore> UnitOfWork<'a, S> {
                     // (possibly merged from another device since) stays.
                     let caller_changed = baseline.get(field) != Some(value);
                     let value = match existing_cell {
+                        // A virtual default is part of the loaded baseline only.
+                        None if !caller_changed && state_opt.is_some() => continue,
                         Some(cell) if !caller_changed && cell.policy == *policy => continue,
                         Some(cell) if !caller_changed => cell.value.clone(),
                         Some(cell) if cell.value == *value && cell.policy == *policy => continue,

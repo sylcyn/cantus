@@ -184,7 +184,7 @@ pub enum IpcTokenScope {
 
 /// Local endpoint descriptor persisted for sibling OS processes on the same workstation.
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LocalIpcDescriptor {
     /// Platform-native endpoint string (`127.0.0.1:<port>` on Windows; Unix socket path on Unix).
     pub endpoint: String,
@@ -194,6 +194,18 @@ pub struct LocalIpcDescriptor {
     pub session_token: [u8; 32],
     /// Privilege scope bound to `session_token` (`Controller` vs single `App(app_id)`).
     pub scope: IpcTokenScope,
+}
+
+// The session token is a bearer credential, so it must never reach a log line.
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Debug for LocalIpcDescriptor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalIpcDescriptor")
+            .field("endpoint", &self.endpoint)
+            .field("server_verifying_key", &self.server_verifying_key)
+            .field("scope", &self.scope)
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

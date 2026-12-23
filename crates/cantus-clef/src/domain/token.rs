@@ -122,7 +122,9 @@ impl IdentityClaims {
 }
 
 /// Signed, stateless, offline-verifiable authentication token issued by `Clef`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Whoever holds the signature can present the token, so `Debug` leaves it out.
+#[derive(Clone, PartialEq, Eq)]
 pub struct IdentityToken {
     /// Verified identity and group claims.
     pub claims: IdentityClaims,
@@ -130,6 +132,15 @@ pub struct IdentityToken {
     pub issuer_key_id: KeyId,
     /// `Ed25519` signature over the canonical claim bytes.
     pub signature: [u8; 64],
+}
+
+impl std::fmt::Debug for IdentityToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IdentityToken")
+            .field("claims", &self.claims)
+            .field("issuer_key_id", &self.issuer_key_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl IdentityToken {
@@ -268,6 +279,8 @@ mod tests {
         };
 
         let token = IdentityToken::sign(claims, &authority)?;
+        let shown = format!("{token:?}");
+        assert!(!shown.contains("signature") && !shown.contains(&format!("{:?}", token.signature)));
         let wire = token.to_bytes()?;
         let decoded = IdentityToken::from_bytes(&wire)?;
 

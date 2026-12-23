@@ -1,0 +1,156 @@
+use cantus_cadence::CadenceError;
+use cantus_clef::ClefError;
+use cantus_fermata::FermataError;
+use std::fmt;
+
+/// Failure at a local application boundary.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// Transport failed. Reconnect without changing the trusted identity.
+    RelayUnavailable,
+    /// The pinned channel could not be verified. Check the endpoint and pin out of band.
+    RelayIdentity,
+    /// Relay request rejected or incompatible. Check configuration before retrying.
+    Relay,
+    /// Encrypted archive exceeds the facade byte limit.
+    ArchiveTooLarge,
+    /// Archive or protection rejected.
+    Recovery,
+    /// Local schema or typed field mismatch.
+    Schema(crate::SchemaError),
+    /// Closed watch or a handle from a different session.
+    InvalidWatch,
+    /// Subscription count or requested window exceeds the session bound.
+    WatchLimit,
+    /// Permission denied.
+    Denied,
+    /// Missing, incompatible or expired policy.
+    PolicyUnavailable,
+    /// Record or policy changed.
+    StaleRevision,
+    /// Unsupported governed operation.
+    UnsupportedOperation,
+    /// Audit destination unavailable.
+    AuditUnavailable,
+    /// Audit queue full.
+    OutboxFull,
+    /// Invalid governance configuration.
+    InvalidGovernance,
+
+    /// Invalid namespace, workspace or device.
+    InvalidScope,
+    /// Expected a persisted workspace.
+    MissingStore,
+    /// No matching entity in the requested collection and lifecycle state.
+    NotFound,
+    /// The requested destination is occupied.
+    AlreadyProvisioned,
+    /// The configured scope differs from the stored scope.
+    ScopeMismatch,
+    /// No supported application metadata. Use the original reader.
+    UnsupportedLayout,
+    /// The selected storage adapter was not compiled.
+    UnsupportedFeature,
+    /// Recovery kit text is incomplete or mistyped.
+    InvalidRecoveryKit,
+    /// Invalid local login, recovery kit or failed unlock.
+    AuthenticationFailed,
+    /// The session has reached its expiry.
+    Expired,
+    /// A field name must be nonempty.
+    InvalidField,
+    /// The host clock cannot provide a valid timestamp.
+    Clock,
+    /// Identity provisioning or verification failed.
+    Identity(ClefError),
+    /// A local record operation failed.
+    Data(CadenceError),
+    /// Key generation or sealing failed.
+    Protection(FermataError),
+    /// File access failed.
+    Io(std::io::Error),
+    #[cfg(feature = "sqlite")]
+    /// Database operation failed.
+    Sqlite(rusqlite::Error),
+}
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::RelayUnavailable => "Echo transport unavailable",
+            Self::RelayIdentity => "Echo identity verification failed",
+            Self::Relay => "Echo request rejected",
+            Self::ArchiveTooLarge => "archive exceeds the supported size",
+            Self::Recovery => "archive verification failed",
+            Self::Schema(error) => return error.fmt(f),
+            Self::InvalidWatch => "watch closed or session changed",
+            Self::WatchLimit => "watch requires a bounded page and an available subscription slot",
+            Self::Denied => "permission denied",
+            Self::PolicyUnavailable => "missing, incompatible or expired policy",
+            Self::StaleRevision => "record or policy changed",
+            Self::UnsupportedOperation => "operation unavailable for this session",
+            Self::AuditUnavailable => "audit destination unavailable",
+            Self::OutboxFull => "audit queue full",
+            Self::InvalidGovernance => "invalid governance configuration",
+
+            Self::InvalidScope => "invalid workspace scope",
+            Self::MissingStore => "workspace does not exist",
+            Self::NotFound => "record not found",
+            Self::AlreadyProvisioned => "workspace destination already exists",
+            Self::ScopeMismatch => "workspace scope mismatch",
+            Self::UnsupportedLayout => "unsupported workspace layout",
+            Self::UnsupportedFeature => "storage adapter unavailable",
+            Self::InvalidRecoveryKit => "recovery kit is incomplete or mistyped",
+            Self::AuthenticationFailed => "authentication failed",
+            Self::Expired => "session expired",
+            Self::InvalidField => "invalid field name",
+            Self::Clock => "invalid clock",
+            Self::Identity(ClefError::PasswordPolicyViolation(_)) => "password is too weak",
+            Self::Identity(_) => "identity operation failed",
+            Self::Data(_) => "record operation failed",
+            Self::Protection(_) => "key operation failed",
+            Self::Io(_) => "workspace file operation failed",
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(_) => "database operation failed",
+        })
+    }
+}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Schema(e) => Some(e),
+            Self::Identity(e) => Some(e),
+            Self::Data(e) => Some(e),
+            Self::Protection(e) => Some(e),
+            Self::Io(e) => Some(e),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+macro_rules! from_error {
+    ($e:ty,$kind:ident) => {
+        impl From<$e> for Error {
+            fn from(e: $e) -> Self {
+                Self::$kind(e)
+            }
+        }
+    };
+}
+from_error!(crate::SchemaError, Schema);
+from_error!(ClefError, Identity);
+impl From<CadenceError> for Error {
+    fn from(value: CadenceError) -> Self {
+        match value {
+            CadenceError::Schema(e) => Self::Schema(e),
+            CadenceError::StaleRevision => Self::StaleRevision,
+            CadenceError::OutboxFull => Self::OutboxFull,
+            other => Self::Data(other),
+        }
+    }
+}
+from_error!(FermataError, Protection);
+from_error!(std::io::Error, Io);
+#[cfg(feature = "sqlite")]
+from_error!(rusqlite::Error, Sqlite);

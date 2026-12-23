@@ -1,0 +1,56 @@
+//! Personal application facade. Memory is the default. Creation is explicit and never
+//! replaces an existing store. Local lock ends access through this session. Callers
+//! retain any data they copied out.
+//!
+//! A **workspace** is one app's encrypted store on one device. A local workspace also holds the
+//! one user account that owns it, so [`Config::create`] makes both. The [`RecoveryKit`] belongs
+//! to that account. With `echo` the account lives on the relay and each device has its own
+//! workspace. Those accounts have no kit yet.
+//!
+//! - `sqlite` persists a workspace and adds encrypted record archives.
+//! - `echo` signs in to a pinned relay and syncs independent devices.
+//! - `ipc` borrows an app-scoped grant from a local identity broker.
+//! - `governance` checks a trusted policy and queues audit delivery. Governed sessions
+//!   cannot sync.
+mod app;
+#[cfg(feature = "governance")]
+pub use session::governed::*;
+mod config;
+mod error;
+#[cfg(any(feature = "echo", feature = "ipc"))]
+mod replica;
+mod session;
+#[cfg(any(feature = "echo", feature = "ipc"))]
+pub use replica::Replica;
+#[cfg(feature = "echo")]
+mod remote;
+#[cfg(feature = "echo")]
+pub use cantus_cadence::SyncSummary;
+#[cfg(feature = "ipc")]
+pub use cantus_clef::{IpcTokenScope, LocalIpcDescriptor};
+#[cfg(any(feature = "ipc", feature = "echo"))]
+pub use cantus_fermata::VerifyingKey;
+#[cfg(feature = "echo")]
+pub use remote::EchoTarget;
+#[cfg(feature = "sqlite")]
+pub use session::recovery::{MAX_ARCHIVE_BYTES, Protection};
+#[cfg(feature = "sqlite")]
+mod sqlite;
+
+pub use app::{App, MemoryStore};
+pub use cantus_cadence::{CantusEntity, IntoFieldValue, cantus_entity};
+pub use cantus_cadence::{ConflictPolicy, DeviceId, FieldValue, OctaveId, OpusId, RecordId};
+pub use cantus_cadence::{EntitySchema, SchemaBuilder, SchemaError, SchemaIssue};
+pub use cantus_tonic::UserId;
+pub use config::{
+    Cantus, Capabilities, Config, Credentials, Feature, RecoveryKit, RecoveryKitFile, Storage,
+};
+pub use error::Error;
+pub use session::status::{Metric, Status, SyncAttempt};
+pub use session::watch::{Watch, WatchPlan, WatchUpdate};
+pub use session::{AuditStatus, CommitReceipt, Query, Session, SessionProfile};
+
+/// Generate a random ID for a new entity without opening a workspace.
+pub fn new_record_id() -> Result<RecordId, Error> {
+    Ok(RecordId::from_bytes(cantus_fermata::random_array()?))
+}

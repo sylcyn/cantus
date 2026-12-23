@@ -1,18 +1,14 @@
 # Changelog
 
-## 1.4.0 — Research preview
+## 0.1.0 — Unreleased
 
-**Fresh installs only.** There is no upgrade path from 1.3 or earlier nightly builds. Start with a new database, configuration and key files. Use matching clients and relay.
+**Fresh installs only.** Identify builds by commit. Start each independent run with a new database and keys. Use the same commit across devices and the relay.
 
-### Highlights
+- **Application facade.** Use `cantus` for local accounts, sessions and encrypted records in memory or SQLite. Enable `ipc` to share a local identity across apps.
+- **Data.** Map typed fields, batch changes, watch queries and edit collaborative text offline. Move records between workspaces with encrypted archives up to 64 MiB.
+- **Sync.** Enable `echo` to sync independent devices on one account through a self-hosted relay. Cached offline access lasts until the original lease expires.
+- **Recovery.** Local accounts have recovery kits. [Cantus Tasks](examples/tasks/README.md#recovery-kit) saves each new kit to a private file with `--kit-out PATH`. Echo accounts have no kit.
+- **Governance.** Enable `governance` for local policy checks and queued audit delivery. Dispatch requires both `workspace:status` and `workspace:audit:deliver`. See the [restart and retry example](examples/tasks/tests/rehearsal.rs).
+- **Native integration.** Use [C ABI 2](crates/cantus-ffi/include/cantus.h) on Windows and Linux x86-64. WebAssembly support is experimental.
 
-- Cadence supports typed records, collaborative text, local search and encrypted archives. Echo provides self-hosted sync with invite-only registration by default.
-- Clef handles identity and app grants. Applications choose where to enforce Keysig policies and record Score audit events.
-- Tonic and Fermata provide shared types, secret storage, encryption and recovery. Native hosts use the unified C API.
-
-### Breaking changes
-
-- `cantus-core` is now `cantus-tonic`. `cantus-broker` is now `cantus-echo`. The earlier .NET, Python, Go, Java and TypeScript bindings are no longer distributed.
-- **C ABI 2** requires rebuilding hosts against the [current header](crates/cantus-ffi/include/cantus.h). Check `cantus_abi_version()` before other calls. See the [installation guide and replacement APIs](docs/architecture.md#7-installing-the-140-preview).
-
-Tested on Windows and Linux x86-64. WebAssembly remains experimental. Cantus has not undergone an independent security audit. Use synthetic data and keep this preview out of production. [Report security issues privately](SECURITY.md).
+See the [current limits](skills/cantus/SKILL.md#current-limits) and [security policy](SECURITY.md) before evaluating Cantus. Use synthetic data and keep development builds out of production.

@@ -122,7 +122,7 @@ pub trait ClefStore {
         code_hash: &[u8; 32],
     ) -> Result<bool, ClefError>;
 
-    /// Persists a Passkey / WebAuthn credential.
+    /// Persists a Passkey credential.
     fn save_passkey(&self, passkey: &PasskeyCredentialRecord) -> Result<(), ClefError>;
     /// Retrieves a Passkey credential by its authenticator credential ID.
     fn get_passkey(

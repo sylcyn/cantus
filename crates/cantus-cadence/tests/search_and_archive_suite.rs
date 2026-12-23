@@ -4,8 +4,9 @@
 
 use cantus_cadence::{
     ArchiveExportOptions, ArchiveKey, ArchiveScope, BackupDescriptor, BlindRelayHub, CadenceEngine,
-    CadenceError, DeviceId, GfsRetentionPolicy, ImportMode, MemoryCadenceStore, OctaveArchive,
-    OctaveId, OpusId, RecordFilter, RecordId, SearchMode, cantus_entity,
+    CadenceError, CadenceStore, ConflictPolicy, DeviceId, FieldValue, GfsRetentionPolicy,
+    ImportMode, MemoryCadenceStore, OctaveArchive, OctaveId, OpusId, RecordFilter, RecordId,
+    SearchMode, cantus_entity,
 };
 use cantus_fermata::{Argon2Params, EpochKey, RecoveryKit};
 
@@ -291,6 +292,58 @@ fn octave_archive_recovery_key_passphrase_blind_integrity_merge_and_json_export(
 
     // Silence mut warning cleanly after tamper clone.
     archive_bytes.clear();
+    Ok(())
+}
+
+/// Merging a backup taken before a record was shredded must neither restore its ops nor drop
+/// the shred that still has to reach the relay.
+#[test]
+fn merging_an_older_archive_keeps_a_later_shred() -> Result<(), CadenceError> {
+    let t0 = 1_766_000_000_000;
+    let key = EpochKey::generate(1)?;
+    let mut engine = CadenceEngine::new(
+        MemoryCadenceStore::new(),
+        OpusId::DEFAULT,
+        OctaveId::DEFAULT,
+        DeviceId::from_bytes([7; 16]),
+        t0,
+    );
+    let id = id_n(9);
+    engine.set_field(
+        id,
+        "notes",
+        "title",
+        FieldValue::Text("shredded later".to_owned()),
+        ConflictPolicy::LastWriteWins,
+        &key,
+        t0,
+    )?;
+    let (archive, _) = engine.export_octave_archive(
+        &key,
+        ArchiveExportOptions::full_replicable(),
+        &ArchiveKey::Epoch(&key),
+        t0,
+    )?;
+    let shred = engine.shred_record(id, "notes", &key, t0 + 1)?;
+    engine.import_octave_archive_at(
+        &archive,
+        &ArchiveKey::Epoch(&key),
+        &key,
+        ImportMode::Merge,
+        t0 + 2,
+    )?;
+    let queued = engine
+        .store()
+        .list_unsynced_ops(OpusId::DEFAULT, OctaveId::DEFAULT)?;
+    assert_eq!(
+        queued.iter().map(|op| op.op_id).collect::<Vec<_>>(),
+        [shred.op_id]
+    );
+    assert!(
+        engine
+            .get_record(id, &key)?
+            .is_some_and(|r| r.is_shredded())
+    );
     Ok(())
 }
 

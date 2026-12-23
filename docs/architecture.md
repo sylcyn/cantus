@@ -1,8 +1,8 @@
-# Cantus Architecture Blueprint (`syl-cantus-rs`)
+# Cantus Architecture Blueprint (`cantus`)
 
 Cantus provides local-first identity, encryption, policy, audit and sync. Clients encrypt record contents before syncing. Echo holds service keys and authentication state and sees routing metadata, including workspace, device and record identifiers, timestamps, sizes, sequence numbers and shred flags.
 
-**Primary Repository:** `syl-cantus-rs` (Rust Cargo Workspace)  
+**Primary Repository:** `cantus` (Rust Cargo Workspace)
 **Package Prefix:** `cantus-*` (Rust)
 
 ---
@@ -27,7 +27,7 @@ Universal concepts stay grounded (`User`, `Group`), while structural boundaries 
 
 ### Non-Negotiable Security Invariants
 1. **Record confidentiality.** Clients encrypt Cadence content. Echo processes service credentials, authentication state and routing metadata. The operator can observe identifiers, timestamps, message sizes, sequence numbers and shred flags. The host application is responsible for protecting local plaintext, outputs and backups.
-2. **Passwords Never Cross the Wire & Resist Offline DB-Dump Cracking:** Password authentication uses an **`OPAQUE` protocol modeled on RFC 9807** (`Ristretto255-OPRF + Argon2id + 3DH` mutual AKE over `BLAKE3`, not wire-interoperable with RFC 9807 `SHA-512`/`HKDF` test vectors) alongside **Passkeys (WebAuthn + PRF)**. Both raw `cantus-fermata` and `cantus-clef` enforce `Argon2Params::MIN_PRODUCTION` (19 MiB) by default on registration and login; the server's `OpaqueServerSetup` (`oprf_seed` + static `X25519` AKE keypair) is stored in a `EchoKeyBundle` strictly separate from SQLite user tables (passphrase-sealed via `cantus-echo serve --key-passphrase-env <VAR>`, or an owner-only unsealed `.keys` sidecar in `cantus-ffi`) so a DB dump alone cannot mount offline dictionary attacks; in-flight `KE2 -> KE3` challenge state is `XChaCha20-Poly1305`-sealed under `oprf_seed` (never storing plaintext `session_key` or `is_fake` in SQLite) with indexed expiry purging and per-pair/per-client/global caps; and unknown or disabled accounts execute work-matched fake `KE2` responses.
+2. **Passwords Never Cross the Wire & Resist Offline DB-Dump Cracking:** Password authentication uses an **`OPAQUE` protocol modeled on RFC 9807** (`Ristretto255-OPRF + Argon2id + 3DH` mutual AKE over `BLAKE3`, not wire-interoperable with RFC 9807 `SHA-512`/`HKDF` test vectors) alongside **Passkeys** with optional PRF unlock. The passkey signs a Cantus transcript, not WebAuthn data, so browser and platform authenticators are not supported yet. Both raw `cantus-fermata` and `cantus-clef` enforce `Argon2Params::MIN_PRODUCTION` (19 MiB) by default on registration and login; the server's `OpaqueServerSetup` (`oprf_seed` + static `X25519` AKE keypair) is stored in a `EchoKeyBundle` strictly separate from SQLite user tables (passphrase-sealed via `cantus-echo serve --key-passphrase-env <VAR>`, or an owner-only unsealed `.keys` sidecar in `cantus-ffi`) so a DB dump alone cannot mount offline dictionary attacks; in-flight `KE2 -> KE3` challenge state is `XChaCha20-Poly1305`-sealed under `oprf_seed` (never storing plaintext `session_key` or `is_fake` in SQLite) with indexed expiry purging and per-pair/per-client/global caps; and unknown or disabled accounts execute work-matched fake `KE2` responses.
 3. **Metadata minimisation.** The relay sees opaque identifiers that can link operations across time. Cadence uses keyed operation IDs for new writes. Padding depends on the chosen profile. The protocol does not promise traffic anonymity.
 4. **Defense Against Active Server Tampering & Explicit Mode 3 Trust Boundaries:**
    * **Routing vs. Data/Membership Authority:** In Mode 3, `cantus-echo` holds `authority_keypair` solely to mint and check short-lived audience-bound (`"cantus-echo"`) `IdentityToken`s for relay routing and RPC access control. Data confidentiality (`UserMasterKey`, `AppKey`, `EpochKey`) and authoritative group membership remain strictly client-side; even a compromised Echo relay cannot decrypt user records or forge group rosters.
@@ -41,10 +41,10 @@ Universal concepts stay grounded (`User`, `Group`), while structural boundaries 
 
 ## 3. Workspace Layout & Crate Architecture
 
-All core libraries live in **one Cargo Workspace monorepo** (`syl-cantus-rs`) to guarantee atomic protocol evolution, a single `Cargo.lock`, unified `cargo-deny` auditing (`0` duplicate crate versions), and one FFI cross-compilation pipeline. Future products live in their own repositories and consume only the crates/packages they need.
+All core libraries live in **one Cargo Workspace monorepo** (`cantus`) to guarantee atomic protocol evolution, a single `Cargo.lock`, unified `cargo-deny` auditing (`0` duplicate crate versions), and one FFI cross-compilation pipeline. Future products live in their own repositories and consume only the crates/packages they need.
 
 ```text
-syl-cantus-rs/
+cantus/
 ├── Cargo.toml                  # Workspace root & shared dependency versions
 ├── deny.toml                   # Strict dependency & license budget gate (Apache-2.0)
 └── crates/
@@ -87,7 +87,7 @@ Core state machines (`cantus-tonic`, `cantus-fermata`, `cantus-clef`, `cantus-ke
   * **Transport:** Mode `0600` Unix Domain Socket on Unix (permission errors fail closed) and local Windows Named Pipe (`\\.\pipe\cantus-clef-<hex>`) on Windows created with `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, overlapped `io_timeout` / clean `SetEvent` shutdown, `SECURITY_IDENTIFICATION` client impersonation protection, and a Protected Owner-Only SID DACL (`D:P(A;;GA;;;<USER_SID>)`) — always layered with a pinned `Ed25519` `cantus-fermata::channel` Noise session and atomic symlink-safe owner-only descriptor files (`0600` on Unix; Protected Owner-Only NTFS DACL on Windows).
   * **Per-App Least Privilege & OS Trust Boundary:** Separate 256-bit bearer tokens via `issue_app_descriptor(app_id)` / `revoke_app_token(app_id)` (`IpcTokenScope::App(app_id)`) vs privileged `IpcTokenScope::Controller`. App tokens can request only their own `app_id` and cannot invoke `lock()`. Token expiration is always enforced against the daemon's server-side wall clock. **Trust boundary note:** OS file/pipe ACLs enforce isolation strictly across **different OS user accounts**; unsandboxed processes running under the **same** OS user share one OS trust boundary and can read descriptor files owned by that user (use OS sandboxes such as Windows `AppContainers`, macOS App Sandbox, Linux containers/namespaces, dedicated service accounts, or in-memory inherited descriptors when stronger same-user process isolation is required).
 * **Mode 3 — Network Node:** Blind registration and auth served by `cantus-echo`.
-* **Auth Capabilities:** Password policy engine + `OPAQUE` password auth (OWASP 19 MiB `MIN_PRODUCTION` KDF floor, sealed challenge state, indexed expired-challenge purge on insert, per-`(user, client_tag)` eviction of `16`, and fail-closed global cap of `16,384` with work-matched stored fake challenges across Opus Octaves) + multi-bucket rate limiting (per-`(user, peer)`, per-peer, aggregate per-account ceiling, and per-peer unauthenticated login-begin budgets; each map holds `16,384` buckets, drops the least severe unlocked bucket when full, never drops an active lockout, and fails closed only while every bucket is locked out), RFC 6238 TOTP + single-use recovery codes (second-factor failures are counted per account across all clients: 5 within 15 minutes lock the second-factor step for 15 minutes, doubling up to 24 hours, so knowing the password lets someone lock that step but not brute-force it), peer-throttled Passkeys (WebAuthn + PRF with authenticated ownership enforcement), custom encrypted user attributes, stateless session revocation (`min_token_issued_at_ms`), future-`iat` skew validation + optional V2 `audience` binding (`IdentityToken::verify_audience`), and pinned Admin-signed group roster replay (`replay_and_verify_roster_pinned`).
+* **Auth Capabilities:** Password policy engine + `OPAQUE` password auth (OWASP 19 MiB `MIN_PRODUCTION` KDF floor, sealed challenge state, indexed expired-challenge purge on insert, per-`(user, client_tag)` eviction of `16`, and fail-closed global cap of `16,384` with work-matched stored fake challenges across Opus Octaves) + multi-bucket rate limiting (per-`(user, peer)`, per-peer, aggregate per-account ceiling, and per-peer unauthenticated login-begin budgets; each map holds `16,384` buckets, drops the least severe unlocked bucket when full, never drops an active lockout, and fails closed only while every bucket is locked out), RFC 6238 TOTP + single-use recovery codes (second-factor failures are counted per account across all clients: 5 within 15 minutes lock the second-factor step for 15 minutes, doubling up to 24 hours, so knowing the password lets someone lock that step but not brute-force it), peer-throttled Passkeys (Cantus transcript, optional PRF unlock, authenticated ownership enforcement), custom encrypted user attributes, stateless session revocation (`min_token_issued_at_ms`), future-`iat` skew validation + optional V2 `audience` binding (`IdentityToken::verify_audience`), and pinned Admin-signed group roster replay (`replay_and_verify_roster_pinned`).
 * **Optional Federation (`federation` feature):** Zero-dependency OIDC (PKCE + `EdDSA` JWT), SAML 2.0 (with assertion replay cache), and SCIM 2.0 provisioning gateway.
 
 ### 4.4 `cantus-keysig` — Optional Offline Policy Engine
@@ -139,27 +139,29 @@ Core state machines (`cantus-tonic`, `cantus-fermata`, `cantus-clef`, `cantus-ke
 
 ---
 
-## 6. Release & Hardening Milestones
+## 6. Development history
+
+The numbers below identify past milestones. All current packages use `0.1.0` during development. Identify a build by its commit.
 
 1. **v0.1 – v0.4 (Completed):** Core workspace (`cantus-tonic`, `cantus-fermata`, `cantus-clef`, `cantus-keysig`, `cantus-cadence`), pure-Rust migrations, unified `cantus-ffi` C-ABI binary, and bindings for `.NET`, Python, Go, Java, and TypeScript (since withdrawn from the repository until their design is settled).
 2. **v1.0 – v1.1 (Completed):** `cantus-fermata::channel` Noise transport, `Stream` (`0x02`) Hybrid PQ ratcheting sessions, live `cantus-echo` TCP server/client + `WatchOctave`, `lan-p2p` blinded discovery & sync, Mode 2 cross-process OS IPC, `federation` (OIDC/SAML/SCIM), and live WASM TypeScript SDK.
 3. **v1.2 – v1.3 (Completed):** Typed `cantus_entity!` collections, fluent queries, `UnitOfWork`, full-text search, `OctaveArchive` + `GfsRetentionPolicy`, `cantus-score` tamper-evident audit logging, Apache-2.0 licensing, and standalone CLI examples.
-4. **v1.4 Security & Architecture Hardening (Current `nightly`):**
+4. **v1.4 Security & Architecture Hardening:**
    * `cantus-cadence` Epoch Keyring (`add_historical_key` / `rekey_local_snapshots`) for seamless key-rotation sync & mixed-epoch queries, hierarchical Myers LCS diffing (`char -> line -> word`) for `[collab]` saves, persistent out-of-order `TextCrdt` pending queues, per-Octave durable remote op quarantine (`1,024` entries, at most `512` unauthenticated and evictable) holding cursors on `QuarantineFull`, retired-key remote writes quarantined (evictably) as `RetiredKeyWrite`, permanent rejection (`rejected_ops`) only of ops that fail authentication or cannot be decoded, non-blocking retry diagnostics, atomic shred quarantine purge + exponential-backoff blind-relay purges (`PRAGMA secure_delete = ON` verified fail-closed), keyed `OpId`s with v1 snapshot/op backward compatibility, atomic `UnitOfWork` rollback preservation, and causal `PreserveConflicts` ancestry.
    * `OPAQUE` modeled on RFC 9807 over `BLAKE3` (`Ristretto255-OPRF + Argon2id + 3DH` mutual `session_key`, OWASP 19 MiB `MIN_PRODUCTION` KDF floor across both raw `cantus-fermata` and `cantus-clef`, `XChaCha20-Poly1305`-sealed server login challenges with indexed expiry purge, per-`(user, client_tag)` eviction, and fail-closed global cap, work-matched stored fake-KE2 anti-enumeration, and multi-bucket fail-closed peer/user/account rate limiting + login-begin budgets) across `cantus-fermata`, `cantus-clef` (SQLite baseline `v1`, fail-closed `PRAGMA secure_delete = ON`), and `cantus-echo` (`EchoKeyBundle` v2).
    * Hardened `Stream` (`0x02`) with per-message `Ed25519` sender signatures, unique-leaf, unique-signing-key, and 1-to-1 roster/grant commit validation, admin-leaf-pinned commit authorization (`pinned_admin_key` on `join_from_commit`), immediate `epoch_secret` zeroization, and per-sender + single-pass global (`4,096`) FIFO skipped-key eviction caps.
    * Fail-closed transport pinning (`EchoClient` + `LanPeerNode`), server-owned Echo relay wall clock with per-RPC `"cantus-echo"` audience/expiry/future-`iat`/revocation checks, normalized peer-IP / IPv6 `/64` throttling across password and Passkey RPCs, verified `PurgeRecordOps` with fail-closed `PRAGMA secure_delete = ON`, and verified-by-default head-hash pinned signed roster reads (`EchoClient::list_group_roster`).
    * Hardened Mode 2 OS IPC (`0600` Unix Domain Sockets & kernel-ACL Windows Named Pipes with `PIPE_REJECT_REMOTE_CLIENTS`, `FILE_FLAG_FIRST_PIPE_INSTANCE`, explicit owner + Protected Owner-Only SID DACL, overlapped `io_timeout`, `SECURITY_IDENTIFICATION`, documented same-user OS trust boundary), per-app 256-bit bearer token isolation & revocation, atomic symlink-safe owner-only file writes (`cantus_tonic::os_security` across Clef, Echo, and Score cold bundles), canonical checksummed `_cantus_migrations` + `ScoreError::PartialWrite` failed sink indices in `cantus-score`, `cantus-ffi` handle arena (`RwLock<BTreeMap>` with a per-handle `Arc`, the map lock released before any long-running work) with fail-closed poisoned stateful handles, opt-in `fast-test-kdf` feature gate, full-capacity buffer zeroing, and C ABI 2. Host-language bindings have been withdrawn.
-5. **Reserved Post-1.x Milestone:** Runtime `postgres` storage adapter (dialect SQL already rendered & verified by `MigrationBuilder`).
+5. **Future work:** Runtime `postgres` storage adapter (dialect SQL already rendered & verified by `MigrationBuilder`).
 
 ---
 
-## 7. Installing the 1.4.0 preview
+## 7. Starting a fresh workspace
 
-**Fresh installations only.** This research preview intentionally breaks compatibility with 1.3 and earlier nightly builds. It does not include an in-place upgrade or a conversion tool. Keep any older experiments and their matching binaries, databases, configuration and keys separate.
+**Fresh installations only.** Create a new database for each independent run. Reopen that database when testing persistence within the same scenario. There is no cross-build upgrade path. Keep any older experiments and their matching binaries, databases, configuration and keys separate.
 
 1. Start in a new application data directory. Generate a new `cantus-echo.toml` with `cantus-echo init-config` and review the `[echo]` section. Use unused paths for the database and key bundle. Follow the [startup commands](../README.md#sync-with-echo).
-2. Provision the new server identity and distribute its verification key through a trusted channel. Use matching clients and relay. The default standalone relay accepts registration by invitation. Issue a scoped invite with `cantus-echo mint-invite --db <path>` and keep it private.
+2. Provision the new server identity and distribute its verification key through a trusted channel. Build clients and the relay from the same commit. The default standalone relay accepts registration by invitation. Issue a scoped invite with `cantus-echo mint-invite --db <path>` and keep it private.
 3. Register new accounts and devices. Save recovery material separately. Verify login, a record round trip and a restart before relying on the test installation. Use synthetic data throughout the preview.
 
 Clef, Cadence, Echo and Score each start with one component-scoped SQLite migration at version 1. New Clef password credentials require an OPAQUE record. A migration checksum mismatch indicates an incompatible schema. Leave that database intact and select a new path. Never edit the migration ledger to make an older database appear current. Individual legacy format readers do not provide an application upgrade path.
@@ -167,7 +169,7 @@ Clef, Cadence, Echo and Score each start with one component-scoped SQLite migrat
 ### Source and binary compatibility
 
 - Rust crate names changed from `cantus-core` to `cantus-tonic` and from `cantus-broker` to `cantus-echo`. The earlier .NET, Python, Go, Java and TypeScript bindings are no longer distributed.
-- The relay uses `echo_*` tables and a new handshake prologue, `cantus.echo.v1`. The release requires tokens with the `cantus-echo` audience. Older clients and sessions are unsupported.
+- The relay uses `echo_*` tables and a new handshake prologue, `cantus.echo.v1`. The relay requires tokens with the `cantus-echo` audience. Older clients and sessions are unsupported.
 - Rebuild hosts against the current [header](../crates/cantus-ffi/include/cantus.h). Dynamic loaders should resolve `cantus_abi_version` first and stop unless it returns `CANTUS_ABI_VERSION` (2). Check library and header together. An ABI 1 host must reject ABI 2.
 
 | Removed ABI 1 entry point | ABI 2 replacement |
@@ -179,12 +181,20 @@ Clef, Cadence, Echo and Score each start with one component-scoped SQLite migrat
 
 ### Targets and build profiles
 
+| Build profile | Supported scope | Verification boundary |
+| --- | --- | --- |
+| `cantus` / `sqlite` | Personal memory or persistent workspace, local account recovery | Fresh installs and same-build restarts |
+| `echo` / `ipc` | Personal sync or shared local identity, both enable SQLite | Independent devices for one account or separate scoped apps |
+| `governance` | Local policy, transactions and audit delivery | No governed sync, archives or permanent deletion |
+| Native FFI | C ABI 2 on Windows and Linux x86-64 | Component APIs only |
+| Experimental WebAssembly FFI | In-memory subset with a host RNG | Node smoke test only |
+
 Windows x86-64 and Linux x86-64 are the native verification targets. Use `cargo build --release --locked -p cantus-echo -p cantus-ffi` for default native artefacts. Record the commit, compiler, features and SHA-256 of each binary. Verify that the FFI version string has no `[fast-test-kdf]` marker. All-feature builds are for testing only. `cantus-ffi/os-mlock` requests page locking for Rust secret buffers. OS limits apply and caller buffers are excluded.
 
 For release verification, run the [default and all-feature suites](../README.md#verify), then exercise the optional APIs with optimized code and the production FFI settings. Confirm `production_ffi_rejects_fast_test_kdf_and_null_out_pointers` passes in both the default and optimized runs.
 
 ```sh
-cargo test --release --locked --workspace --features "cantus-clef/federation,cantus-fermata/stream,cantus-score/sqlite,cantus-ffi/os-mlock" --no-fail-fast
+cargo test --release --locked --workspace --features "cantus/echo,cantus/ipc,cantus/governance,cantus-clef/federation,cantus-fermata/stream,cantus-score/sqlite,cantus-ffi/os-mlock" --no-fail-fast
 ```
 
 - Fermata exposes `StreamSession` by default. The reserved `stream` flag has no effect. The Vault reader rejects Stream messages.

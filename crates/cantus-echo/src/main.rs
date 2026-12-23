@@ -163,6 +163,11 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         server.node_verifying_key().key_id(),
         server.authority_verifying_key().key_id(),
     );
+    // Clients pin the whole public key. The fingerprint above cannot stand in for it.
+    println!(
+        "client pin: {}",
+        hex(server.node_verifying_key().as_bytes())
+    );
     let handle = server.shutdown_handle();
     while !handle.is_triggered() {
         if server.accept_loop_finished() {
@@ -171,6 +176,13 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         thread::sleep(Duration::from_millis(250));
     }
     Ok(())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut out, byte| {
+        let _ = write!(out, "{byte:02x}");
+        out
+    })
 }
 
 /// Mints a single-use registration invite straight into the echo database and prints it once.
@@ -223,11 +235,7 @@ fn cmd_mint_invite(args: &[String]) -> Result<(), String> {
     let token = relay
         .mint_registration_invite(opus_id, octave_id, now_ms, ttl_secs.saturating_mul(1_000))
         .map_err(|e| e.to_string())?;
-    let mut token_hex = String::with_capacity(token.len() * 2);
-    for byte in token {
-        let _ = write!(token_hex, "{byte:02x}");
-    }
-    println!("{token_hex}");
+    println!("{}", hex(&token));
     eprintln!(
         "single-use invite for opus {opus_id} octave {octave_id}, valid {ttl_secs}s; it is not stored and cannot be shown again"
     );

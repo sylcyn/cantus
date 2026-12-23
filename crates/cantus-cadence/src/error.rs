@@ -8,6 +8,8 @@ use cantus_tonic::TonicError;
 /// Errors returned by `cantus-cadence` CRDT, sync, blob, and storage operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CadenceError {
+    /// Invalid entity descriptor or field representation.
+    Schema(crate::SchemaError),
     /// Underlying `cantus-tonic` error.
     Tonic(TonicError),
     /// Underlying `cantus-fermata` encryption or authentication error.
@@ -16,12 +18,18 @@ pub enum CadenceError {
     RecordShredded,
     /// Requested record, field, or blob chunk does not exist.
     NotFound,
+    /// A snapshot changed during batch preparation.
+    StaleRevision,
+    /// No space for all required delivery slots.
+    OutboxFull,
     /// Required entity field was missing from a stored record (e.g., after schema evolution).
     MissingField(String),
     /// Attempted a text CRDT operation on a field holding a non-text scalar value.
     FieldTypeMismatch,
     /// Binary sync frame or operation payload was malformed.
     InvalidOperation,
+    /// A closure cannot become a detached query.
+    UnsupportedWatchPredicate,
     /// Chunk hash verification failed during attachment reassembly (tampering detected).
     BlobIntegrityFailed,
     /// Requested attachment chunk was missing from the blob store.
@@ -83,9 +91,13 @@ impl fmt::Display for CadenceError {
             Self::Tonic(e) => write!(f, "tonic error: {e}"),
             Self::Fermata(e) => write!(f, "fermata error: {e}"),
             Self::RecordShredded => f.write_str("record has been permanently crypto-shredded"),
+            Self::StaleRevision => f.write_str("stale record revision"),
+            Self::OutboxFull => f.write_str("outbox full"),
             Self::NotFound => f.write_str("record or chunk not found"),
             Self::MissingField(field) => write!(f, "missing required entity field '{field}'"),
             Self::FieldTypeMismatch => f.write_str("field type mismatch"),
+            Self::Schema(error) => error.fmt(f),
+            Self::UnsupportedWatchPredicate => f.write_str("watch requires declarative predicates"),
             Self::InvalidOperation => f.write_str("malformed sync operation"),
             Self::BlobIntegrityFailed => f.write_str("blob chunk content hash mismatch"),
             Self::MissingBlobChunk(_) => f.write_str("missing attachment chunk"),

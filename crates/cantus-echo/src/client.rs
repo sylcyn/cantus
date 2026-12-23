@@ -493,7 +493,7 @@ impl EchoClient {
         Ok(registered)
     }
 
-    /// Registers a WebAuthn / Passkey public credential over encrypted TCP using an authenticated
+    /// Registers a Passkey public credential over encrypted TCP using an authenticated
     /// `session_token` belonging to `passkey.user_id`.
     pub fn register_passkey(
         &self,

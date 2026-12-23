@@ -15,7 +15,25 @@
 !/.cargo/
 !/.cargo/config.toml
 
+# Reference application
+!/examples/
+!/examples/tasks/
+!/examples/tasks/Cargo.toml
+!/examples/tasks/README.md
+!/examples/tasks/src/
+!/examples/tasks/src/**/*.rs
+!/examples/tasks/tests/
+!/examples/tasks/tests/**/
+!/examples/tasks/tests/**/*.rs
+
 # Documentation
+!/AGENTS.md
+!/CLAUDE.md
+!/skills/
+!/skills/*/
+!/skills/*/SKILL.md
+!/skills/*/references/
+!/skills/*/references/*.md
 !/docs/
 !/docs/**/
 !/docs/**/*.md

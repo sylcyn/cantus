@@ -13,6 +13,12 @@ use crate::error::ScoreError;
 
 /// Pluggable sink receiving every signed audit entry produced by [`crate::ScoreLogger`].
 pub trait AuditSink: Send + Sync {
+    /// Opt in only when success acknowledges final acceptance, including
+    /// persistence for durable stores. Background queues cannot opt in.
+    fn acknowledges_delivery(&self) -> bool {
+        false
+    }
+
     /// Persists or emits one newly signed [`SignedAuditEntry`].
     fn write_entry(&self, entry: &SignedAuditEntry) -> Result<(), ScoreError>;
 }
@@ -145,6 +151,10 @@ impl MemoryAuditSink {
 }
 
 impl AuditSink for MemoryAuditSink {
+    fn acknowledges_delivery(&self) -> bool {
+        true
+    }
+
     fn write_entry(&self, entry: &SignedAuditEntry) -> Result<(), ScoreError> {
         let mut s = self
             .state
@@ -733,6 +743,10 @@ pub mod sqlite {
     }
 
     impl AuditSink for SqliteAuditSink {
+        fn acknowledges_delivery(&self) -> bool {
+            true
+        }
+
         fn write_entry(&self, entry: &SignedAuditEntry) -> Result<(), ScoreError> {
             let blob = entry.to_canonical_bytes()?;
             let conn = self.lock()?;

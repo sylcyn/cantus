@@ -1,5 +1,5 @@
 //! RFC 9807 `OPAQUE` password authentication (`Ristretto255-OPRF + Argon2id + 3DH`) and
-//! Passkey (`WebAuthn + PRF`) credentials.
+//! Passkey credentials with optional PRF unlock.
 //!
 //! Plaintext passwords never cross the wire, never exist in server memory, and persisted database
 //! rows contain **zero** offline-testable password verifiers without the server's separate
@@ -208,7 +208,7 @@ impl PendingPasswordLogin {
 }
 
 /// Client `OPAQUE` `KE3` proof submitted during Step 2 of password login.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LoginProof {
     /// Identifier matching the issued [`OpaqueLoginChallenge`].
     pub challenge_id: [u8; 16],
@@ -219,6 +219,12 @@ pub struct LoginProof {
     /// Optional single-use 28-character hyphenated TOTP recovery code
     /// (`XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`) used when an authenticator device is unavailable.
     pub totp_recovery_code: Option<String>,
+}
+
+impl std::fmt::Debug for LoginProof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LoginProof([REDACTED])")
+    }
 }
 
 impl LoginProof {
@@ -271,7 +277,10 @@ pub struct TotpCredentialRecord {
     pub enabled: bool,
 }
 
-/// Persisted WebAuthn / Passkey credential supporting passwordless login and optional PRF vault unlock.
+/// Persisted Passkey credential supporting passwordless login and optional PRF vault unlock.
+///
+/// This is not `WebAuthn`. The key signs [`build_passkey_transcript`], never `authenticatorData`
+/// and `clientDataJSON`, so a browser or platform authenticator cannot complete this login.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PasskeyCredentialRecord {
     /// Authenticator-assigned credential ID.

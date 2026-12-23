@@ -15,6 +15,29 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Reserve a new owner-only file in an existing trusted directory.
+/// Never opens or replaces an existing path. The caller owns the open handle.
+pub fn create_owner_only_file(path: &Path) -> io::Result<std::fs::File> {
+    #[cfg(windows)]
+    {
+        platform::create_private(path)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn sibling_temp_path(target: &Path, attempt: u32) -> PathBuf {
@@ -562,6 +585,45 @@ pub mod windows {
         std::fs::create_dir_all(parent)
     }
 
+    fn create_new(wide: &[u16], sa: &WinSecurityAttributes) -> io::Result<OwnedHandle> {
+        // `CREATE_NEW` guarantees a brand-new file; the descriptor's explicit `O:<USER_SID>`
+        // makes the current user its owner (even when elevated) and applies our Protected
+        // Owner-Only DACL from byte 0 (never opens existing files or symlinks).
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `sa` borrows `sd` cleanly.
+        let handle_raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_WRITE | WRITE_DAC,
+                0,
+                sa,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                null_mut(),
+            )
+        };
+
+        if handle_raw == INVALID_HANDLE_VALUE || handle_raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedHandle(handle_raw))
+    }
+
+    pub(super) fn create_private(path: &Path) -> io::Result<std::fs::File> {
+        use std::os::windows::io::FromRawHandle;
+        let sd = OwnerOnlySecurityDescriptor::for_current_user()?;
+        let path = std::path::absolute(path)?;
+        let mut wide: Vec<_> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        wide.push(0);
+        let handle = create_new(&wide, &sd.as_security_attributes())?;
+        write_and_flush_win_handle(handle.0, sd.dacl_ptr()?, &[])?;
+        let raw = std::mem::ManuallyDrop::new(handle).0;
+        // SAFETY: CREATE_NEW succeeded and ownership transfers exclusively to File.
+        Ok(unsafe { std::fs::File::from_raw_handle(raw) })
+    }
+
     pub(super) fn write_owner_only_file_impl(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let sd = OwnerOnlySecurityDescriptor::for_current_user()?;
         let sa = sd.as_security_attributes();
@@ -581,30 +643,14 @@ pub mod windows {
                 .chain(core::iter::once(0))
                 .collect();
 
-            // `CREATE_NEW` guarantees a brand-new file; the descriptor's explicit `O:<USER_SID>`
-            // makes the current user its owner (even when elevated) and applies our Protected
-            // Owner-Only DACL from byte 0 (never opens existing files or symlinks).
-            // SAFETY: `wide_tmp` is NUL-terminated UTF-16 and `sa` borrows `sd` cleanly.
-            let handle_raw = unsafe {
-                CreateFileW(
-                    wide_tmp.as_ptr(),
-                    GENERIC_WRITE | WRITE_DAC,
-                    0,
-                    &raw const sa,
-                    CREATE_NEW,
-                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-                    null_mut(),
-                )
-            };
-            if handle_raw == INVALID_HANDLE_VALUE || handle_raw.is_null() {
-                let err = io::Error::last_os_error();
-                if err.raw_os_error() == Some(ERROR_FILE_EXISTS) {
+            let handle = match create_new(&wide_tmp, &sa) {
+                Ok(handle) => handle,
+                Err(err) if err.raw_os_error() == Some(ERROR_FILE_EXISTS) => {
                     last_err = Some(err);
                     continue;
                 }
-                return Err(err);
-            }
-            let handle = OwnedHandle(handle_raw);
+                Err(err) => return Err(err),
+            };
             let write_res = write_and_flush_win_handle(handle.0, dacl, bytes);
             drop(handle);
 
@@ -680,7 +726,14 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&path);
 
-        write_owner_only_file(&path, b"secret-v1")?;
+        {
+            use std::io::Write;
+            let mut file = create_owner_only_file(&path)?;
+            file.write_all(b"secret-v1")?;
+        }
+        assert!(create_owner_only_file(&path).is_err());
+        #[cfg(windows)]
+        let original_acl = windows::read_file_dacl_sddl(&path)?;
         assert_eq!(std::fs::read(&path)?, b"secret-v1");
 
         // Overwrite existing file too and verify strict ACL/mode persists.
@@ -692,6 +745,7 @@ mod tests {
             let sid = windows::current_user_sid_string()?;
             assert!(sid.starts_with("S-1-"));
             let sddl = windows::read_file_dacl_sddl(&path)?;
+            assert_eq!(sddl, original_acl);
             assert!(
                 sddl.contains(&format!("O:{sid}")),
                 "expected owner SID O:{sid} in {sddl}"

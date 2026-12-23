@@ -337,19 +337,7 @@ impl CadenceStore for SqliteCadenceStore {
         record_id: RecordId,
     ) -> Result<Option<StoredRecordRow>, CadenceError> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT record_id, opus_id, octave_id, collection, trashed_at_hlc, shredded, updated_at_hlc, fermata_snapshot
-                 FROM cadence_records WHERE record_id = ?1",
-            )
-            .map_err(map_sql_err)?;
-        let mut rows = stmt
-            .query(params![record_id.as_bytes().as_slice()])
-            .map_err(map_sql_err)?;
-        match rows.next().map_err(map_sql_err)? {
-            Some(row) => Ok(Some(decode_record_row(row)?)),
-            None => Ok(None),
-        }
+        snapshot(&conn, record_id)
     }
 
     fn list_record_snapshots(
@@ -558,24 +546,14 @@ impl CadenceStore for SqliteCadenceStore {
     ) -> Result<(), CadenceError> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction().map_err(map_sql_err)?;
-        for rec_id in purges {
-            tx.execute(
-                "DELETE FROM cadence_ops WHERE record_id = ?1",
-                params![rec_id.as_bytes().as_slice()],
-            )
-            .map_err(map_sql_err)?;
-            tx.execute(
-                "DELETE FROM cadence_quarantined_ops WHERE record_id = ?1",
-                params![rec_id.as_bytes().as_slice()],
-            )
-            .map_err(map_sql_err)?;
-        }
-        for op in ops {
-            let _ = exec_save_op(&tx, op)?;
-        }
-        for row in snapshots {
-            exec_save_snapshot(&tx, row)?;
-        }
+        apply_batch(
+            &tx,
+            Batch {
+                purges,
+                operations: ops,
+                snapshots,
+            },
+        )?;
         tx.commit().map_err(map_sql_err)
     }
 
@@ -830,5 +808,195 @@ impl CadenceStore for SqliteCadenceStore {
             )
             .map_err(map_sql_err)?;
         Ok(n > 0)
+    }
+}
+
+use crate::outbox::{AtomicOutboxStore, Batch, Intent, Revisions};
+use cantus_tonic::migration::{MigrationBuilder, MigrationSpec};
+
+fn snapshot(
+    conn: &Connection,
+    record_id: RecordId,
+) -> Result<Option<StoredRecordRow>, CadenceError> {
+    let mut stmt = conn
+            .prepare(
+                "SELECT record_id, opus_id, octave_id, collection, trashed_at_hlc, shredded, updated_at_hlc, fermata_snapshot
+                 FROM cadence_records WHERE record_id = ?1",
+            )
+            .map_err(map_sql_err)?;
+    let mut rows = stmt
+        .query(params![record_id.as_bytes().as_slice()])
+        .map_err(map_sql_err)?;
+    match rows.next().map_err(map_sql_err)? {
+        Some(row) => Ok(Some(decode_record_row(row)?)),
+        None => Ok(None),
+    }
+}
+
+fn apply_batch(
+    tx: &Connection,
+    Batch {
+        purges,
+        operations: ops,
+        snapshots,
+    }: Batch<'_>,
+) -> Result<(), CadenceError> {
+    for rec_id in purges {
+        tx.execute(
+            "DELETE FROM cadence_ops WHERE record_id = ?1",
+            params![rec_id.as_bytes().as_slice()],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM cadence_quarantined_ops WHERE record_id = ?1",
+            params![rec_id.as_bytes().as_slice()],
+        )
+        .map_err(map_sql_err)?;
+    }
+    for op in ops {
+        let _ = exec_save_op(tx, op)?;
+    }
+    for row in snapshots {
+        exec_save_snapshot(tx, row)?;
+    }
+
+    Ok(())
+}
+
+fn create_outbox(m: &mut MigrationBuilder) {
+    m.create_table("cadence_outbox", |t| {
+        t.int64("sequence").primary_key();
+        t.blob("event_id").not_null();
+        t.int64("destination").not_null();
+        t.int64("created_ms").not_null();
+        t.blob("sealed").not_null();
+    });
+}
+
+impl AtomicOutboxStore for SqliteCadenceStore {
+    fn prepare_outbox(&self) -> Result<(), CadenceError> {
+        let mut conn = self.lock_conn()?;
+        migrations::apply_component_migrations(
+            &mut conn,
+            "cantus-cadence-outbox",
+            &[MigrationSpec {
+                version: 1,
+                name: "m0001_outbox",
+                up: create_outbox,
+                down: None,
+            }],
+        )
+    }
+    fn commit_with_intents(
+        &self,
+        batch: Batch<'_>,
+        expected: &Revisions,
+        intents: &[Intent],
+        capacity: usize,
+    ) -> Result<(), CadenceError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        for (id, row) in expected {
+            if snapshot(&tx, *id)? != *row {
+                return Err(CadenceError::StaleRevision);
+            }
+        }
+        if !intents.is_empty() {
+            let count: u32 = tx
+                .query_row("SELECT COUNT(*) FROM cadence_outbox", [], |r| r.get(0))
+                .map_err(map_sql_err)?;
+            if (count as usize).saturating_add(intents.len()) > capacity {
+                return Err(CadenceError::OutboxFull);
+            }
+        }
+        apply_batch(&tx, batch)?;
+        for intent in intents {
+            let inserted = tx
+                .execute(
+                    "INSERT INTO cadence_outbox(sequence,event_id,destination,created_ms,sealed)
+            SELECT (SELECT COALESCE(MAX(sequence),0)+1 FROM cadence_outbox),?1,?2,?3,?4
+            WHERE NOT EXISTS (SELECT 1 FROM cadence_outbox WHERE event_id=?1 AND destination=?2)",
+                    params![
+                        intent.id,
+                        intent.destination,
+                        i64::try_from(intent.created_ms)
+                            .map_err(|_| CadenceError::InvalidOperation)?,
+                        intent.sealed
+                    ],
+                )
+                .map_err(map_sql_err)?;
+            if inserted != 1 {
+                return Err(CadenceError::InvalidOperation);
+            }
+        }
+        tx.commit().map_err(map_sql_err)
+    }
+    fn pending_summary(&self) -> Result<(usize, Option<u64>), CadenceError> {
+        self.lock_conn()?
+            .query_row(
+                "SELECT COUNT(*), MIN(created_ms) FROM cadence_outbox",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)),
+            )
+            .map_err(map_sql_err)
+            .and_then(|(count, oldest)| {
+                Ok((
+                    usize::try_from(count).map_err(|_| CadenceError::InvalidOperation)?,
+                    oldest.map(i64::cast_unsigned),
+                ))
+            })
+    }
+    fn pending_end(&self, id: Option<[u8; 16]>) -> Result<u64, CadenceError> {
+        self.lock_conn()?
+            .query_row(
+                "SELECT COALESCE(MAX(sequence),0) FROM cadence_outbox
+             WHERE ?1 IS NULL OR event_id=?1",
+                params![id],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(i64::cast_unsigned)
+            .map_err(map_sql_err)
+    }
+    fn pending_page(
+        &self,
+        after: u64,
+        through: u64,
+        limit: usize,
+    ) -> Result<Vec<(u64, Intent)>, CadenceError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT sequence,event_id,destination,created_ms,sealed FROM cadence_outbox
+             WHERE sequence > ?1 AND sequence <= ?2 ORDER BY sequence LIMIT ?3",
+            )
+            .map_err(map_sql_err)?;
+        let after = i64::try_from(after).map_err(|_| CadenceError::InvalidOperation)?;
+        let through = i64::try_from(through).map_err(|_| CadenceError::InvalidOperation)?;
+        let limit = i64::try_from(limit).map_err(|_| CadenceError::InvalidOperation)?;
+        stmt.query_map(params![after, through, limit], |r| {
+            Ok((
+                r.get::<_, i64>(0)?.cast_unsigned(),
+                Intent {
+                    id: r.get(1)?,
+                    destination: r.get(2)?,
+                    created_ms: r.get::<_, i64>(3)?.cast_unsigned(),
+                    sealed: r.get(4)?,
+                },
+            ))
+        })
+        .map_err(map_sql_err)?
+        .collect::<Result<_, _>>()
+        .map_err(map_sql_err)
+    }
+    fn acknowledge(&self, id: [u8; 16], destination: u32) -> Result<(), CadenceError> {
+        self.lock_conn()?
+            .execute(
+                "DELETE FROM cadence_outbox WHERE event_id=?1 AND destination=?2",
+                params![id, destination],
+            )
+            .map_err(map_sql_err)?;
+        Ok(())
     }
 }

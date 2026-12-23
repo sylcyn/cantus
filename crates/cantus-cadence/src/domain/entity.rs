@@ -355,6 +355,18 @@ impl EntityWriter {
         });
     }
 
+    /// Map writes before the unit of work compares physical baselines.
+    pub fn map_fields(&mut self, schema: &crate::EntitySchema) -> Result<(), crate::SchemaError> {
+        for write in &mut self.writes {
+            let field = match write {
+                EntityFieldWrite::Scalar { field, .. }
+                | EntityFieldWrite::CollaborativeText { field, .. } => field,
+            };
+            *field = schema.resolve(field)?.to_owned();
+        }
+        Ok(())
+    }
+
     /// Consumes the writer and returns all declared field writes.
     pub fn into_writes(self) -> Vec<EntityFieldWrite> {
         self.writes
@@ -364,12 +376,43 @@ impl EntityWriter {
 /// Read-only typed view over a decrypted [`RecordState`] passed to [`CantusEntity::from_record`].
 pub struct EntityReader<'a> {
     record: &'a RecordState,
+    schema: Option<&'a crate::EntitySchema>,
 }
 
 impl<'a> EntityReader<'a> {
     /// Wraps a decrypted [`RecordState`] for typed field extraction.
     pub const fn new(record: &'a RecordState) -> Self {
-        Self { record }
+        Self {
+            record,
+            schema: None,
+        }
+    }
+
+    /// Read a physical record through a local descriptor.
+    pub const fn mapped(record: &'a RecordState, schema: Option<&'a crate::EntitySchema>) -> Self {
+        Self { record, schema }
+    }
+
+    /// Resolve absence without conflating an explicit null with the default.
+    pub fn value(&self, field: &str) -> Option<&'a FieldValue> {
+        let name = self.schema.map_or(field, |s| s.stored(field));
+        self.record
+            .fields
+            .get(name)
+            .map(|c| &c.value)
+            .or_else(|| self.schema?.fallback(field))
+    }
+
+    fn failure(&self, field: &str, err: CadenceError) -> CadenceError {
+        let Some(schema) = self.schema else {
+            return err;
+        };
+        let issue = match self.value(field) {
+            None => crate::SchemaIssue::Missing,
+            Some(FieldValue::Null) => crate::SchemaIssue::Null,
+            _ => crate::SchemaIssue::UnsupportedConversion,
+        };
+        CadenceError::Schema(schema.error(field, issue))
     }
 
     /// Returns the underlying record's [`RecordId`].
@@ -385,30 +428,31 @@ impl<'a> EntityReader<'a> {
     /// Extracts a typed field value (returns `Ok(None)` automatically when `T = Option<_>` and absent,
     /// or [`CadenceError::MissingField`] naming the absent required field).
     pub fn get<T: FromFieldValue>(&self, field: &str) -> Result<T, CadenceError> {
-        match self.record.fields.get(field) {
-            Some(cell) => T::from_field_value(&cell.value),
+        match self.value(field) {
+            Some(value) => T::from_field_value(value),
             None => T::from_missing_field(field),
         }
+        .map_err(|e| self.failure(field, e))
     }
 
-    /// Extracts a typed field value or falls back to `fallback` if the field is absent or `Null`.
+    /// Extracts a typed field value or falls back to `fallback` on absence. Only unmapped reads also fall back on `Null`.
     pub fn get_or<T: FromFieldValue>(&self, field: &str, fallback: T) -> Result<T, CadenceError> {
-        match self.record.fields.get(field) {
-            Some(cell) if !matches!(cell.value, FieldValue::Null) => {
-                T::from_field_value(&cell.value)
+        match self.value(field) {
+            Some(value) if !matches!(value, FieldValue::Null) || self.schema.is_some() => {
+                self.get(field)
             }
             _ => Ok(fallback),
         }
     }
 
-    /// Extracts a typed field value or falls back to `T::default()` if the field is absent or `Null`.
+    /// Extracts a typed field value or falls back to `T::default()` on absence. Only unmapped reads also fall back on `Null`.
     pub fn get_or_default<T: FromFieldValue + Default>(
         &self,
         field: &str,
     ) -> Result<T, CadenceError> {
-        match self.record.fields.get(field) {
-            Some(cell) if !matches!(cell.value, FieldValue::Null) => {
-                T::from_field_value(&cell.value)
+        match self.value(field) {
+            Some(value) if !matches!(value, FieldValue::Null) || self.schema.is_some() => {
+                self.get(field)
             }
             _ => Ok(T::default()),
         }
@@ -416,11 +460,11 @@ impl<'a> EntityReader<'a> {
 
     /// Extracts the visible string of a collaborative `TextCrdt` field (empty string if absent).
     pub fn get_collab_text(&self, field: &str) -> Result<String, CadenceError> {
-        match self.record.fields.get(field) {
-            Some(cell) => match &cell.value {
+        match self.value(field) {
+            Some(value) => match value {
                 FieldValue::CollaborativeText(crdt) => Ok(crdt.render_string()),
                 FieldValue::Text(s) => Ok(s.clone()),
-                _ => Err(CadenceError::FieldTypeMismatch),
+                _ => Err(self.failure(field, CadenceError::FieldTypeMismatch)),
             },
             None => Ok(String::new()),
         }
@@ -428,8 +472,8 @@ impl<'a> EntityReader<'a> {
 
     /// Extracts the full collaborative [`TextCrdt`] (preserving cursor anchors; empty CRDT if absent).
     pub fn get_collab_crdt(&self, field: &str) -> Result<TextCrdt, CadenceError> {
-        match self.record.fields.get(field) {
-            Some(cell) => TextCrdt::from_field_value(&cell.value),
+        match self.value(field) {
+            Some(_) => self.get(field),
             None => Ok(TextCrdt::new()),
         }
     }
@@ -438,7 +482,7 @@ impl<'a> EntityReader<'a> {
     pub fn conflicts(&self, field: &str) -> &[FieldConflict] {
         self.record
             .fields
-            .get(field)
+            .get(self.schema.map_or(field, |s| s.stored(field)))
             .map_or(&[], |cell| cell.conflicts.as_slice())
     }
 }
@@ -447,6 +491,11 @@ impl<'a> EntityReader<'a> {
 ///
 /// Implement manually or via the [`cantus_entity!`](crate::cantus_entity!) macro.
 pub trait CantusEntity: Sized {
+    /// Metadata for optional registered schemas. Manual identity mappings need none.
+    fn field_spec(_name: &str) -> Option<crate::FieldSpec> {
+        None
+    }
+
     /// Logical collection name inside `Cadence` (e.g., `"todos"`, `"contacts"`).
     const COLLECTION: &'static str;
 
@@ -502,6 +551,16 @@ macro_rules! cantus_entity {
         impl $crate::CantusEntity for $ty {
             const COLLECTION: &'static str = $col;
 
+            // Full paths: callers often define their own `Result` alias.
+            fn field_spec(name: &str) -> ::core::option::Option<$crate::FieldSpec> {
+                match name {
+                    $( stringify!($field) => Some($crate::FieldSpec::of::<$ftype>(
+                        matches!(stringify!($($($attr)+)?),"collab"|"collab_crdt")
+                    )), )*
+                    _=>None
+                }
+            }
+
             fn record_id(&self) -> $crate::RecordId {
                 self.$id_field
             }
@@ -512,7 +571,9 @@ macro_rules! cantus_entity {
                 )*
             }
 
-            fn from_record(reader: &$crate::EntityReader<'_>) -> Result<Self, $crate::CadenceError> {
+            fn from_record(
+                reader: &$crate::EntityReader<'_>,
+            ) -> ::core::result::Result<Self, $crate::CadenceError> {
                 Ok(Self {
                     $id_field: reader.record_id(),
                     $(

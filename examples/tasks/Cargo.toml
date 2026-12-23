@@ -1,0 +1,20 @@
+[package]
+name = "cantus-tasks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+cantus = { workspace = true, features = ["sqlite", "echo"] }
+
+[dev-dependencies]
+cantus-echo.workspace = true
+cantus = { workspace = true, features = ["governance"] }
+cantus-fermata.workspace = true
+cantus-score.workspace = true
+
+[lints]
+workspace = true

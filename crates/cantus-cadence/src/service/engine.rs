@@ -181,6 +181,8 @@ pub struct CadenceEngine<S: CadenceStore> {
     index: LocalFieldIndex,
     search_index: LocalSearchIndex,
     hooks: ChangeHub,
+    generation: u64,
+    last_sync: Option<crate::service::watch::SyncAttempt>,
     quarantined_ops: Vec<QuarantinedOp>,
     quarantine_retry_errors: Vec<QuarantinedOp>,
     rejected_ops: Vec<QuarantinedOp>,
@@ -229,6 +231,8 @@ impl<S: CadenceStore> CadenceEngine<S> {
             index: LocalFieldIndex::default(),
             search_index: LocalSearchIndex::default(),
             hooks: ChangeHub::default(),
+            generation: 0,
+            last_sync: None,
             quarantined_ops: Vec::new(),
             quarantine_retry_errors: Vec::new(),
             rejected_ops: Vec::new(),
@@ -452,7 +456,8 @@ impl<S: CadenceStore> CadenceEngine<S> {
             .retain(|q| !record_ids.contains(&q.record_id));
     }
 
-    pub(crate) fn open_snapshot_row(
+    /// Open an exact stored revision for checking a staged operation.
+    pub fn open_snapshot_row(
         &self,
         row: &StoredRecordRow,
         active_key: &EpochKey,
@@ -539,16 +544,28 @@ impl<S: CadenceStore> CadenceEngine<S> {
 
     /// Hydrates `rec` into a typed entity and records its field values as the baseline that a
     /// later save of that entity is diffed against.
-    pub(crate) fn hydrate_entity<T: CantusEntity>(
+    pub fn hydrate_entity<T: CantusEntity>(&self, rec: &RecordState) -> Result<T, CadenceError> {
+        self.hydrate_mapped(rec, None)
+    }
+
+    /// Decode logical fields but retain physical names for dirty checking.
+    pub fn hydrate_mapped<T: CantusEntity>(
         &self,
         rec: &RecordState,
+        schema: Option<&crate::EntitySchema>,
     ) -> Result<T, CadenceError> {
-        let entity = T::from_record(&EntityReader::new(rec))?;
-        let fields = rec
+        if let Some(schema) = schema {
+            schema.check::<T>().map_err(CadenceError::Schema)?;
+        }
+        let entity = T::from_record(&EntityReader::mapped(rec, schema))?;
+        let mut fields = rec
             .fields
             .iter()
             .map(|(name, cell)| (name.clone(), cell.value.clone()))
             .collect();
+        if let Some(schema) = schema {
+            schema.extend_baseline(&mut fields);
+        }
         self.remember_entity_baseline(rec.record_id, fields);
         Ok(entity)
     }
@@ -807,13 +824,30 @@ impl<S: CadenceStore> CadenceEngine<S> {
         field: &str,
         epoch_key: &EpochKey,
     ) -> Result<usize, CadenceError> {
-        self.index.register_field(collection, field);
         let records = self.query_records(Some(collection), RecordFilter::Active, epoch_key)?;
-        let count = records.len();
-        for rec in &records {
+        self.index.register_field(collection, field);
+        Ok(self.rebuild_indexes(collection, &records))
+    }
+
+    /// Refresh local equality indexes after another connection has written to storage.
+    pub fn refresh_indexes(
+        &mut self,
+        collection: &str,
+        epoch_key: &EpochKey,
+    ) -> Result<(), CadenceError> {
+        if self.index.contains_collection(collection) {
+            let records = self.query_records(Some(collection), RecordFilter::Active, epoch_key)?;
+            self.rebuild_indexes(collection, &records);
+        }
+        Ok(())
+    }
+
+    fn rebuild_indexes(&mut self, collection: &str, records: &[RecordState]) -> usize {
+        self.index.clear_collection(collection);
+        for rec in records {
             self.index.upsert_record(rec);
         }
-        Ok(count)
+        records.len()
     }
 
     /// Registers a device-local full-text inverted + prefix search index on `collection` and
@@ -1051,6 +1085,7 @@ impl<S: CadenceStore> CadenceEngine<S> {
     pub(crate) fn update_index_for_record(&mut self, state: &RecordState) {
         self.index.upsert_record(state);
         self.search_index.upsert_record(state);
+        self.generation = self.generation.wrapping_add(1);
     }
 
     pub(crate) fn emit_change(&self, event: &ChangeEvent) {
@@ -1344,6 +1379,32 @@ impl<S: CadenceStore> CadenceEngine<S> {
 
     /// Synchronizes local encrypted ops with any blind [`SyncTransport`] (cloud relay or LAN peer).
     pub fn sync_with<T: SyncTransport>(
+        &mut self,
+        transport: &T,
+        cursor_key: &str,
+        epoch_key: &EpochKey,
+        now_ms: u64,
+    ) -> Result<SyncSummary, CadenceError> {
+        use crate::service::watch::SyncAttempt;
+        let result = self.run_sync(transport, cursor_key, epoch_key, now_ms);
+        self.last_sync = Some(match &result {
+            Ok(summary) => SyncAttempt::Completed(*summary),
+            Err(_) => SyncAttempt::Failed,
+        });
+        result
+    }
+
+    /// Local invalidation counter. Compare only within the same engine.
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Most recent sync attempt on this engine, without transport error details.
+    pub const fn last_sync(&self) -> Option<crate::service::watch::SyncAttempt> {
+        self.last_sync
+    }
+
+    fn run_sync<T: SyncTransport>(
         &mut self,
         transport: &T,
         cursor_key: &str,
@@ -1910,8 +1971,7 @@ impl<S: CadenceStore> CadenceEngine<S> {
         // a second fallible store call here could report failure after a successful commit.
         self.prune_in_memory_quarantine_for_records(&purges);
         self.forget_entity_baselines(&purges);
-        self.index.upsert_record(&state);
-        self.search_index.upsert_record(&state);
+        self.update_index_for_record(&state);
         self.hooks.emit(&ChangeEvent {
             record_id: state.record_id,
             collection: state.collection,
@@ -1989,6 +2049,10 @@ const fn classify_remote_error(err: &CadenceError) -> RemoteOpVerdict {
         CadenceError::Transport(_)
         | CadenceError::Storage(_)
         | CadenceError::MigrationFailed(_)
+        | CadenceError::Schema(_)
+        | CadenceError::UnsupportedWatchPredicate
+        | CadenceError::StaleRevision
+        | CadenceError::OutboxFull
         | CadenceError::QuarantineFull => RemoteOpVerdict::LocalFailure,
     }
 }
