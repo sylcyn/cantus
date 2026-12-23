@@ -159,7 +159,7 @@ $password | & $tasks --workspace $workspace passkey-add Desk
 $password | & $tasks --workspace $workspace passkey-remove Desk
 ~~~
 
-Choose the same provider for creation and two verification prompts. Enrolment requires a discoverable ES256 credential, user verification and repeatable PRF output. Try Windows Hello on this device, a compatible security key or a phone via QR. Each `--passkey` command starts a new process without a password. The password still works for local administration.
+Choose the same provider for creation and two verification prompts, and answer each one within two minutes. Enrolment requires a discoverable ES256 credential, user verification and repeatable PRF output. Try Windows Hello on this device, a compatible security key or a phone via QR. Each `--passkey` command starts a new process without a password. The password still works for local administration.
 
 If interrupted, run `passkeys` with the password first. If the new label is missing, delete only the unused credential for that label and RP in the provider, then retry. Removing a local enrolment leaves the provider entry and other devices alone. Existing open sessions keep their grants until lock or expiry.
 

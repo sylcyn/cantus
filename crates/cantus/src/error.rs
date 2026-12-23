@@ -11,6 +11,8 @@ pub enum Error {
     MissingPrf,
     /// The user cancelled the prompt or the authenticator was unavailable.
     PasskeyPrompt,
+    /// The prompt was answered too late. Nothing changed, so ask again.
+    PasskeyTimeout,
     /// This device holds no offline access for that sign-in method. Sign in online first.
     NoOfflineAccess,
     /// Transport failed. Reconnect without changing the trusted identity.
@@ -98,6 +100,7 @@ impl fmt::Display for Error {
         f.write_str(match self {
             Self::MissingPrf => "passkey provider did not return the required PRF output",
             Self::PasskeyPrompt => "passkey prompt cancelled or unavailable",
+            Self::PasskeyTimeout => "passkey prompt took too long, try again",
             Self::NoOfflineAccess => "no offline access on this device, sign in online first",
             Self::RelayUnavailable => "Echo transport unavailable",
             Self::RelayIdentity => "Echo identity verification failed",
@@ -138,6 +141,7 @@ impl fmt::Display for Error {
             Self::InvalidField => "invalid field name",
             Self::Clock => "invalid clock",
             Self::Identity(ClefError::PasswordPolicyViolation(_)) => "password is too weak",
+            Self::Identity(ClefError::PasskeyInvalid) => "passkey response refused",
             Self::Identity(_) => "identity operation failed",
             Self::Data(_) => "record operation failed",
             Self::Protection(_) => "key operation failed",

@@ -21,6 +21,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::{Command as Process, Stdio},
+    rc::Rc,
 };
 
 type Test = Result<(), Box<dyn std::error::Error>>;
@@ -215,6 +216,83 @@ fn exercise(c: &Config) -> Test {
         task.title
     );
     assert_eq!(session.sign_in_methods()?.len(), 2);
+    Ok(())
+}
+
+/// Answers `create` and `get` after the given delays, or with a damaged new passkey.
+struct Slow<'a> {
+    clock: Rc<Cell<u64>>,
+    create: u64,
+    get: u64,
+    damaged: bool,
+    inner: &'a Prompt,
+}
+
+impl PasskeyPrompt for Slow<'_> {
+    fn create(
+        &self,
+        domain: &str,
+        user: &[u8; 16],
+        label: &str,
+        json: &[u8],
+        exclude: &[&[u8]],
+    ) -> Result<PasskeyCreation, Error> {
+        self.clock.set(self.clock.get() + self.create);
+        let mut made = self.inner.create(domain, user, label, json, exclude)?;
+        if self.damaged {
+            made.attestation.pop();
+        }
+        Ok(made)
+    }
+
+    fn get(
+        &self,
+        domain: &str,
+        allow: &[&[u8]],
+        json: &[u8],
+        salt: &[u8; 32],
+    ) -> Result<PasskeyResponse, Error> {
+        self.clock.set(self.clock.get() + self.get);
+        self.inner.get(domain, allow, json, salt)
+    }
+}
+
+#[test]
+fn a_late_answer_and_a_refused_one_are_different_errors() -> Test {
+    let clock = Rc::new(Cell::new(1_800_000_000_000));
+    let time = Rc::clone(&clock);
+    let c = Cantus::local("org.example.tasks")
+        .memory(MemoryStore::default())
+        .device(DeviceId::from_bytes([1; 16]))
+        .with_clock(move || time.get())
+        .passkey_domain(DOMAIN)?;
+    let (mut app, _kit) = c.create(login()?)?;
+    let phone = Prompt::new(2);
+    let slow = |create, get, damaged| Slow {
+        clock: Rc::clone(&clock),
+        create,
+        get,
+        damaged,
+        inner: &phone,
+    };
+    for late in [slow(240_000, 0, false), slow(0, 120_000, false)] {
+        assert!(matches!(
+            app.add_passkey(login()?, "phone", &late),
+            Err(Error::PasskeyTimeout)
+        ));
+    }
+    let refused = app.add_passkey(login()?, "phone", &slow(0, 0, true));
+    assert_eq!(
+        refused.err().map(|e| e.to_string()).as_deref(),
+        Some("passkey response refused")
+    );
+    app.add_passkey(login()?, "phone", &slow(239_999, 0, false))?;
+    assert!(matches!(
+        app.login_with_passkey("phone", &slow(0, 120_000, false)),
+        Err(Error::PasskeyTimeout)
+    ));
+    app.login_with_passkey("phone", &slow(0, 119_999, false))?
+        .lock();
     Ok(())
 }
 

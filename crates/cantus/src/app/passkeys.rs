@@ -3,7 +3,7 @@ use super::{App, Grant, Records, unlock};
 use crate::{Config, Credentials, Error, RecordId, Session, UserId, config::Adapter};
 use cantus_clef::{
     ClefService, ClefStore, derive_passkey_prf_kek,
-    webauthn::{Assertion, Credential, RelyingParty, client_data},
+    webauthn::{Assertion, CREATE_TTL_MS, Credential, RelyingParty, TTL_MS, client_data},
 };
 use cantus_fermata::{
     EnvelopeContext, PaddingProfile, UserMasterKey, VaultEnvelope, VaultRecipient, kdf_derive_key,
@@ -149,9 +149,11 @@ impl Entry {
         prompt: &dyn PasskeyPrompt,
         existing: Option<(Credential, Material)>,
     ) -> Result<(Vec<u8>, Material), Error> {
-        let pending = rp.authenticate(None, (c.clock)()?)?;
+        let asked = (c.clock)()?;
+        let pending = rp.authenticate(None, asked)?;
         let json = client_data("get", &self.domain, pending.challenge());
         let response = prompt.get(&self.domain, &[&self.id], json.as_bytes(), &self.salt)?;
+        let answered = in_time(asked, (c.clock)()?, TTL_MS)?;
         let key = derive_passkey_prf_kek(response.secret()?)?;
         let ctx = self.context(c);
         // The registration binds the first assertion. A later assertion must
@@ -197,7 +199,7 @@ impl Entry {
                     authenticator_data: &response.data,
                     signature: &response.signature,
                 },
-                (c.clock)()?,
+                answered,
             )
             .map_err(|_| Error::AuthenticationFailed)?;
         let mut raw = SecretBytes::zeroed(130 + material.authority.len());
@@ -366,7 +368,8 @@ impl App {
             .filter(|e| e.domain == domain)
             .map(|e| e.id.as_slice())
             .collect();
-        let pending = rp.register(material.user, (c.clock)()?)?;
+        let asked = (c.clock)()?;
+        let pending = rp.register(material.user, asked)?;
         let json = client_data("create", domain, pending.challenge());
         let created = prompt.create(
             domain,
@@ -382,7 +385,7 @@ impl App {
             &created.id,
             json.as_bytes(),
             &created.attestation,
-            (c.clock)()?,
+            in_time(asked, (c.clock)()?, CREATE_TTL_MS)?,
         )?;
         let mut entry = Entry {
             label: label.to_owned(),
@@ -463,6 +466,15 @@ pub(crate) fn valid_label(label: &str) -> bool {
         && label.trim() == label
         && label.len() <= 64
         && !label.chars().any(char::is_control)
+}
+
+/// The answer time. Says when a prompt took too long, which the verifier refuses without a reason.
+fn in_time(asked: u64, now: u64, limit: u64) -> Result<u64, Error> {
+    if now.checked_sub(asked).is_some_and(|age| age < limit) {
+        Ok(now)
+    } else {
+        Err(Error::PasskeyTimeout)
+    }
 }
 
 fn fresh(start: u64, now: u64) -> Result<(), Error> {
