@@ -161,7 +161,7 @@ The numbers below identify past milestones. All current packages use `0.1.0` dur
 **Fresh installations only.** Create a new database for each independent run. Reopen that database when testing persistence within the same scenario. There is no cross-build upgrade path. Keep any older experiments and their matching binaries, databases, configuration and keys separate.
 
 1. Start in a new application data directory. Generate a new `cantus-echo.toml` with `cantus-echo init-config` and review the `[echo]` section. Use unused paths for the database and key bundle. Follow the [startup commands](../README.md#sync-with-echo).
-2. Provision the new server identity and distribute its verification key through a trusted channel. Use matching clients and relay. The default standalone relay accepts registration by invitation. Issue a scoped invite with `cantus-echo mint-invite --db <path>` and keep it private.
+2. Provision the new server identity and distribute its verification key through a trusted channel. Build clients and the relay from the same commit. The default standalone relay accepts registration by invitation. Issue a scoped invite with `cantus-echo mint-invite --db <path>` and keep it private.
 3. Register new accounts and devices. Save recovery material separately. Verify login, a record round trip and a restart before relying on the test installation. Use synthetic data throughout the preview.
 
 Clef, Cadence, Echo and Score each start with one component-scoped SQLite migration at version 1. New Clef password credentials require an OPAQUE record. A migration checksum mismatch indicates an incompatible schema. Leave that database intact and select a new path. Never edit the migration ledger to make an older database appear current. Individual legacy format readers do not provide an application upgrade path.
@@ -169,7 +169,7 @@ Clef, Cadence, Echo and Score each start with one component-scoped SQLite migrat
 ### Source and binary compatibility
 
 - Rust crate names changed from `cantus-core` to `cantus-tonic` and from `cantus-broker` to `cantus-echo`. The earlier .NET, Python, Go, Java and TypeScript bindings are no longer distributed.
-- The relay uses `echo_*` tables and a new handshake prologue, `cantus.echo.v1`. The release requires tokens with the `cantus-echo` audience. Older clients and sessions are unsupported.
+- The relay uses `echo_*` tables and a new handshake prologue, `cantus.echo.v1`. The relay requires tokens with the `cantus-echo` audience. Older clients and sessions are unsupported.
 - Rebuild hosts against the current [header](../crates/cantus-ffi/include/cantus.h). Dynamic loaders should resolve `cantus_abi_version` first and stop unless it returns `CANTUS_ABI_VERSION` (2). Check library and header together. An ABI 1 host must reject ABI 2.
 
 | Removed ABI 1 entry point | ABI 2 replacement |
@@ -181,7 +181,7 @@ Clef, Cadence, Echo and Score each start with one component-scoped SQLite migrat
 
 ### Targets and build profiles
 
-| Nightly profile | Supported scope | Verification boundary |
+| Build profile | Supported scope | Verification boundary |
 | --- | --- | --- |
 | `cantus` / `sqlite` | Personal memory or persistent workspace, local account recovery | Fresh installs and same-build restarts |
 | `echo` / `ipc` | Personal sync or shared local identity, both enable SQLite | Independent devices for one account or separate scoped apps |

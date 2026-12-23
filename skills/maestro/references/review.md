@@ -6,7 +6,7 @@ Identify the app revision, resolved Cantus version, enabled features and target.
 | --- | --- |
 | `review` | Trace the requested behavior through the public API to a caller and test. Cite file paths and outcomes. |
 | `audit` | Compare documented identity scope, policy enforcement, audit delivery, checkpoints and restore expectations with configuration and test results. State the limits of internal readiness checks. |
-| `compatibility` | During rapid development, assume fresh installs across versions. Check same-build restart and matching clients. Only require upgrades when the application specifies a compatibility target. See [release notes](../../../CHANGELOG.md). |
+| `compatibility` | Identify builds by commit. Use a fresh store per independent run. Test reopening it within the same run and check that clients and relay use the same commit. Only require upgrades when the application specifies a compatibility target. See [changelog](../../../CHANGELOG.md). |
 | `performance` | Compare the same workload, dataset, features and hardware. Report the sample size, latency distribution and memory when measured. Identify missing baselines. |
 | `health` | Map milestone acceptance criteria to delivered behavior, test evidence and outstanding decisions. Identify scope drift and the next dependency. |
 | `release` | Match build and test evidence to the exact revision. Check test-only features, platform coverage, compatibility notes and open assurance work. |

@@ -10,16 +10,16 @@ Start each independent run with a fresh database and keys. Use matching commits 
 
 ## Try it locally
 
-Run [Cantus Tasks](examples/tasks/README.md) on nightly to see a complete offline CLI built on typed sessions, from workspace creation through trash and restore.
+Run [Cantus Tasks](examples/tasks/README.md) to see a complete offline CLI built on typed sessions, from workspace creation through trash and restore.
 
-The nightly [local facade example](crates/cantus/examples/local_workspace.rs) saves an encrypted field, locks the single-user session and reopens the workspace.
+The [local facade example](crates/cantus/examples/local_workspace.rs) saves an encrypted field, locks the single-user session and reopens the workspace.
 
 ```sh
 cargo run --locked -p cantus --example local_workspace
 cargo run --locked -p cantus --features sqlite --example local_workspace -- path/to/new.db
 ```
 
-Use a fresh path for each run on a local filesystem that supports hard links. A local workspace is one encrypted store and the account that owns it. Creating one returns that account's recovery kit. Save it, since a forgotten password cannot be reset without it. During rapid development, use fresh stores between versions.
+Use a new path on a local filesystem that supports hard links for each independent run. A local workspace is one encrypted store and the account that owns it. Creating one returns that account's recovery kit. Save it, since a forgotten password cannot be reset without it. Reopen the same store to test persistence within a run.
 
 Use Rust 1.100.1 or newer. The first example merges concurrent edits from two simulated devices in memory. The second demonstrates typed records and queries. Neither requires a running server.
 
@@ -32,7 +32,7 @@ cargo run --locked -p cantus-cadence --example typed_entities_and_queries
 
 | Crate | Purpose |
 | --- | --- |
-| [Cantus](crates/cantus) | Nightly local application facade, in memory or with SQLite. Optional Echo sync and shared local identity |
+| [Cantus](crates/cantus) | Application facade for memory or SQLite, with optional Echo sync, local IPC and governance |
 | [Tonic](crates/cantus-tonic) | Typed IDs, logical clocks, codecs, secret storage and migrations |
 | [Fermata](crates/cantus-fermata) | Encryption, recovery, password protocols and authenticated channels |
 | [Clef](crates/cantus-clef) | Local, shared-device and remote identity, sessions and app grants |
@@ -48,7 +48,7 @@ An `Opus` is an organisation. An `Octave` is a tenant or location within it. The
 
 Clients encrypt record contents before sync. Echo holds service keys and authentication state. It sees routing metadata including workspace, device and record identifiers, timestamps, sizes, sequence numbers and shred flags. See the [architecture and threat model](docs/architecture.md) for protocol differences and trust assumptions.
 
-On nightly, [Cantus Tasks](examples/tasks/README.md#devices-and-sync) signs in two independent devices and moves records between workspaces with encrypted archives.
+[Cantus Tasks](examples/tasks/README.md#devices-and-sync) shows how to sync two devices on one account and move records between workspaces with encrypted archives.
 
 Run the [full-stack example](crates/cantus-echo/examples/full_stack_echo.rs) to try invite-only registration, a relay restart and a second simulated device. It requires local TCP connections.
 

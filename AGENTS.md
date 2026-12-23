@@ -1,5 +1,7 @@
 # Cantus
 
+Cantus is a modular Rust framework for building local-first applications with encrypted storage, identity, access control, audit logging and self-hosted synchronization.
+
 | To | Read |
 | --- | --- |
 | Build or change an app, such as saving tasks offline | [/cantus](skills/cantus/SKILL.md) |
