@@ -19,8 +19,8 @@ use cantus_cadence::{
 use cantus_clef::webauthn::{RelyingParty, TTL_MS};
 use cantus_clef::{
     BlindRegistrationPayload, ClefError, ClefService, ClefStore, IdentityClaims,
-    MAX_TOKEN_CLOCK_SKEW_MS, PasswordPolicy, RecoveryReceipt, RecoveryRecord, SecurityEvent,
-    SharedSqliteConnection, SqliteClefStore,
+    MAX_TOKEN_CLOCK_SKEW_MS, PasswordPolicy, RecoveryReceipt, RecoveryRecord, RosterEventKind,
+    SecurityEvent, SharedSqliteConnection, SignedRosterEvent, SqliteClefStore,
 };
 use cantus_fermata::{
     Argon2Params, ChannelResponder, EpochKey, OpaqueServerSetup, SigningKeyPair, VerifyingKey,
@@ -33,7 +33,7 @@ use crate::error::EchoError;
 use crate::protocol::{
     EchoRequest, EchoResponse, EchoServerInfo, OctaveWatchEvent, TransportSecurity,
 };
-use crate::storage::{DEFAULT_USER_STORAGE_QUOTA_BYTES, EchoRelayStore};
+use crate::storage::{DEFAULT_USER_STORAGE_QUOTA_BYTES, EchoRelayStore, LogKey};
 
 mod desk;
 mod passkeys;
@@ -164,7 +164,7 @@ mod peer_rate_tests {
 
 #[derive(Default)]
 struct WatchHubInner {
-    octaves: BTreeMap<(OpusId, OctaveId), (u64, u64)>,
+    logs: BTreeMap<LogKey, (u64, u64)>,
     closed: bool,
 }
 
@@ -175,9 +175,9 @@ struct OctaveWatchHub {
 }
 
 impl OctaveWatchHub {
-    fn notify_ops(&self, opus_id: OpusId, octave_id: OctaveId, latest_seq: u64) {
+    fn notify_ops(&self, log: LogKey, latest_seq: u64) {
         if let Ok(mut guard) = self.state.lock() {
-            let entry = guard.octaves.entry((opus_id, octave_id)).or_insert((0, 0));
+            let entry = guard.logs.entry(log).or_insert((0, 0));
             if latest_seq > entry.0 {
                 entry.0 = latest_seq;
                 self.cond.notify_all();
@@ -185,9 +185,9 @@ impl OctaveWatchHub {
         }
     }
 
-    fn notify_presence(&self, opus_id: OpusId, octave_id: OctaveId) {
+    fn notify_presence(&self, log: LogKey) {
         if let Ok(mut guard) = self.state.lock() {
-            let entry = guard.octaves.entry((opus_id, octave_id)).or_insert((0, 0));
+            let entry = guard.logs.entry(log).or_insert((0, 0));
             entry.1 = entry.1.saturating_add(1);
             self.cond.notify_all();
         }
@@ -202,8 +202,7 @@ impl OctaveWatchHub {
 
     fn wait(
         &self,
-        opus_id: OpusId,
-        octave_id: OctaveId,
+        log: LogKey,
         after_op_seq: u64,
         after_presence_version: u64,
         timeout: Duration,
@@ -220,11 +219,7 @@ impl OctaveWatchHub {
         };
 
         loop {
-            let (cur_op, cur_pres) = guard
-                .octaves
-                .get(&(opus_id, octave_id))
-                .copied()
-                .unwrap_or((0, 0));
+            let (cur_op, cur_pres) = guard.logs.get(&log).copied().unwrap_or((0, 0));
             let has_new_ops = cur_op > after_op_seq;
             let has_new_presence = cur_pres > after_presence_version;
             if has_new_ops || has_new_presence || guard.closed {
@@ -256,11 +251,7 @@ impl OctaveWatchHub {
             };
             guard = next_guard;
             if wait_res.timed_out() {
-                let (fin_op, fin_pres) = guard
-                    .octaves
-                    .get(&(opus_id, octave_id))
-                    .copied()
-                    .unwrap_or((0, 0));
+                let (fin_op, fin_pres) = guard.logs.get(&log).copied().unwrap_or((0, 0));
                 let ops = fin_op > after_op_seq;
                 let pres = fin_pres > after_presence_version;
                 return OctaveWatchEvent {
@@ -1264,63 +1255,16 @@ fn handle_sync_request(
             "unauthorized: op envelope opus/octave does not match push scope".to_owned(),
         );
     }
-    // Pushes, blob uploads and purges go to the relay directly so it knows which session user
-    // is acting.
-    let sync_resp = match sync_req {
-        SyncWireRequest::PushOps { ops, .. } => {
-            match state
-                .relay
-                .push_ops_as(opus_id, octave_id, ops, session_user)
-            {
-                Ok(acks) => SyncWireResponse::PushOpsAck { acks },
-                Err(err) => SyncWireResponse::Error {
-                    message: err.to_string(),
-                },
-            }
-        }
-        SyncWireRequest::PutBlobChunk { chunk } => {
-            match state.relay.put_blob_chunk_as(chunk, session_user) {
-                Ok(()) => SyncWireResponse::OkEmpty,
-                Err(err) => SyncWireResponse::Error {
-                    message: err.to_string(),
-                },
-            }
-        }
-        SyncWireRequest::PurgeRecordOps {
-            record_id,
-            keep_op_id,
-            ..
-        } => match state.relay.purge_record_ops_as(
-            opus_id,
-            octave_id,
-            *record_id,
-            *keep_op_id,
-            session_user,
-        ) {
-            Ok(purged) => SyncWireResponse::PurgeRecordOpsAck {
-                purged: u64::try_from(purged).unwrap_or(u64::MAX),
-            },
-            Err(err) => SyncWireResponse::Error {
-                message: err.to_string(),
-            },
-        },
-        _ => dispatch_sync_request(state.relay.as_ref(), sync_req),
-    };
+    let log = (opus_id, octave_id, session_user);
+    let sync_resp = dispatch_sync_request(&state.relay.log(session_user), sync_req);
     match (sync_req, &sync_resp) {
-        (
-            SyncWireRequest::PushOps {
-                opus_id, octave_id, ..
-            },
-            SyncWireResponse::PushOpsAck { acks },
-        ) => {
+        (SyncWireRequest::PushOps { .. }, SyncWireResponse::PushOpsAck { acks }) => {
             if let Some(max_seq) = acks.iter().map(|(_, seq)| *seq).max() {
-                state.watch_hub.notify_ops(*opus_id, *octave_id, max_seq);
+                state.watch_hub.notify_ops(log, max_seq);
             }
         }
-        (SyncWireRequest::BroadcastPresence { frame }, SyncWireResponse::OkEmpty) => {
-            state
-                .watch_hub
-                .notify_presence(frame.opus_id, frame.octave_id);
+        (SyncWireRequest::BroadcastPresence { .. }, SyncWireResponse::OkEmpty) => {
+            state.watch_hub.notify_presence(log);
         }
         _ => {}
     }
@@ -1329,26 +1273,51 @@ fn handle_sync_request(
 
 fn handle_watch_octave(
     state: &EchoSharedState,
-    opus_id: OpusId,
-    octave_id: OctaveId,
+    log: LogKey,
     after_op_seq: u64,
     after_presence_version: u64,
     timeout_ms: u64,
 ) -> EchoResponse {
-    if let Ok(existing) = state.relay.pull_ops(opus_id, octave_id, after_op_seq, 1)
+    let (opus_id, octave_id, owner) = log;
+    if let Ok(existing) = state
+        .relay
+        .log(owner)
+        .pull_ops(opus_id, octave_id, after_op_seq, 1)
         && let Some(first_seq) = existing.first().and_then(|op| op.server_seq)
     {
-        state.watch_hub.notify_ops(opus_id, octave_id, first_seq);
+        state.watch_hub.notify_ops(log, first_seq);
     }
     let clamped = Duration::from_millis(timeout_ms.min(MAX_WATCH_TIMEOUT_MS));
-    let ev = state.watch_hub.wait(
-        opus_id,
-        octave_id,
-        after_op_seq,
-        after_presence_version,
-        clamped,
-    );
+    let ev = state
+        .watch_hub
+        .wait(log, after_op_seq, after_presence_version, clamped);
     EchoResponse::WatchUpdate(ev)
+}
+
+/// How many events of a group's signed history `user_id` may read: all of them for the owner and
+/// current members, up to their removal for former members, and none for anyone else.
+fn readable_roster_len(events: &[SignedRosterEvent], user_id: UserId) -> usize {
+    if events.first().is_some_and(|e| e.actor_user_id == user_id) {
+        return events.len();
+    }
+    let mut readable = 0;
+    for (idx, event) in events.iter().enumerate() {
+        match &event.kind {
+            RosterEventKind::GroupCreated { grants, .. }
+                if grants.iter().any(|g| g.recipient_user_id == user_id) =>
+            {
+                readable = events.len();
+            }
+            RosterEventKind::MemberAdded { user_id: added, .. } if *added == user_id => {
+                readable = events.len();
+            }
+            RosterEventKind::MemberRevokedAndRotated {
+                revoked_user_id, ..
+            } if *revoked_user_id == user_id => readable = idx + 1,
+            _ => {}
+        }
+    }
+    readable
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1416,13 +1385,13 @@ fn dispatch_echo_bytes<'a>(
                     .unwrap_or_else(PoisonError::into_inner);
                 authorize_octave(state, conn.claims.as_ref(), opus_id, octave_id)
             };
-            if let Err(msg) = authorized() {
-                return EchoResponse::Error(msg);
-            }
+            let owner = match authorized() {
+                Ok(claims) => claims.map(|c| c.user_id),
+                Err(msg) => return EchoResponse::Error(msg),
+            };
             let update = handle_watch_octave(
                 state,
-                opus_id,
-                octave_id,
+                (opus_id, octave_id, owner),
                 after_op_seq,
                 after_presence_version,
                 timeout_ms,
@@ -1435,11 +1404,13 @@ fn dispatch_echo_bytes<'a>(
             octave_id,
             device_id,
         } => {
-            if let Err(msg) = authorize_octave(state, conn.claims.as_ref(), opus_id, octave_id) {
-                return EchoResponse::Error(msg);
-            }
+            let owner = match authorize_octave(state, conn.claims.as_ref(), opus_id, octave_id) {
+                Ok(claims) => claims.map(|c| c.user_id),
+                Err(msg) => return EchoResponse::Error(msg),
+            };
             match state
                 .relay
+                .log(owner)
                 .register_presence_peer(opus_id, octave_id, device_id)
             {
                 Ok(()) => EchoResponse::OkEmpty,
@@ -1656,13 +1627,22 @@ fn dispatch_echo_bytes<'a>(
                 Ok(None) => return EchoResponse::Error("group not found".to_owned()),
                 Err(e) => return EchoResponse::Error(e.to_string()),
             };
-            if let Err(msg) =
-                authorize_octave(state, conn.claims.as_ref(), group.opus_id, group.octave_id)
-            {
-                return EchoResponse::Error(msg);
-            }
+            let reader =
+                match authorize_octave(state, conn.claims.as_ref(), group.opus_id, group.octave_id)
+                {
+                    Ok(claims) => claims.map(|c| c.user_id),
+                    Err(msg) => return EchoResponse::Error(msg),
+                };
             match state.clef.verify_group_roster(group_id) {
-                Ok(events) => EchoResponse::GroupRoster(events),
+                Ok(mut events) => {
+                    if let Some(user_id) = reader {
+                        events.truncate(readable_roster_len(&events, user_id));
+                    }
+                    if events.is_empty() {
+                        return EchoResponse::Error("group not found".to_owned());
+                    }
+                    EchoResponse::GroupRoster(events)
+                }
                 Err(e) => EchoResponse::Error(e.to_string()),
             }
         }

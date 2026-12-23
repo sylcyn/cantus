@@ -376,6 +376,9 @@ pub extern "C" fn cantus_echo_client_authenticate(
 ///
 /// Repeats the sync while the engine reports more remote ops pending (at most 64 rounds) and
 /// reports the summed counts.
+///
+/// Always sign in to the same account for one engine. Another account's log has its own sequence,
+/// so switching would skip ops without an error.
 #[unsafe(no_mangle)]
 pub extern "C" fn cantus_cadence_sync_with_echo(
     cadence_handle: CantusHandle,

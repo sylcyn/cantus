@@ -6,6 +6,7 @@ mod support;
 mod task;
 use cantus::{Cantus, Credentials, EchoTarget, Error, Metric};
 use cantus_cadence::{EncryptedOpEnvelope, SyncTransport};
+use cantus_clef::{ClefStore, Username};
 use cantus_echo::EchoServer;
 use relay::{directory, enrol, hex, now, setup, start, sync};
 use std::{
@@ -264,10 +265,17 @@ fn text(path: &Path) -> Result<&str> {
     Ok(path.to_str().ok_or("path")?)
 }
 
-/// Encrypted history held by the relay, in order.
+/// Encrypted history the relay holds for the account, in order.
 fn history(server: &EchoServer) -> Result<Vec<EncryptedOpEnvelope>> {
     let (opus, octave) = (cantus::OpusId::DEFAULT, cantus::OctaveId::DEFAULT);
-    Ok(server.relay().pull_ops(opus, octave, 0, 1_000)?)
+    let name = Username::parse("local")?.lookup_hash(opus);
+    let user = server
+        .clef()
+        .store()
+        .find_user_by_lookup_hash(opus, &name)?;
+    let owner = user.ok_or("account")?.user_id;
+    let relay = server.relay();
+    Ok(relay.log(Some(owner)).pull_ops(opus, octave, 0, 1_000)?)
 }
 
 /// Device A and the password are lost. Only the recovery file reaches the empty device B.

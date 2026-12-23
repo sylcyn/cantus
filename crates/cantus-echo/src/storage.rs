@@ -35,36 +35,37 @@ fn up_m0001(m: &mut MigrationBuilder) {
     m.create_table("echo_scope_seq", |t| {
         t.blob("opus_id").not_null();
         t.blob("octave_id").not_null();
+        t.blob("owner_id").not_null();
         t.int64("next_seq").not_null().default_int(0);
-        t.primary_key(&["opus_id", "octave_id"]);
+        t.primary_key(&["opus_id", "octave_id", "owner_id"]);
     });
 
     m.create_table("echo_durable_ops", |t| {
         t.blob("opus_id").not_null();
         t.blob("octave_id").not_null();
+        t.blob("owner_id").not_null();
         t.int64("server_seq").not_null();
         t.blob("op_id").not_null();
         t.blob("record_id").not_null();
         t.blob("device_id").not_null();
         t.blob("hlc").not_null();
         t.blob("fermata_envelope").not_null();
-        t.blob("pusher_user_id").nullable();
         t.bool("is_shred").not_null().default_bool(false);
-        t.primary_key(&["opus_id", "octave_id", "server_seq"]);
+        t.primary_key(&["opus_id", "octave_id", "owner_id", "server_seq"]);
     });
     m.create_unique_index(
         "idx_echo_ops_dedup",
         "echo_durable_ops",
-        &["opus_id", "octave_id", "op_id"],
+        &["opus_id", "octave_id", "owner_id", "op_id"],
     );
 
     m.create_table("echo_blobs", |t| {
         t.blob("opus_id").not_null();
         t.blob("octave_id").not_null();
+        t.blob("owner_id").not_null();
         t.blob("chunk_hash").not_null();
         t.blob("fermata_envelope").not_null();
-        t.blob("pusher_user_id").nullable();
-        t.primary_key(&["opus_id", "octave_id", "chunk_hash"]);
+        t.primary_key(&["opus_id", "octave_id", "owner_id", "chunk_hash"]);
     });
 
     m.create_table("echo_registration_invites", |t| {
@@ -198,13 +199,17 @@ impl EphemeralPresenceRoom {
     }
 }
 
-type PresenceRooms = BTreeMap<(OpusId, OctaveId), EphemeralPresenceRoom>;
+/// Whose data a request may touch: an account within its `Octave`, or everyone without a session
+/// on a relay that does not require one.
+pub(crate) type LogKey = (OpusId, OctaveId, Option<UserId>);
+
+type PresenceRooms = BTreeMap<LogKey, EphemeralPresenceRoom>;
 
 /// Returns the room for `key`, creating it if needed. When the hub is full, idle devices and
 /// empty rooms are dropped first, then the least recently active room.
 fn presence_room_mut(
     rooms: &mut PresenceRooms,
-    key: (OpusId, OctaveId),
+    key: LogKey,
     now: Instant,
 ) -> &mut EphemeralPresenceRoom {
     if !rooms.contains_key(&key) && rooms.len() >= MAX_PRESENCE_ROOMS {
@@ -264,10 +269,9 @@ impl EchoRelayStore {
     /// Sets the most bytes of ops and blob chunks one user may have stored (defaults to
     /// [`DEFAULT_USER_STORAGE_QUOTA_BYTES`]).
     ///
-    /// Only pushes made by an authenticated user ([`Self::push_ops_as`] and
-    /// [`Self::put_blob_chunk_as`] with a user) are charged: each stored op or chunk counts its
-    /// envelope plus a fixed per-row overhead, and a purge credits the bytes back to whoever
-    /// pushed the purged ops. A request that would exceed the quota fails and stores nothing.
+    /// Only logs with an owner are charged (see [`Self::log`]): each stored op or chunk counts its
+    /// envelope plus a fixed per-row overhead, and a purge credits the bytes back. A request that
+    /// would exceed the quota fails and stores nothing.
     #[must_use]
     pub fn with_user_storage_quota(mut self, max_bytes: u64) -> Self {
         self.user_quota_bytes = max_bytes;
@@ -281,104 +285,13 @@ impl EchoRelayStore {
         Ok(clef_store.inspect_component_migrations(ECHO_MIGRATION_COMPONENT, ECHO_MIGRATIONS)?)
     }
 
-    /// Subscribes `device_id` to in-memory ephemeral cursor broadcasts for `(opus_id, octave_id)`.
+    /// The log of `owner`, the signed-in account a request acts for.
     ///
-    /// A device that leaves frames unread for two minutes without polling, broadcasting or
-    /// re-registering is dropped (and rejoins on its next poll); a full room or hub makes space
-    /// by dropping its least recently active entry.
-    pub fn register_presence_peer(
-        &self,
-        opus_id: OpusId,
-        octave_id: OctaveId,
-        device_id: DeviceId,
-    ) -> Result<(), CadenceError> {
-        self.register_presence_peer_at(opus_id, octave_id, device_id, Instant::now())
-    }
-
-    fn register_presence_peer_at(
-        &self,
-        opus_id: OpusId,
-        octave_id: OctaveId,
-        device_id: DeviceId,
-        now: Instant,
-    ) -> Result<(), CadenceError> {
-        let mut rooms = self
-            .presence
-            .write()
-            .map_err(|_| CadenceError::Transport("presence lock poisoned".to_owned()))?;
-        presence_room_mut(&mut rooms, (opus_id, octave_id), now).touch_device(device_id, now);
-        Ok(())
-    }
-
-    fn broadcast_presence_at(
-        &self,
-        frame: &EncryptedPresenceFrame,
-        now: Instant,
-    ) -> Result<(), CadenceError> {
-        if frame.fermata_envelope.len() > MAX_PRESENCE_FRAME_LEN {
-            return Err(CadenceError::Transport(format!(
-                "presence frame exceeds {MAX_PRESENCE_FRAME_LEN} bytes"
-            )));
-        }
-        let mut rooms = self
-            .presence
-            .write()
-            .map_err(|_| CadenceError::Transport("presence lock poisoned".to_owned()))?;
-        let room = presence_room_mut(&mut rooms, (frame.opus_id, frame.octave_id), now);
-        room.touch_device(frame.sender_device_id, now);
-        if room.devices.len() < 2 {
-            return Ok(());
-        }
-        room.queued_bytes = room
-            .queued_bytes
-            .saturating_add(frame.fermata_envelope.len());
-        room.frames.push_back((room.next_seq, frame.clone()));
-        room.next_seq = room.next_seq.saturating_add(1);
-        while room.frames.len() > MAX_PRESENCE_FRAMES_PER_ROOM
-            || room.queued_bytes > MAX_PRESENCE_ROOM_BYTES
-        {
-            room.pop_oldest_frame();
-        }
-        Ok(())
-    }
-
-    fn poll_presence_at(
-        &self,
-        opus_id: OpusId,
-        octave_id: OctaveId,
-        receiver_device_id: DeviceId,
-        now: Instant,
-    ) -> Result<Vec<EncryptedPresenceFrame>, CadenceError> {
-        let mut rooms = self
-            .presence
-            .write()
-            .map_err(|_| CadenceError::Transport("presence lock poisoned".to_owned()))?;
-        let Some(room) = rooms.get_mut(&(opus_id, octave_id)) else {
-            return Ok(Vec::new());
-        };
-        room.sweep(now);
-        let next_seq = room.next_seq;
-        let Some(device) = room.devices.get_mut(&receiver_device_id) else {
-            // A device dropped for idleness (or never registered) rejoins here and receives
-            // frames broadcast from now on.
-            room.touch_device(receiver_device_id, now);
-            return Ok(Vec::new());
-        };
-        device.last_seen = now;
-        let cursor = device.cursor;
-        device.cursor = next_seq;
-        room.last_active = now;
-        let mut unread: Vec<EncryptedPresenceFrame> = room
-            .frames
-            .iter()
-            .filter(|(seq, frame)| *seq >= cursor && frame.sender_device_id != receiver_device_id)
-            .map(|(_, frame)| frame.clone())
-            .collect();
-        if unread.len() > MAX_PRESENCE_FRAMES_PER_DEVICE {
-            unread.drain(..unread.len() - MAX_PRESENCE_FRAMES_PER_DEVICE);
-        }
-        room.sweep(now);
-        Ok(unread)
+    /// `owner` must come from a verified session and never from the request. `None` is the one log
+    /// that connections without a session share when the relay does not require one.
+    #[must_use]
+    pub const fn log(&self, owner: Option<UserId>) -> AccountLog<'_> {
+        AccountLog { relay: self, owner }
     }
 
     pub(crate) fn hash_invite(token: &[u8; 32]) -> [u8; 32] {
@@ -563,8 +476,8 @@ fn stored_row_charge(envelope_len: usize) -> i64 {
         .saturating_add(STORED_ROW_OVERHEAD_BYTES)
 }
 
-/// Returns the bytes charged to `user_id`. A user without a running total yet (data stored
-/// before quotas existed) has it computed once from the rows recorded as theirs.
+/// Returns the bytes charged to `user_id`. A user without a running total yet has it computed once
+/// from the rows in their logs.
 fn user_stored_bytes(conn: &Connection, user_id: &[u8]) -> Result<i64, CadenceError> {
     let err =
         |e: rusqlite::Error| CadenceError::Storage(format!("storage usage lookup failed: {e}"));
@@ -585,7 +498,7 @@ fn user_stored_bytes(conn: &Connection, user_id: &[u8]) -> Result<i64, CadenceEr
             .query_row(
                 &format!(
                     "SELECT COALESCE(SUM(length(fermata_envelope) + ?2), 0) FROM {table}
-                     WHERE pusher_user_id = ?1"
+                     WHERE owner_id = ?1"
                 ),
                 params![user_id, STORED_ROW_OVERHEAD_BYTES],
                 |r| r.get(0),
@@ -610,26 +523,148 @@ fn set_user_stored_bytes(
     Ok(())
 }
 
-impl EchoRelayStore {
-    /// Stores `ops` like [`SyncTransport::push_ops`], recording `pusher` (the authenticated
-    /// session user, when there is one) on every newly stored op and charging the new ops to
-    /// `pusher`'s storage quota (see [`Self::with_user_storage_quota`]). If the quota would be
-    /// exceeded nothing from this request is stored.
-    pub fn push_ops_as(
+/// One account's log, blob chunks and live presence on the relay, separate from every other
+/// account in the same `Octave`. Get it from [`EchoRelayStore::log`].
+#[derive(Clone, Copy)]
+pub struct AccountLog<'a> {
+    relay: &'a EchoRelayStore,
+    owner: Option<UserId>,
+}
+
+impl AccountLog<'_> {
+    /// The `owner_id` column value. User IDs are never empty, so the shared log has its own.
+    fn owner_bytes(&self) -> &[u8] {
+        self.owner.as_ref().map_or(&[], |u| u.as_bytes().as_slice())
+    }
+
+    /// Subscribes `device_id` to in-memory ephemeral cursor broadcasts for `(opus_id, octave_id)`.
+    ///
+    /// A device that leaves frames unread for two minutes without polling, broadcasting or
+    /// re-registering is dropped (and rejoins on its next poll); a full room or hub makes space
+    /// by dropping its least recently active entry.
+    pub fn register_presence_peer(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        device_id: DeviceId,
+    ) -> Result<(), CadenceError> {
+        self.register_presence_peer_at(opus_id, octave_id, device_id, Instant::now())
+    }
+
+    fn register_presence_peer_at(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        device_id: DeviceId,
+        now: Instant,
+    ) -> Result<(), CadenceError> {
+        let mut rooms = self
+            .relay
+            .presence
+            .write()
+            .map_err(|_| CadenceError::Transport("presence lock poisoned".to_owned()))?;
+        presence_room_mut(&mut rooms, (opus_id, octave_id, self.owner), now)
+            .touch_device(device_id, now);
+        Ok(())
+    }
+
+    fn broadcast_presence_at(
+        &self,
+        frame: &EncryptedPresenceFrame,
+        now: Instant,
+    ) -> Result<(), CadenceError> {
+        if frame.fermata_envelope.len() > MAX_PRESENCE_FRAME_LEN {
+            return Err(CadenceError::Transport(format!(
+                "presence frame exceeds {MAX_PRESENCE_FRAME_LEN} bytes"
+            )));
+        }
+        let mut rooms = self
+            .relay
+            .presence
+            .write()
+            .map_err(|_| CadenceError::Transport("presence lock poisoned".to_owned()))?;
+        let room = presence_room_mut(
+            &mut rooms,
+            (frame.opus_id, frame.octave_id, self.owner),
+            now,
+        );
+        room.touch_device(frame.sender_device_id, now);
+        if room.devices.len() < 2 {
+            return Ok(());
+        }
+        room.queued_bytes = room
+            .queued_bytes
+            .saturating_add(frame.fermata_envelope.len());
+        room.frames.push_back((room.next_seq, frame.clone()));
+        room.next_seq = room.next_seq.saturating_add(1);
+        while room.frames.len() > MAX_PRESENCE_FRAMES_PER_ROOM
+            || room.queued_bytes > MAX_PRESENCE_ROOM_BYTES
+        {
+            room.pop_oldest_frame();
+        }
+        Ok(())
+    }
+
+    fn poll_presence_at(
+        &self,
+        opus_id: OpusId,
+        octave_id: OctaveId,
+        receiver_device_id: DeviceId,
+        now: Instant,
+    ) -> Result<Vec<EncryptedPresenceFrame>, CadenceError> {
+        let mut rooms = self
+            .relay
+            .presence
+            .write()
+            .map_err(|_| CadenceError::Transport("presence lock poisoned".to_owned()))?;
+        let Some(room) = rooms.get_mut(&(opus_id, octave_id, self.owner)) else {
+            return Ok(Vec::new());
+        };
+        room.sweep(now);
+        let next_seq = room.next_seq;
+        let Some(device) = room.devices.get_mut(&receiver_device_id) else {
+            // A device dropped for idleness (or never registered) rejoins here and receives
+            // frames broadcast from now on.
+            room.touch_device(receiver_device_id, now);
+            return Ok(Vec::new());
+        };
+        device.last_seen = now;
+        let cursor = device.cursor;
+        device.cursor = next_seq;
+        room.last_active = now;
+        let mut unread: Vec<EncryptedPresenceFrame> = room
+            .frames
+            .iter()
+            .filter(|(seq, frame)| *seq >= cursor && frame.sender_device_id != receiver_device_id)
+            .map(|(_, frame)| frame.clone())
+            .collect();
+        if unread.len() > MAX_PRESENCE_FRAMES_PER_DEVICE {
+            unread.drain(..unread.len() - MAX_PRESENCE_FRAMES_PER_DEVICE);
+        }
+        room.sweep(now);
+        Ok(unread)
+    }
+}
+
+impl SyncTransport for AccountLog<'_> {
+    /// Stores `ops` and charges the new ones to the owner's storage quota (see
+    /// [`EchoRelayStore::with_user_storage_quota`]). If the quota would be exceeded nothing from
+    /// this request is stored.
+    fn push_ops(
         &self,
         opus_id: OpusId,
         octave_id: OctaveId,
         ops: &[EncryptedOpEnvelope],
-        pusher: Option<UserId>,
     ) -> Result<Vec<(OpId, u64)>, CadenceError> {
         let mut conn = self
+            .relay
             .conn
             .lock()
             .map_err(|_| CadenceError::Storage("SQLite lock poisoned".to_owned()))?;
         let tx = conn
             .transaction()
             .map_err(|e| CadenceError::Storage(format!("begin tx failed: {e}")))?;
-        let mut usage = match pusher {
+        let mut usage = match self.owner {
             Some(user_id) => Some((user_id, user_stored_bytes(&tx, user_id.as_bytes())?)),
             None => None,
         };
@@ -643,10 +678,11 @@ impl EchoRelayStore {
             let existing_seq: Option<i64> = tx
                 .query_row(
                     "SELECT server_seq FROM echo_durable_ops
-                     WHERE opus_id = ?1 AND octave_id = ?2 AND op_id = ?3",
+                     WHERE opus_id = ?1 AND octave_id = ?2 AND owner_id = ?3 AND op_id = ?4",
                     params![
                         opus_id.as_bytes().as_slice(),
                         octave_id.as_bytes().as_slice(),
+                        self.owner_bytes(),
                         op.op_id.as_bytes().as_slice(),
                     ],
                     |r| r.get(0),
@@ -660,7 +696,7 @@ impl EchoRelayStore {
             }
             if let Some((_, stored)) = usage.as_mut() {
                 *stored = stored.saturating_add(stored_row_charge(op.fermata_envelope.len()));
-                if stored.cast_unsigned() > self.user_quota_bytes {
+                if stored.cast_unsigned() > self.relay.user_quota_bytes {
                     // Dropping the transaction rolls back every op of this request.
                     return Err(CadenceError::Storage(STORAGE_QUOTA_EXCEEDED_MSG.to_owned()));
                 }
@@ -668,10 +704,12 @@ impl EchoRelayStore {
 
             let current_seq: i64 = tx
                 .query_row(
-                    "SELECT next_seq FROM echo_scope_seq WHERE opus_id = ?1 AND octave_id = ?2",
+                    "SELECT next_seq FROM echo_scope_seq
+                     WHERE opus_id = ?1 AND octave_id = ?2 AND owner_id = ?3",
                     params![
                         opus_id.as_bytes().as_slice(),
                         octave_id.as_bytes().as_slice(),
+                        self.owner_bytes(),
                     ],
                     |r| r.get(0),
                 )
@@ -681,12 +719,14 @@ impl EchoRelayStore {
 
             let assigned = current_seq.cast_unsigned().saturating_add(1);
             tx.execute(
-                "INSERT INTO echo_scope_seq (opus_id, octave_id, next_seq)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(opus_id, octave_id) DO UPDATE SET next_seq = excluded.next_seq",
+                "INSERT INTO echo_scope_seq (opus_id, octave_id, owner_id, next_seq)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(opus_id, octave_id, owner_id)
+                 DO UPDATE SET next_seq = excluded.next_seq",
                 params![
                     opus_id.as_bytes().as_slice(),
                     octave_id.as_bytes().as_slice(),
+                    self.owner_bytes(),
                     assigned.cast_signed(),
                 ],
             )
@@ -694,7 +734,7 @@ impl EchoRelayStore {
 
             tx.execute(
                 "INSERT INTO echo_durable_ops
-                 (opus_id, octave_id, server_seq, op_id, record_id, device_id, hlc, fermata_envelope, is_shred, pusher_user_id)
+                 (opus_id, octave_id, server_seq, op_id, record_id, device_id, hlc, fermata_envelope, is_shred, owner_id)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     opus_id.as_bytes().as_slice(),
@@ -706,7 +746,7 @@ impl EchoRelayStore {
                     op.hlc.to_bytes().as_slice(),
                     op.fermata_envelope.as_slice(),
                     i64::from(op.is_shred),
-                    pusher.as_ref().map(|u| u.as_bytes().as_slice()),
+                    self.owner_bytes(),
                 ],
             )
             .map_err(|e| CadenceError::Storage(format!("insert op failed: {e}")))?;
@@ -722,166 +762,6 @@ impl EchoRelayStore {
         Ok(acks)
     }
 
-    /// Deletes every op of `record_id` stored before the shred op `keep_op_id`.
-    ///
-    /// The relay is blind: it cannot check that `keep_op_id` really is a shred, only that its
-    /// pusher flagged it as one. So when `requester` is given (an authenticated session user),
-    /// the purge is allowed only to the user who pushed that flagged op; ops stored without a
-    /// recorded pusher cannot anchor such a purge. This narrows who can purge a record to the
-    /// members who pushed a shred for it, but any member of the `Octave` can still push one.
-    /// Full protection needs ops signed by their author so the relay (and every reader) can
-    /// verify who shredded what.
-    pub fn purge_record_ops_as(
-        &self,
-        opus_id: OpusId,
-        octave_id: OctaveId,
-        record_id: RecordId,
-        keep_op_id: OpId,
-        requester: Option<UserId>,
-    ) -> Result<usize, CadenceError> {
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| CadenceError::Storage("SQLite lock poisoned".to_owned()))?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| CadenceError::Storage(format!("begin purge tx failed: {e}")))?;
-        let anchor: Option<(i64, i64, Option<Vec<u8>>)> = tx
-            .query_row(
-                "SELECT server_seq, is_shred, pusher_user_id FROM echo_durable_ops
-                 WHERE opus_id = ?1 AND octave_id = ?2 AND record_id = ?3 AND op_id = ?4",
-                params![
-                    opus_id.as_bytes().as_slice(),
-                    octave_id.as_bytes().as_slice(),
-                    record_id.as_bytes().as_slice(),
-                    keep_op_id.as_bytes().as_slice(),
-                ],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-            .map_err(|e| CadenceError::Storage(format!("verify keep_op_id failed: {e}")))?;
-        let Some((keep_seq, is_shred, pusher)) = anchor else {
-            return Err(CadenceError::NotFound);
-        };
-        if is_shred == 0 {
-            return Err(CadenceError::InvalidOperation);
-        }
-        if let Some(user_id) = requester
-            && pusher.as_deref() != Some(user_id.as_bytes().as_slice())
-        {
-            return Err(CadenceError::InvalidOperation);
-        }
-        // Credit the purged bytes back to whoever pushed them.
-        let freed: Vec<(Vec<u8>, i64)> = {
-            let mut stmt = tx
-                .prepare(
-                    "SELECT pusher_user_id, SUM(length(fermata_envelope) + ?5)
-                     FROM echo_durable_ops
-                     WHERE opus_id = ?1 AND octave_id = ?2 AND record_id = ?3 AND server_seq < ?4
-                       AND pusher_user_id IS NOT NULL
-                     GROUP BY pusher_user_id",
-                )
-                .map_err(|e| CadenceError::Storage(format!("prepare purge usage failed: {e}")))?;
-            stmt.query_map(
-                params![
-                    opus_id.as_bytes().as_slice(),
-                    octave_id.as_bytes().as_slice(),
-                    record_id.as_bytes().as_slice(),
-                    keep_seq,
-                    STORED_ROW_OVERHEAD_BYTES,
-                ],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .and_then(Iterator::collect)
-            .map_err(|e| CadenceError::Storage(format!("purge usage lookup failed: {e}")))?
-        };
-        for (user_id, bytes) in freed {
-            let stored = user_stored_bytes(&tx, &user_id)?;
-            set_user_stored_bytes(&tx, &user_id, stored.saturating_sub(bytes))?;
-        }
-        let deleted = tx
-            .execute(
-                "DELETE FROM echo_durable_ops
-                 WHERE opus_id = ?1 AND octave_id = ?2 AND record_id = ?3 AND server_seq < ?4",
-                params![
-                    opus_id.as_bytes().as_slice(),
-                    octave_id.as_bytes().as_slice(),
-                    record_id.as_bytes().as_slice(),
-                    keep_seq,
-                ],
-            )
-            .map_err(|e| CadenceError::Storage(format!("purge_record_ops failed: {e}")))?;
-        tx.commit()
-            .map_err(|e| CadenceError::Storage(format!("commit purge tx failed: {e}")))?;
-        Ok(deleted)
-    }
-}
-
-impl EchoRelayStore {
-    /// Stores `chunk` like [`SyncTransport::put_blob_chunk`], recording `pusher` (the
-    /// authenticated session user, when there is one) and charging a newly stored chunk to
-    /// `pusher`'s storage quota (see [`Self::with_user_storage_quota`]).
-    pub fn put_blob_chunk_as(
-        &self,
-        chunk: &EncryptedBlobChunk,
-        pusher: Option<UserId>,
-    ) -> Result<(), CadenceError> {
-        // Chunks are content-addressed: the claimed hash must be the hash of the envelope.
-        if !cantus_tonic::ct_eq(&blake3_hash(&chunk.fermata_envelope), &chunk.chunk_hash) {
-            return Err(CadenceError::InvalidOperation);
-        }
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| CadenceError::Storage("SQLite lock poisoned".to_owned()))?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| CadenceError::Storage(format!("begin blob tx failed: {e}")))?;
-        let stored = match pusher {
-            Some(user_id) => Some(user_stored_bytes(&tx, user_id.as_bytes())?),
-            None => None,
-        };
-        // Content-addressed blob chunks are write-once so an existing hash cannot be overwritten.
-        let inserted = tx
-            .execute(
-                "INSERT OR IGNORE INTO echo_blobs
-                 (opus_id, octave_id, chunk_hash, fermata_envelope, pusher_user_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    chunk.opus_id.as_bytes().as_slice(),
-                    chunk.octave_id.as_bytes().as_slice(),
-                    chunk.chunk_hash.as_slice(),
-                    chunk.fermata_envelope.as_slice(),
-                    pusher.as_ref().map(|u| u.as_bytes().as_slice()),
-                ],
-            )
-            .map_err(|e| CadenceError::Storage(format!("put_blob_chunk failed: {e}")))?;
-        if let (Some(user_id), Some(stored)) = (pusher, stored)
-            && inserted == 1
-        {
-            let total = stored.saturating_add(stored_row_charge(chunk.fermata_envelope.len()));
-            if total.cast_unsigned() > self.user_quota_bytes {
-                // Dropping the transaction rolls the chunk back.
-                return Err(CadenceError::Storage(STORAGE_QUOTA_EXCEEDED_MSG.to_owned()));
-            }
-            set_user_stored_bytes(&tx, user_id.as_bytes(), total)?;
-        }
-        tx.commit()
-            .map_err(|e| CadenceError::Storage(format!("commit put_blob_chunk failed: {e}")))?;
-        Ok(())
-    }
-}
-
-impl SyncTransport for EchoRelayStore {
-    fn push_ops(
-        &self,
-        opus_id: OpusId,
-        octave_id: OctaveId,
-        ops: &[EncryptedOpEnvelope],
-    ) -> Result<Vec<(OpId, u64)>, CadenceError> {
-        self.push_ops_as(opus_id, octave_id, ops, None)
-    }
-
     fn pull_ops(
         &self,
         opus_id: OpusId,
@@ -890,6 +770,7 @@ impl SyncTransport for EchoRelayStore {
         limit: usize,
     ) -> Result<Vec<EncryptedOpEnvelope>, CadenceError> {
         let conn = self
+            .relay
             .conn
             .lock()
             .map_err(|_| CadenceError::Storage("SQLite lock poisoned".to_owned()))?;
@@ -897,9 +778,9 @@ impl SyncTransport for EchoRelayStore {
             .prepare(
                 "SELECT server_seq, op_id, record_id, device_id, hlc, fermata_envelope, is_shred
                  FROM echo_durable_ops
-                 WHERE opus_id = ?1 AND octave_id = ?2 AND server_seq > ?3
+                 WHERE opus_id = ?1 AND octave_id = ?2 AND owner_id = ?3 AND server_seq > ?4
                  ORDER BY server_seq ASC
-                 LIMIT ?4",
+                 LIMIT ?5",
             )
             .map_err(|e| CadenceError::Storage(format!("prepare pull_ops failed: {e}")))?;
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
@@ -908,6 +789,7 @@ impl SyncTransport for EchoRelayStore {
                 params![
                     opus_id.as_bytes().as_slice(),
                     octave_id.as_bytes().as_slice(),
+                    self.owner_bytes(),
                     since_seq.cast_signed(),
                     limit_i64,
                 ],
@@ -964,8 +846,53 @@ impl SyncTransport for EchoRelayStore {
         self.poll_presence_at(opus_id, octave_id, receiver_device_id, Instant::now())
     }
 
+    /// Stores `chunk` and charges a newly stored one to the owner's storage quota (see
+    /// [`EchoRelayStore::with_user_storage_quota`]).
     fn put_blob_chunk(&self, chunk: &EncryptedBlobChunk) -> Result<(), CadenceError> {
-        self.put_blob_chunk_as(chunk, None)
+        // Chunks are content-addressed: the claimed hash must be the hash of the envelope.
+        if !cantus_tonic::ct_eq(&blake3_hash(&chunk.fermata_envelope), &chunk.chunk_hash) {
+            return Err(CadenceError::InvalidOperation);
+        }
+        let mut conn = self
+            .relay
+            .conn
+            .lock()
+            .map_err(|_| CadenceError::Storage("SQLite lock poisoned".to_owned()))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| CadenceError::Storage(format!("begin blob tx failed: {e}")))?;
+        let stored = match self.owner {
+            Some(user_id) => Some(user_stored_bytes(&tx, user_id.as_bytes())?),
+            None => None,
+        };
+        // Content-addressed blob chunks are write-once so an existing hash cannot be overwritten.
+        let inserted = tx
+            .execute(
+                "INSERT OR IGNORE INTO echo_blobs
+                 (opus_id, octave_id, chunk_hash, fermata_envelope, owner_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    chunk.opus_id.as_bytes().as_slice(),
+                    chunk.octave_id.as_bytes().as_slice(),
+                    chunk.chunk_hash.as_slice(),
+                    chunk.fermata_envelope.as_slice(),
+                    self.owner_bytes(),
+                ],
+            )
+            .map_err(|e| CadenceError::Storage(format!("put_blob_chunk failed: {e}")))?;
+        if let (Some(user_id), Some(stored)) = (self.owner, stored)
+            && inserted == 1
+        {
+            let total = stored.saturating_add(stored_row_charge(chunk.fermata_envelope.len()));
+            if total.cast_unsigned() > self.relay.user_quota_bytes {
+                // Dropping the transaction rolls the chunk back.
+                return Err(CadenceError::Storage(STORAGE_QUOTA_EXCEEDED_MSG.to_owned()));
+            }
+            set_user_stored_bytes(&tx, user_id.as_bytes(), total)?;
+        }
+        tx.commit()
+            .map_err(|e| CadenceError::Storage(format!("commit put_blob_chunk failed: {e}")))?;
+        Ok(())
     }
 
     fn fetch_blob_chunk(
@@ -975,16 +902,18 @@ impl SyncTransport for EchoRelayStore {
         chunk_hash: &[u8; 32],
     ) -> Result<Option<EncryptedBlobChunk>, CadenceError> {
         let conn = self
+            .relay
             .conn
             .lock()
             .map_err(|_| CadenceError::Storage("SQLite lock poisoned".to_owned()))?;
         let env: Option<Vec<u8>> = conn
             .query_row(
                 "SELECT fermata_envelope FROM echo_blobs
-                 WHERE opus_id = ?1 AND octave_id = ?2 AND chunk_hash = ?3",
+                 WHERE opus_id = ?1 AND octave_id = ?2 AND owner_id = ?3 AND chunk_hash = ?4",
                 params![
                     opus_id.as_bytes().as_slice(),
                     octave_id.as_bytes().as_slice(),
+                    self.owner_bytes(),
                     chunk_hash.as_slice(),
                 ],
                 |r| r.get(0),
@@ -999,6 +928,10 @@ impl SyncTransport for EchoRelayStore {
         }))
     }
 
+    /// Deletes every op of `record_id` in this log stored before the shred op `keep_op_id`.
+    ///
+    /// The relay is blind: it cannot check that `keep_op_id` really is a shred, only that it was
+    /// flagged as one.
     fn purge_record_ops(
         &self,
         opus_id: OpusId,
@@ -1006,7 +939,75 @@ impl SyncTransport for EchoRelayStore {
         record_id: RecordId,
         keep_op_id: OpId,
     ) -> Result<usize, CadenceError> {
-        self.purge_record_ops_as(opus_id, octave_id, record_id, keep_op_id, None)
+        let mut conn = self
+            .relay
+            .conn
+            .lock()
+            .map_err(|_| CadenceError::Storage("SQLite lock poisoned".to_owned()))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| CadenceError::Storage(format!("begin purge tx failed: {e}")))?;
+        let anchor: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT server_seq, is_shred FROM echo_durable_ops
+                 WHERE opus_id = ?1 AND octave_id = ?2 AND owner_id = ?3
+                   AND record_id = ?4 AND op_id = ?5",
+                params![
+                    opus_id.as_bytes().as_slice(),
+                    octave_id.as_bytes().as_slice(),
+                    self.owner_bytes(),
+                    record_id.as_bytes().as_slice(),
+                    keep_op_id.as_bytes().as_slice(),
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| CadenceError::Storage(format!("verify keep_op_id failed: {e}")))?;
+        let Some((keep_seq, is_shred)) = anchor else {
+            return Err(CadenceError::NotFound);
+        };
+        if is_shred == 0 {
+            return Err(CadenceError::InvalidOperation);
+        }
+        // Credit the purged bytes back to the owner.
+        if let Some(user_id) = self.owner {
+            let freed: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(SUM(length(fermata_envelope) + ?6), 0)
+                     FROM echo_durable_ops
+                     WHERE opus_id = ?1 AND octave_id = ?2 AND owner_id = ?3
+                       AND record_id = ?4 AND server_seq < ?5",
+                    params![
+                        opus_id.as_bytes().as_slice(),
+                        octave_id.as_bytes().as_slice(),
+                        self.owner_bytes(),
+                        record_id.as_bytes().as_slice(),
+                        keep_seq,
+                        STORED_ROW_OVERHEAD_BYTES,
+                    ],
+                    |r| r.get(0),
+                )
+                .map_err(|e| CadenceError::Storage(format!("purge usage lookup failed: {e}")))?;
+            let stored = user_stored_bytes(&tx, user_id.as_bytes())?;
+            set_user_stored_bytes(&tx, user_id.as_bytes(), stored.saturating_sub(freed))?;
+        }
+        let deleted = tx
+            .execute(
+                "DELETE FROM echo_durable_ops
+                 WHERE opus_id = ?1 AND octave_id = ?2 AND owner_id = ?3
+                   AND record_id = ?4 AND server_seq < ?5",
+                params![
+                    opus_id.as_bytes().as_slice(),
+                    octave_id.as_bytes().as_slice(),
+                    self.owner_bytes(),
+                    record_id.as_bytes().as_slice(),
+                    keep_seq,
+                ],
+            )
+            .map_err(|e| CadenceError::Storage(format!("purge_record_ops failed: {e}")))?;
+        tx.commit()
+            .map_err(|e| CadenceError::Storage(format!("commit purge tx failed: {e}")))?;
+        Ok(deleted)
     }
 }
 
@@ -1037,7 +1038,7 @@ mod presence_tests {
     fn room_bytes(relay: &EchoRelayStore, octave: OctaveId) -> usize {
         relay.presence.read().map_or(usize::MAX, |rooms| {
             rooms
-                .get(&(OpusId::DEFAULT, octave))
+                .get(&(OpusId::DEFAULT, octave, None))
                 .map_or(0, |room| room.queued_bytes)
         })
     }
@@ -1048,11 +1049,14 @@ mod presence_tests {
         let octave = OctaveId::DEFAULT;
         let t0 = Instant::now();
         let (sender, listener) = (device(1), device(2));
-        relay.register_presence_peer_at(OpusId::DEFAULT, octave, listener, t0)?;
+        relay
+            .log(None)
+            .register_presence_peer_at(OpusId::DEFAULT, octave, listener, t0)?;
 
         // Oversized frames are refused outright.
         assert!(
             relay
+                .log(None)
                 .broadcast_presence_at(&frame(octave, sender, MAX_PRESENCE_FRAME_LEN + 1), t0)
                 .is_err()
         );
@@ -1061,29 +1065,41 @@ mod presence_tests {
         // however many maximum-size frames are broadcast, and each frame is held once no
         // matter how many devices are subscribed.
         for n in 3..40u16 {
-            relay.register_presence_peer_at(OpusId::DEFAULT, octave, device(n), t0)?;
+            relay
+                .log(None)
+                .register_presence_peer_at(OpusId::DEFAULT, octave, device(n), t0)?;
         }
         for _ in 0..64 {
-            relay.broadcast_presence_at(&frame(octave, sender, MAX_PRESENCE_FRAME_LEN), t0)?;
+            relay
+                .log(None)
+                .broadcast_presence_at(&frame(octave, sender, MAX_PRESENCE_FRAME_LEN), t0)?;
         }
         assert!(room_bytes(&relay, octave) <= MAX_PRESENCE_ROOM_BYTES);
-        let got = relay.poll_presence_at(OpusId::DEFAULT, octave, listener, t0)?;
+        let got = relay
+            .log(None)
+            .poll_presence_at(OpusId::DEFAULT, octave, listener, t0)?;
         assert_eq!(got.len(), MAX_PRESENCE_ROOM_BYTES / MAX_PRESENCE_FRAME_LEN);
         assert_eq!(
             relay
+                .log(None)
                 .poll_presence_at(OpusId::DEFAULT, octave, listener, t0)?
                 .len(),
             0
         );
 
         // Once every subscriber has been idle for the TTL, the room keeps nothing for them.
-        relay.broadcast_presence_at(&frame(octave, sender, 1_024), t0)?;
+        relay
+            .log(None)
+            .broadcast_presence_at(&frame(octave, sender, 1_024), t0)?;
         assert!(room_bytes(&relay, octave) > 0);
         let later = t0 + PRESENCE_IDLE_TTL + Duration::from_secs(1);
-        relay.broadcast_presence_at(&frame(octave, sender, 1_024), later)?;
+        relay
+            .log(None)
+            .broadcast_presence_at(&frame(octave, sender, 1_024), later)?;
         assert_eq!(room_bytes(&relay, octave), 0);
         assert_eq!(
             relay
+                .log(None)
                 .poll_presence_at(OpusId::DEFAULT, octave, listener, later)?
                 .len(),
             0
@@ -1099,7 +1115,7 @@ mod presence_tests {
         let octave = OctaveId::DEFAULT;
         for n in 0..MAX_PRESENCE_DEVICES_PER_ROOM {
             let n = u16::try_from(n).unwrap_or(u16::MAX);
-            relay.register_presence_peer_at(
+            relay.log(None).register_presence_peer_at(
                 OpusId::DEFAULT,
                 octave,
                 device(n),
@@ -1109,16 +1125,22 @@ mod presence_tests {
         // The room is full of live devices: a new device still gets in, displacing device 0.
         let newcomer = device(9_000);
         let t1 = t0 + Duration::from_secs(1);
-        relay.register_presence_peer_at(OpusId::DEFAULT, octave, newcomer, t1)?;
-        relay.broadcast_presence_at(&frame(octave, device(1), 16), t1)?;
+        relay
+            .log(None)
+            .register_presence_peer_at(OpusId::DEFAULT, octave, newcomer, t1)?;
+        relay
+            .log(None)
+            .broadcast_presence_at(&frame(octave, device(1), 16), t1)?;
         assert_eq!(
             relay
+                .log(None)
                 .poll_presence_at(OpusId::DEFAULT, octave, newcomer, t1)?
                 .len(),
             1
         );
         assert_eq!(
             relay
+                .log(None)
                 .poll_presence_at(OpusId::DEFAULT, octave, device(0), t1)?
                 .len(),
             0
@@ -1128,7 +1150,7 @@ mod presence_tests {
         for n in 0..MAX_PRESENCE_ROOMS {
             let mut id = [0xEEu8; 16];
             id[..8].copy_from_slice(&(n as u64).to_be_bytes());
-            relay.register_presence_peer_at(
+            relay.log(None).register_presence_peer_at(
                 OpusId::DEFAULT,
                 OctaveId::from_bytes(id),
                 device(1),
@@ -1136,11 +1158,18 @@ mod presence_tests {
             )?;
         }
         let fresh_room = OctaveId::from_bytes([0xDD; 16]);
-        relay.register_presence_peer_at(OpusId::DEFAULT, fresh_room, device(1), t1)?;
-        relay.register_presence_peer_at(OpusId::DEFAULT, fresh_room, device(2), t1)?;
-        relay.broadcast_presence_at(&frame(fresh_room, device(1), 16), t1)?;
+        relay
+            .log(None)
+            .register_presence_peer_at(OpusId::DEFAULT, fresh_room, device(1), t1)?;
+        relay
+            .log(None)
+            .register_presence_peer_at(OpusId::DEFAULT, fresh_room, device(2), t1)?;
+        relay
+            .log(None)
+            .broadcast_presence_at(&frame(fresh_room, device(1), 16), t1)?;
         assert_eq!(
             relay
+                .log(None)
                 .poll_presence_at(OpusId::DEFAULT, fresh_room, device(2), t1)?
                 .len(),
             1

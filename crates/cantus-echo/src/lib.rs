@@ -25,4 +25,4 @@ pub use protocol::{
 };
 pub use recovery::{EchoKitFile, EchoRecoveryKit, EnrolledUser, KitStore, NewPassword};
 pub use server::{ECHO_CHANNEL_PROLOGUE, EchoServer, EchoServerBuilder, EchoShutdownHandle};
-pub use storage::{ECHO_MIGRATION_COMPONENT, ECHO_MIGRATIONS, EchoRelayStore};
+pub use storage::{AccountLog, ECHO_MIGRATION_COMPONENT, ECHO_MIGRATIONS, EchoRelayStore};

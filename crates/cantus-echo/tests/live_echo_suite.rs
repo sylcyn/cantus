@@ -1125,7 +1125,7 @@ fn echo_shred_record_sync_purges_historical_ciphertexts_from_sqlite_relay() -> R
         t0 + 20,
     )?;
     dev_a.sync_with(&client, "echo", &key, t0 + 30)?;
-    assert_eq!(echo.relay().pull_ops(opus, octave, 0, 100)?.len(), 2);
+    assert_eq!(client.pull_ops(opus, octave, 0, 100)?.len(), 2);
 
     // Passing a nonexistent keep_op_id MUST fail closed without deleting ANY historical ops!
     assert!(
@@ -1133,13 +1133,13 @@ fn echo_shred_record_sync_purges_historical_ciphertexts_from_sqlite_relay() -> R
             .purge_record_ops(opus, octave, rec_id, OpId::from_bytes([0xee; 16]))
             .is_err()
     );
-    assert_eq!(echo.relay().pull_ops(opus, octave, 0, 100)?.len(), 2);
+    assert_eq!(client.pull_ops(opus, octave, 0, 100)?.len(), 2);
 
     // Shred on Device A and sync -> echo SQLite deletes both prior ciphertext rows and retains
     // ONLY the permanent ShredRecord tombstone!
     dev_a.shred_record(rec_id, "secrets", &key, t0 + 40)?;
     dev_a.sync_with(&client, "echo", &key, t0 + 50)?;
-    let remaining = echo.relay().pull_ops(opus, octave, 0, 100)?;
+    let remaining = client.pull_ops(opus, octave, 0, 100)?;
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].record_id, rec_id);
 
@@ -1677,9 +1677,12 @@ fn slow_or_oversized_peers_are_cut_off_and_idle_connections_close() -> Result<()
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 #[test]
-fn purge_is_only_honoured_for_the_member_who_pushed_the_shred() -> Result<(), EchoError> {
-    use cantus_cadence::{EncryptedOpEnvelope, OpId, SyncTransport};
+fn accounts_in_one_octave_cannot_read_or_change_each_others_relay_data() -> Result<(), EchoError> {
+    use cantus_cadence::{
+        EncryptedBlobChunk, EncryptedOpEnvelope, EncryptedPresenceFrame, OpId, SyncTransport,
+    };
 
     let mut echo = EchoServer::builder()
         .bind("127.0.0.1:0")
@@ -1691,26 +1694,24 @@ fn purge_is_only_honoured_for_the_member_who_pushed_the_shred() -> Result<(), Ec
     let t0: u64 = 1_770_300_000_000;
     echo.clef().bootstrap_default_workspace(t0)?;
     for (name, pw) in [
-        ("purge_alice", "Purge!Alice99#Ok"),
-        ("purge_bob", "Purge!Bobby88#Ok"),
+        ("apart_alice", "Apart!Alice99#Ok"),
+        ("apart_bob", "Apart!Bobby88#Ok"),
     ] {
         echo.clef()
             .register_user(&RegisterUserRequest::new(Username::parse(name)?, pw), t0)?;
     }
     let alice = connect(&echo)?;
-    login_via(&alice, opus, "purge_alice", "Purge!Alice99#Ok")?;
+    login_via(&alice, opus, "apart_alice", "Apart!Alice99#Ok")?;
     let bob = connect(&echo)?;
-    login_via(&bob, opus, "purge_bob", "Purge!Bobby88#Ok")?;
+    login_via(&bob, opus, "apart_bob", "Apart!Bobby88#Ok")?;
 
     let key = EpochKey::generate(1)?;
     let rec = RecordId::from_bytes([0x51; 16]);
-    let mut eng = CadenceEngine::new(
-        MemoryCadenceStore::new(),
-        opus,
-        octave,
+    let (alice_device, bob_device) = (
         DeviceId::from_bytes([0x52; 16]),
-        t0,
+        DeviceId::from_bytes([0x54; 16]),
     );
+    let mut eng = CadenceEngine::new(MemoryCadenceStore::new(), opus, octave, alice_device, t0);
     let history = eng.set_field(
         rec,
         "notes",
@@ -1721,30 +1722,279 @@ fn purge_is_only_honoured_for_the_member_who_pushed_the_shred() -> Result<(), Ec
         t0 + 10,
     )?;
     eng.sync_with(&alice, "echo", &key, t0 + 20)?;
-
-    // Alice pushes an op flagged as a shred for the record.
-    let shred = EncryptedOpEnvelope {
-        op_id: OpId::from_bytes([0x53; 16]),
+    let fermata_envelope = vec![7; 40];
+    let chunk = EncryptedBlobChunk {
+        chunk_hash: cantus_fermata::blake3_hash(&fermata_envelope),
+        opus_id: opus,
+        octave_id: octave,
+        fermata_envelope,
+    };
+    alice.put_blob_chunk(&chunk)?;
+    let ids = |client: &EchoClient| -> Result<Vec<OpId>, CadenceError> {
+        let stored = client.pull_ops(opus, octave, 0, 100)?;
+        Ok(stored.iter().map(|op| op.op_id).collect())
+    };
+    let shred = |id: u8| EncryptedOpEnvelope {
+        op_id: OpId::from_bytes([id; 16]),
         is_shred: true,
         server_seq: None,
         fermata_envelope: b"opaque-shred-envelope".to_vec(),
-        ..history
+        ..history.clone()
     };
-    alice.push_ops(opus, octave, std::slice::from_ref(&shred))?;
-    assert_eq!(echo.relay().pull_ops(opus, octave, 0, 100)?.len(), 2);
 
-    // Another member of the Octave cannot use her shred to purge the record's history...
+    // Bob downloads nothing of Alice's, is not told that she wrote, and does not see her live edits.
+    assert_eq!(ids(&bob)?, []);
     assert!(
-        bob.purge_record_ops(opus, octave, rec, shred.op_id)
-            .is_err()
+        bob.fetch_blob_chunk(opus, octave, &chunk.chunk_hash)?
+            .is_none()
     );
-    assert_eq!(echo.relay().pull_ops(opus, octave, 0, 100)?.len(), 2);
-    // ...while the member who pushed it can.
-    assert_eq!(alice.purge_record_ops(opus, octave, rec, shred.op_id)?, 1);
-    assert_eq!(echo.relay().pull_ops(opus, octave, 0, 100)?.len(), 1);
+    alice.register_presence_peer(opus, octave, alice_device)?;
+    bob.register_presence_peer(opus, octave, bob_device)?;
+    alice.broadcast_presence(&EncryptedPresenceFrame {
+        opus_id: opus,
+        octave_id: octave,
+        record_id: rec,
+        sender_device_id: alice_device,
+        fermata_envelope: vec![1; 16],
+    })?;
+    assert_eq!(bob.poll_presence(opus, octave, bob_device)?, []);
+    let seen = bob.watch_octave(opus, octave, 0, 0, Duration::from_millis(50))?;
+    assert!(seen.timed_out);
+    assert_eq!((seen.latest_op_seq, seen.presence_version), (0, 0));
+
+    // Bob marks Alice's record as deleted and purges it. Only his own log changes.
+    let forged = shred(0x53);
+    let acks = bob.push_ops(opus, octave, std::slice::from_ref(&forged))?;
+    assert_eq!(acks, [(forged.op_id, 1)]);
+    assert_eq!(bob.purge_record_ops(opus, octave, rec, forged.op_id)?, 0);
+    assert_eq!(ids(&alice)?, [history.op_id]);
+
+    // Taking an ID first does not stop Alice storing her own change under it.
+    let own = shred(0x53);
+    alice.push_ops(opus, octave, std::slice::from_ref(&own))?;
+    assert_eq!(ids(&alice)?, [history.op_id, own.op_id]);
+    // Bob cannot purge with a marker only Alice stored, while she can.
+    let hers = shred(0x55);
+    alice.push_ops(opus, octave, std::slice::from_ref(&hers))?;
+    assert!(bob.purge_record_ops(opus, octave, rec, hers.op_id).is_err());
+    assert_eq!(ids(&alice)?.len(), 3);
+
+    // A new device of Alice's still gets her record.
+    let mut fresh = CadenceEngine::new(MemoryCadenceStore::new(), opus, octave, bob_device, t0);
+    fresh.sync_with(&alice, "echo", &key, t0 + 30)?;
+    let restored = fresh.get_record(rec, &key)?.ok_or(CadenceError::NotFound)?;
+    assert_eq!(
+        restored.fields["body"].value,
+        FieldValue::Text("history".to_owned())
+    );
+    assert_eq!(alice.purge_record_ops(opus, octave, rec, hers.op_id)?, 2);
+    assert_eq!(ids(&alice)?, [hers.op_id]);
 
     drop(alice);
     drop(bob);
+    echo.shutdown();
+    Ok(())
+}
+
+#[test]
+fn the_signed_in_account_chooses_the_log_with_session_checks_on_or_off() -> Result<(), EchoError> {
+    use cantus_cadence::{EncryptedBlobChunk, SyncTransport};
+
+    let (opus, octave) = (OpusId::DEFAULT, OctaveId::DEFAULT);
+    let t0: u64 = 1_770_300_000_000;
+    for checks_off in [false, true] {
+        let mut echo = EchoServer::builder()
+            .bind("127.0.0.1:0")
+            .with_sqlite_in_memory()
+            .with_argon2_params(FAST_ARGON2)
+            .allow_unauthenticated_relay_dev(checks_off)
+            .start()?;
+        echo.clef().bootstrap_default_workspace(t0)?;
+        for name in ["switch_one", "switch_two"] {
+            echo.clef().register_user(
+                &RegisterUserRequest::new(Username::parse(name)?, "Switch!Login99#Ok"),
+                t0,
+            )?;
+        }
+        let fermata_envelope = vec![3; 40];
+        let chunk = EncryptedBlobChunk {
+            chunk_hash: cantus_fermata::blake3_hash(&fermata_envelope),
+            opus_id: opus,
+            octave_id: octave,
+            fermata_envelope,
+        };
+        let holds = |client: &EchoClient| {
+            client
+                .fetch_blob_chunk(opus, octave, &chunk.chunk_hash)
+                .map(|found| found.is_some())
+        };
+
+        // One connection, two accounts in turn.
+        let client = connect(&echo)?;
+        login_via(&client, opus, "switch_one", "Switch!Login99#Ok")?;
+        client.put_blob_chunk(&chunk)?;
+        assert!(holds(&client)?);
+        login_via(&client, opus, "switch_two", "Switch!Login99#Ok")?;
+        assert!(!holds(&client)?);
+
+        // Without a session there is no account log to reach: refused, or a separate shared one.
+        let (guest, other) = (connect(&echo)?, connect(&echo)?);
+        if checks_off {
+            assert!(!holds(&guest)?);
+            guest.put_blob_chunk(&chunk)?;
+            assert!(holds(&other)?);
+            assert!(!holds(&client)?);
+        } else {
+            assert!(holds(&guest).is_err());
+        }
+        drop((client, guest, other));
+        echo.shutdown();
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn a_group_member_list_is_readable_only_by_its_members() -> Result<(), EchoError> {
+    use cantus_clef::{GroupRecord, RosterEventKind, SignedRosterEvent, WrappedEpochGrant};
+    use cantus_fermata::KeyId;
+    use cantus_tonic::GroupId;
+
+    let mut echo = EchoServer::builder()
+        .bind("127.0.0.1:0")
+        .with_sqlite_in_memory()
+        .with_argon2_params(FAST_ARGON2)
+        .start()?;
+    let (opus, octave) = (OpusId::DEFAULT, OctaveId::DEFAULT);
+    let t0: u64 = 1_770_300_000_000;
+    echo.clef().bootstrap_default_workspace(t0)?;
+    let join = |name: &str| -> Result<(EchoClient, cantus_clef::RegisteredUser), EchoError> {
+        let pw = "Roster!Member99#Ok";
+        let user = echo
+            .clef()
+            .register_user(&RegisterUserRequest::new(Username::parse(name)?, pw), t0)?;
+        let client = connect(&echo)?;
+        login_via(&client, opus, name, pw)?;
+        Ok((client, user))
+    };
+    let (owner, owner_user) = join("roster_owner")?;
+    let (founder, founder_user) = join("roster_founder")?;
+    let (member, member_user) = join("roster_member")?;
+    let (outsider, _) = join("roster_outsider")?;
+
+    let group_id = GroupId::from_bytes(random_array::<16>()?);
+    let admin = owner_user.signing_keypair.verifying_key();
+    // The relay never opens a grant, so any bytes will do.
+    let grant = |user_id: UserId, epoch: u32| WrappedEpochGrant {
+        recipient_user_id: user_id,
+        epoch_key_id: KeyId::from_bytes([1; 16]),
+        epoch,
+        fermata_envelope: vec![1; 32],
+    };
+    let signed = |seq: u64, prev: [u8; 32], kind: RosterEventKind| {
+        SignedRosterEvent::create_signed(
+            group_id,
+            opus,
+            octave,
+            seq,
+            prev,
+            owner_user.user_id,
+            t0 + seq,
+            kind,
+            &owner_user.signing_keypair,
+        )
+    };
+    let seen_by = |client: &EchoClient| {
+        client
+            .list_group_roster_unverified_raw(group_id)
+            .map(|events| events.len())
+    };
+
+    let created = signed(
+        1,
+        [0; 32],
+        RosterEventKind::GroupCreated {
+            initial_epoch: 1,
+            grants: vec![grant(founder_user.user_id, 1)],
+        },
+    )?;
+    owner.commit_group_create(
+        &GroupRecord {
+            group_id,
+            opus_id: opus,
+            octave_id: octave,
+            admin_verifying_key: admin,
+            current_epoch: 1,
+            encrypted_metadata: b"group".to_vec(),
+            created_at_ms: t0,
+        },
+        &created,
+    )?;
+    assert_eq!(seen_by(&owner)?, 1);
+    assert_eq!(seen_by(&founder)?, 1);
+    assert!(seen_by(&member).is_err());
+
+    let added = signed(
+        2,
+        created.event_hash()?,
+        RosterEventKind::MemberAdded {
+            user_id: member_user.user_id,
+            epoch: 1,
+            grant: grant(member_user.user_id, 1),
+        },
+    )?;
+    owner.commit_roster_update(group_id, &added)?;
+    assert_eq!(seen_by(&member)?, 2);
+
+    // Someone who was removed can learn that, and nothing after it.
+    let removed = signed(
+        3,
+        added.event_hash()?,
+        RosterEventKind::MemberRevokedAndRotated {
+            revoked_user_id: member_user.user_id,
+            new_epoch: 2,
+            grants: Vec::new(),
+        },
+    )?;
+    owner.commit_roster_update(group_id, &removed)?;
+    let (_, _) = member.list_group_roster(group_id, &admin, 3, Some(removed.event_hash()?))?;
+    let replacement = join("roster_replacement")?;
+    let replaced = signed(
+        4,
+        removed.event_hash()?,
+        RosterEventKind::MemberAdded {
+            user_id: replacement.1.user_id,
+            epoch: 2,
+            grant: grant(replacement.1.user_id, 2),
+        },
+    )?;
+    owner.commit_roster_update(group_id, &replaced)?;
+    assert_eq!(seen_by(&member)?, 3);
+    assert_eq!(seen_by(&owner)?, 4);
+    // Coming back shows everything again.
+    let back = signed(
+        5,
+        replaced.event_hash()?,
+        RosterEventKind::MemberAdded {
+            user_id: member_user.user_id,
+            epoch: 2,
+            grant: grant(member_user.user_id, 2),
+        },
+    )?;
+    owner.commit_roster_update(group_id, &back)?;
+    assert_eq!(seen_by(&member)?, 5);
+
+    // Anyone else gets the same answer as for a group that does not exist.
+    let refused = |id| {
+        outsider
+            .list_group_roster_unverified_raw(id)
+            .err()
+            .map(|e| e.to_string())
+    };
+    assert!(refused(group_id).is_some());
+    assert_eq!(refused(group_id), refused(GroupId::from_bytes([9; 16])));
+
+    drop((owner, founder, member, outsider, replacement));
     echo.shutdown();
     Ok(())
 }
@@ -1851,11 +2101,7 @@ fn per_user_storage_quota_refuses_whole_requests_and_purges_credit_it_back() -> 
             fermata_envelope,
         }
     };
-    let stored_ops = || {
-        echo.relay()
-            .pull_ops(opus, octave, 0, 100)
-            .map(|ops| ops.len())
-    };
+    let stored_ops = || alice.pull_ops(opus, octave, 0, 100).map(|ops| ops.len());
 
     // Every op or chunk costs its envelope plus 128 bytes: 2,628 of the 4,096 are used here.
     alice.push_ops(opus, octave, &[op(1, 2_500, false)])?;

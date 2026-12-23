@@ -1339,8 +1339,9 @@ impl<S: CadenceStore> CadenceEngine<S> {
 
     /// Synchronizes local encrypted ops with any blind [`SyncTransport`] (cloud relay or LAN peer).
     ///
-    /// Use one relay or LAN host per database. An op counts as sent once any transport accepts it,
-    /// so a second one never receives it.
+    /// Use one relay account or LAN host per database. An op counts as sent once any transport
+    /// accepts it, so a second one never receives it. `cursor_key` marks a place in one account's
+    /// log, so another account's ops could be skipped without an error.
     pub fn sync_with<T: SyncTransport>(
         &mut self,
         transport: &T,

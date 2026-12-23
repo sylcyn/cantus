@@ -172,9 +172,9 @@ pub enum RecoveryStatus {
 /// Push / long-poll wake-up event returned by [`EchoRequest::WatchOctave`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OctaveWatchEvent {
-    /// Highest server-assigned op sequence observed for this `Octave`.
+    /// Highest server-assigned op sequence observed in this account's log for the `Octave`.
     pub latest_op_seq: u64,
-    /// Monotonic ephemeral presence notification counter for this `Octave`.
+    /// Monotonic ephemeral presence notification counter for this account in the `Octave`.
     pub presence_version: u64,
     /// `true` when new encrypted ops arrived past `after_op_seq`.
     pub has_new_ops: bool,

@@ -120,7 +120,7 @@ printf '%s\n' "$password" | on "$phone" list
 
 Only `connect` and `sync` use the network. Everything else works offline until the session from the last sign-in expires. Revocation can stop online operations immediately. A cached offline lease remains usable until its original expiry according to the trusted local clock, even after an online rejection or restart. Only a successful remote sign-in renews it. A failed sync keeps local changes, so run it again. Repeat while it prints `more_pending=true`. A nonzero `quarantined`, `rejected` or `skipped` count means some changes did not arrive.
 
-Records are sealed under a key personal to the account. Give each account its own Octave. Two accounts in one Octave cannot read each other's records and fill each other's quarantine. A different server key is always refused. Check why it changed before moving to a new server as described below.
+Each account has its own keys and its own log on the relay. Accounts can share an Octave, but not records. A different server key is always refused. Check why it changed before moving to a new server as described below.
 
 ## Recover an Echo account
 
