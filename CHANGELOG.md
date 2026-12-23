@@ -2,6 +2,9 @@
 
 ## 0.1.0 — Unreleased
 
+- Governed unchanged writes return `AuditStatus::NoChange`. Delivery uses ordered pages and metadata-only backlog counts. Custom outbox stores implement `pending_summary`, `pending_end` and `pending_page`.
+- Facade archives have a 64 MiB encrypted size limit. Check compiled support with `capabilities().supports(Feature::Sqlite)` in place of `sqlite_available`. Use `session.profile()` for the login type. Echo distinguishes transport and identity failures.
+
 **Fresh installs only.** Identify builds by commit. Use a new database, configuration and keys for each independent run.
 
 - Tasks requires `--kit-out PATH` for init, recover, replace-kit and restore-backup. Choose a fresh file outside the workspace.

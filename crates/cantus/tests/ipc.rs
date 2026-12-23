@@ -137,6 +137,7 @@ fn scoped_grants_stay_with_their_app() -> Result<()> {
 
     let mut other = dir.app(NOTES, "notes.sqlite").replica()?;
     let mut a = app.attach_ipc(tasks, authority)?;
+    assert_eq!(a.profile(), cantus::SessionProfile::Ipc);
     let mut b = other.attach_ipc(notes.clone(), authority)?;
     write(&mut a, "task")?;
     write(&mut b, "note")?;

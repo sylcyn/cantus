@@ -7,12 +7,20 @@ use cantus_clef::{
     ClefService, IdentityToken, MemoryClefStore, PasswordPolicy, PendingPasswordLogin,
     RegisterUserRequest,
 };
-use cantus_echo::EchoClient;
+use cantus_echo::{EchoClient, EchoError};
 use cantus_fermata::{
     EpochKey, KeyId, PaddingProfile, VaultEnvelope, VaultRecipient, random_array,
 };
 use cantus_tonic::{SecretBytes, UserId};
 use std::net::SocketAddr;
+
+fn relay_error(error: &EchoError) -> Error {
+    match error {
+        EchoError::Io(_) => Error::RelayUnavailable,
+        EchoError::Fermata(cantus_fermata::FermataError::HandshakeFailed) => Error::RelayIdentity,
+        _ => Error::Relay,
+    }
+}
 
 /// A trusted Echo transport identity and its current address.
 #[derive(Clone, Copy, Debug)]
@@ -31,7 +39,7 @@ impl Online {
     pub(crate) fn check(&self) -> Result<(), Error> {
         self.client
             .authenticate_session(&self.token)
-            .map_err(|_| Error::Relay)
+            .map_err(|e| relay_error(&e))
     }
 }
 
@@ -67,7 +75,7 @@ impl Replica {
                 return Err(Error::AlreadyProvisioned);
             }
             if old.identity.get(..32) != Some(target.node.as_bytes()) {
-                return Err(Error::ScopeMismatch);
+                return Err(Error::RelayIdentity);
             }
         }
         let config = &self.config;
@@ -76,10 +84,10 @@ impl Replica {
             .connect_to(target.address)
             .expect_server_key(target.node)
             .connect()
-            .map_err(|_| Error::Relay)?;
-        let info = client.server_info().map_err(|_| Error::Relay)?;
+            .map_err(|e| relay_error(&e))?;
+        let info = client.server_info().map_err(|e| relay_error(&e))?;
         if info.node_verifying_key != target.node {
-            return Err(Error::ScopeMismatch);
+            return Err(Error::RelayIdentity);
         }
         if let Some(invite) = invite {
             let password = std::str::from_utf8(credentials.password.as_slice())
@@ -94,18 +102,21 @@ impl Replica {
                 now,
             );
             cantus_tonic::secret::zeroize_slice(&mut request.password.into_bytes());
-            result.map_err(|_| Error::Relay)?;
+            result.map_err(|e| relay_error(&e))?;
         }
         let (pending, request) = PendingPasswordLogin::start(credentials.password.as_slice())?;
         let challenge = client
             .begin_password_login(config.opus, &credentials.user, &request)
-            .map_err(|_| Error::Relay)?;
+            .map_err(|e| relay_error(&e))?;
         let (proof, kek) = pending
             .finish(&challenge, None)
             .map_err(|_| Error::AuthenticationFailed)?;
         let session = client
             .finish_password_login(&proof)
-            .map_err(|_| Error::AuthenticationFailed)?;
+            .map_err(|err| match err {
+                EchoError::Io(_) => Error::RelayUnavailable,
+                _ => Error::AuthenticationFailed,
+            })?;
         session.token.verify_for_scope_and_audience(
             &info.authority_verifying_key,
             config.opus,
@@ -136,7 +147,7 @@ impl Replica {
         )?;
         self.bind(&binding, previous.as_ref())?;
         let mut session = Session::new(&self.config, grant, self.records()?);
-        session.echo_replica = true;
+        session.profile = crate::SessionProfile::EchoOnline;
         session.online = Some(online);
         session.now()?;
         drop(credentials);
@@ -183,7 +194,7 @@ impl Replica {
         self.bind(&b, Some(&b))?;
         drop(credentials);
         let mut session = Session::new(&self.config, Grant { key, user, expires }, self.records()?);
-        session.echo_replica = true;
+        session.profile = crate::SessionProfile::EchoOffline;
         Ok(session)
     }
 }
@@ -247,4 +258,29 @@ impl Session<'_> {
             .sync_with(&online.client, "echo", &self.grant.key, now)?;
         Ok(result)
     }
+}
+
+#[test]
+fn relay_diagnostics_are_bounded() {
+    for (error, message) in [
+        (
+            EchoError::Io("private".into()),
+            "Echo transport unavailable",
+        ),
+        (
+            EchoError::Fermata(cantus_fermata::FermataError::HandshakeFailed),
+            "Echo identity verification failed",
+        ),
+        (
+            EchoError::Protocol("private".into()),
+            "Echo request rejected",
+        ),
+    ] {
+        assert_eq!(relay_error(&error).to_string(), message);
+    }
+    assert_eq!(
+        Error::AuthenticationFailed.to_string(),
+        "authentication failed"
+    );
+    assert_eq!(Error::Recovery.to_string(), "archive verification failed");
 }

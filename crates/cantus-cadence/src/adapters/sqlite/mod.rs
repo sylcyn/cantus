@@ -933,21 +933,58 @@ impl AtomicOutboxStore for SqliteCadenceStore {
         }
         tx.commit().map_err(map_sql_err)
     }
-    fn pending_intents(&self) -> Result<Vec<Intent>, CadenceError> {
+    fn pending_summary(&self) -> Result<(usize, Option<u64>), CadenceError> {
+        self.lock_conn()?
+            .query_row(
+                "SELECT COUNT(*), MIN(created_ms) FROM cadence_outbox",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)),
+            )
+            .map_err(map_sql_err)
+            .and_then(|(count, oldest)| {
+                Ok((
+                    usize::try_from(count).map_err(|_| CadenceError::InvalidOperation)?,
+                    oldest.map(i64::cast_unsigned),
+                ))
+            })
+    }
+    fn pending_end(&self, id: Option<[u8; 16]>) -> Result<u64, CadenceError> {
+        self.lock_conn()?
+            .query_row(
+                "SELECT COALESCE(MAX(sequence),0) FROM cadence_outbox
+             WHERE ?1 IS NULL OR event_id=?1",
+                params![id],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(i64::cast_unsigned)
+            .map_err(map_sql_err)
+    }
+    fn pending_page(
+        &self,
+        after: u64,
+        through: u64,
+        limit: usize,
+    ) -> Result<Vec<(u64, Intent)>, CadenceError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
-                "SELECT event_id, destination, created_ms, sealed
-             FROM cadence_outbox ORDER BY sequence",
+                "SELECT sequence,event_id,destination,created_ms,sealed FROM cadence_outbox
+             WHERE sequence > ?1 AND sequence <= ?2 ORDER BY sequence LIMIT ?3",
             )
             .map_err(map_sql_err)?;
-        stmt.query_map([], |row| {
-            Ok(Intent {
-                id: row.get(0)?,
-                destination: row.get(1)?,
-                created_ms: row.get::<_, i64>(2)?.cast_unsigned(),
-                sealed: row.get(3)?,
-            })
+        let after = i64::try_from(after).map_err(|_| CadenceError::InvalidOperation)?;
+        let through = i64::try_from(through).map_err(|_| CadenceError::InvalidOperation)?;
+        let limit = i64::try_from(limit).map_err(|_| CadenceError::InvalidOperation)?;
+        stmt.query_map(params![after, through, limit], |r| {
+            Ok((
+                r.get::<_, i64>(0)?.cast_unsigned(),
+                Intent {
+                    id: r.get(1)?,
+                    destination: r.get(2)?,
+                    created_ms: r.get::<_, i64>(3)?.cast_unsigned(),
+                    sealed: r.get(4)?,
+                },
+            ))
         })
         .map_err(map_sql_err)?
         .collect::<Result<_, _>>()

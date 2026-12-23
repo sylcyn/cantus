@@ -28,9 +28,22 @@ fn memory_reopen_and_expiry() -> Result<(), Error> {
     });
     assert!(matches!(cfg.open(), Err(Error::MissingStore)));
     let (mut app, _kit) = cfg.create(credentials()?)?;
-    assert_eq!(app.capabilities().storage, Storage::Memory);
+    let capabilities = app.capabilities();
+    assert_eq!(capabilities.storage, Storage::Memory);
     assert_eq!(
-        app.capabilities().sqlite_available,
+        capabilities.supports(cantus::Feature::Echo),
+        cfg!(feature = "echo")
+    );
+    assert_eq!(
+        capabilities.supports(cantus::Feature::Ipc),
+        cfg!(feature = "ipc")
+    );
+    assert_eq!(
+        capabilities.supports(cantus::Feature::Governance),
+        cfg!(feature = "governance")
+    );
+    assert_eq!(
+        capabilities.supports(cantus::Feature::Sqlite),
         cfg!(feature = "sqlite")
     );
     assert!(matches!(
@@ -42,6 +55,7 @@ fn memory_reopen_and_expiry() -> Result<(), Error> {
         Err(Error::ScopeMismatch)
     ));
     let mut session = app.login(credentials()?)?;
+    assert_eq!(session.profile(), cantus::SessionProfile::Local);
     let uid = session.user_id()?;
     assert_eq!(format!("{session:?}"), "Session([REDACTED])");
     session.set_field(

@@ -82,13 +82,36 @@ pub enum Storage {
     /// Persistent single-file workspace.
     Sqlite,
 }
-/// Adapter availability, independent of login and permissions.
+/// Selected storage and compiled features, independent of login and permissions.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct Capabilities {
     /// Currently selected adapter.
     pub storage: Storage,
-    /// Whether SQLite support was compiled.
-    pub sqlite_available: bool,
+}
+
+/// Optional facilities compiled into the facade.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Feature {
+    /// Persistent storage and archive support.
+    Sqlite,
+    /// Personal relay sessions.
+    Echo,
+    /// Local broker sessions.
+    Ipc,
+    /// Local policy and audit delivery.
+    Governance,
+}
+impl Capabilities {
+    /// Build support only. A session may still require credentials, storage or permission.
+    pub const fn supports(self, feature: Feature) -> bool {
+        match feature {
+            Feature::Sqlite => cfg!(feature = "sqlite"),
+            Feature::Echo => cfg!(feature = "echo"),
+            Feature::Ipc => cfg!(feature = "ipc"),
+            Feature::Governance => cfg!(feature = "governance"),
+        }
+    }
 }
 /// Entry point for local applications.
 pub struct Cantus;
@@ -181,7 +204,6 @@ impl Config {
                 Adapter::Memory(_) => Storage::Memory,
                 Adapter::Sqlite(_) => Storage::Sqlite,
             },
-            sqlite_available: cfg!(feature = "sqlite"),
         }
     }
     pub(crate) fn validate(&self) -> Result<(), Error> {

@@ -34,6 +34,8 @@ fn credentials() -> Result<Credentials, Error> {
 
 #[derive(Default)]
 struct Sink {
+    #[cfg(feature = "sqlite")]
+    ledger: Option<std::path::PathBuf>,
     down: AtomicBool,
     lost_ack: AtomicBool,
     ids: Mutex<Vec<String>>,
@@ -49,6 +51,17 @@ impl AuditSink for Sink {
         }
         let event = entry.open_event(None)?;
         if event.action == "cantus.commit" {
+            #[cfg(feature = "sqlite")]
+            if let Some(path) = &self.ledger {
+                let db =
+                    rusqlite::Connection::open(path).map_err(|_| ScoreError::InvalidEncoding)?;
+                db.execute(
+                    "INSERT INTO accepted(event_id,attempts) VALUES (?1,1)
+                    ON CONFLICT(event_id) DO UPDATE SET attempts=attempts+1",
+                    [&event.attributes["event_id"]],
+                )
+                .map_err(|_| ScoreError::InvalidEncoding)?;
+            }
             self.ids
                 .lock()
                 .map_err(|_| ScoreError::InvalidEncoding)?
@@ -182,6 +195,11 @@ fn exercise(config: Config) -> Test {
         })
     );
     check_access(&mut s, user, &one, &source)?;
+    assert_eq!(s.profile(), crate::SessionProfile::Governed);
+    let noop = s.save(&item(A, user))?;
+    assert_eq!(noop.audit, AuditStatus::NoChange);
+    assert_eq!(noop.affected_ids, []);
+    assert_eq!(s.backlog()?.remaining, 0);
     assert_eq!(notifications.load(SeqCst), 0);
     let first = s.transaction(|tx| {
         tx.save(&item(C, user))?;
@@ -262,7 +280,14 @@ fn sqlite_commit_and_ack_faults() -> Test {
     let (mut app, _kit) = cfg.create(credentials()?)?;
     let source = PolicySource::default();
     source.refresh(policy(1)?)?;
-    let sink = Arc::new(Sink::default());
+    let ledger = path.with_extension("accepted");
+    rusqlite::Connection::open(&ledger)?.execute_batch(
+        "CREATE TABLE accepted(event_id TEXT PRIMARY KEY, attempts INTEGER NOT NULL)",
+    )?;
+    let sink = Arc::new(Sink {
+        ledger: Some(ledger.clone()),
+        ..Sink::default()
+    });
     let rules = Governance::new(source).destination(1, logger(&sink)?)?;
     let mut s = app.login_governed(credentials()?, rules.clone())?;
     let user = s.user_id()?;
@@ -299,6 +324,13 @@ fn sqlite_commit_and_ack_faults() -> Test {
         *sink.ids.lock().map_err(|_| "lock")?,
         [event_id.clone(), event_id]
     );
+    let (events, attempts): (i64, i64) = rusqlite::Connection::open(&ledger)?.query_row(
+        "SELECT COUNT(*), SUM(attempts) FROM accepted",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!((events, attempts), (1, 2));
+    std::fs::remove_file(ledger)?;
     assert_eq!(count_ops(&s, A)?, ops);
     assert_eq!(s.query::<Item>().count()?, 1);
     s.lock();
@@ -534,5 +566,58 @@ fn audit_delivery_requires_both_permissions_after_refresh() -> Test {
     assert_eq!(s.backlog()?.remaining, 1);
     assert_eq!(s.retry_audit(receipt.transaction_id)?.delivered, 1);
     assert_eq!(s.backlog()?.remaining, 0);
+    Ok(())
+}
+
+fn paged_delivery(config: Config) -> Test {
+    let (mut app, _kit) = config.with_clock(|| NOW).create(credentials()?)?;
+    let source = PolicySource::default();
+    source.refresh(policy(1)?)?;
+    let blocked = Arc::new(Sink::default());
+    let healthy = Arc::new(Sink::default());
+    let rules = Governance::new(source)
+        .destination(1, logger(&blocked)?)?
+        .destination(2, logger(&healthy)?)?;
+    let mut session = app.login_governed(credentials()?, rules)?;
+    let user = session.user_id()?;
+    let mut ids = Vec::new();
+    for n in 1..=35 {
+        ids.push(
+            session
+                .save(&item(RecordId::from_bytes([n; 16]), user))?
+                .transaction_id,
+        );
+    }
+    blocked.down.store(true, SeqCst);
+    assert_eq!(session.flush_audit(0)?.remaining, 70);
+    assert_eq!(session.flush_audit(1)?.failed, 1);
+    let partial = session.retry_audit(ids[32])?;
+    assert_eq!(
+        (partial.delivered, partial.failed, partial.remaining),
+        (33, 1, 37)
+    );
+    blocked.down.store(false, SeqCst);
+    assert_eq!(session.retry_audit(ids[32])?.remaining, 4);
+    assert_eq!(session.flush_audit(3)?.remaining, 1);
+    assert_eq!(session.flush_audit(1)?.remaining, 0);
+    let expected = ids
+        .into_iter()
+        .map(|id| RecordId::from_bytes(id).to_string())
+        .collect::<Vec<_>>();
+    for sink in [blocked, healthy] {
+        assert_eq!(*sink.ids.lock().map_err(|_| "lock")?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn page_boundaries() -> Test {
+    paged_delivery(Cantus::local("org.test").device(DeviceId::from_bytes([3; 16])))?;
+    #[cfg(feature = "sqlite")]
+    {
+        let path = std::env::temp_dir().join(format!("paged-{}.db", crate::new_record_id()?));
+        paged_delivery(Cantus::local("org.test").local_sqlite(&path)?)?;
+        std::fs::remove_file(path)?;
+    }
     Ok(())
 }

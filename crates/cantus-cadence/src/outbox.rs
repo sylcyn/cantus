@@ -41,8 +41,18 @@ pub trait AtomicOutboxStore: CadenceStore {
         intents: &[Intent],
         capacity: usize,
     ) -> Result<(), CadenceError>;
-    /// Return pending destinations in commit order.
-    fn pending_intents(&self) -> Result<Vec<Intent>, CadenceError>;
+    /// Count outstanding slots and find the oldest enqueue without loading payloads.
+    fn pending_summary(&self) -> Result<(usize, Option<u64>), CadenceError>;
+    /// Last pending sequence for this event, or for the entire queue when unfiltered.
+    /// Zero denotes no matching pending destination.
+    fn pending_end(&self, id: Option<[u8; 16]>) -> Result<u64, CadenceError>;
+    /// Fetch at most limit entries in ascending sequence order in (after, through].
+    fn pending_page(
+        &self,
+        after: u64,
+        through: u64,
+        limit: usize,
+    ) -> Result<Vec<(u64, Intent)>, CadenceError>;
     /// Delete just the accepted destination. Repeated acknowledgements are harmless.
     fn acknowledge(&self, id: [u8; 16], destination: u32) -> Result<(), CadenceError>;
 }

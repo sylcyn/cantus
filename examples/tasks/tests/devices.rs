@@ -100,6 +100,7 @@ fn verify_expiry_and_revocation(server: &EchoServer, a: &Workspace) -> Result<()
     let login = || Credentials::new("local", "Synthetic!Tasks57");
     {
         let mut session = app.login_remote(target, login()?)?;
+        assert_eq!(session.profile(), cantus::SessionProfile::EchoOnline);
         assert_eq!(session.status()?.last_sync, Metric::Unavailable);
         assert_eq!(session.status()?.pending_local, Metric::Unavailable);
         session.sync()?;
@@ -128,6 +129,7 @@ fn verify_expiry_and_revocation(server: &EchoServer, a: &Workspace) -> Result<()
     drop(app);
     let mut reopened = config.replica()?;
     let offline = reopened.login_offline(login()?)?;
+    assert_eq!(offline.profile(), cantus::SessionProfile::EchoOffline);
     assert_eq!(offline.expires_at_ms(), expires);
     assert_eq!(offline.status()?.last_sync, Metric::Unavailable);
     assert_eq!(offline.status()?.pending_local, Metric::Unavailable);
@@ -226,5 +228,23 @@ fn import_into_connected_devices() -> Result<()> {
     sync(&d, &addr, &pin)?;
     assert_eq!(d.run(&["list"], 0)?, original);
     assert_eq!(b.run(&["list"], 0)?, original);
+    Ok(())
+}
+
+#[test]
+fn oversized_archive_does_not_publish() -> Result<()> {
+    let source = directory()?;
+    let target = directory()?;
+    let path = source.0.join("large");
+    fs::File::create_new(&path)?.set_len(cantus::MAX_ARCHIVE_BYTES + 1)?;
+    let config = Cantus::local("org.example.tasks").local_sqlite(target.0.join("tasks.sqlite"))?;
+    let result = Cantus::restore_into_empty(
+        config,
+        &path,
+        cantus::Protection::new("Synthetic!Archive72".into())?,
+        Credentials::new("local", "Synthetic!Tasks57")?,
+    );
+    assert!(matches!(result, Err(Error::ArchiveTooLarge)));
+    assert_eq!(fs::read_dir(&target.0)?.count(), 0);
     Ok(())
 }

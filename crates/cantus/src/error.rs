@@ -7,8 +7,14 @@ use std::fmt;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
-    /// Pinned relay unavailable or authentication rejected.
+    /// Transport failed. Reconnect without changing the trusted identity.
+    RelayUnavailable,
+    /// The pinned channel could not be verified. Check the endpoint and pin out of band.
+    RelayIdentity,
+    /// Relay request rejected or incompatible. Check configuration before retrying.
     Relay,
+    /// Encrypted archive exceeds the facade byte limit.
+    ArchiveTooLarge,
     /// Archive or protection rejected.
     Recovery,
     /// Local schema or typed field mismatch.
@@ -71,7 +77,10 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Relay => "Echo connection or authentication failed",
+            Self::RelayUnavailable => "Echo transport unavailable",
+            Self::RelayIdentity => "Echo identity verification failed",
+            Self::Relay => "Echo request rejected",
+            Self::ArchiveTooLarge => "archive exceeds the supported size",
             Self::Recovery => "archive verification failed",
             Self::Schema(error) => return error.fmt(f),
             Self::InvalidWatch => "watch closed or session changed",

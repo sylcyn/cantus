@@ -41,8 +41,7 @@ pub struct Session<'a> {
     config: &'a Config,
     pub(crate) grant: Grant,
     pub(crate) records: Records<'a>,
-    #[cfg(feature = "echo")]
-    pub(crate) echo_replica: bool,
+    pub(crate) profile: SessionProfile,
     #[cfg(feature = "echo")]
     pub(crate) online: Option<crate::remote::Online>,
     #[cfg(feature = "ipc")]
@@ -65,14 +64,34 @@ fn resolve(field: &str) -> Result<&str, Error> {
     }
 }
 
+/// How a session obtained its grant. Connectivity and permissions can change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SessionProfile {
+    /// Local account with no relay.
+    Local,
+    /// Personal account signed in through Echo.
+    EchoOnline,
+    /// Personal account using a cached lease.
+    EchoOffline,
+    /// App grant from the local identity broker.
+    Ipc,
+    /// Local account using a host-supplied policy.
+    Governed,
+}
+
 impl<'a> Session<'a> {
+    /// Login profile, independent of current service health.
+    pub const fn profile(&self) -> SessionProfile {
+        self.profile
+    }
+
     pub(crate) fn new(config: &'a Config, grant: Grant, records: Records<'a>) -> Self {
         Self {
             config,
             grant,
             records,
-            #[cfg(feature = "echo")]
-            echo_replica: false,
+            profile: SessionProfile::Local,
             #[cfg(feature = "echo")]
             online: None,
             #[cfg(feature = "ipc")]

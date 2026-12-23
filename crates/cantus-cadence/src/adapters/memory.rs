@@ -15,7 +15,7 @@ use crate::ports::store::{
 
 #[derive(Default)]
 struct MemoryState {
-    outbox: Vec<Intent>,
+    outbox: BTreeMap<u64, Intent>,
     ops: BTreeMap<OpId, EncryptedOpEnvelope>,
     records: BTreeMap<RecordId, StoredRecordRow>,
     cursors: BTreeMap<String, u64>,
@@ -388,24 +388,59 @@ impl AtomicOutboxStore for MemoryCadenceStore {
         for (i, item) in intents.iter().enumerate() {
             if state
                 .outbox
-                .iter()
+                .values()
                 .chain(&intents[..i])
                 .any(|other| other.id == item.id && other.destination == item.destination)
             {
                 return Err(CadenceError::InvalidOperation);
             }
         }
+        let last = state.outbox.last_key_value().map_or(0, |(&seq, _)| seq);
+        last.checked_add(intents.len() as u64)
+            .ok_or(CadenceError::InvalidOperation)?;
         apply_batch(&mut state, batch);
-        state.outbox.extend_from_slice(intents);
+        for (index, intent) in intents.iter().enumerate() {
+            state.outbox.insert(last + 1 + index as u64, intent.clone());
+        }
         Ok(())
     }
-    fn pending_intents(&self) -> Result<Vec<Intent>, CadenceError> {
-        Ok(self.read()?.outbox.clone())
+    fn pending_summary(&self) -> Result<(usize, Option<u64>), CadenceError> {
+        let state = self.read()?;
+        Ok((
+            state.outbox.len(),
+            state.outbox.values().map(|i| i.created_ms).min(),
+        ))
+    }
+    fn pending_end(&self, id: Option<[u8; 16]>) -> Result<u64, CadenceError> {
+        Ok(self
+            .read()?
+            .outbox
+            .iter()
+            .rev()
+            .find(|(_, item)| id.is_none_or(|v| item.id == v))
+            .map_or(0, |(&seq, _)| seq))
+    }
+    fn pending_page(
+        &self,
+        after: u64,
+        through: u64,
+        limit: usize,
+    ) -> Result<Vec<(u64, Intent)>, CadenceError> {
+        if after >= through {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .read()?
+            .outbox
+            .range(after + 1..=through)
+            .take(limit)
+            .map(|(&seq, i)| (seq, i.clone()))
+            .collect())
     }
     fn acknowledge(&self, id: [u8; 16], destination: u32) -> Result<(), CadenceError> {
         self.write()?
             .outbox
-            .retain(|i| i.id != id || i.destination != destination);
+            .retain(|_, i| i.id != id || i.destination != destination);
         Ok(())
     }
 }

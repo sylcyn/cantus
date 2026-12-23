@@ -33,7 +33,7 @@ pub use cantus_fermata::VerifyingKey;
 #[cfg(feature = "echo")]
 pub use remote::EchoTarget;
 #[cfg(feature = "sqlite")]
-pub use session::recovery::Protection;
+pub use session::recovery::{MAX_ARCHIVE_BYTES, Protection};
 #[cfg(feature = "sqlite")]
 mod sqlite;
 
@@ -43,12 +43,12 @@ pub use cantus_cadence::{ConflictPolicy, DeviceId, FieldValue, OctaveId, OpusId,
 pub use cantus_cadence::{EntitySchema, SchemaBuilder, SchemaError, SchemaIssue};
 pub use cantus_tonic::UserId;
 pub use config::{
-    Cantus, Capabilities, Config, Credentials, RecoveryKit, RecoveryKitFile, Storage,
+    Cantus, Capabilities, Config, Credentials, Feature, RecoveryKit, RecoveryKitFile, Storage,
 };
 pub use error::Error;
 pub use session::status::{Metric, Status, SyncAttempt};
 pub use session::watch::{Watch, WatchPlan, WatchUpdate};
-pub use session::{AuditStatus, CommitReceipt, Query, Session};
+pub use session::{AuditStatus, CommitReceipt, Query, Session, SessionProfile};
 
 /// Generate a random ID for a new entity without opening a workspace.
 pub fn new_record_id() -> Result<RecordId, Error> {

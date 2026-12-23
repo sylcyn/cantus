@@ -10,13 +10,14 @@ use std::marker::PhantomData;
 pub enum AuditStatus {
     /// No audit delivery requested.
     Disabled,
-    /// Durably queued for delivery.
+    /// Queued with the business write. Only persistent storage survives process exit.
     Pending,
-    /// All required destinations acknowledged.
-    Delivered,
+    /// No records changed and no audit delivery was requested.
+    NoChange,
 }
 
-/// Returned only after the local unit of work succeeds.
+/// Snapshot at local commit. Later delivery does not mutate this receipt.
+/// Use the dispatcher report for acknowledgements and deduplicate by event ID.
 #[derive(Debug, PartialEq, Eq)]
 pub struct CommitReceipt {
     /// Correlation ID for this operation, including successful no-ops.

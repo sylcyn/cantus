@@ -7,7 +7,8 @@ use std::collections::BTreeSet;
 /// Delivery progress measured in destination acknowledgements.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct FlushReport {
-    /// Newly acknowledged slots.
+    /// Slots accepted by the configured sink and removed from the queue.
+    /// Durable retention depends on the sink.
     pub delivered: usize,
     /// Slots still queued.
     pub remaining: usize,
@@ -89,28 +90,22 @@ impl GovernedSession<'_> {
             .collect()
     }
 
-    fn pending(&self) -> Result<Vec<Intent>, Error> {
-        Ok(with_engine!(self, e, e.borrow().store().pending_intents())?)
-    }
-
     /// Inspect backlog without delivering events.
     pub fn backlog(&self) -> Result<FlushReport, Error> {
         if !self.can_inspect()? {
             return Err(Error::Denied);
         }
         let now = self.inner.now()?;
-        let pending = self.pending()?;
+        let (remaining, oldest) = with_engine!(self, e, e.borrow().store().pending_summary())?;
         Ok(FlushReport {
-            remaining: pending.len(),
-            oldest_pending_age: pending
-                .iter()
-                .map(|i| now.saturating_sub(i.created_ms))
-                .max(),
+            remaining,
+            oldest_pending_age: oldest.map(|ms| now.saturating_sub(ms)),
             ..FlushReport::default()
         })
     }
 
     /// Requires both `workspace:status` and `workspace:audit:deliver`.
+    /// Load up to 32 payloads per page. Run one dispatcher per workspace.
     /// Deliver up to `limit` slots in order per destination. An unavailable
     /// destination blocks its successors only. A crash before acknowledgement
     /// can repeat the same event ID. Never retry the business write.
@@ -118,7 +113,7 @@ impl GovernedSession<'_> {
         if !self.can_deliver()? {
             return Err(Error::Denied);
         }
-        self.deliver(self.pending()?, limit)
+        self.deliver(None, limit)
     }
 
     /// Requires the same permissions as [`Self::flush_audit`].
@@ -128,47 +123,53 @@ impl GovernedSession<'_> {
         if !self.can_deliver()? {
             return Err(Error::Denied);
         }
-        let mut pending = self.pending()?;
-        let end = pending
-            .iter()
-            .rposition(|i| i.id == transaction_id)
-            .map_or(0, |i| i + 1);
-        pending.truncate(end);
-        self.deliver(pending, end)
+        self.deliver(Some(transaction_id), usize::MAX)
     }
 
-    fn deliver(&self, pending: Vec<Intent>, limit: usize) -> Result<FlushReport, Error> {
+    fn deliver(&self, id: Option<[u8; 16]>, limit: usize) -> Result<FlushReport, Error> {
+        const PAGE: usize = 32;
+        let through = with_engine!(self, e, e.borrow().store().pending_end(id))?;
+        let mut after = 0;
         let mut blocked = BTreeSet::new();
         let mut delivered = 0;
-        for intent in pending {
-            if delivered + blocked.len() >= limit {
+        while after < through && delivered + blocked.len() < limit {
+            let size = PAGE.min(limit - delivered - blocked.len());
+            let page = with_engine!(
+                self,
+                e,
+                e.borrow().store().pending_page(after, through, size)
+            )?;
+            if page.is_empty() {
                 break;
             }
-            let dest = intent.destination;
-            if blocked.contains(&dest) {
-                continue;
-            }
-            if !self.can_deliver()? {
-                return Err(Error::Denied);
-            }
-            let raw = VaultEnvelope::open_with_epoch(
-                &self.context(intent.id, dest),
-                &intent.sealed,
-                &self.inner.grant.key,
-            )?;
-            let event =
-                AuditEvent::from_canonical_bytes(&raw).map_err(|_| Error::AuditUnavailable)?;
-            let now = self.inner.now()?;
-            if self
-                .rules
-                .destinations
-                .get(&dest)
-                .is_some_and(|logger| matches!(logger.log(&event, now), Ok(Some(_))))
-            {
-                with_engine!(self, e, e.borrow().store().acknowledge(intent.id, dest))?;
-                delivered += 1;
-            } else {
-                blocked.insert(dest);
+            for (sequence, intent) in page {
+                after = sequence;
+                let dest = intent.destination;
+                if blocked.contains(&dest) {
+                    continue;
+                }
+                if !self.can_deliver()? {
+                    return Err(Error::Denied);
+                }
+                let raw = VaultEnvelope::open_with_epoch(
+                    &self.context(intent.id, dest),
+                    &intent.sealed,
+                    &self.inner.grant.key,
+                )?;
+                let event =
+                    AuditEvent::from_canonical_bytes(&raw).map_err(|_| Error::AuditUnavailable)?;
+                let now = self.inner.now()?;
+                if self
+                    .rules
+                    .destinations
+                    .get(&dest)
+                    .is_some_and(|logger| matches!(logger.log(&event, now), Ok(Some(_))))
+                {
+                    with_engine!(self, e, e.borrow().store().acknowledge(intent.id, dest))?;
+                    delivered += 1;
+                } else {
+                    blocked.insert(dest);
+                }
             }
         }
         Ok(FlushReport {

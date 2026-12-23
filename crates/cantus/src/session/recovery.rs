@@ -7,7 +7,24 @@ use cantus_cadence::{
 };
 use cantus_fermata::Argon2Params;
 use cantus_tonic::SecretBytes;
-use std::{fs, io::Write, path::Path};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::Path,
+};
+
+/// Maximum encrypted archive accepted or published by the facade (64 MiB).
+/// Export still assembles a complete archive in memory before checking its size.
+pub const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+
+fn read_bounded(mut reader: impl Read, limit: u64) -> Result<Vec<u8>, Error> {
+    let mut bytes = Vec::new();
+    reader.by_ref().take(limit).read_to_end(&mut bytes)?;
+    if reader.read(&mut [0])? != 0 {
+        return Err(Error::ArchiveTooLarge);
+    }
+    Ok(bytes)
+}
 
 /// Dedicated archive passphrase, independent of any account password.
 pub struct Protection(SecretBytes);
@@ -51,6 +68,9 @@ impl Session<'_> {
                 now
             )?
         );
+        if bytes.len() as u64 > MAX_ARCHIVE_BYTES {
+            return Err(Error::ArchiveTooLarge);
+        }
         let temp =
             Staging(destination.with_file_name(format!(".backup-{}", crate::new_record_id()?)));
         {
@@ -111,7 +131,11 @@ impl Session<'_> {
 
 /// Read an archive and reject a foreign scope or unexpected protection before any key work.
 fn open(config: &Config, archive: &Path) -> Result<(Vec<u8>, ArchiveHeader), Error> {
-    let bytes = fs::read(archive)?;
+    let file = fs::File::open(archive)?;
+    if file.metadata()?.len() > MAX_ARCHIVE_BYTES {
+        return Err(Error::ArchiveTooLarge);
+    }
+    let bytes = read_bounded(file, MAX_ARCHIVE_BYTES)?;
     let header = OctaveArchive::verify_integrity(&bytes).map_err(|_| Error::Recovery)?;
     if !matches!(
         header.key_mode,
@@ -196,4 +220,14 @@ impl Cantus {
         drop(protection);
         Ok((header.record_count, kit))
     }
+}
+
+#[test]
+fn archive_reader_checks_the_boundary_even_without_metadata() -> Result<(), Error> {
+    assert_eq!(read_bounded(&b"abcd"[..], 4)?, b"abcd");
+    assert!(matches!(
+        read_bounded(&b"abcde"[..], 4),
+        Err(Error::ArchiveTooLarge)
+    ));
+    Ok(())
 }

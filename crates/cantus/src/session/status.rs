@@ -62,10 +62,10 @@ impl Session<'_> {
             if operations {
                 status.quarantine = Metric::Value(engine.persisted_quarantined_ops()?.len());
                 status.pending_purges = Metric::Value(engine.pending_purges()?.len());
-                #[cfg(feature = "echo")]
-                let replica = self.echo_replica;
-                #[cfg(not(feature = "echo"))]
-                let replica = false;
+                let replica = matches!(
+                    self.profile(),
+                    crate::SessionProfile::EchoOnline | crate::SessionProfile::EchoOffline
+                );
                 if let Some(attempt) = engine.last_sync() {
                     status.last_sync = Metric::Value(attempt);
                 } else if !replica {

@@ -32,7 +32,7 @@ For recovery, distinguish restoring an archive from recovering an identity. On n
 cargo run --locked -p cantus-cadence --example search_backup_and_gfs
 ~~~
 
-Use `Cantus::restore_into_empty` for a new local account or `Session::import_backup` to merge into an existing personal SQLite workspace. Follow [Tasks recovery](../../../examples/tasks/src/workspace.rs). Expect the original task after restart, a new kit on restore and permanent deletions to stay hidden.
+Keep encrypted facade archives within `MAX_ARCHIVE_BYTES` (64 MiB). Export assembles the archive in memory. For `ArchiveTooLarge`, use a smaller archive. For `Recovery`, verify the source, scope and passphrase separately. Use `Cantus::restore_into_empty` for a new local account or `Session::import_backup` to merge into an existing personal SQLite workspace. Follow [Tasks recovery](../../../examples/tasks/src/workspace.rs). Expect the original task after restart, a new kit on restore and permanent deletions to stay hidden.
 
 ~~~sh
 cargo test --locked -p cantus-tasks --test workflow recovery_kit

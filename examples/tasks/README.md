@@ -101,6 +101,7 @@ Records are sealed under a key personal to the account. Give each account its ow
 
 `backup FILE` writes an encrypted archive under a separate passphrase of at least 12 bytes. The record count includes deletion markers so it can exceed the number of visible tasks. The archive preserves those markers without restoring the deleted task contents. Accounts, passwords and relay access stay behind. No command replaces an existing file.
 
+- Encrypted backups are limited to 64 MiB. Export builds the archive in memory before checking its size.
 - `restore-backup FILE --kit-out PATH` creates a new local workspace in an existing empty directory. It verifies every record before the workspace appears. The password on the first line becomes the new local password, and it saves a new recovery kit.
 - `import-backup FILE` merges an archive into the current workspace. Newer edits and permanent deletions win. Importing twice changes nothing.
 

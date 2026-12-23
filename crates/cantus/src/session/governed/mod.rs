@@ -62,6 +62,8 @@ impl Governance {
         self.capacity = n;
         self
     }
+    /// Choose a persistent sink for retention across restarts. Deduplicate retries
+    /// by destination and event ID. Login and denial attempts are best effort.
     /// Register an independent synchronous logger. Retain its key only for this destination.
     pub fn destination(mut self, id: u32, logger: ScoreLogger) -> Result<Self, Error> {
         if self.destinations.insert(id, Rc::new(logger)).is_some() {
@@ -134,6 +136,10 @@ pub struct GovernedSession<'a> {
 impl GovernedSession<'_> {
     pub(super) fn policy(&self) -> Result<Rc<Policy>, Error> {
         self.rules.source.current(&self.inner, self.rules.max_age)
+    }
+    /// Local session constrained by application policy.
+    pub const fn profile(&self) -> crate::SessionProfile {
+        crate::SessionProfile::Governed
     }
     pub(in crate::session) fn can_inspect(&self) -> Result<bool, Error> {
         self.workspace_access(false)

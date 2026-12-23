@@ -211,7 +211,7 @@ impl GovernedSession<'_> {
         Ok(CommitReceipt {
             transaction_id,
             audit: if affected.is_empty() {
-                AuditStatus::Delivered
+                AuditStatus::NoChange
             } else {
                 AuditStatus::Pending
             },

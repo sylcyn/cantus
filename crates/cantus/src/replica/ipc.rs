@@ -65,6 +65,7 @@ impl Replica {
             previous.as_ref(),
         )?;
         let mut session = Session::new(&self.config, grant, self.records()?);
+        session.profile = crate::SessionProfile::Ipc;
         session.broker = Some(broker);
         Ok(session)
     }
