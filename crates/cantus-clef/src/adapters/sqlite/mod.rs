@@ -44,10 +44,8 @@ impl SqliteClefStore {
     /// A database file that does not exist yet is created with owner-only OS permissions.
     pub fn open_file(path: impl AsRef<Path>) -> Result<Self, ClefError> {
         let path = path.as_ref();
-        if !path.exists() {
-            cantus_tonic::os_security::write_owner_only_file(path, &[])
-                .map_err(|e| ClefError::Storage(format!("create database file failed: {e}")))?;
-        }
+        cantus_tonic::os_security::ensure_owner_only_file(path)
+            .map_err(|e| ClefError::Storage(format!("create database file failed: {e}")))?;
         let mut conn = Connection::open(path).map_err(|e| ClefError::Storage(e.to_string()))?;
         enable_secure_delete(&conn)?;
         migrations::run_migrations(&mut conn)?;

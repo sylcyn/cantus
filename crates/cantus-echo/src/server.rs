@@ -52,6 +52,8 @@ const DEFAULT_AUTH_TIMEOUT_SECS: u64 = 60;
 /// Largest frame accepted before the channel handshake completes (handshake messages are a few
 /// KiB), so an unauthenticated peer cannot make the server buffer a full-size frame.
 const MAX_HANDSHAKE_FRAME_LEN: usize = 64 * 1024;
+/// Largest request accepted before sign-in. A token with every group it may carry fits.
+const MAX_SIGN_IN_FRAME_LEN: usize = 256 * 1024;
 const FRAME_READ_CHUNK_LEN: usize = 64 * 1024;
 const MAX_REG_REQUESTS_PER_PEER_WINDOW: u32 = 20;
 const REG_RATE_WINDOW_MS: u64 = 60_000;
@@ -617,6 +619,11 @@ impl EchoServerBuilder {
         let local_addr = listener
             .local_addr()
             .map_err(|e| EchoError::Io(format!("local_addr failed: {e}")))?;
+        if self.security == TransportSecurity::PlaintextDev && !local_addr.ip().is_loopback() {
+            return Err(EchoError::Config(
+                "plaintext dev mode only works on a loopback address".to_owned(),
+            ));
+        }
 
         let node_verifying_key = node_identity.verifying_key();
         let authority_verifying_key = clef.authority_verifying_key();
@@ -1040,7 +1047,11 @@ fn serve_connection<'a>(
         let idle_deadline = last_complete + state.idle_timeout;
         let Some(req_frame) = read_frame_bounded(
             &mut stream,
-            MAX_WIRE_FRAME_LEN,
+            if unauthenticated_deadline.is_some() {
+                MAX_SIGN_IN_FRAME_LEN
+            } else {
+                MAX_WIRE_FRAME_LEN
+            },
             unauthenticated_deadline.map_or(idle_deadline, |d| d.min(idle_deadline)),
             state.frame_timeout,
             unauthenticated_deadline,

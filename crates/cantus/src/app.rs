@@ -167,6 +167,7 @@ impl App {
     /// Set a new password for the account with its recovery kit. Cancels the old password and the used kit,
     /// and returns a replacement kit to show the user. Records are unchanged. A session
     /// already open in another process keeps its access until it locks or expires.
+    /// Passkeys keep working, so let the user review `Session::sign_in_methods` afterwards.
     pub fn recover(
         &mut self,
         kit: &RecoveryKit,

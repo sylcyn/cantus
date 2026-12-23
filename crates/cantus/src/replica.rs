@@ -108,6 +108,7 @@ impl Replica {
                 RecordId::from_bytes(cantus_fermata::random_array()?)
             )));
             {
+                cantus_tonic::os_security::create_owner_only_file(&temp.0)?;
                 let db = Connection::open(&temp.0)?;
                 db.execute_batch("CREATE TABLE cantus_local(singleton INTEGER PRIMARY KEY CHECK(singleton=1),version INTEGER NOT NULL, scope TEXT NOT NULL,identity BLOB NOT NULL,salt BLOB NOT NULL,sealed BLOB NOT NULL);
                     CREATE TABLE cantus_passkey_leases(credential BLOB PRIMARY KEY,sealed BLOB NOT NULL)")?;

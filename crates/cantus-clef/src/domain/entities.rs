@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use cantus_fermata::{HybridPublicKey, VerifyingKey, kdf_derive_key};
 use cantus_tonic::codec::{WireDecoder, WireEncoder};
-use cantus_tonic::{GroupId, OctaveId, OpusId, UserId};
+use cantus_tonic::{GroupId, OctaveId, OpusId, TonicError, UserId};
 
 use crate::domain::token::IdentityClaims;
 use crate::error::ClefError;
@@ -47,6 +47,10 @@ impl Username {
         kdf_derive_key(USERNAME_LOOKUP_CTX, &buf)
     }
 }
+
+/// Largest encoded [`UserProfile`]. Keeps a registration within the size a relay accepts before
+/// login. Store larger data, such as a photo, as an encrypted attachment.
+pub const MAX_PROFILE_BYTES: usize = 128 * 1024;
 
 /// Extensible typed value for optional user attributes (e.g., `email`, `phone`, `department`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,7 +130,17 @@ impl UserProfile {
                 }
             }
         }
-        Ok(enc.finish())
+        let mut bytes = enc.finish();
+        if bytes.len() > MAX_PROFILE_BYTES {
+            let len = bytes.len();
+            cantus_tonic::secret::zeroize_slice(&mut bytes);
+            return Err(TonicError::PayloadTooLarge {
+                len,
+                max: MAX_PROFILE_BYTES,
+            }
+            .into());
+        }
+        Ok(bytes)
     }
 
     /// Decodes a canonical binary user profile.
@@ -290,6 +304,9 @@ mod tests {
 
         let bytes = profile.to_canonical_bytes()?;
         assert_eq!(UserProfile::from_canonical_bytes(&bytes)?, profile);
+
+        profile.set_attribute("photo", AttributeValue::Bytes(vec![0; MAX_PROFILE_BYTES]));
+        assert!(profile.to_canonical_bytes().is_err());
         Ok(())
     }
 }

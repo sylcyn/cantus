@@ -42,7 +42,8 @@ pub use domain::auth::{
     opaque_credential_id,
 };
 pub use domain::entities::{
-    AttributeValue, GroupRecord, OctaveRecord, OpusRecord, UserProfile, UserRecord, Username,
+    AttributeValue, GroupRecord, MAX_PROFILE_BYTES, OctaveRecord, OpusRecord, UserProfile,
+    UserRecord, Username,
 };
 pub use domain::password::{PasswordPolicy, PasswordViolation};
 pub use domain::recovery::{

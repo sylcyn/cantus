@@ -703,6 +703,9 @@ pub mod sqlite {
     impl SqliteAuditSink {
         /// Opens or creates a persistent SQLite audit database at `path`.
         pub fn open_file(path: impl AsRef<Path>) -> Result<Self, ScoreError> {
+            cantus_tonic::os_security::ensure_owner_only_file(path.as_ref()).map_err(|e| {
+                ScoreError::Storage(format!("creating owner-only audit file failed: {e}"))
+            })?;
             let mut conn = Connection::open(path).map_err(map_err)?;
             run_migrations(&mut conn)?;
             Ok(Self {

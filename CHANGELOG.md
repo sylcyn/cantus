@@ -11,5 +11,6 @@
 - **Passkeys.** Enable `passkeys`, or `windows-passkeys` for the native prompt, to unlock a local workspace or sign in to an Echo account from any device, online first and then offline. Echo needs `passkey_domain` set on the relay. Only discoverable ES256 passkeys with PRF support are accepted. The password stays. See [Cantus Tasks](examples/tasks/README.md#echo-passkeys-on-windows).
 - **Governance.** Enable `governance` for local policy checks and queued audit delivery. Dispatch requires both `workspace:status` and `workspace:audit:deliver`. See the [restart and retry example](examples/tasks/tests/rehearsal.rs).
 - **Native integration.** Use [C ABI 3](crates/cantus-ffi/include/cantus.h) on Windows and Linux x86-64. WebAssembly support is experimental.
+- **Private files.** Database and key files are created for their owner only and never replace a file another process just made. The relay limits requests before login to 256 KiB, and its plaintext development mode only listens on this machine. On Windows keep databases in a [folder only you can read](docs/architecture.md#review-boundaries).
 
 See the [current limits](skills/cantus/SKILL.md#current-limits) and [security policy](SECURITY.md) before evaluating Cantus. Use synthetic data and keep development builds out of production.

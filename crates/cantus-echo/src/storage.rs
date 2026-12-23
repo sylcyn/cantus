@@ -540,10 +540,8 @@ impl EchoRelayStore {
     /// Opens a persistent file-backed SQLite connection, creating a missing database file with
     /// owner-only OS permissions.
     pub fn open_file_connection(path: &Path) -> Result<SharedSqliteConnection, EchoError> {
-        if !path.exists() {
-            cantus_tonic::os_security::write_owner_only_file(path, &[])
-                .map_err(|e| EchoError::Io(format!("create sqlite file failed: {e}")))?;
-        }
+        cantus_tonic::os_security::ensure_owner_only_file(path)
+            .map_err(|e| EchoError::Io(format!("create sqlite file failed: {e}")))?;
         let conn = Connection::open(path)
             .map_err(|e| EchoError::Storage(format!("open sqlite file failed: {e}")))?;
         conn.busy_timeout(SQLITE_BUSY_TIMEOUT)

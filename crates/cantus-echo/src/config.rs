@@ -211,46 +211,55 @@ impl EchoKeyBundle {
         passphrase: &[u8],
         params: Argon2Params,
     ) -> Result<Self, EchoError> {
-        if let Some(mut bytes) = read_owner_only_key_file(path)? {
-            let production = Argon2Params::MIN_PRODUCTION;
-            let floor = Argon2Params {
-                memory_kib: params.memory_kib.min(production.memory_kib),
-                iterations: params.iterations.min(production.iterations),
-                lanes: params.lanes.min(production.lanes),
-            };
-            let bundle = Self::unseal_with_passphrase_with_floor(&bytes, passphrase, floor);
-            zeroize_slice(&mut bytes);
-            bundle
-        } else {
-            let bundle = Self::generate()?;
-            let sealed = bundle.seal_with_passphrase(passphrase, params)?;
-            write_restricted_file(path, &sealed)?;
-            Ok(bundle)
-        }
+        let production = Argon2Params::MIN_PRODUCTION;
+        let floor = Argon2Params {
+            memory_kib: params.memory_kib.min(production.memory_kib),
+            iterations: params.iterations.min(production.iterations),
+            lanes: params.lanes.min(production.lanes),
+        };
+        Self::load_or_create(
+            path,
+            |bytes| Self::unseal_with_passphrase_with_floor(bytes, passphrase, floor),
+            |bundle| bundle.seal_with_passphrase(passphrase, params),
+        )
     }
 
     /// Loads an existing unattended local key file from `path`, or generates and persists one
     /// (mode `0600` on Unix) if `path` does not exist yet. An existing file is refused unless
     /// it is readable by its owner only.
     pub fn load_or_create_unsealed(path: &Path) -> Result<Self, EchoError> {
-        if let Some(mut bytes) = read_owner_only_key_file(path)? {
-            let bundle = Self::from_canonical_bytes(&bytes);
+        Self::load_or_create(path, Self::from_canonical_bytes, Self::to_canonical_bytes)
+    }
+
+    /// When two processes start for the first time together, both end up with the one stored key.
+    fn load_or_create(
+        path: &Path,
+        decode: impl Fn(&[u8]) -> Result<Self, EchoError>,
+        encode: impl Fn(&Self) -> Result<Vec<u8>, EchoError>,
+    ) -> Result<Self, EchoError> {
+        let load = || -> Result<Option<Self>, EchoError> {
+            let Some(mut bytes) = read_owner_only_key_file(path)? else {
+                return Ok(None);
+            };
+            let bundle = decode(&bytes);
             zeroize_slice(&mut bytes);
-            bundle
-        } else {
-            let bundle = Self::generate()?;
-            let mut raw = bundle.to_canonical_bytes()?;
-            let write_res = write_restricted_file(path, &raw);
-            zeroize_slice(&mut raw);
-            write_res?;
-            Ok(bundle)
+            bundle.map(Some)
+        };
+        if let Some(bundle) = load()? {
+            return Ok(bundle);
+        }
+        let bundle = Self::generate()?;
+        let mut bytes = encode(&bundle)?;
+        let published = cantus_tonic::os_security::publish_owner_only_file(path, &bytes);
+        zeroize_slice(&mut bytes);
+        match published {
+            Ok(()) => Ok(bundle),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                load()?.ok_or_else(|| EchoError::Io("key file cannot be read".to_owned()))
+            }
+            Err(e) => Err(EchoError::Io(format!("write key file failed: {e}"))),
         }
     }
-}
-
-fn write_restricted_file(path: &Path, bytes: &[u8]) -> Result<(), EchoError> {
-    cantus_tonic::os_security::write_owner_only_file(path, bytes)
-        .map_err(|e| EchoError::Io(format!("write key file failed: {e}")))
 }
 
 /// Opens the key file once and returns its bytes, or `None` when it does not exist. The file is
@@ -680,6 +689,34 @@ fn escape_toml_str(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Processes that start for the first time together all use the stored key.
+    #[test]
+    fn first_starts_agree_on_one_key_file() -> Result<(), EchoError> {
+        let key_path =
+            std::env::temp_dir().join(format!("cantus_echo_race_{}.keys", std::process::id()));
+        let _ = std::fs::remove_file(&key_path);
+        let start = std::sync::Barrier::new(4);
+        let keys = std::thread::scope(|s| {
+            let racers: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        EchoKeyBundle::load_or_create_unsealed(&key_path)
+                            .map(|b| b.authority_keypair.verifying_key())
+                    })
+                })
+                .collect();
+            racers
+                .into_iter()
+                .filter_map(|racer| racer.join().ok())
+                .collect::<Result<Vec<_>, _>>()
+        })?;
+        assert_eq!(keys.len(), 4);
+        assert!(keys.iter().all(|key| *key == keys[0]));
+        let _ = std::fs::remove_file(&key_path);
+        Ok(())
+    }
 
     #[test]
     fn toml_config_roundtrip_and_sealed_key_bundle_persist_identically() -> Result<(), EchoError> {

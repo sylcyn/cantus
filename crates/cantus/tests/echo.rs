@@ -95,6 +95,34 @@ fn write(session: &mut Session<'_>, text: &str) -> std::result::Result<(), Error
     session.set_field(ID, "items", "name", value, ConflictPolicy::LastWriteWins)
 }
 
+/// The file holds access sealed under the password, so a copy would allow guessing offline.
+#[test]
+fn a_new_device_database_is_private() -> Result<()> {
+    let dir = Directory::new()?;
+    let (server, target) = relay()?;
+    let path = dir.0.join("a.sqlite");
+    let mut replica = Device::new(&path)?.config.replica()?;
+    let _enrolled = replica.enroll(
+        target,
+        login(OLD)?,
+        invite(&server)?,
+        &mut dir.reserve("1")?,
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+    }
+    #[cfg(windows)]
+    {
+        use cantus_tonic::os_security::{create_owner_only_file, windows::read_file_dacl_sddl};
+        let private = dir.0.join("private");
+        drop(create_owner_only_file(&private)?);
+        assert_eq!(read_file_dacl_sddl(&path)?, read_file_dacl_sddl(&private)?);
+    }
+    Ok(())
+}
+
 #[test]
 fn a_lease_keeps_its_original_expiry_through_a_recovery() -> Result<()> {
     let dir = Directory::new()?;

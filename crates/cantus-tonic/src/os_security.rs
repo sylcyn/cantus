@@ -38,6 +38,47 @@ pub fn create_owner_only_file(path: &Path) -> io::Result<std::fs::File> {
     }
 }
 
+/// Create an empty owner-only file at `path` if nothing is there yet, for a database that is about to
+/// be opened. Never replaces an existing file, including one another process creates meanwhile.
+/// Creates missing parent directories.
+///
+/// On Windows, companion files that `SQLite` creates later (`-wal`, `-shm`, `-journal`) take the
+/// folder's permissions, so keep databases in a folder that only their owner can read.
+pub fn ensure_owner_only_file(path: &Path) -> io::Result<()> {
+    if path.exists() {
+        return Ok(());
+    }
+    create_parents(path)?;
+    match create_owner_only_file(path) {
+        // Not for a dangling link: the database would be created at its target, unprotected.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.exists() => Ok(()),
+        created => created.map(drop),
+    }
+}
+
+/// Like [`write_owner_only_file`], but fails with [`io::ErrorKind::AlreadyExists`] instead of
+/// replacing a file. Other processes see either no file or the complete one. Needs a filesystem
+/// with hard links. A crash part-way can leave an owner-only `.cantus-tmp-*` copy beside `path`.
+pub fn publish_owner_only_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let temp = sibling_temp_path(path, 0);
+    write_owner_only_file(&temp, bytes)?;
+    let linked = std::fs::hard_link(&temp, path);
+    let removed = std::fs::remove_file(&temp);
+    linked?;
+    // A second copy of a secret must not go unnoticed.
+    removed?;
+    #[cfg(unix)]
+    platform::sync_parent_dir(path)?;
+    Ok(())
+}
+
+fn create_parents(path: &Path) -> io::Result<()> {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => platform::create_parent_dirs(parent),
+        _ => Ok(()),
+    }
+}
+
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn sibling_temp_path(target: &Path, attempt: u32) -> PathBuf {
@@ -67,11 +108,11 @@ fn sibling_temp_path(target: &Path, attempt: u32) -> PathBuf {
 ///   replaces `path` via `MoveFileExW`.
 /// * **Other targets**: Returns [`io::ErrorKind::Unsupported`] without touching the filesystem.
 pub fn write_owner_only_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        platform::create_parent_dirs(parent)?;
+    // Windows would silently stop reading the path at a NUL.
+    if path.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
     }
+    create_parents(path)?;
     platform::write_owner_only_file_impl(path, bytes)
 }
 
@@ -93,7 +134,7 @@ mod platform {
     }
 
     /// Flushes the directory entry created by the rename so the new file survives a crash.
-    fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    pub(super) fn sync_parent_dir(path: &Path) -> io::Result<()> {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -767,8 +808,52 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
 
+        ensure_owner_only_file(&path)?;
+        let refused = publish_owner_only_file(&path, b"other").map_err(|e| e.kind());
+        assert_eq!(refused, Err(io::ErrorKind::AlreadyExists));
+        assert_eq!(std::fs::read(&path)?, b"secret-v2");
+
         let _ = std::fs::remove_file(&path);
+        assert!(write_owner_only_file(Path::new("cut\0short"), b"x").is_err());
+        assert!(!Path::new("cut").exists());
+        #[cfg(unix)]
+        {
+            let target = path.with_extension("target");
+            std::os::unix::fs::symlink(&target, &path)?;
+            assert!(ensure_owner_only_file(&path).is_err());
+            assert!(!target.exists());
+            std::fs::remove_file(&path)?;
+        }
         Ok(())
+    }
+
+    /// Every racer either creates the one file or finds it complete.
+    #[test]
+    fn only_one_of_several_first_writers_wins() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("cantus-race-{}", std::process::id()));
+        let path = dir.join("keys");
+        let start = std::sync::Barrier::new(8);
+        let wins = std::thread::scope(|s| {
+            let racers: Vec<_> = (0..8u8)
+                .map(|n| {
+                    let (start, path) = (&start, &path);
+                    s.spawn(move || {
+                        start.wait();
+                        publish_owner_only_file(path, &[n; 512])
+                            .is_ok()
+                            .then_some(n)
+                    })
+                })
+                .collect();
+            racers
+                .into_iter()
+                .filter_map(|racer| racer.join().ok().flatten())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(wins.len(), 1);
+        assert_eq!(std::fs::read(&path)?, [wins[0]; 512]);
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 1);
+        std::fs::remove_dir_all(dir)
     }
 
     #[cfg(windows)]

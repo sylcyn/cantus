@@ -44,6 +44,7 @@ typedef enum CantusPaddingProfile {
     CANTUS_PADDING_BUCKET_4K = 2
 } CantusPaddingProfile;
 
+/* Check len, not ptr: an empty result can have a non-null ptr that must not be read. */
 typedef struct CantusBuffer {
     uint8_t *ptr;
     size_t len;
@@ -208,6 +209,9 @@ int32_t cantus_clef_open_sqlite_sealed(
 );
 #endif
 
+/* A Clef handle holds one organisation and tenant, the default workspace. Pass these 16 bytes as
+ * both opus_id and octave_id, or registration fails with CANTUS_NOT_FOUND:
+ * 00 00 00 00 00 00 40 00 80 00 00 00 00 00 00 01 */
 int32_t cantus_clef_register_user(
     uint64_t clef_handle,
     const uint8_t *opus_id_16,

@@ -211,13 +211,15 @@ impl PasskeyPrompt for WindowsPasskeys {
                     return Err(Error::MissingPrf);
                 }
                 let secret = (*result).pHmacSecret.as_ref().ok_or(Error::MissingPrf)?;
-                if secret.cbFirst != 32 || secret.pbFirst.is_null() {
+                if secret.pbFirst.is_null() {
                     return Err(Error::MissingPrf);
                 }
-                let bytes = slice::from_raw_parts_mut(secret.pbFirst, 32);
-                let mut prf = SecretBytes::zeroed(32);
-                prf.as_mut_slice().copy_from_slice(bytes);
+                let bytes = slice::from_raw_parts_mut(secret.pbFirst, secret.cbFirst as usize);
+                let prf = SecretBytes::from_vec(bytes.to_vec());
                 zeroize_slice(bytes);
+                if prf.as_slice().len() != 32 {
+                    return Err(Error::MissingPrf);
+                }
                 Ok(PasskeyResponse {
                     id: copy((*result).Credential.pbId, (*result).Credential.cbId, 1023)?,
                     user: copy((*result).pbUserId, (*result).cbUserId, 16)?,

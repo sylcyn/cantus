@@ -352,6 +352,40 @@ fn echo_explicit_plaintext_dev_mode_works_when_opted_in() -> Result<(), EchoErro
 
     drop(client);
     echo.shutdown();
+
+    // Nothing is encrypted in this mode, so it never listens beyond this machine.
+    let exposed = EchoServer::builder()
+        .bind("0.0.0.0:0")
+        .with_sqlite_in_memory()
+        .allow_plaintext_dev(true)
+        .start();
+    assert!(matches!(exposed, Err(EchoError::Config(_))));
+    Ok(())
+}
+
+#[test]
+fn a_large_request_is_refused_before_sign_in() -> Result<(), EchoError> {
+    use std::io::{Read, Write};
+
+    let mut echo = EchoServer::builder()
+        .with_sqlite_in_memory()
+        .allow_plaintext_dev(true)
+        .start()?;
+    let io_err = |e: std::io::Error| EchoError::Io(e.to_string());
+    // Only the length is sent. An accepted one keeps the connection open for the rest.
+    let closed_at_once = |len: u32| -> Result<bool, EchoError> {
+        let mut peer = std::net::TcpStream::connect(echo.local_addr()).map_err(io_err)?;
+        peer.set_read_timeout(Some(Duration::from_secs(2)))
+            .map_err(io_err)?;
+        peer.write_all(&len.to_be_bytes()).map_err(io_err)?;
+        Ok(match peer.read(&mut [0u8; 1]) {
+            Ok(n) => n == 0,
+            Err(e) => e.kind() == std::io::ErrorKind::ConnectionReset,
+        })
+    };
+    assert!(!closed_at_once(256 * 1024)?);
+    assert!(closed_at_once(256 * 1024 + 1)?);
+    echo.shutdown();
     Ok(())
 }
 
