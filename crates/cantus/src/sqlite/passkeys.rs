@@ -167,4 +167,68 @@ mod tests {
         assert!(first.methods()?.entries.is_empty());
         Ok(())
     }
+
+    #[test]
+    fn recovery_removes_passkeys_with_the_password_or_not_at_all() -> Result<(), Error> {
+        let dir = std::env::temp_dir().join(format!("recover-{}", crate::new_record_id()?));
+        std::fs::create_dir(&dir)?;
+        let _cleanup = Dir(dir.clone());
+        let path = dir.join("a.db");
+        let c = Cantus::local("org.test").local_sqlite(&path)?;
+        let old = Credentials::new("alice", "Synthetic!Recovery91")?;
+        let new = Credentials::new("alice", "Replacement!Recovery47")?;
+        let kit = create(&path, &c, &old)?;
+        let disk = Disk::load(&path, &c)?;
+        // A second open app, so closing one does not tidy the files.
+        let other = Disk::load(&path, &c)?;
+        let sealed = [0xa7; 64];
+        let entry = Entry {
+            label: "stolen".into(),
+            domain: "tasks.test".into(),
+            id: vec![1],
+            salt: [0; 32],
+            sealed: sealed.to_vec(),
+        };
+        disk.commit_methods(disk.methods()?.revision, &Change::Add(entry))?;
+        let stored = || -> Result<bool, Error> {
+            let mut hit = false;
+            for file in std::fs::read_dir(&dir)? {
+                let path = file?.path();
+                // The shared-memory index holds no content and stays locked on Windows.
+                if !path.to_string_lossy().ends_with("-shm") {
+                    hit |= std::fs::read(path)?.windows(64).any(|w| w == sealed);
+                }
+            }
+            Ok(hit)
+        };
+        assert!(stored()?);
+
+        let sql = |text: &str| -> Result<(), Error> {
+            Ok(locked(&disk.clef.shared_connection())?.execute_batch(text)?)
+        };
+        sql("CREATE TEMP TRIGGER interrupt BEFORE UPDATE ON cantus_local
+             BEGIN SELECT RAISE(ABORT, 'test interruption'); END;")?;
+        assert!(disk.recover(&c, &kit, &new).is_err());
+        assert_eq!(other.methods()?.entries.len(), 1);
+        disk.login(&c, &old, (c.clock)()?)?;
+        sql("DROP TRIGGER interrupt;")?;
+
+        // A sign-in that started before the recovery can't finish or bring the passkey back.
+        let started = other.methods()?;
+        let _next = disk.recover(&c, &kit, &new)?;
+        assert!(other.methods()?.entries.is_empty());
+        assert!(matches!(
+            other.commit_methods(started.revision, &Change::Refresh(vec![1], vec![9])),
+            Err(Error::StaleRevision)
+        ));
+        assert!(!stored()?);
+        Ok(())
+    }
+
+    struct Dir(std::path::PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 }

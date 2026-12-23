@@ -167,7 +167,7 @@ impl App {
     /// Set a new password for the account with its recovery kit. Cancels the old password and the used kit,
     /// and returns a replacement kit to show the user. Records are unchanged. A session
     /// already open in another process keeps its access until it locks or expires.
-    /// Passkeys keep working, so let the user review `Session::sign_in_methods` afterwards.
+    /// Removes every passkey, so a lost or stolen one stops working. Add the ones still wanted again.
     pub fn recover(
         &mut self,
         kit: &RecoveryKit,
@@ -180,7 +180,9 @@ impl App {
                 memory.kit_confirmed.set(false);
                 #[cfg(feature = "passkeys")]
                 {
-                    memory.methods.borrow_mut().revision += 1;
+                    let mut methods = memory.methods.borrow_mut();
+                    methods.revision += 1;
+                    methods.entries.clear();
                 }
                 Ok(next)
             }
@@ -198,6 +200,7 @@ impl App {
     }
 
     /// Issue a new kit for the account after checking its password. Cancels the previous kit.
+    /// Passkeys keep working.
     pub fn replace_recovery_kit(&mut self, login: Credentials) -> Result<RecoveryKit, Error> {
         let kit = match &self.config.adapter {
             Adapter::Memory(store) => {

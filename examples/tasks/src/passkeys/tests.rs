@@ -198,7 +198,14 @@ fn exercise(c: &Config) -> Test {
     let replacement = app.recover(&next, password()?)?;
     app.confirm_recovery_kit(&replacement)?;
     assert!(app.login(login()?).is_err());
-    app.login(password()?)?.lock();
+    // Replacing the kit kept both passkeys. Recovery ends them.
+    assert!(app.login_with_passkey("key", &key).is_err());
+    assert!(app.login_with_passkey("phone", &phone).is_err());
+    let session = app.login(password()?)?;
+    assert_eq!(session.sign_in_methods()?, [SignInMethod::Password]);
+    session.lock();
+    app.add_passkey(password()?, "key", &key)?;
+    app.add_passkey(password()?, "phone", &phone)?;
     app.login_with_passkey("key", &key)?.lock();
     app.remove_passkey(password()?, "key")?;
     assert!(app.login_with_passkey("key", &key).is_err());

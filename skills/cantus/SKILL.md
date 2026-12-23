@@ -31,7 +31,7 @@ For an offline task, start with setup and then data. Add sync only on request. A
 Tell the user before building if the request needs one of these. Offer the nearest supported option.
 
 - **Shared workspaces.** The facade seals records under a key personal to one account. Two accounts cannot share records through it.
-- **Recovery.** A local account has a printable recovery kit. An Echo account has a private recovery file. Both reset a lost password. Neither restores unsynced data from a lost device, so sync often or keep a backup. Echo recovery refuses accounts with TOTP.
+- **Recovery.** A local account has a printable recovery kit. An Echo account has a private recovery file. Both reset a lost password and remove every passkey, so offer to add them again. Neither restores unsynced data from a lost device, so sync often or keep a backup. Echo recovery refuses accounts with TOTP.
 - **Passkeys.** Local workspaces and Echo accounts accept passkeys through a trusted prompt with repeatable PRF output. The password stays and can't be removed. Use [setup](references/start.md#passkeys) for Windows. Browser handoff is unavailable. Echo refuses accounts with TOTP.
 - **Groups and roles.** Governed sessions assert only the local user. The host must resolve “finance users” to user IDs in the policy.
 - **Governed sync.** Governed sessions cannot sync, back up or permanently delete. Policy limits that session, not the store beneath it.

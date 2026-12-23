@@ -40,10 +40,10 @@ Start with [main](src/main.rs) for the workspace lifecycle, [task](src/task.rs) 
 A failed command may leave an empty or incomplete file. If saving fails after the account changes, use the current password (the new password after recovery) with `replace-kit --kit-out NEW_PATH`. Confirm the replacement before relying on it. Keep these plaintext files out of logs and source control.
 
 - `confirm-kit` checks the kit you saved. `status` shows whether you have done this.
-- `recover` sets a new password with the kit. It cancels the old password and the used kit, then saves a new kit. Passkeys on this workspace keep working. Check them with `passkeys` and remove any you do not recognise.
-- `replace-kit` cancels the current kit and saves a new one.
+- `recover` sets a new password with the kit. It cancels the old password, the used kit and every passkey on this workspace, then saves a new kit. Add the passkeys you still have again with `passkey-add`.
+- `replace-kit` cancels the current kit and saves a new one. Passkeys keep working.
 
-A copy of `tasks.sqlite` made before a change still opens with the password and kit from that time. Pipe the password first and the kit second. For `recover`, the first line is the new password.
+A copy of `tasks.sqlite` made before a change still opens with the password, kit and passkeys from that time. Pipe the password first and the kit second. For `recover`, the first line is the new password.
 
 ~~~bash
 read -rs -p 'Test password: ' password

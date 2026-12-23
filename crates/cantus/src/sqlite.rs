@@ -333,7 +333,12 @@ impl Disk {
             config,
             login,
             |_| kit_key(kit),
-            |service| app::recover(config, service, kit, login),
+            |service| {
+                let next = app::recover(config, service, kit, login)?;
+                locked(&self.clef.shared_connection())?
+                    .execute("DELETE FROM cantus_passkeys", [])?;
+                Ok(next)
+            },
         )
     }
 
@@ -371,6 +376,13 @@ impl Disk {
             params![salt, sealed],
         )?;
         write.commit()?;
+        // The log still holds the access just cancelled. The change is stored, so if another
+        // connection is in the way this is left to the last one that closes.
+        let _ = locked(&self.clef.shared_connection())?.query_row(
+            "PRAGMA wal_checkpoint(TRUNCATE)",
+            [],
+            |_| Ok(()),
+        );
         Ok(kit)
     }
 

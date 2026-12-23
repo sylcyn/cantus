@@ -85,7 +85,7 @@ fn with_password(
             let file = RecoveryKitFile::create(&out).map_err(|_| Failure::KitDestination)?;
             let kit = config.open()?.recover(&cli::kit()?, login)?;
             file.save(&kit).map_err(|_| Failure::KitWrite)?;
-            println!("Password changed. The previous kit no longer works.");
+            println!("Password changed. The previous kit and all passkeys no longer work.");
         }
         Request::Recover(path, out) => {
             let file = RecoveryKitFile::create(&out).map_err(|_| Failure::KitDestination)?;
