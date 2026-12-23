@@ -71,11 +71,17 @@ impl Workspace {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
-        child
+        let sent = child
             .stdin
             .take()
             .ok_or("no stdin")?
-            .write_all(format!("{password}\n{commands}").as_bytes())?;
+            .write_all(format!("{password}\n{commands}").as_bytes());
+        // Some commands finish without reading their input.
+        if let Err(e) = sent
+            && e.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(e.into());
+        }
         let result = child.wait_with_output()?;
         let out = String::from_utf8(result.stdout)?;
         let err = String::from_utf8(result.stderr)?;
