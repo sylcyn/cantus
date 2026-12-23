@@ -6,8 +6,8 @@ use cantus_clef::{
     BlindRegistrationStartResponse, GroupRecord, IdentityToken, LoginChallenge, LoginProof,
     OpaqueLoginChallenge, OpaqueLoginFinish, OpaqueLoginRequest, OpaqueLoginResponse,
     OpaqueRegistrationRecord, OpaqueRegistrationRequest, OpaqueRegistrationResponse,
-    PasskeyAssertion, PasskeyCredentialRecord, PasswordCredentialRecord, SignedRosterEvent,
-    UserRecord,
+    PasskeyAssertion, PasskeyCredentialRecord, PasswordCredentialRecord, RecoveryPurpose,
+    RecoveryReceipt, SecurityEvent, SignedRosterEvent, UserRecord,
 };
 use cantus_fermata::{Argon2Params, HybridPublicKey, VerifyingKey};
 use cantus_tonic::codec::{WireDecoder, WireEncoder};
@@ -16,7 +16,7 @@ use cantus_tonic::{DeviceId, GroupId, OctaveId, OpusId, UserId};
 use crate::error::EchoError;
 
 const ECHO_MAGIC: &[u8; 4] = b"CNBK";
-const ECHO_WIRE_VERSION: u8 = 2;
+const ECHO_WIRE_VERSION: u8 = 3;
 
 const REQ_SERVER_INFO: u8 = 0x01;
 const REQ_SYNC: u8 = 0x02;
@@ -33,6 +33,12 @@ const REQ_FINISH_BLIND_REGISTRATION: u8 = 0x16;
 const REQ_COMMIT_GROUP_CREATE: u8 = 0x20;
 const REQ_COMMIT_ROSTER_UPDATE: u8 = 0x21;
 const REQ_LIST_GROUP_ROSTER: u8 = 0x22;
+const REQ_BEGIN_RECOVERY_PROOF: u8 = 0x30;
+const REQ_AUTHORISE_RECOVERY: u8 = 0x31;
+const REQ_STAGE_RECOVERY: u8 = 0x32;
+const REQ_COMMIT_RECOVERY: u8 = 0x33;
+const REQ_RECONCILE_RECOVERY: u8 = 0x34;
+const REQ_LIST_SECURITY_EVENTS: u8 = 0x35;
 
 const RESP_SERVER_INFO: u8 = 0x81;
 const RESP_SYNC: u8 = 0x82;
@@ -43,6 +49,11 @@ const RESP_AUTH_SESSION: u8 = 0x91;
 const RESP_OPAQUE_LOGIN_CHALLENGE: u8 = 0x92;
 const RESP_BLIND_REGISTRATION_START: u8 = 0x93;
 const RESP_GROUP_ROSTER: u8 = 0xa0;
+const RESP_PROOF_CHALLENGE: u8 = 0xb0;
+const RESP_RECOVERY_AUTHORISED: u8 = 0xb1;
+const RESP_RECOVERY_STAGED: u8 = 0xb2;
+const RESP_RECOVERY_STATUS: u8 = 0xb3;
+const RESP_SECURITY_EVENTS: u8 = 0xb4;
 const RESP_ERROR: u8 = 0xff;
 
 /// Transport security mode between [`crate::EchoClient`] and [`crate::EchoServer`].
@@ -66,6 +77,67 @@ pub struct EchoServerInfo {
     pub node_verifying_key: VerifyingKey,
     /// `Clef` `Opus` authority verifying key for offline `IdentityToken` verification.
     pub authority_verifying_key: VerifyingKey,
+}
+
+/// A one-use challenge for one signed recovery step. The exact expiry is too late.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProofChallenge {
+    /// Random value the signature must cover.
+    pub nonce: [u8; 32],
+    /// Server time at which it stops working.
+    pub expires_at_ms: u64,
+}
+
+/// What a [`EchoRequest::BeginRecoveryProof`] challenge may be used for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProofPurpose {
+    /// Open a recovery with the current recovery key.
+    Recover,
+    /// Ask about an operation with the key that operation declared.
+    Status,
+}
+
+/// Public half of a new recovery key. Its signing key is declared when the operation starts.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RecoveryCandidate {
+    /// Random name of the key.
+    pub locator: [u8; 32],
+    /// Sealed master key.
+    pub envelope: Vec<u8>,
+}
+
+/// Account details released to the holder of the current recovery key.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RecoveryGrant {
+    /// Current sealed master key.
+    pub envelope: Vec<u8>,
+    /// Lets the client check the username before changing anything.
+    pub username_lookup_hash: [u8; 32],
+    /// Version of the credential being replaced.
+    pub credential_version: u64,
+    /// Account revision the approval must name.
+    pub revision: u64,
+    /// Evaluated new password with the account's scope.
+    pub start: BlindRegistrationStartResponse,
+}
+
+/// Outcome of one enrolment or recovery operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryStatus {
+    /// It committed.
+    Committed {
+        /// What was committed.
+        receipt: RecoveryReceipt,
+        /// Whether its recovery file is still the current one.
+        active: bool,
+    },
+    /// It had not committed and is now cancelled.
+    Cancelled,
+    /// The relay has no trace of it and it can no longer commit. Either it never committed, or
+    /// its file was replaced so long ago that the receipt is gone.
+    NoRecord,
+    /// The relay could not read its own state. Ask again.
+    Unknown,
 }
 
 /// Push / long-poll wake-up event returned by [`EchoRequest::WatchOctave`].
@@ -143,14 +215,67 @@ pub enum EchoRequest {
         request: BlindRegistrationStartRequest,
         /// Optional single-use admin-issued registration invite token bound to `(opus_id, octave_id)`.
         invite_token: Option<[u8; 32]>,
+        /// Random reference for this enrolment.
+        operation_id: [u8; 16],
+        /// Public signing key of the account's first recovery file.
+        recovery_key: VerifyingKey,
     },
     /// Blind Mode 3 `OPAQUE` registration Step 2 (commits blind user + `OpaqueRegistrationRecord`).
     FinishBlindRegistration {
+        /// Reference given to `BeginBlindRegistration`.
+        operation_id: [u8; 16],
         /// Blind registration payload.
         payload: Box<BlindRegistrationPayload>,
+        /// The account's first recovery key.
+        recovery: RecoveryCandidate,
         /// Optional single-use admin-issued registration invite token (consumed atomically on commit).
         invite_token: Option<[u8; 32]>,
+        /// Signature by the recovery key over the complete change.
+        signature: [u8; 64],
     },
+    /// Ask for a one-use challenge. Every locator gets the same kind of answer.
+    BeginRecoveryProof {
+        /// Step the challenge is for.
+        purpose: ProofPurpose,
+        /// Operation it is for.
+        operation_id: [u8; 16],
+        /// Public name of the recovery key that will sign.
+        locator: [u8; 32],
+    },
+    /// Prove the current recovery key and open the operation named in `BeginRecoveryProof`.
+    AuthoriseRecovery {
+        /// Public signing key of the next recovery file.
+        next_key: VerifyingKey,
+        /// Blinded new password.
+        password: OpaqueRegistrationRequest,
+        /// Signature by the current recovery key.
+        signature: [u8; 64],
+    },
+    /// Fix the exact change and start its password trial.
+    StageRecovery {
+        /// Replacement password credential.
+        credential: Box<PasswordCredentialRecord>,
+        /// Replacement recovery key.
+        recovery: RecoveryCandidate,
+        /// First message of a password exchange against `credential`.
+        trial: OpaqueLoginRequest,
+    },
+    /// Approve and commit the staged change.
+    CommitRecovery {
+        /// Last message of the password trial.
+        trial: OpaqueLoginFinish,
+        /// Approval by the current recovery key.
+        current_signature: [u8; 64],
+        /// Confirmation by the next recovery key.
+        next_signature: [u8; 64],
+    },
+    /// Report the operation named in `BeginRecoveryProof`, cancelling it if uncommitted.
+    ReconcileRecovery {
+        /// Signature by the key that operation declared.
+        signature: [u8; 64],
+    },
+    /// Enrolment and recovery events of the signed-in account.
+    ListSecurityEvents,
     /// Registers a Passkey public credential (and optional PRF-wrapped UMK), requiring
     /// a valid, non-revoked [`IdentityToken`] proving ownership of `passkey.user_id`.
     RegisterPasskey {
@@ -197,7 +322,9 @@ pub enum EchoRequest {
 }
 
 /// Top-level canonical RPC response returned by `cantus-echo`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` prints no contents.
+#[derive(Clone, PartialEq, Eq)]
 pub enum EchoResponse {
     /// Echo metadata and public keys.
     ServerInfo(EchoServerInfo),
@@ -212,7 +339,17 @@ pub enum EchoResponse {
     /// RFC 9807 `OPAQUE` password login challenge (`KE2`, or fake `KE2` for unknown/disabled accounts).
     OpaqueLoginChallenge(Box<OpaqueLoginChallenge>),
     /// RFC 9807 `OPAQUE` registration OPRF evaluation response.
-    BlindRegistrationStart(BlindRegistrationStartResponse),
+    BlindRegistrationStart(BlindRegistrationStartResponse, ProofChallenge),
+    /// Challenge for a signed recovery step.
+    ProofChallenge(ProofChallenge),
+    /// The current recovery key was accepted.
+    RecoveryAuthorised(Box<RecoveryGrant>),
+    /// The change is fixed. Finish the trial and sign the approval challenge.
+    RecoveryStaged(Box<OpaqueLoginChallenge>, ProofChallenge),
+    /// Outcome of an enrolment, recovery or reconciliation.
+    RecoveryStatus(RecoveryStatus),
+    /// Security events of the signed-in account.
+    SecurityEvents(Vec<SecurityEvent>),
     /// Authenticated session carrying offline-verifiable `IdentityToken` + encrypted UMK envelope.
     AuthenticatedSession(AuthenticatedSession),
     /// Ordered Admin-signed hash-chained group roster events.
@@ -230,7 +367,7 @@ fn read_fixed<const N: usize>(
         .map_err(|_| EchoError::Protocol(format!("invalid {label} length")))
 }
 
-fn encode_blind_registration(
+pub(crate) fn encode_blind_registration(
     enc: &mut WireEncoder,
     p: &BlindRegistrationPayload,
 ) -> Result<(), EchoError> {
@@ -246,14 +383,143 @@ fn encode_blind_registration(
     enc.write_bool(p.user.disabled);
     enc.write_u64(p.user.created_at_ms);
 
-    enc.write_id16(p.credential.user_id.as_bytes());
-    enc.write_u32(p.credential.argon2_params.memory_kib);
-    enc.write_u32(p.credential.argon2_params.iterations);
-    enc.write_u32(p.credential.argon2_params.lanes);
-    enc.write_bytes(&p.credential.opaque_record.to_bytes())?;
-    enc.write_bytes(&p.credential.encrypted_umk)?;
-    enc.write_u64(p.credential.credential_version);
+    encode_password_credential(enc, &p.credential)
+}
+
+pub(crate) fn encode_password_credential(
+    enc: &mut WireEncoder,
+    credential: &PasswordCredentialRecord,
+) -> Result<(), EchoError> {
+    enc.write_id16(credential.user_id.as_bytes());
+    enc.write_u32(credential.argon2_params.memory_kib);
+    enc.write_u32(credential.argon2_params.iterations);
+    enc.write_u32(credential.argon2_params.lanes);
+    enc.write_bytes(&credential.opaque_record.to_bytes())?;
+    enc.write_bytes(&credential.encrypted_umk)?;
+    enc.write_u64(credential.credential_version);
     Ok(())
+}
+
+fn decode_password_credential(
+    dec: &mut WireDecoder<'_>,
+) -> Result<PasswordCredentialRecord, EchoError> {
+    Ok(PasswordCredentialRecord {
+        user_id: UserId::from_bytes(dec.read_id16()?),
+        argon2_params: Argon2Params {
+            memory_kib: dec.read_u32()?,
+            iterations: dec.read_u32()?,
+            lanes: dec.read_u32()?,
+        },
+        opaque_record: OpaqueRegistrationRecord::from_bytes(dec.read_bytes()?)?,
+        encrypted_umk: dec.read_bytes()?.to_vec(),
+        credential_version: dec.read_u64()?,
+    })
+}
+
+fn encode_candidate(enc: &mut WireEncoder, c: &RecoveryCandidate) -> Result<(), EchoError> {
+    enc.write_bytes(&c.locator)?;
+    enc.write_bytes(&c.envelope)?;
+    Ok(())
+}
+
+fn decode_candidate(dec: &mut WireDecoder<'_>) -> Result<RecoveryCandidate, EchoError> {
+    Ok(RecoveryCandidate {
+        locator: read_fixed(dec, "locator")?,
+        envelope: dec.read_bytes()?.to_vec(),
+    })
+}
+
+fn encode_proof(enc: &mut WireEncoder, proof: &ProofChallenge) -> Result<(), EchoError> {
+    enc.write_bytes(&proof.nonce)?;
+    enc.write_u64(proof.expires_at_ms);
+    Ok(())
+}
+
+fn decode_proof(dec: &mut WireDecoder<'_>) -> Result<ProofChallenge, EchoError> {
+    Ok(ProofChallenge {
+        nonce: read_fixed(dec, "challenge")?,
+        expires_at_ms: dec.read_u64()?,
+    })
+}
+
+fn encode_registration_start(
+    enc: &mut WireEncoder,
+    resp: &BlindRegistrationStartResponse,
+) -> Result<(), EchoError> {
+    enc.write_id16(resp.user_id.as_bytes());
+    enc.write_id16(resp.opus_id.as_bytes());
+    enc.write_id16(resp.octave_id.as_bytes());
+    enc.write_u32(resp.argon2_params.memory_kib);
+    enc.write_u32(resp.argon2_params.iterations);
+    enc.write_u32(resp.argon2_params.lanes);
+    enc.write_bytes(&resp.opaque_response.evaluated_element)?;
+    enc.write_bytes(&resp.opaque_response.server_public_key)?;
+    Ok(())
+}
+
+fn decode_registration_start(
+    dec: &mut WireDecoder<'_>,
+) -> Result<BlindRegistrationStartResponse, EchoError> {
+    Ok(BlindRegistrationStartResponse {
+        user_id: UserId::from_bytes(dec.read_id16()?),
+        opus_id: OpusId::from_bytes(dec.read_id16()?),
+        octave_id: OctaveId::from_bytes(dec.read_id16()?),
+        argon2_params: Argon2Params {
+            memory_kib: dec.read_u32()?,
+            iterations: dec.read_u32()?,
+            lanes: dec.read_u32()?,
+        },
+        opaque_response: OpaqueRegistrationResponse {
+            evaluated_element: read_fixed::<32>(dec, "evaluated_element")?,
+            server_public_key: read_fixed::<32>(dec, "server_public_key")?,
+        },
+    })
+}
+
+fn decode_purpose(dec: &mut WireDecoder<'_>) -> Result<RecoveryPurpose, EchoError> {
+    RecoveryPurpose::from_u8(dec.read_u8()?)
+        .ok_or_else(|| EchoError::Protocol("unknown recovery purpose".to_owned()))
+}
+
+fn encode_status(enc: &mut WireEncoder, status: &RecoveryStatus) -> Result<(), EchoError> {
+    match status {
+        RecoveryStatus::Committed { receipt, active } => {
+            enc.write_u8(1);
+            enc.write_bytes(&receipt.operation_id)?;
+            enc.write_u8(receipt.purpose.to_u8());
+            enc.write_id16(receipt.user_id.as_bytes());
+            enc.write_bytes(&receipt.fingerprint)?;
+            enc.write_bytes(receipt.verifying_key.as_bytes())?;
+            enc.write_u64(receipt.generation);
+            enc.write_u64(receipt.committed_at_ms);
+            enc.write_bool(*active);
+        }
+        RecoveryStatus::Cancelled => enc.write_u8(2),
+        RecoveryStatus::NoRecord => enc.write_u8(3),
+        RecoveryStatus::Unknown => enc.write_u8(4),
+    }
+    Ok(())
+}
+
+fn decode_status(dec: &mut WireDecoder<'_>) -> Result<RecoveryStatus, EchoError> {
+    Ok(match dec.read_u8()? {
+        1 => RecoveryStatus::Committed {
+            receipt: RecoveryReceipt {
+                operation_id: read_fixed(dec, "operation")?,
+                purpose: decode_purpose(dec)?,
+                user_id: UserId::from_bytes(dec.read_id16()?),
+                fingerprint: read_fixed(dec, "fingerprint")?,
+                verifying_key: VerifyingKey::from_bytes(read_fixed(dec, "recovery key")?),
+                generation: dec.read_u64()?,
+                committed_at_ms: dec.read_u64()?,
+            },
+            active: dec.read_bool()?,
+        },
+        2 => RecoveryStatus::Cancelled,
+        3 => RecoveryStatus::NoRecord,
+        4 => RecoveryStatus::Unknown,
+        _ => return Err(EchoError::Protocol("unknown recovery status".to_owned())),
+    })
 }
 
 fn decode_blind_registration(
@@ -272,15 +538,7 @@ fn decode_blind_registration(
     let disabled = dec.read_bool()?;
     let created_at_ms = dec.read_u64()?;
 
-    let cred_user_id = UserId::from_bytes(dec.read_id16()?);
-    let argon2_params = Argon2Params {
-        memory_kib: dec.read_u32()?,
-        iterations: dec.read_u32()?,
-        lanes: dec.read_u32()?,
-    };
-    let opaque_record = OpaqueRegistrationRecord::from_bytes(dec.read_bytes()?)?;
-    let encrypted_umk = dec.read_bytes()?.to_vec();
-    let credential_version = dec.read_u64()?;
+    let credential = decode_password_credential(dec)?;
 
     Ok(BlindRegistrationPayload {
         user: UserRecord {
@@ -294,15 +552,11 @@ fn decode_blind_registration(
             recovery_wrapped_umk,
             disabled,
             min_token_issued_at_ms: 0,
+            revision: 0,
+            session_generation: 0,
             created_at_ms,
         },
-        credential: PasswordCredentialRecord {
-            user_id: cred_user_id,
-            argon2_params,
-            opaque_record,
-            encrypted_umk,
-            credential_version,
-        },
+        credential,
     })
 }
 
@@ -398,6 +652,12 @@ impl std::fmt::Debug for EchoRequest {
     }
 }
 
+impl std::fmt::Debug for EchoResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EchoResponse([REDACTED])")
+    }
+}
+
 impl EchoRequest {
     /// Encodes this request into canonical binary bytes.
     #[allow(clippy::too_many_lines)]
@@ -459,12 +719,16 @@ impl EchoRequest {
             Self::BeginBlindRegistration {
                 request: req,
                 invite_token,
+                operation_id,
+                recovery_key,
             } => {
                 enc.write_u8(REQ_BEGIN_BLIND_REGISTRATION);
                 enc.write_id16(req.opus_id.as_bytes());
                 enc.write_id16(req.octave_id.as_bytes());
                 enc.write_bytes(&req.username_lookup_hash)?;
                 enc.write_bytes(&req.opaque_request.blinded_element)?;
+                enc.write_bytes(operation_id)?;
+                enc.write_bytes(recovery_key.as_bytes())?;
                 match invite_token {
                     Some(tok) => {
                         enc.write_bool(true);
@@ -473,12 +737,65 @@ impl EchoRequest {
                     None => enc.write_bool(false),
                 }
             }
+            Self::BeginRecoveryProof {
+                purpose,
+                operation_id,
+                locator,
+            } => {
+                enc.write_u8(REQ_BEGIN_RECOVERY_PROOF);
+                enc.write_bool(*purpose == ProofPurpose::Status);
+                enc.write_bytes(operation_id)?;
+                enc.write_bytes(locator)?;
+            }
+            Self::AuthoriseRecovery {
+                next_key,
+                password,
+                signature,
+            } => {
+                enc.write_u8(REQ_AUTHORISE_RECOVERY);
+                enc.write_bytes(next_key.as_bytes())?;
+                enc.write_bytes(&password.blinded_element)?;
+                enc.write_bytes(signature)?;
+            }
+            Self::StageRecovery {
+                credential,
+                recovery,
+                trial,
+            } => {
+                enc.write_u8(REQ_STAGE_RECOVERY);
+                encode_password_credential(&mut enc, credential)?;
+                encode_candidate(&mut enc, recovery)?;
+                enc.write_bytes(&trial.blinded_element)?;
+                enc.write_bytes(&trial.client_nonce)?;
+                enc.write_bytes(&trial.client_ephemeral_pk)?;
+            }
+            Self::CommitRecovery {
+                trial,
+                current_signature,
+                next_signature,
+            } => {
+                enc.write_u8(REQ_COMMIT_RECOVERY);
+                enc.write_bytes(&trial.client_mac)?;
+                enc.write_bytes(current_signature)?;
+                enc.write_bytes(next_signature)?;
+            }
+            Self::ReconcileRecovery { signature } => {
+                enc.write_u8(REQ_RECONCILE_RECOVERY);
+                enc.write_bytes(signature)?;
+            }
+            Self::ListSecurityEvents => enc.write_u8(REQ_LIST_SECURITY_EVENTS),
             Self::FinishBlindRegistration {
+                operation_id,
                 payload,
+                recovery,
                 invite_token,
+                signature,
             } => {
                 enc.write_u8(REQ_FINISH_BLIND_REGISTRATION);
+                enc.write_bytes(operation_id)?;
                 encode_blind_registration(&mut enc, payload)?;
+                encode_candidate(&mut enc, recovery)?;
+                enc.write_bytes(signature)?;
                 match invite_token {
                     Some(tok) => {
                         enc.write_bool(true);
@@ -623,6 +940,8 @@ impl EchoRequest {
                         blinded_element: read_fixed::<32>(&mut dec, "blinded_element")?,
                     },
                 };
+                let operation_id = read_fixed(&mut dec, "operation")?;
+                let recovery_key = VerifyingKey::from_bytes(read_fixed(&mut dec, "recovery key")?);
                 let invite_token = if dec.read_bool()? {
                     Some(read_fixed::<32>(&mut dec, "invite_token")?)
                 } else {
@@ -631,20 +950,64 @@ impl EchoRequest {
                 Self::BeginBlindRegistration {
                     request,
                     invite_token,
+                    operation_id,
+                    recovery_key,
                 }
             }
             REQ_FINISH_BLIND_REGISTRATION => {
+                let operation_id = read_fixed(&mut dec, "operation")?;
                 let payload = Box::new(decode_blind_registration(&mut dec)?);
+                let recovery = decode_candidate(&mut dec)?;
+                let signature = read_fixed(&mut dec, "signature")?;
                 let invite_token = if dec.read_bool()? {
                     Some(read_fixed::<32>(&mut dec, "invite_token")?)
                 } else {
                     None
                 };
                 Self::FinishBlindRegistration {
+                    operation_id,
                     payload,
+                    recovery,
                     invite_token,
+                    signature,
                 }
             }
+            REQ_BEGIN_RECOVERY_PROOF => Self::BeginRecoveryProof {
+                purpose: if dec.read_bool()? {
+                    ProofPurpose::Status
+                } else {
+                    ProofPurpose::Recover
+                },
+                operation_id: read_fixed(&mut dec, "operation")?,
+                locator: read_fixed(&mut dec, "locator")?,
+            },
+            REQ_AUTHORISE_RECOVERY => Self::AuthoriseRecovery {
+                next_key: VerifyingKey::from_bytes(read_fixed(&mut dec, "recovery key")?),
+                password: OpaqueRegistrationRequest {
+                    blinded_element: read_fixed(&mut dec, "blinded_element")?,
+                },
+                signature: read_fixed(&mut dec, "signature")?,
+            },
+            REQ_STAGE_RECOVERY => Self::StageRecovery {
+                credential: Box::new(decode_password_credential(&mut dec)?),
+                recovery: decode_candidate(&mut dec)?,
+                trial: OpaqueLoginRequest {
+                    blinded_element: read_fixed(&mut dec, "blinded_element")?,
+                    client_nonce: read_fixed(&mut dec, "client_nonce")?,
+                    client_ephemeral_pk: read_fixed(&mut dec, "client_ephemeral_pk")?,
+                },
+            },
+            REQ_COMMIT_RECOVERY => Self::CommitRecovery {
+                trial: OpaqueLoginFinish {
+                    client_mac: read_fixed(&mut dec, "client_mac")?,
+                },
+                current_signature: read_fixed(&mut dec, "signature")?,
+                next_signature: read_fixed(&mut dec, "signature")?,
+            },
+            REQ_RECONCILE_RECOVERY => Self::ReconcileRecovery {
+                signature: read_fixed(&mut dec, "signature")?,
+            },
+            REQ_LIST_SECURITY_EVENTS => Self::ListSecurityEvents,
             REQ_REGISTER_PASSKEY => {
                 let session_token = IdentityToken::from_bytes(dec.read_bytes()?)?;
                 let credential_id = dec.read_bytes()?.to_vec();
@@ -756,16 +1119,41 @@ impl EchoResponse {
                 enc.write_u8(RESP_OPAQUE_LOGIN_CHALLENGE);
                 encode_opaque_challenge(&mut enc, ch)?;
             }
-            Self::BlindRegistrationStart(resp) => {
+            Self::BlindRegistrationStart(resp, proof) => {
                 enc.write_u8(RESP_BLIND_REGISTRATION_START);
-                enc.write_id16(resp.user_id.as_bytes());
-                enc.write_id16(resp.opus_id.as_bytes());
-                enc.write_id16(resp.octave_id.as_bytes());
-                enc.write_u32(resp.argon2_params.memory_kib);
-                enc.write_u32(resp.argon2_params.iterations);
-                enc.write_u32(resp.argon2_params.lanes);
-                enc.write_bytes(&resp.opaque_response.evaluated_element)?;
-                enc.write_bytes(&resp.opaque_response.server_public_key)?;
+                encode_registration_start(&mut enc, resp)?;
+                encode_proof(&mut enc, proof)?;
+            }
+            Self::ProofChallenge(proof) => {
+                enc.write_u8(RESP_PROOF_CHALLENGE);
+                encode_proof(&mut enc, proof)?;
+            }
+            Self::RecoveryAuthorised(grant) => {
+                enc.write_u8(RESP_RECOVERY_AUTHORISED);
+                enc.write_bytes(&grant.envelope)?;
+                enc.write_bytes(&grant.username_lookup_hash)?;
+                enc.write_u64(grant.credential_version);
+                enc.write_u64(grant.revision);
+                encode_registration_start(&mut enc, &grant.start)?;
+            }
+            Self::RecoveryStaged(challenge, proof) => {
+                enc.write_u8(RESP_RECOVERY_STAGED);
+                encode_opaque_challenge(&mut enc, challenge)?;
+                encode_proof(&mut enc, proof)?;
+            }
+            Self::RecoveryStatus(status) => {
+                enc.write_u8(RESP_RECOVERY_STATUS);
+                encode_status(&mut enc, status)?;
+            }
+            Self::SecurityEvents(events) => {
+                enc.write_u8(RESP_SECURITY_EVENTS);
+                let count = u32::try_from(events.len())
+                    .map_err(|_| EchoError::Protocol("too many security events".to_owned()))?;
+                enc.write_array_header(count);
+                for event in events {
+                    enc.write_u8(event.purpose.to_u8());
+                    enc.write_u64(event.at_ms);
+                }
             }
             Self::AuthenticatedSession(sess) => {
                 enc.write_u8(RESP_AUTH_SESSION);
@@ -844,33 +1232,41 @@ impl EchoResponse {
                     pw_salt,
                     argon2_params,
                     server_nonce,
+                    session_generation: 0,
                     expires_at_ms,
                 })
             }
             RESP_OPAQUE_LOGIN_CHALLENGE => {
                 Self::OpaqueLoginChallenge(Box::new(decode_opaque_challenge(&mut dec)?))
             }
-            RESP_BLIND_REGISTRATION_START => {
-                let user_id = UserId::from_bytes(dec.read_id16()?);
-                let opus_id = OpusId::from_bytes(dec.read_id16()?);
-                let octave_id = OctaveId::from_bytes(dec.read_id16()?);
-                let argon2_params = Argon2Params {
-                    memory_kib: dec.read_u32()?,
-                    iterations: dec.read_u32()?,
-                    lanes: dec.read_u32()?,
-                };
-                let evaluated_element = read_fixed::<32>(&mut dec, "evaluated_element")?;
-                let server_public_key = read_fixed::<32>(&mut dec, "server_public_key")?;
-                Self::BlindRegistrationStart(BlindRegistrationStartResponse {
-                    user_id,
-                    opus_id,
-                    octave_id,
-                    argon2_params,
-                    opaque_response: OpaqueRegistrationResponse {
-                        evaluated_element,
-                        server_public_key,
-                    },
-                })
+            RESP_BLIND_REGISTRATION_START => Self::BlindRegistrationStart(
+                decode_registration_start(&mut dec)?,
+                decode_proof(&mut dec)?,
+            ),
+            RESP_PROOF_CHALLENGE => Self::ProofChallenge(decode_proof(&mut dec)?),
+            RESP_RECOVERY_AUTHORISED => Self::RecoveryAuthorised(Box::new(RecoveryGrant {
+                envelope: dec.read_bytes()?.to_vec(),
+                username_lookup_hash: read_fixed(&mut dec, "lookup hash")?,
+                credential_version: dec.read_u64()?,
+                revision: dec.read_u64()?,
+                start: decode_registration_start(&mut dec)?,
+            })),
+            RESP_RECOVERY_STAGED => Self::RecoveryStaged(
+                Box::new(decode_opaque_challenge(&mut dec)?),
+                decode_proof(&mut dec)?,
+            ),
+            RESP_RECOVERY_STATUS => Self::RecoveryStatus(decode_status(&mut dec)?),
+            RESP_SECURITY_EVENTS => {
+                let count = dec.enter_array()? as usize;
+                let mut events = Vec::with_capacity(count.min(1_024));
+                for _ in 0..count {
+                    events.push(SecurityEvent {
+                        purpose: decode_purpose(&mut dec)?,
+                        at_ms: dec.read_u64()?,
+                    });
+                }
+                dec.exit_array();
+                Self::SecurityEvents(events)
             }
             RESP_AUTH_SESSION => {
                 let token = IdentityToken::from_bytes(dec.read_bytes()?)?;

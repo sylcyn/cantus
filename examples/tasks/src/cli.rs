@@ -17,7 +17,12 @@ pub(crate) const HELP: &str = "Usage: cantus-tasks [--workspace DIR] [--user NAM
   passkeys                  List enrolled sign-in methods
   --passkey LABEL COMMAND   Run a local task command or passkeys without a password
 
-  connect ADDR PIN [--register]   Sign in to pinned Echo, optionally with an invite
+  connect ADDR PIN          Sign in to pinned Echo
+  connect ADDR PIN --register --kit-out NEW_FILE
+                            Create an Echo account. Reads the password, then the invite
+  recover-echo ADDR PIN --kit-out NEW_FILE
+                            Reads the new password, then the path of the current recovery file
+  reconcile-echo ADDR PIN   Settle an unknown outcome. Reads only the path of the new file
   sync ADDR PIN             Sign in and exchange one batch
   describe ID TEXT          Edit collaborative description
   backup FILE               Export with a separate passphrase
@@ -38,7 +43,8 @@ pub(crate) const HELP: &str = "Usage: cantus-tasks [--workspace DIR] [--user NAM
   restore ID                Restore a trashed task
   delete ID                 Permanently delete a trashed task
 
-Unless using --passkey, pipe one password line on standard input. The directory defaults to the current directory.";
+Unless using --passkey, pipe one password line on standard input. The directory defaults to the current directory.
+Keep recovery files outside the workspace. Anyone with an Echo recovery file can take over the account.";
 
 pub(crate) enum Request {
     Help,
@@ -50,7 +56,10 @@ pub(crate) enum Request {
     ReplaceKit(PathBuf),
     ResetPassword(PathBuf),
     Run(Command),
-    Connect(EchoTarget, bool),
+    Connect(EchoTarget),
+    Enroll(EchoTarget, PathBuf),
+    RecoverEcho(EchoTarget, PathBuf),
+    ReconcileEcho(EchoTarget),
     Sync(EchoTarget),
     Backup(PathBuf),
     Recover(PathBuf, PathBuf),
@@ -61,6 +70,7 @@ pub(crate) enum Failure {
     Usage,
     Password,
     KitDestination,
+    KitUnreadable,
     KitWrite,
     Workspace(Error),
 }
@@ -249,10 +259,16 @@ pub(crate) fn request() -> Result<(PathBuf, String, Request), Failure> {
             Request::Recover(path.into(), out.into())
         }
         [v, path] if v == "import-backup" => Request::Import(path.into()),
-        [v, addr, pin] if v == "connect" => Request::Connect(target(addr, pin)?, false),
-        [v, addr, pin, flag] if v == "connect" && flag == "--register" => {
-            Request::Connect(target(addr, pin)?, true)
+        [v, addr, pin] if v == "connect" => Request::Connect(target(addr, pin)?),
+        [v, addr, pin, new, flag, out]
+            if v == "connect" && new == "--register" && flag == "--kit-out" =>
+        {
+            Request::Enroll(target(addr, pin)?, out.into())
         }
+        [v, addr, pin, flag, out] if v == "recover-echo" && flag == "--kit-out" => {
+            Request::RecoverEcho(target(addr, pin)?, out.into())
+        }
+        [v, addr, pin] if v == "reconcile-echo" => Request::ReconcileEcho(target(addr, pin)?),
         [v, addr, pin] if v == "sync" => Request::Sync(target(addr, pin)?),
         other => Request::Run(parse(other)?),
     };
@@ -267,8 +283,12 @@ impl Failure {
                 2
             }
             Self::KitDestination => {
-                eprintln!("Choose a new kit file in a trusted directory.");
+                eprintln!("Choose a new kit file in a trusted directory outside the workspace.");
                 1
+            }
+            Self::KitUnreadable => {
+                eprintln!("The recovery file is missing, damaged or not an Echo recovery file.");
+                2
             }
             Self::KitWrite => {
                 eprintln!(
@@ -286,6 +306,7 @@ impl Failure {
                     Error::InvalidRecoveryKit => 2,
                     Error::NotFound => 3,
                     Error::AuthenticationFailed => 4,
+                    Error::OutcomeUnknown => 5,
                     _ => 1,
                 }
             }

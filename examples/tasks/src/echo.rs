@@ -1,0 +1,127 @@
+//! Echo accounts: create, sign in, sync, recover and settle an unknown outcome.
+use crate::cli::{self, Failure};
+use cantus::{
+    Config, Credentials, EchoKitFile, EchoRecoveryKit, EchoTarget, Error, RecoveryPurpose,
+    RecoveryStatus, Session,
+};
+use std::{
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+/// Losing the device must not lose the file too, so it can't go inside the workspace.
+pub(crate) fn reserve(workspace: &Path, out: &Path) -> Result<EchoKitFile, Failure> {
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let real = |p: &Path| p.canonicalize().map_err(|_| Failure::KitDestination);
+    if real(parent)?.starts_with(real(workspace)?) {
+        return Err(Failure::KitDestination);
+    }
+    EchoKitFile::reserve(out).map_err(|_| Failure::KitDestination)
+}
+
+pub(crate) fn connect(
+    config: Config,
+    target: EchoTarget,
+    login: Credentials,
+) -> Result<(), Failure> {
+    let mut replica = config.replica()?;
+    let session = replica.login_remote(target, login)?;
+    notice(&session)?;
+    session.lock();
+    println!("Connected.");
+    Ok(())
+}
+
+pub(crate) fn sync(config: Config, target: EchoTarget, login: Credentials) -> Result<(), Failure> {
+    if !config.is_replica()? {
+        return Err(Error::UnsupportedOperation.into());
+    }
+    let mut replica = config.replica()?;
+    let mut session = replica.login_remote(target, login)?;
+    notice(&session)?;
+    let summary = session.sync()?;
+    println!(
+        "pushed={} applied={} skipped={} rejected={} quarantined={} retry_failures={} more_pending={}",
+        summary.pushed_ops,
+        summary.applied_remote_ops,
+        summary.skipped_push_ops,
+        summary.rejected_ops,
+        summary.quarantined_ops,
+        summary.failed_quarantine_retries,
+        summary.more_pending
+    );
+    Ok(())
+}
+
+/// The path comes from standard input, so it stays out of shell history and process lists.
+fn saved_file() -> Result<EchoRecoveryKit, Failure> {
+    EchoRecoveryKit::read_private(cli::secret()?).map_err(|_| Failure::KitUnreadable)
+}
+
+pub(crate) fn enroll(
+    config: Config,
+    target: EchoTarget,
+    login: Credentials,
+    mut out: EchoKitFile,
+) -> Result<(), Failure> {
+    let invite = cli::hex(&cli::secret()?)?;
+    let mut replica = config.replica()?;
+    replica
+        .enroll(target, login, invite, &mut out)?
+        .session
+        .lock();
+    println!("Account created and connected. Keep the recovery file safe and private.");
+    Ok(())
+}
+
+pub(crate) fn recover(
+    config: Config,
+    target: EchoTarget,
+    login: Credentials,
+    mut out: EchoKitFile,
+) -> Result<(), Failure> {
+    let current = saved_file()?;
+    config
+        .replica()?
+        .recover_with_kit(target, &current, login, &mut out)?;
+    println!("Password changed. Only the new recovery file works now. Run connect to sign in.");
+    Ok(())
+}
+
+pub(crate) fn reconcile(config: Config, target: EchoTarget) -> Result<(), Failure> {
+    let candidate = saved_file()?;
+    let status = config.replica()?.reconcile_recovery(target, &candidate)?;
+    println!(
+        "{}",
+        match status {
+            RecoveryStatus::Committed { active: true, .. } =>
+                "Completed. Keep this file and run connect to sign in.",
+            RecoveryStatus::Committed { active: false, .. } =>
+                "Completed, but a later recovery replaced this file.",
+            _ =>
+                "Not completed, or replaced over 30 days ago. It can't complete later. Use the file from before, or start again.",
+        }
+    );
+    Ok(())
+}
+
+/// Tell the owner about a recent recovery. It may not have been theirs.
+fn notice(session: &Session<'_>) -> Result<(), Failure> {
+    let events = session.security_events()?;
+    let last = events
+        .iter()
+        .rfind(|e| e.purpose == RecoveryPurpose::Recover);
+    if let Some(event) = last {
+        let age = SystemTime::now()
+            .duration_since(UNIX_EPOCH + Duration::from_millis(event.at_ms))
+            .unwrap_or_default();
+        let days = age.as_secs() / (24 * 60 * 60);
+        if days < 30 {
+            println!("Notice: the password was reset with a recovery file {days} days ago.");
+        }
+    }
+    Ok(())
+}

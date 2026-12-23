@@ -37,6 +37,8 @@ pub enum CantusStatus {
     DecryptionFailed = 4,
     /// Requested key slot or entity was not found.
     NotFound = 5,
+    /// The relay may or may not have created the account. Keep the saved recovery file.
+    OutcomeUnknown = 6,
     /// Unexpected internal panic was caught at the FFI boundary (native targets only; on
     /// WebAssembly a panic traps the instance instead).
     InternalPanic = 99,
@@ -187,7 +189,7 @@ pub(crate) fn decode_padding(code: u8) -> Result<PaddingProfile, (CantusStatus, 
     }
 }
 
-/// Returns the compiled C-ABI version (`1`) for startup compatibility checks.
+/// Returns the compiled C-ABI version for startup compatibility checks.
 #[unsafe(no_mangle)]
 pub extern "C" fn cantus_abi_version() -> u32 {
     abi_version()
@@ -584,11 +586,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn abi_v2_matches_the_public_header() {
+    fn abi_v3_matches_the_public_header() {
         let header = include_str!("../include/cantus.h");
         let version = cantus_abi_version();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         let declaration = format!("#define CANTUS_ABI_VERSION {version}");
+        assert!(header.lines().any(|line| line == declaration));
+        let unknown = CantusStatus::OutcomeUnknown as i32;
+        let declaration = format!("    CANTUS_OUTCOME_UNKNOWN = {unknown},");
         assert!(header.lines().any(|line| line == declaration));
     }
 

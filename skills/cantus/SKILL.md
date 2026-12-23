@@ -31,7 +31,7 @@ For an offline task, start with setup and then data. Add sync only on request. A
 Tell the user before building if the request needs one of these. Offer the nearest supported option.
 
 - **Shared workspaces.** The facade seals records under a key personal to one account. Two accounts cannot share records through it.
-- **Recovery.** A recovery kit belongs to an account. Only accounts created with a local workspace have one. An Echo account with a lost password cannot be recovered. Keep a backup.
+- **Recovery.** A local account has a printable recovery kit. An Echo account has a private recovery file. Both reset a lost password. Neither restores unsynced data from a lost device, so sync often or keep a backup. Echo recovery refuses accounts with TOTP.
 - **Passkeys.** Local WebAuthn requires a trusted prompt and repeatable PRF output. Use [setup](references/start.md) for Windows. Browser handoff and Echo passkey login remain unavailable through the facade.
 - **Groups and roles.** Governed sessions assert only the local user. The host must resolve “finance users” to user IDs in the policy.
 - **Governed sync.** Governed sessions cannot sync, back up or permanently delete. Policy limits that session, not the store beneath it.
@@ -47,4 +47,4 @@ cargo test --locked -p cantus-ffi --lib
 cargo build --release --locked -p cantus-ffi --target wasm32-unknown-unknown
 ~~~
 
-Expect ABI 2. The experimental WebAssembly build needs host randomness and supports in-memory operations. A successful build alone cannot verify a host. Report what changed, evidence of success and anything untested. Keep secrets out of output. Never ship `fast-test-kdf` builds.
+Expect ABI 3. The experimental WebAssembly build needs host randomness and supports in-memory operations. A successful build alone cannot verify a host. Report what changed, evidence of success and anything untested. Keep secrets out of output. Never ship `fast-test-kdf` builds.

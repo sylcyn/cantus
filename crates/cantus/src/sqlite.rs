@@ -417,7 +417,11 @@ mod tests {
                 Err(Error::Clock)
             },
         );
-        assert!(matches!(interrupted, Err(Error::Clock)));
+        assert!(
+            matches!(interrupted, Err(Error::Clock)),
+            "{:?}",
+            interrupted.err()
+        );
         assert!(disk.kit_confirmed(&config)?);
         let now = (config.clock)()?;
         assert!(disk.login(&config, &new, now).is_err());

@@ -4,20 +4,26 @@ use crate::{
     session::Records, sqlite::wrapping_key,
 };
 use cantus_clef::{
-    ClefService, IdentityToken, MemoryClefStore, PasswordPolicy, PendingPasswordLogin,
-    RegisterUserRequest,
+    ClefError, ClefService, IdentityToken, MemoryClefStore, PasswordPolicy, PendingPasswordLogin,
+    RecoveryReceipt, RegisterUserRequest, SecurityEvent,
 };
-use cantus_echo::{EchoClient, EchoError};
+use cantus_echo::{EchoClient, EchoError, EchoRecoveryKit, KitStore, NewPassword, RecoveryStatus};
 use cantus_fermata::{
-    EpochKey, KeyId, PaddingProfile, VaultEnvelope, VaultRecipient, random_array,
+    EpochKey, KeyId, PaddingProfile, UserMasterKey, VaultEnvelope, VaultRecipient, random_array,
 };
 use cantus_tonic::{SecretBytes, UserId};
 use std::net::SocketAddr;
 
-fn relay_error(error: &EchoError) -> Error {
+fn relay_error(error: EchoError) -> Error {
     match error {
         EchoError::Io(_) => Error::RelayUnavailable,
         EchoError::Fermata(cantus_fermata::FermataError::HandshakeFailed) => Error::RelayIdentity,
+        EchoError::Clef(e @ ClefError::PasswordPolicyViolation(_)) => Error::Identity(e),
+        EchoError::KitStorage => Error::KitStorage,
+        EchoError::InvalidRecoveryKit => Error::InvalidRecoveryKit,
+        EchoError::AccountMismatch => Error::AccountMismatch,
+        EchoError::RecoveryRefused => Error::RecoveryRefused,
+        EchoError::OutcomeUnknown => Error::OutcomeUnknown,
         _ => Error::Relay,
     }
 }
@@ -39,75 +45,56 @@ impl Online {
     pub(crate) fn check(&self) -> Result<(), Error> {
         self.client
             .authenticate_session(&self.token)
-            .map_err(|e| relay_error(&e))
+            .map_err(relay_error)
     }
 }
 
-impl Replica {
-    /// Register once with a scoped invite, then perform an independent password login.
-    pub fn enroll(
-        &mut self,
-        target: EchoTarget,
-        credentials: Credentials,
-        invite: [u8; 32],
-    ) -> Result<Session<'_>, Error> {
-        self.authenticate(target, credentials, Some(invite))
+/// A new Echo account, signed in on this device.
+pub struct Enrolled<'a> {
+    /// Ordinary online session.
+    pub session: Session<'a>,
+    /// Proof that the account was created with the recovery file that was saved. Not secret.
+    pub receipt: RecoveryReceipt,
+}
+
+/// A verified login that has not been saved on this device yet.
+struct SignedIn {
+    grant: Grant,
+    online: Online,
+    binding: Binding,
+}
+
+fn dial(target: EchoTarget) -> Result<EchoClient, Error> {
+    EchoClient::builder()
+        .connect_to(target.address)
+        .expect_server_key(target.node)
+        .connect()
+        .map_err(relay_error)
+}
+
+impl Credentials {
+    fn text(&self) -> Result<&str, Error> {
+        std::str::from_utf8(self.password.as_slice()).map_err(|_| Error::AuthenticationFailed)
+    }
+}
+
+impl Config {
+    fn app_key(&self, master: &UserMasterKey) -> Result<EpochKey, Error> {
+        Ok(master
+            .derive_app_key(self.opus, self.octave, &self.namespace)?
+            .as_epoch_key()?)
     }
 
-    /// Authenticate against the pinned relay and refresh the personal offline lease.
-    pub fn login_remote(
-        &mut self,
-        target: EchoTarget,
-        credentials: Credentials,
-    ) -> Result<Session<'_>, Error> {
-        self.authenticate(target, credentials, None)
-    }
-
-    fn authenticate(
-        &mut self,
-        target: EchoTarget,
-        credentials: Credentials,
-        invite: Option<[u8; 32]>,
-    ) -> Result<Session<'_>, Error> {
-        let previous = self.binding(2)?;
-        if let Some(old) = &previous {
-            if invite.is_some() {
-                return Err(Error::AlreadyProvisioned);
-            }
-            if old.identity.get(..32) != Some(target.node.as_bytes()) {
-                return Err(Error::RelayIdentity);
-            }
-        }
-        let config = &self.config;
-        let now = (config.clock)()?;
-        let client = EchoClient::builder()
-            .connect_to(target.address)
-            .expect_server_key(target.node)
-            .connect()
-            .map_err(|e| relay_error(&e))?;
-        let info = client.server_info().map_err(|e| relay_error(&e))?;
+    fn sign_in(&self, target: EchoTarget, credentials: &Credentials) -> Result<SignedIn, Error> {
+        let client = dial(target)?;
+        let info = client.server_info().map_err(relay_error)?;
         if info.node_verifying_key != target.node {
             return Err(Error::RelayIdentity);
         }
-        if let Some(invite) = invite {
-            let password = std::str::from_utf8(credentials.password.as_slice())
-                .map_err(|_| Error::AuthenticationFailed)?;
-            let request = RegisterUserRequest::new(credentials.user.clone(), password)
-                .in_opus(config.opus)
-                .in_octave(config.octave);
-            let result = client.register_blind_user_opaque_with_invite(
-                &request,
-                &PasswordPolicy::standard(),
-                invite,
-                now,
-            );
-            cantus_tonic::secret::zeroize_slice(&mut request.password.into_bytes());
-            result.map_err(|e| relay_error(&e))?;
-        }
         let (pending, request) = PendingPasswordLogin::start(credentials.password.as_slice())?;
         let challenge = client
-            .begin_password_login(config.opus, &credentials.user, &request)
-            .map_err(|e| relay_error(&e))?;
+            .begin_password_login(self.opus, &credentials.user, &request)
+            .map_err(relay_error)?;
         let (proof, kek) = pending
             .finish(&challenge, None)
             .map_err(|_| Error::AuthenticationFailed)?;
@@ -119,17 +106,14 @@ impl Replica {
             })?;
         session.token.verify_for_scope_and_audience(
             &info.authority_verifying_key,
-            config.opus,
-            config.octave,
+            self.opus,
+            self.octave,
             cantus_echo::server::ECHO_TOKEN_AUDIENCE,
-            (config.clock)()?,
+            (self.clock)()?,
         )?;
         let master = ClefService::<MemoryClefStore>::unwrap_session_master_key(&session, &kek)?;
-        let key = master
-            .derive_app_key(config.opus, config.octave, &config.namespace)?
-            .as_epoch_key()?;
         let grant = Grant {
-            key,
+            key: self.app_key(&master)?,
             user: session.token.claims.user_id,
             expires: session.token.claims.expires_at_ms,
         };
@@ -139,19 +123,154 @@ impl Replica {
         };
         online.check()?;
         let binding = seal(
-            config,
-            &credentials,
+            self,
+            credentials,
             &grant,
             target.node,
             info.authority_verifying_key,
         )?;
-        self.bind(&binding, previous.as_ref())?;
-        let mut session = Session::new(&self.config, grant, self.records()?);
-        session.profile = crate::SessionProfile::EchoOnline;
-        session.online = Some(online);
-        session.now()?;
+        Ok(SignedIn {
+            grant,
+            online,
+            binding,
+        })
+    }
+}
+
+impl Replica {
+    /// Create an account with a scoped invite, then sign in with its password.
+    ///
+    /// The private recovery file is saved to `kit` and read back before the account exists.
+    /// [`Error::OutcomeUnknown`] needs [`Self::reconcile_recovery`]. After [`Error::NeedsLogin`]
+    /// or [`Error::NeedsBinding`] the account exists, so call [`Self::login_remote`].
+    pub fn enroll(
+        &mut self,
+        target: EchoTarget,
+        credentials: Credentials,
+        invite: [u8; 32],
+        kit: &mut dyn KitStore,
+    ) -> Result<Enrolled<'_>, Error> {
+        if self.binding(2)?.is_some() {
+            return Err(Error::AlreadyProvisioned);
+        }
+        let request = RegisterUserRequest::new(credentials.user.clone(), credentials.text()?)
+            .in_opus(self.config.opus)
+            .in_octave(self.config.octave);
+        let now = (self.config.clock)()?;
+        let policy = PasswordPolicy::standard();
+        let created = dial(target).and_then(|client| {
+            client
+                .enrol_account(&request, &NewPassword::new(&policy), Some(invite), now, kit)
+                .map_err(relay_error)
+        });
+        cantus_tonic::secret::zeroize_slice(&mut request.password.into_bytes());
+        let created = created?;
+        let signed_in = self
+            .config
+            .sign_in(target, &credentials)
+            .and_then(|login| {
+                let key = self.config.app_key(&created.master_key)?;
+                if login.grant.user != created.user_id || login.grant.key.key_id() != key.key_id() {
+                    return Err(Error::AuthenticationFailed);
+                }
+                Ok(login)
+            })
+            .map_err(|e| Error::NeedsLogin(Box::new(e)))?;
         drop(credentials);
+        Ok(Enrolled {
+            session: self
+                .attach(signed_in, None)
+                .map_err(|e| Error::NeedsBinding(Box::new(e)))?,
+            receipt: created.receipt,
+        })
+    }
+
+    /// Authenticate against the pinned relay and refresh the personal offline lease.
+    pub fn login_remote(
+        &mut self,
+        target: EchoTarget,
+        credentials: Credentials,
+    ) -> Result<Session<'_>, Error> {
+        let previous = self.binding(2)?;
+        if let Some(old) = &previous
+            && old.identity.get(..32) != Some(target.node.as_bytes())
+        {
+            return Err(Error::RelayIdentity);
+        }
+        let signed_in = self.config.sign_in(target, &credentials)?;
+        drop(credentials);
+        self.attach(signed_in, previous.as_ref())
+    }
+
+    fn attach(
+        &mut self,
+        login: SignedIn,
+        previous: Option<&Binding>,
+    ) -> Result<Session<'_>, Error> {
+        self.bind(&login.binding, previous)?;
+        let mut session = Session::new(&self.config, login.grant, self.records()?);
+        session.profile = crate::SessionProfile::EchoOnline;
+        session.online = Some(login.online);
+        session.now()?;
         Ok(session)
+    }
+
+    /// Set a new password with the current recovery file. Needs no old password and no earlier
+    /// login on this device. The next file is saved to `next` before anything changes.
+    ///
+    /// The receipt means that the password changed and `current` no longer works. It is not a
+    /// session, so call [`Self::login_remote`] next. After [`Error::OutcomeUnknown`] keep both
+    /// files and call [`Self::reconcile_recovery`] with the next one.
+    pub fn recover_with_kit(
+        &self,
+        target: EchoTarget,
+        current: &EchoRecoveryKit,
+        new_credentials: Credentials,
+        next: &mut dyn KitStore,
+    ) -> Result<RecoveryReceipt, Error> {
+        self.check_kit(target, current)?;
+        let receipt = dial(target)?
+            .recover_account(
+                current,
+                &new_credentials.user,
+                new_credentials.text()?,
+                &NewPassword::new(&PasswordPolicy::standard()),
+                next,
+            )
+            .map_err(relay_error);
+        drop(new_credentials);
+        receipt
+    }
+
+    /// Ask what became of the enrolment or recovery that saved `candidate`. An operation that
+    /// has not committed is cancelled, so it is then safe to start again.
+    pub fn reconcile_recovery(
+        &self,
+        target: EchoTarget,
+        candidate: &EchoRecoveryKit,
+    ) -> Result<RecoveryStatus, Error> {
+        self.check_kit(target, candidate)?;
+        dial(target)?.reconcile(candidate).map_err(relay_error)
+    }
+
+    /// The file must fit the target, the configured scope and any account already on this device.
+    fn check_kit(&self, target: EchoTarget, kit: &EchoRecoveryKit) -> Result<(), Error> {
+        if kit.node() != target.node {
+            return Err(Error::RelayIdentity);
+        }
+        if kit.scope() != (self.config.opus, self.config.octave) {
+            return Err(Error::ScopeMismatch);
+        }
+        let account = [
+            kit.node().as_bytes().as_slice(),
+            kit.authority().as_bytes(),
+            kit.user_id().as_bytes(),
+        ]
+        .concat();
+        match self.binding(2)? {
+            Some(old) if !old.identity.starts_with(&account) => Err(Error::ScopeMismatch),
+            _ => Ok(()),
+        }
     }
 
     /// Unlock a cached personal grant without establishing a network session.
@@ -258,6 +377,14 @@ impl Session<'_> {
             .sync_with(&online.client, "echo", &self.grant.key, now)?;
         Ok(result)
     }
+
+    /// When this Echo account was created and recovered, oldest first. Show the owner a recovery
+    /// they may not have made themselves.
+    pub fn security_events(&self) -> Result<Vec<SecurityEvent>, Error> {
+        self.now()?;
+        let online = self.online.as_ref().ok_or(Error::UnsupportedOperation)?;
+        online.client.security_events().map_err(relay_error)
+    }
 }
 
 #[test]
@@ -275,8 +402,12 @@ fn relay_diagnostics_are_bounded() {
             EchoError::Protocol("private".into()),
             "Echo request rejected",
         ),
+        (
+            EchoError::OutcomeUnknown,
+            "outcome unknown, keep every recovery file and reconcile before retrying",
+        ),
     ] {
-        assert_eq!(relay_error(&error).to_string(), message);
+        assert_eq!(relay_error(error).to_string(), message);
     }
     assert_eq!(
         Error::AuthenticationFailed.to_string(),

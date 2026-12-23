@@ -18,7 +18,8 @@ use cantus_clef::{
     PendingPasswordLogin, RegisterUserRequest, UserProfile, Username,
 };
 use cantus_echo::{
-    EchoClient, EchoConfig, EchoError, EchoKeyBundle, EchoServer, PasswordPolicyPreset,
+    EchoClient, EchoConfig, EchoError, EchoKeyBundle, EchoKitFile, EchoServer, NewPassword,
+    PasswordPolicyPreset,
 };
 use cantus_fermata::{Argon2Params, EpochKey, VerifyingKey, random_array};
 
@@ -54,6 +55,7 @@ fn register_login_and_push(
     invite: [u8; 32],
     task_id: RecordId,
     secret_text: &str,
+    kit_path: &Path,
     t0: u64,
 ) -> Result<(AuthenticatedSession, EpochKey), EchoError> {
     let client = EchoClient::builder()
@@ -62,7 +64,7 @@ fn register_login_and_push(
         .connect()?;
     let username = Username::parse("sovereign_alice")?;
     let password = "Echo!Sovereign99#Ok";
-    let _registered = client.register_blind_user_opaque_with_invite(
+    let _registered = client.enrol_account(
         &RegisterUserRequest {
             opus_id: OpusId::DEFAULT,
             octave_id: OctaveId::DEFAULT,
@@ -70,9 +72,10 @@ fn register_login_and_push(
             password: password.to_owned(),
             profile: UserProfile::new(&username),
         },
-        &PasswordPolicy::standard(),
-        invite,
+        &NewPassword::new(&PasswordPolicy::standard()),
+        Some(invite),
         t0,
+        &mut EchoKitFile::reserve(kit_path).map_err(|_| EchoError::KitStorage)?,
     )?;
 
     let (pending, ke1) = PendingPasswordLogin::start(password.as_bytes())?;
@@ -110,10 +113,12 @@ fn main() -> Result<(), EchoError> {
     let db_path = tmp.join(format!("cantus_demo_{suffix:016x}.db"));
     let key_path = tmp.join(format!("cantus_demo_{suffix:016x}.keys"));
     let toml_path = tmp.join(format!("cantus_demo_{suffix:016x}.toml"));
-    let (_g_db, _g_key, _g_toml) = (
+    let kit_path = tmp.join(format!("cantus_demo_{suffix:016x}.recovery"));
+    let (_g_db, _g_key, _g_toml, _g_kit) = (
         TempFileGuard(db_path.clone()),
         TempFileGuard(key_path.clone()),
         TempFileGuard(toml_path.clone()),
+        TempFileGuard(kit_path.clone()),
     );
 
     // 1. Write & reload zero-dependency TOML config + passphrase-sealed server key bundle.
@@ -159,6 +164,7 @@ fn main() -> Result<(), EchoError> {
         invite,
         task_id,
         secret_text,
+        &kit_path,
         t0,
     )?;
     echo1.shutdown();

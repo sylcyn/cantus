@@ -15,12 +15,14 @@ use cantus_cadence::{
 use cantus_clef::{
     AttributeValue, PendingPasswordLogin, RegisterUserRequest, UserProfile, Username,
 };
-use cantus_echo::{EchoClient, EchoError, EchoServer, TransportSecurity};
+use cantus_echo::{
+    EchoClient, EchoError, EchoServer, EnrolledUser, KitStore, NewPassword, TransportSecurity,
+};
 use cantus_fermata::{
     Argon2Params, EnvelopeContext, EpochKey, FermataError, SigningKeyPair, UserMasterKey,
     VaultEnvelope, random_array,
 };
-use cantus_tonic::{MigrationStatus, UserId};
+use cantus_tonic::{MigrationStatus, SecretBytes, UserId};
 
 const FAST_ARGON2: Argon2Params = Argon2Params {
     memory_kib: 1_024,
@@ -29,6 +31,45 @@ const FAST_ARGON2: Argon2Params = Argon2Params {
 };
 
 struct TempDbGuard(std::path::PathBuf);
+
+/// Keeps the private recovery file in memory. `before_save` sees the relay between begin and commit.
+struct MemoryKit<'a> {
+    saved: Vec<u8>,
+    before_save: &'a dyn Fn(),
+}
+
+impl KitStore for MemoryKit<'_> {
+    fn save(&mut self, private: &[u8]) -> std::io::Result<()> {
+        (self.before_save)();
+        self.saved = private.to_vec();
+        Ok(())
+    }
+    fn reopen(&mut self) -> std::io::Result<SecretBytes> {
+        Ok(SecretBytes::from_vec(self.saved.clone()))
+    }
+}
+
+fn enrol(
+    client: &EchoClient,
+    request: &RegisterUserRequest,
+    min_argon2: Argon2Params,
+    invite: Option<[u8; 32]>,
+    now_ms: u64,
+) -> Result<EnrolledUser, EchoError> {
+    client.enrol_account(
+        request,
+        &NewPassword {
+            policy: &cantus_clef::PasswordPolicy::standard(),
+            min_argon2,
+        },
+        invite,
+        now_ms,
+        &mut MemoryKit {
+            saved: Vec::new(),
+            before_save: &|| {},
+        },
+    )
+}
 
 #[test]
 fn idle_echo_shutdown_does_not_require_a_client() -> Result<(), EchoError> {
@@ -421,9 +462,8 @@ fn echo_restart_with_toml_config_and_sealed_keys_preserves_identities_and_tokens
 #[test]
 fn live_mode3_remote_blind_registration_passkey_and_signed_roster_rpcs() -> Result<(), EchoError> {
     use cantus_clef::{
-        GroupRecord, PasskeyAssertion, PasskeyCredentialRecord, PasswordPolicy, RosterEventKind,
-        SignedRosterEvent, build_passkey_transcript, unwrap_umk_with_passkey_prf,
-        wrap_umk_with_passkey_prf,
+        GroupRecord, PasskeyAssertion, PasskeyCredentialRecord, RosterEventKind, SignedRosterEvent,
+        build_passkey_transcript, unwrap_umk_with_passkey_prf, wrap_umk_with_passkey_prf,
     };
     use cantus_tonic::GroupId;
 
@@ -451,40 +491,41 @@ fn live_mode3_remote_blind_registration_passkey_and_signed_roster_rpcs() -> Resu
     profile.set_attribute("email", AttributeValue::Text("bob@remote.local".to_owned()));
     // Uninvited registration MUST be rejected under default InviteOnly!
     assert!(
-        client
-            .register_blind_user_opaque_with_floor(
-                &RegisterUserRequest {
-                    opus_id: opus,
-                    octave_id: octave,
-                    username: username.clone(),
-                    password: "Remote!Password99#Valid".to_owned(),
-                    profile: profile.clone(),
-                },
-                &PasswordPolicy::standard(),
-                FAST_ARGON2,
-                t0,
-            )
-            .is_err()
+        enrol(
+            &client,
+            &RegisterUserRequest {
+                opus_id: opus,
+                octave_id: octave,
+                username: username.clone(),
+                password: "Remote!Password99#Valid".to_owned(),
+                profile: profile.clone(),
+            },
+            FAST_ARGON2,
+            None,
+            t0
+        )
+        .is_err()
     );
     let invite = echo.issue_registration_invite(opus, octave, 60_000)?;
     // Default MIN_PRODUCTION floor rejects FAST_ARGON2 server params even with a valid invite!
     assert!(
-        client
-            .register_blind_user_opaque_with_invite(
-                &RegisterUserRequest {
-                    opus_id: opus,
-                    octave_id: octave,
-                    username: username.clone(),
-                    password: "Remote!Password99#Valid".to_owned(),
-                    profile: profile.clone(),
-                },
-                &PasswordPolicy::standard(),
-                invite,
-                t0,
-            )
-            .is_err()
+        enrol(
+            &client,
+            &RegisterUserRequest {
+                opus_id: opus,
+                octave_id: octave,
+                username: username.clone(),
+                password: "Remote!Password99#Valid".to_owned(),
+                profile: profile.clone(),
+            },
+            Argon2Params::MIN_PRODUCTION,
+            Some(invite),
+            t0
+        )
+        .is_err()
     );
-    let registered = client.register_blind_user_opaque_with_options(
+    let registered = enrol(
+        &client,
         &RegisterUserRequest {
             opus_id: opus,
             octave_id: octave,
@@ -492,28 +533,26 @@ fn live_mode3_remote_blind_registration_passkey_and_signed_roster_rpcs() -> Resu
             password: "Remote!Password99#Valid".to_owned(),
             profile,
         },
-        &PasswordPolicy::standard(),
         FAST_ARGON2,
         Some(invite),
         t0,
     )?;
     // Replaying the single-use invite token MUST fail!
     assert!(
-        client
-            .register_blind_user_opaque_with_options(
-                &RegisterUserRequest {
-                    opus_id: opus,
-                    octave_id: octave,
-                    username: Username::parse("replay_bob")?,
-                    password: "Remote!Password99#Valid".to_owned(),
-                    profile: UserProfile::new(&Username::parse("replay_bob")?),
-                },
-                &PasswordPolicy::standard(),
-                FAST_ARGON2,
-                Some(invite),
-                t0 + 1,
-            )
-            .is_err()
+        enrol(
+            &client,
+            &RegisterUserRequest {
+                opus_id: opus,
+                octave_id: octave,
+                username: Username::parse("replay_bob")?,
+                password: "Remote!Password99#Valid".to_owned(),
+                profile: UserProfile::new(&Username::parse("replay_bob")?),
+            },
+            FAST_ARGON2,
+            Some(invite),
+            t0 + 1
+        )
+        .is_err()
     );
 
     // 2. Authenticate Bob first via OPAQUE, then register a Passkey with WebAuthn PRF vault unlock
@@ -853,7 +892,7 @@ fn live_echo_watcher_delivers_non_blocking_push_events_and_stops_cleanly() -> Re
 #[test]
 fn echo_client_requires_pinned_key_by_default_and_passkey_rpc_enforces_auth_and_uniqueness()
 -> Result<(), EchoError> {
-    use cantus_clef::{PasskeyCredentialRecord, PasswordPolicy};
+    use cantus_clef::PasskeyCredentialRecord;
 
     let mut echo = EchoServer::builder()
         .bind("127.0.0.1:0")
@@ -891,16 +930,16 @@ fn echo_client_requires_pinned_key_by_default_and_passkey_rpc_enforces_auth_and_
     let bob_name = Username::parse("pin_bob")?;
     let invite_a = echo.issue_registration_invite(opus, OctaveId::DEFAULT, 60_000)?;
     let invite_b = echo.issue_registration_invite(opus, OctaveId::DEFAULT, 60_000)?;
-    let reg_a = client.register_blind_user_opaque_with_options(
+    let reg_a = enrol(
+        &client,
         &RegisterUserRequest::new(alice_name.clone(), "Pinned!Alice99#Ok"),
-        &PasswordPolicy::standard(),
         FAST_ARGON2,
         Some(invite_a),
         t0,
     )?;
-    let reg_b = client.register_blind_user_opaque_with_options(
+    let reg_b = enrol(
+        &client,
         &RegisterUserRequest::new(bob_name.clone(), "Pinned!Bob88#Ok"),
-        &PasswordPolicy::standard(),
         FAST_ARGON2,
         Some(invite_b),
         t0 + 1,
@@ -1313,7 +1352,7 @@ fn echo_budgets_unauthenticated_login_begins_per_peer_for_password_and_passkey()
 fn echo_enforces_open_isolated_opus_shred_anchor_purge_and_write_once_blobs()
 -> Result<(), EchoError> {
     use cantus_cadence::SyncTransport;
-    use cantus_clef::{ClefStore, PasswordPolicy};
+    use cantus_clef::ClefStore;
 
     let mut echo = EchoServer::builder()
         .bind("127.0.0.1:0")
@@ -1334,7 +1373,8 @@ fn echo_enforces_open_isolated_opus_shred_anchor_purge_and_write_once_blobs()
     let alice_pw = "Isolated!Opus99#Ok";
 
     // 1. OpenIsolatedOpus allows creating a brand-new Opus + founding user.
-    let _reg = client.register_blind_user_opaque_with_floor(
+    let _reg = enrol(
+        &client,
         &RegisterUserRequest {
             opus_id: opus_a,
             octave_id: oct_a,
@@ -1342,28 +1382,28 @@ fn echo_enforces_open_isolated_opus_shred_anchor_purge_and_write_once_blobs()
             password: alice_pw.to_owned(),
             profile: UserProfile::new(&alice_name),
         },
-        &PasswordPolicy::standard(),
         FAST_ARGON2,
+        None,
         t0,
     )?;
 
     // 2. A stranger CANNOT join `opus_a` without an invite or authenticated session!
     let stranger_name = Username::parse("stranger_bob")?;
     assert!(
-        client
-            .register_blind_user_opaque_with_floor(
-                &RegisterUserRequest {
-                    opus_id: opus_a,
-                    octave_id: oct_a,
-                    username: stranger_name.clone(),
-                    password: "Stranger!Pass99#Ok".to_owned(),
-                    profile: UserProfile::new(&stranger_name),
-                },
-                &PasswordPolicy::standard(),
-                FAST_ARGON2,
-                t0 + 10,
-            )
-            .is_err()
+        enrol(
+            &client,
+            &RegisterUserRequest {
+                opus_id: opus_a,
+                octave_id: oct_a,
+                username: stranger_name.clone(),
+                password: "Stranger!Pass99#Ok".to_owned(),
+                profile: UserProfile::new(&stranger_name),
+            },
+            FAST_ARGON2,
+            None,
+            t0 + 10
+        )
+        .is_err()
     );
 
     // 3. Authenticate Alice, push a normal op, and verify PurgeRecordOps REJECTS a non-shred anchor!
@@ -1375,20 +1415,20 @@ fn echo_enforces_open_isolated_opus_shred_anchor_purge_and_write_once_blobs()
     // Being a logged-in member is not an invitation: Alice cannot add users to her Octave.
     let carol_name = Username::parse("member_carol")?;
     assert!(
-        client
-            .register_blind_user_opaque_with_floor(
-                &RegisterUserRequest {
-                    opus_id: opus_a,
-                    octave_id: oct_a,
-                    username: carol_name.clone(),
-                    password: "Member!Carol99#Ok".to_owned(),
-                    profile: UserProfile::new(&carol_name),
-                },
-                &PasswordPolicy::standard(),
-                FAST_ARGON2,
-                t0 + 15,
-            )
-            .is_err()
+        enrol(
+            &client,
+            &RegisterUserRequest {
+                opus_id: opus_a,
+                octave_id: oct_a,
+                username: carol_name.clone(),
+                password: "Member!Carol99#Ok".to_owned(),
+                profile: UserProfile::new(&carol_name),
+            },
+            FAST_ARGON2,
+            None,
+            t0 + 15
+        )
+        .is_err()
     );
     assert!(
         echo.clef()
@@ -1477,9 +1517,10 @@ fn register_via(
     password: &str,
     invite: Option<[u8; 32]>,
     now_ms: u64,
-) -> Result<cantus_clef::RegisteredUser, EchoError> {
+) -> Result<EnrolledUser, EchoError> {
     let username = Username::parse(name)?;
-    client.register_blind_user_opaque_with_options(
+    enrol(
+        client,
         &RegisterUserRequest {
             opus_id: opus,
             octave_id: octave,
@@ -1487,7 +1528,6 @@ fn register_via(
             password: password.to_owned(),
             profile: UserProfile::new(&username),
         },
-        &cantus_clef::PasswordPolicy::standard(),
         FAST_ARGON2,
         invite,
         now_ms,
@@ -1564,15 +1604,23 @@ fn open_registration_cannot_touch_an_existing_octave_and_begin_persists_nothing(
         password: "Open!Founder99#Ok".to_owned(),
         profile: UserProfile::new(&username),
     };
-    let (state, start) = cantus_clef::OpaqueRegistrationClient::start(
+    let empty_before_commit = || {
+        assert_eq!(clef.store().get_opus(new_opus), Ok(None));
+        assert_eq!(clef.store().get_octave(new_octave), Ok(None));
+    };
+    client.enrol_account(
         &req,
-        &cantus_clef::PasswordPolicy::standard(),
+        &NewPassword {
+            policy: &cantus_clef::PasswordPolicy::standard(),
+            min_argon2: FAST_ARGON2,
+        },
+        None,
+        t0 + 2,
+        &mut MemoryKit {
+            saved: Vec::new(),
+            before_save: &empty_before_commit,
+        },
     )?;
-    let resp = client.begin_blind_registration(&start)?;
-    assert!(clef.store().get_opus(new_opus)?.is_none());
-    assert!(clef.store().get_octave(new_octave)?.is_none());
-    let (payload, _) = state.finish_with_floor(&resp, FAST_ARGON2, t0 + 2)?;
-    client.finish_blind_registration(&payload)?;
     assert!(clef.store().get_opus(new_opus)?.is_some());
     assert!(clef.store().get_octave(new_octave)?.is_some());
 
@@ -1672,15 +1720,7 @@ fn invites_persist_bootstrap_a_workspace_survive_failed_attempts_and_hide_userna
         password: "Second!Founder99#Ok".to_owned(),
         profile: UserProfile::new(&taken),
     };
-    let (state, start) = cantus_clef::OpaqueRegistrationClient::start(
-        &taken_req,
-        &cantus_clef::PasswordPolicy::standard(),
-    )?;
-    let resp = client.begin_blind_registration_with_invite(&start, Some(second_invite))?;
-    assert_eq!(resp.opus_id, opus);
-    let (payload, _) = state.finish_with_floor(&resp, FAST_ARGON2, t0)?;
-    let err = client
-        .finish_blind_registration_with_invite(&payload, Some(second_invite))
+    let err = enrol(&client, &taken_req, FAST_ARGON2, Some(second_invite), t0)
         .err()
         .map_or_else(String::new, |e| e.to_string());
     assert!(err.contains("registration could not be completed"), "{err}");
@@ -2052,7 +2092,7 @@ fn serve_refuses_a_persistent_database_without_a_key_file() -> Result<(), EchoEr
 
 #[test]
 fn open_registration_never_claims_the_default_workspace() -> Result<(), EchoError> {
-    use cantus_clef::{ClefStore, PasswordPolicy};
+    use cantus_clef::ClefStore;
 
     let mut echo = EchoServer::builder()
         .bind("127.0.0.1:0")
@@ -2069,7 +2109,8 @@ fn open_registration_never_claims_the_default_workspace() -> Result<(), EchoErro
     let fresh_octave = OctaveId::from_bytes([0xa2; 16]);
     let name = Username::parse("default_squatter")?;
     let register = |opus_id: OpusId, octave_id: OctaveId| {
-        client.register_blind_user_opaque_with_floor(
+        enrol(
+            &client,
             &RegisterUserRequest {
                 opus_id,
                 octave_id,
@@ -2077,8 +2118,8 @@ fn open_registration_never_claims_the_default_workspace() -> Result<(), EchoErro
                 password: "Squatter!Pass99#Ok".to_owned(),
                 profile: UserProfile::new(&name),
             },
-            &PasswordPolicy::standard(),
             FAST_ARGON2,
+            None,
             t0,
         )
     };

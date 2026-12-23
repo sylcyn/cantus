@@ -48,6 +48,12 @@ pub enum ClefError {
     MigrationFailed(String),
     /// Enterprise federation (OIDC, SAML 2.0, or SCIM 2.0) protocol or policy error.
     Federation(String),
+    /// The account changed after it was read. Read it again and retry.
+    StaleRevision,
+    /// The account already has [`crate::MAX_PASSKEYS_PER_USER`] passkeys.
+    TooManyPasskeys,
+    /// An account counter reached its limit.
+    CounterExhausted,
     /// Account or lookup key is temporarily rate-limited after repeated authentication failures.
     RateLimited,
 }
@@ -88,6 +94,9 @@ impl fmt::Display for ClefError {
             Self::Storage(msg) => write!(f, "storage error: {msg}"),
             Self::MigrationFailed(msg) => write!(f, "migration error: {msg}"),
             Self::Federation(msg) => write!(f, "federation error: {msg}"),
+            Self::StaleRevision => f.write_str("account changed, retry"),
+            Self::TooManyPasskeys => f.write_str("the account has too many passkeys"),
+            Self::CounterExhausted => f.write_str("account counter exhausted"),
             Self::RateLimited => {
                 f.write_str("too many failed authentication attempts; retry later")
             }

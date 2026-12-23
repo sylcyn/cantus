@@ -14,8 +14,8 @@ use cantus_clef::{
     LocalIpcDescriptor, LocalIpcServer, MemoryClefStore, PasswordPolicy, PendingPasswordLogin,
     RegisterUserRequest, UserProfile, Username,
 };
-use cantus_echo::{EchoClient, EchoError, EchoServer};
-use cantus_fermata::{Argon2Params, SigningKeyPair, UserMasterKey, VerifyingKey, random_array};
+use cantus_echo::{EchoClient, EchoError, EchoKitFile, EchoServer, NewPassword};
+use cantus_fermata::{SigningKeyPair, UserMasterKey, VerifyingKey, random_array};
 use cantus_tonic::{OctaveId, OpusId, SecretBytes, UserId};
 
 use crate::arena::{self, CadenceHandleState, CantusHandle, ManagedObject};
@@ -32,6 +32,7 @@ fn map_echo_err(err: EchoError) -> (CantusStatus, String) {
         EchoError::Clef(e) => map_clef_err(e),
         EchoError::Cadence(e) => map_cadence_err(e),
         EchoError::Config(msg) => (CantusStatus::InvalidArgument, msg),
+        EchoError::OutcomeUnknown => (CantusStatus::OutcomeUnknown, err.to_string()),
         other => (CantusStatus::CryptoError, other.to_string()),
     }
 }
@@ -187,8 +188,12 @@ pub extern "C" fn cantus_echo_issue_registration_invite(
 }
 
 /// Registers a user blindly over encrypted TCP using two-step `OPAQUE` registration while
-/// enforcing `Argon2Params::MIN_PRODUCTION`, returning `out_user_id_16`, a trapped `MasterKey`
-/// handle, and the printable Personal Recovery Kit UTF-8 string.
+/// enforcing `Argon2Params::MIN_PRODUCTION`, returning `out_user_id_16` and a trapped `MasterKey`
+/// handle.
+///
+/// `kit_path_ptr` is the UTF-8 path of a new file. The private recovery file is saved there and
+/// read back before the account is created. An existing file is refused. Anyone holding the file
+/// can take over the account.
 ///
 /// Presents no invite, so it succeeds only where the relay admits the registration without one
 /// (open self-registration into a new `Opus`, or member registration when the relay allows it).
@@ -202,10 +207,11 @@ pub extern "C" fn cantus_echo_client_register_user(
     username_len: usize,
     password_ptr: *const u8,
     password_len: usize,
+    kit_path_ptr: *const u8,
+    kit_path_len: usize,
     now_ms: u64,
     out_user_id_16: *mut u8,
     out_master_handle: *mut CantusHandle,
-    out_recovery_kit_utf8: *mut CantusBuffer,
 ) -> i32 {
     cantus_echo_client_register_user_with_invite(
         client_handle,
@@ -216,10 +222,11 @@ pub extern "C" fn cantus_echo_client_register_user(
         password_ptr,
         password_len,
         core::ptr::null(),
+        kit_path_ptr,
+        kit_path_len,
         now_ms,
         out_user_id_16,
         out_master_handle,
-        out_recovery_kit_utf8,
     )
 }
 
@@ -237,15 +244,15 @@ pub extern "C" fn cantus_echo_client_register_user_with_invite(
     password_ptr: *const u8,
     password_len: usize,
     invite_32_nullable: *const u8,
+    kit_path_ptr: *const u8,
+    kit_path_len: usize,
     now_ms: u64,
     out_user_id_16: *mut u8,
     out_master_handle: *mut CantusHandle,
-    out_recovery_kit_utf8: *mut CantusBuffer,
 ) -> i32 {
     run_ffi(|| {
         ensure_out_ptr(out_user_id_16)?;
         ensure_out_ptr(out_master_handle)?;
-        write_out(out_recovery_kit_utf8, CantusBuffer::empty())?;
         let invite: Option<[u8; 32]> = if invite_32_nullable.is_null() {
             None
         } else {
@@ -260,6 +267,7 @@ pub extern "C" fn cantus_echo_client_register_user_with_invite(
                     })?,
             )
         };
+        let kit_path = read_str(kit_path_ptr, kit_path_len)?;
         let opus_id = OpusId::from_bytes(read_id16(opus_id_16)?);
         let octave_id = OctaveId::from_bytes(read_id16(octave_id_16)?);
         let user_text = read_str(username_ptr, username_len)?;
@@ -276,27 +284,17 @@ pub extern "C" fn cantus_echo_client_register_user_with_invite(
         let policy = PasswordPolicy::standard();
 
         let registered = arena::with_echo_client(client_handle, |client| {
-            client.register_blind_user_opaque_with_options(
-                &req.0,
-                &policy,
-                Argon2Params::MIN_PRODUCTION,
-                invite,
-                now_ms,
-            )
+            let mut kit = EchoKitFile::reserve(kit_path).map_err(|_| EchoError::KitStorage)?;
+            client.enrol_account(&req.0, &NewPassword::new(&policy), invite, now_ms, &mut kit)
         });
         drop(req);
         let registered = registered
             .map_err(|e| (CantusStatus::InvalidHandle, e.to_owned()))?
             .map_err(map_echo_err)?;
 
-        let kit = registered.recovery_kit.to_printable_secret();
         let mk_handle = arena::insert(ManagedObject::MasterKey(Arc::new(registered.master_key)));
         write_id16(out_user_id_16, registered.user_id.as_bytes())?;
-        write_out(out_master_handle, mk_handle)?;
-        write_out(
-            out_recovery_kit_utf8,
-            CantusBuffer::from_vec(kit.as_slice().to_vec()),
-        )
+        write_out(out_master_handle, mk_handle)
     })
 }
 
@@ -459,6 +457,7 @@ pub extern "C" fn cantus_ipc_server_start_unlocked(
             groups: Vec::new(),
             issued_at_ms: now_ms,
             expires_at_ms: now_ms.saturating_add(ttl_ms),
+            session_generation: 0,
             audience: None,
         };
         let token = IdentityToken::sign(claims, &authority).map_err(map_clef_err)?;
@@ -727,7 +726,10 @@ mod tests {
         // Blind OPAQUE register + login over TCP (enforcing MIN_PRODUCTION) authenticates client_a!
         let mut uid = [0u8; 16];
         let mut reg_mk: CantusHandle = 0;
-        let mut kit_buf = CantusBuffer::empty();
+        let kit_dir = std::env::temp_dir().join(format!("cantus-ffi-{}", std::process::id()));
+        assert!(std::fs::create_dir_all(&kit_dir).is_ok());
+        let kit_path = |name: &str| kit_dir.join(name).to_string_lossy().into_owned();
+        let alice_kit = kit_path("alice");
         assert_eq!(
             cantus_echo_client_register_user(
                 client_a,
@@ -737,14 +739,16 @@ mod tests {
                 alice_name.len(),
                 b"Strong!Pass99#Broker".as_ptr(),
                 20,
+                alice_kit.as_ptr(),
+                alice_kit.len(),
                 t0,
                 uid.as_mut_ptr(),
                 &raw mut reg_mk,
-                &raw mut kit_buf,
             ),
             0
         );
-        assert_ne!(take_buf(kit_buf).len(), 0);
+        let kit = cantus_echo::EchoRecoveryKit::read_private(&alice_kit);
+        assert!(kit.is_ok_and(|kit| kit.user_id().as_bytes() == &uid));
 
         let mut tok_buf = CantusBuffer::empty();
         let mut login_mk: CantusHandle = 0;
@@ -848,10 +852,10 @@ mod tests {
         assert_eq!(take_buf(got_buf), val);
 
         // A second user joins the now-existing Octave only with a single-use invite.
-        let register_bob = |invite: *const u8| {
+        let register_bob = |invite: *const u8, file: &str| {
+            let bob_kit = kit_path(file);
             let mut bob_id = [0u8; 16];
             let mut bob_mk: CantusHandle = 0;
-            let mut bob_kit = CantusBuffer::empty();
             let status = cantus_echo_client_register_user_with_invite(
                 client_b,
                 opus.as_ptr(),
@@ -861,15 +865,15 @@ mod tests {
                 b"Strong!Pass99#Bob".as_ptr(),
                 17,
                 invite,
+                bob_kit.as_ptr(),
+                bob_kit.len(),
                 t0 + 30,
                 bob_id.as_mut_ptr(),
                 &raw mut bob_mk,
-                &raw mut bob_kit,
             );
-            take_buf(bob_kit);
             (status, bob_mk)
         };
-        assert_ne!(register_bob(core::ptr::null()).0, 0);
+        assert_ne!(register_bob(core::ptr::null(), "bob-1").0, 0);
         let mut invite = [0u8; 32];
         assert_eq!(
             cantus_echo_issue_registration_invite(
@@ -882,10 +886,13 @@ mod tests {
             0
         );
         let wrong_invite = [0x5au8; 32];
-        assert_ne!(register_bob(wrong_invite.as_ptr()).0, 0);
-        let (status, bob_mk) = register_bob(invite.as_ptr());
+        assert_ne!(register_bob(wrong_invite.as_ptr(), "bob-2").0, 0);
+        // An existing file is never replaced, and trying does not use up the invite.
+        assert_ne!(register_bob(invite.as_ptr(), "alice").0, 0);
+        let (status, bob_mk) = register_bob(invite.as_ptr(), "bob-3");
         assert_eq!(status, 0);
-        assert_ne!(register_bob(invite.as_ptr()).0, 0);
+        assert_ne!(register_bob(invite.as_ptr(), "bob-4").0, 0);
+        assert!(std::fs::remove_dir_all(&kit_dir).is_ok());
 
         for h in [
             bob_mk,

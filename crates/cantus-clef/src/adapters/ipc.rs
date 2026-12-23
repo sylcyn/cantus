@@ -1049,6 +1049,7 @@ mod tests {
                 groups: Vec::new(),
                 issued_at_ms: now_ms,
                 expires_at_ms: now_ms + 60_000,
+                session_generation: 0,
                 audience: None,
             },
             &auth_kp,

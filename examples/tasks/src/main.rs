@@ -1,6 +1,7 @@
 //! A personal task list built entirely on the Cantus facade.
 mod cli;
 mod commands;
+mod echo;
 mod passkeys;
 mod task;
 mod watch;
@@ -24,5 +25,10 @@ fn run() -> Result<(), Failure> {
         return Ok(());
     }
     let config = Cantus::local("org.example.tasks").local_sqlite(directory.join("tasks.sqlite"))?;
-    workspace::execute(config.passkey_domain("cantus-tasks.test")?, &user, request)
+    workspace::execute(
+        config.passkey_domain("cantus-tasks.test")?,
+        &directory,
+        &user,
+        request,
+    )
 }

@@ -26,7 +26,7 @@ With `cantus/sqlite`, use `session.backup`, `Cantus::restore_into_empty` and `se
 
 Permanent deletion takes two steps, `soft_delete` then `shred`. Archives made earlier still contain the record.
 
-To reset a forgotten local password, call `App::recover` with the recovery kit. Reserve a new `RecoveryKitFile` outside the workspace before rotation. Save the replacement there and confirm it. Tasks requires `--kit-out PATH`. Restoring an archive also returns a new kit. See the [kit test](../../../examples/tasks/tests/workflow.rs). Confirm who holds the recovery material without requesting its contents. Exercise a synthetic round trip first.
+To reset a forgotten local password, call `App::recover` with the recovery kit. Reserve a new `RecoveryKitFile` outside the workspace before rotation. Save the replacement there and confirm it. Tasks requires `--kit-out PATH`. Restoring an archive also returns a new kit. For an Echo account use `Replica::recover_with_kit` with an `EchoRecoveryKit` and a fresh `EchoKitFile`, then `login_remote`. After `Error::OutcomeUnknown`, keep both files and call `reconcile_recovery` with the new one. The [device test](../../../examples/tasks/tests/devices.rs) shows both. See the [kit test](../../../examples/tasks/tests/workflow.rs). Confirm who holds the recovery material without requesting its contents. Exercise a synthetic round trip first.
 
 ~~~sh
 cargo run --locked -p cantus-cadence --example search_backup_and_gfs

@@ -7,10 +7,15 @@ use cantus_fermata::Argon2Params;
 use cantus_tonic::{GroupId, OctaveId, OpusId, UserId};
 
 use crate::domain::auth::{
-    LoginChallenge, PasskeyCredentialRecord, PasswordCredentialRecord, StoredOpaqueChallenge,
-    TotpCredentialRecord,
+    LoginChallenge, MAX_PASSKEYS_PER_USER, PasskeyCredentialRecord, PasswordCredentialRecord,
+    StoredOpaqueChallenge, TotpCredentialRecord,
 };
 use crate::domain::entities::{GroupRecord, OctaveRecord, OpusRecord, UserRecord};
+use crate::domain::recovery::{
+    MAX_RECEIPTS_PER_USER, RECEIPT_RETENTION_MS, RecoveryAccount, RecoveryReceipt, RecoveryRecord,
+    RecoveryTransition, SecurityEvent,
+};
+use crate::domain::recovery_policy::advance;
 use crate::domain::roster::SignedRosterEvent;
 use crate::error::ClefError;
 use crate::ports::store::{
@@ -106,9 +111,51 @@ struct InnerState {
     passkeys: BTreeMap<Vec<u8>, PasskeyCredentialRecord>,
     challenges: BTreeMap<[u8; 16], (LoginChallenge, ClientTagHash)>,
     opaque_challenges: BTreeMap<[u8; 16], (StoredOpaqueChallenge, ClientTagHash)>,
+    recovery: BTreeMap<UserId, RecoveryRecord>,
+    receipts: BTreeMap<[u8; 16], RecoveryReceipt>,
+    security_events: BTreeMap<UserId, Vec<SecurityEvent>>,
     groups: BTreeMap<GroupId, GroupRecord>,
     group_members: BTreeMap<GroupId, Vec<UserId>>,
     roster_events: BTreeMap<GroupId, Vec<SignedRosterEvent>>,
+}
+
+impl InnerState {
+    /// Advance an account's revision if `expected` is still current.
+    fn advance_revision(&mut self, user_id: UserId, expected: u64) -> Result<(), ClefError> {
+        let user = self.users.get_mut(&user_id).ok_or(ClefError::NotFound)?;
+        if user.revision != expected {
+            return Err(ClefError::StaleRevision);
+        }
+        user.revision = advance(expected).ok_or(ClefError::CounterExhausted)?;
+        Ok(())
+    }
+
+    fn put_recovery(&mut self, record: &RecoveryRecord, receipt: &RecoveryReceipt) {
+        let user_id = record.user_id;
+        let now = receipt.committed_at_ms;
+        self.recovery.insert(user_id, record.clone());
+        self.receipts.insert(receipt.operation_id, receipt.clone());
+        let mut own: Vec<(u64, u64, [u8; 16])> = self
+            .receipts
+            .values()
+            .filter(|r| r.user_id == user_id && r.operation_id != receipt.operation_id)
+            .map(|r| (r.committed_at_ms, r.generation, r.operation_id))
+            .collect();
+        own.sort_unstable();
+        let excess = (own.len() + 1).saturating_sub(MAX_RECEIPTS_PER_USER);
+        for (i, (at, _, id)) in own.into_iter().enumerate() {
+            if i < excess || at.saturating_add(RECEIPT_RETENTION_MS) <= now {
+                self.receipts.remove(&id);
+            }
+        }
+        let events = self.security_events.entry(user_id).or_default();
+        events.push(SecurityEvent {
+            purpose: receipt.purpose,
+            at_ms: now,
+        });
+        let excess = events.len().saturating_sub(MAX_RECEIPTS_PER_USER);
+        events.drain(..excess);
+    }
 }
 
 /// Thread-safe, zero-dependency in-memory implementation of [`ClefStore`].
@@ -207,15 +254,7 @@ impl ClefStore for MemoryClefStore {
         user: &UserRecord,
         cred: &PasswordCredentialRecord,
     ) -> Result<(), ClefError> {
-        let mut s = self.write_state()?;
-        let key = (user.opus_id, user.username_lookup_hash);
-        if s.username_index.contains_key(&key) || s.users.contains_key(&user.user_id) {
-            return Err(ClefError::AlreadyExists);
-        }
-        s.username_index.insert(key, user.user_id);
-        s.users.insert(user.user_id, user.clone());
-        s.passwords.insert(cred.user_id, cred.clone());
-        Ok(())
+        self.create_registration(None, None, user, cred, None)
     }
 
     fn create_registration(
@@ -224,6 +263,7 @@ impl ClefStore for MemoryClefStore {
         new_octave: Option<&OctaveRecord>,
         user: &UserRecord,
         cred: &PasswordCredentialRecord,
+        recovery: Option<(&RecoveryRecord, &RecoveryReceipt)>,
     ) -> Result<(), ClefError> {
         let mut s = self.write_state()?;
         let key = (user.opus_id, user.username_lookup_hash);
@@ -231,6 +271,10 @@ impl ClefStore for MemoryClefStore {
             || new_octave.is_some_and(|o| s.octaves.contains_key(&o.octave_id))
             || s.username_index.contains_key(&key)
             || s.users.contains_key(&user.user_id)
+            || recovery.is_some_and(|(record, receipt)| {
+                s.recovery.values().any(|r| r.locator == record.locator)
+                    || s.receipts.contains_key(&receipt.operation_id)
+            })
         {
             return Err(ClefError::AlreadyExists);
         }
@@ -243,15 +287,22 @@ impl ClefStore for MemoryClefStore {
         s.username_index.insert(key, user.user_id);
         s.users.insert(user.user_id, user.clone());
         s.passwords.insert(cred.user_id, cred.clone());
+        if let Some((record, receipt)) = recovery {
+            s.put_recovery(record, receipt);
+        }
         Ok(())
     }
 
     fn update_user(&self, user: &UserRecord) -> Result<(), ClefError> {
         let mut s = self.write_state()?;
-        if !s.users.contains_key(&user.user_id) {
-            return Err(ClefError::NotFound);
-        }
-        s.users.insert(user.user_id, user.clone());
+        s.advance_revision(user.user_id, user.revision)?;
+        let stored = s.users.get_mut(&user.user_id).ok_or(ClefError::NotFound)?;
+        stored.encrypted_profile.clone_from(&user.encrypted_profile);
+        stored
+            .recovery_wrapped_umk
+            .clone_from(&user.recovery_wrapped_umk);
+        stored.disabled = user.disabled;
+        stored.min_token_issued_at_ms = user.min_token_issued_at_ms;
         Ok(())
     }
 
@@ -278,11 +329,13 @@ impl ClefStore for MemoryClefStore {
         Ok(self.read_state()?.passwords.get(&user_id).cloned())
     }
 
-    fn update_password_credential(&self, cred: &PasswordCredentialRecord) -> Result<(), ClefError> {
+    fn update_password_credential(
+        &self,
+        cred: &PasswordCredentialRecord,
+        revision: u64,
+    ) -> Result<(), ClefError> {
         let mut s = self.write_state()?;
-        if !s.users.contains_key(&cred.user_id) {
-            return Err(ClefError::NotFound);
-        }
+        s.advance_revision(cred.user_id, revision)?;
         s.passwords.insert(cred.user_id, cred.clone());
         Ok(())
     }
@@ -311,16 +364,27 @@ impl ClefStore for MemoryClefStore {
             .collect())
     }
 
-    fn save_totp_credential(&self, totp: &TotpCredentialRecord) -> Result<(), ClefError> {
-        self.write_state()?.totp.insert(totp.user_id, totp.clone());
+    fn save_totp_credential(
+        &self,
+        totp: &TotpCredentialRecord,
+        revision: u64,
+    ) -> Result<(), ClefError> {
+        let mut s = self.write_state()?;
+        s.advance_revision(totp.user_id, revision)?;
+        s.totp.insert(totp.user_id, totp.clone());
         Ok(())
     }
 
-    fn enroll_totp_credential(&self, totp: &TotpCredentialRecord) -> Result<(), ClefError> {
+    fn enroll_totp_credential(
+        &self,
+        totp: &TotpCredentialRecord,
+        revision: u64,
+    ) -> Result<(), ClefError> {
         let mut s = self.write_state()?;
         if s.totp.get(&totp.user_id).is_some_and(|rec| rec.enabled) {
             return Err(ClefError::AlreadyExists);
         }
+        s.advance_revision(totp.user_id, revision)?;
         s.totp.insert(totp.user_id, totp.clone());
         Ok(())
     }
@@ -342,8 +406,12 @@ impl ClefStore for MemoryClefStore {
         Ok(())
     }
 
-    fn delete_totp_credential(&self, user_id: UserId) -> Result<bool, ClefError> {
+    fn delete_totp_credential(&self, user_id: UserId, revision: u64) -> Result<bool, ClefError> {
         let mut s = self.write_state()?;
+        if !s.totp.contains_key(&user_id) && !s.totp_recovery_codes.contains_key(&user_id) {
+            return Ok(false);
+        }
+        s.advance_revision(user_id, revision)?;
         let existed = s.totp.remove(&user_id).is_some();
         let had_codes = s.totp_recovery_codes.remove(&user_id).is_some();
         Ok(existed || had_codes)
@@ -353,11 +421,10 @@ impl ClefStore for MemoryClefStore {
         &self,
         user_id: UserId,
         code_hashes: &[[u8; 32]],
+        revision: u64,
     ) -> Result<(), ClefError> {
         let mut s = self.write_state()?;
-        if !s.users.contains_key(&user_id) {
-            return Err(ClefError::NotFound);
-        }
+        s.advance_revision(user_id, revision)?;
         s.totp_recovery_codes.insert(user_id, code_hashes.to_vec());
         Ok(())
     }
@@ -393,11 +460,20 @@ impl ClefStore for MemoryClefStore {
         }
     }
 
-    fn save_passkey(&self, passkey: &PasskeyCredentialRecord) -> Result<(), ClefError> {
+    fn save_passkey(
+        &self,
+        passkey: &PasskeyCredentialRecord,
+        revision: u64,
+    ) -> Result<(), ClefError> {
         let mut s = self.write_state()?;
         if s.passkeys.contains_key(&passkey.credential_id) {
             return Err(ClefError::AlreadyExists);
         }
+        let owned = s.passkeys.values().filter(|p| p.user_id == passkey.user_id);
+        if owned.count() >= MAX_PASSKEYS_PER_USER {
+            return Err(ClefError::TooManyPasskeys);
+        }
+        s.advance_revision(passkey.user_id, revision)?;
         s.passkeys
             .insert(passkey.credential_id.clone(), passkey.clone());
         Ok(())
@@ -440,17 +516,94 @@ impl ClefStore for MemoryClefStore {
         Ok(true)
     }
 
-    fn delete_passkey(&self, user_id: UserId, credential_id: &[u8]) -> Result<bool, ClefError> {
+    fn delete_passkey(
+        &self,
+        user_id: UserId,
+        credential_id: &[u8],
+        revision: u64,
+    ) -> Result<bool, ClefError> {
         let mut s = self.write_state()?;
         if s.passkeys
             .get(credential_id)
             .is_some_and(|pk| pk.user_id == user_id)
         {
+            s.advance_revision(user_id, revision)?;
             s.passkeys.remove(credential_id);
             Ok(true)
         } else {
             Ok(false)
         }
+    }
+
+    fn find_recovery_account(
+        &self,
+        locator: &[u8; 32],
+    ) -> Result<Option<RecoveryAccount>, ClefError> {
+        let s = self.read_state()?;
+        let Some(recovery) = s.recovery.values().find(|r| r.locator == *locator) else {
+            return Ok(None);
+        };
+        let id = recovery.user_id;
+        Ok(match (s.users.get(&id), s.passwords.get(&id)) {
+            (Some(user), Some(cred)) => Some(RecoveryAccount {
+                user: user.clone(),
+                recovery: recovery.clone(),
+                credential_version: cred.credential_version,
+                second_factor: s.totp.get(&id).is_some_and(|t| t.enabled),
+            }),
+            _ => None,
+        })
+    }
+
+    fn commit_recovery(
+        &self,
+        transition: &RecoveryTransition,
+        now_ms: u64,
+    ) -> Result<RecoveryReceipt, ClefError> {
+        let mut s = self.write_state()?;
+        let id = transition.recovery.user_id;
+        let current = match (s.users.get(&id), s.recovery.get(&id), s.passwords.get(&id)) {
+            (Some(user), Some(recovery), Some(cred)) => RecoveryAccount {
+                user: user.clone(),
+                recovery: recovery.clone(),
+                credential_version: cred.credential_version,
+                second_factor: s.totp.get(&id).is_some_and(|t| t.enabled),
+            },
+            _ => return Err(ClefError::Unauthorized),
+        };
+        let (user, receipt) = transition.plan(&current, now_ms)?;
+        if s.receipts.contains_key(&receipt.operation_id)
+            || s.recovery
+                .values()
+                .any(|r| r.locator == transition.recovery.locator)
+        {
+            return Err(ClefError::AlreadyExists);
+        }
+        s.users.insert(id, user);
+        s.passwords.insert(id, transition.credential.clone());
+        s.totp.remove(&id);
+        s.totp_recovery_codes.remove(&id);
+        s.passkeys.retain(|_, p| p.user_id != id);
+        s.challenges.retain(|_, (c, _)| c.user_id != id);
+        s.opaque_challenges.retain(|_, (c, _)| c.user_id != id);
+        s.put_recovery(&transition.recovery, &receipt);
+        Ok(receipt)
+    }
+
+    fn get_recovery_receipt(
+        &self,
+        operation_id: &[u8; 16],
+    ) -> Result<Option<RecoveryReceipt>, ClefError> {
+        Ok(self.read_state()?.receipts.get(operation_id).cloned())
+    }
+
+    fn list_security_events(&self, user_id: UserId) -> Result<Vec<SecurityEvent>, ClefError> {
+        Ok(self
+            .read_state()?
+            .security_events
+            .get(&user_id)
+            .cloned()
+            .unwrap_or_default())
     }
 
     fn save_challenge(

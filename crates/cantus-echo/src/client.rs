@@ -16,15 +16,11 @@ use cantus_cadence::{
     read_length_prefixed, read_length_prefixed_limited, write_length_prefixed,
 };
 use cantus_clef::{
-    AuthenticatedSession, BlindRegistrationPayload, BlindRegistrationStartRequest,
-    BlindRegistrationStartResponse, GroupRecord, IdentityToken, LoginChallenge, LoginProof,
-    OpaqueLoginChallenge, OpaqueLoginRequest, OpaqueRegistrationClient, PasskeyAssertion,
-    PasskeyCredentialRecord, PasswordPolicy, RegisterUserRequest, RegisteredUser,
+    AuthenticatedSession, GroupRecord, IdentityToken, LoginChallenge, LoginProof,
+    OpaqueLoginChallenge, OpaqueLoginRequest, PasskeyAssertion, PasskeyCredentialRecord,
     SignedRosterEvent, Username, VerifiedRosterState, replay_and_verify_roster_pinned,
 };
-use cantus_fermata::{
-    Argon2Params, ChannelInitiator, SigningKeyPair, TransportSession, VerifyingKey,
-};
+use cantus_fermata::{ChannelInitiator, SigningKeyPair, TransportSession, VerifyingKey};
 use cantus_tonic::{DeviceId, GroupId, OctaveId, OpusId, RecordId};
 
 use crate::error::EchoError;
@@ -140,6 +136,7 @@ impl EchoClientBuilder {
         let server_key = session.as_ref().map(TransportSession::peer_verifying_key);
         Ok(EchoClient {
             server_key,
+            pinned: self.expected_server_key.filter(|_| server_key.is_some()),
             conn: Mutex::new(ClientConn { stream, session }),
         })
     }
@@ -153,6 +150,8 @@ struct ClientConn {
 /// Persistent client session connected to a live [`crate::EchoServer`].
 pub struct EchoClient {
     server_key: Option<VerifyingKey>,
+    /// Set only when the key was known before connecting.
+    pinned: Option<VerifyingKey>,
     conn: Mutex<ClientConn>,
 }
 
@@ -175,11 +174,36 @@ impl EchoClient {
         self.server_key
     }
 
+    pub(crate) const fn pinned_key(&self) -> Option<VerifyingKey> {
+        self.pinned
+    }
+
+    /// Send one raw request. An error reply from the relay becomes [`EchoError::Protocol`].
+    pub fn call(&self, req: &EchoRequest) -> Result<EchoResponse, EchoError> {
+        self.rpc(req)
+    }
+
     fn rpc(&self, req: &EchoRequest) -> Result<EchoResponse, EchoError> {
         self.rpc_with_read_timeout(req, None)
     }
 
+    /// Like [`Self::call`], keeping an error reply apart from a missing or unreadable one.
+    pub(crate) fn exchange(&self, req: &EchoRequest) -> Result<EchoResponse, EchoError> {
+        self.exchange_with_read_timeout(req, None)
+    }
+
     fn rpc_with_read_timeout(
+        &self,
+        req: &EchoRequest,
+        override_read_timeout: Option<Duration>,
+    ) -> Result<EchoResponse, EchoError> {
+        match self.exchange_with_read_timeout(req, override_read_timeout)? {
+            EchoResponse::Error(msg) => Err(EchoError::Protocol(msg)),
+            resp => Ok(resp),
+        }
+    }
+
+    fn exchange_with_read_timeout(
         &self,
         req: &EchoRequest,
         override_read_timeout: Option<Duration>,
@@ -197,29 +221,28 @@ impl EchoClient {
         } else {
             None
         };
+        let closed = || EchoError::Io("echo closed connection".to_owned());
         let raw_resp_res = if let Some(sess) = session.as_mut() {
-            let enc_req = sess.seal_frame(&plain_req)?;
-            write_length_prefixed(stream, &enc_req)?;
-            read_length_prefixed(stream)?.map_or_else(
-                || Err(EchoError::Io("echo closed connection".to_owned())),
-                |enc| sess.open_frame(&enc).map_err(EchoError::from),
-            )
+            sess.seal_frame(&plain_req)
+                .map_err(EchoError::from)
+                .and_then(|frame| Ok(write_length_prefixed(stream, &frame)?))
+                .and_then(|()| read_length_prefixed(stream)?.ok_or_else(closed))
+                .and_then(|frame| Ok(sess.open_frame(&frame)?))
         } else {
-            write_length_prefixed(stream, &plain_req)?;
-            read_length_prefixed(stream)?
-                .ok_or_else(|| EchoError::Io("echo closed connection".to_owned()))
+            write_length_prefixed(stream, &plain_req)
+                .map_err(EchoError::from)
+                .and_then(|()| read_length_prefixed(stream)?.ok_or_else(closed))
         };
+        if raw_resp_res.is_err() {
+            // A late reply must never be taken for the answer to the next request.
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
         if let Some(old) = prev_timeout {
             let _ = stream.set_read_timeout(old);
         }
         drop(guard);
 
-        let raw_resp = raw_resp_res?;
-        let resp = EchoResponse::decode(&raw_resp)?;
-        if let EchoResponse::Error(msg) = resp {
-            return Err(EchoError::Protocol(msg));
-        }
-        Ok(resp)
+        EchoResponse::decode(&raw_resp_res?)
     }
 
     /// Watches `(opus_id, octave_id)` over the encrypted echo channel, waking up immediately when
@@ -370,127 +393,6 @@ impl EchoClient {
                 "unexpected FinishPasswordLogin response".to_owned(),
             )),
         }
-    }
-
-    /// Blind Mode 3 `OPAQUE` registration Step 1: sends the blinded password element for server
-    /// OPRF evaluation (optionally presenting a single-use invite token).
-    pub fn begin_blind_registration(
-        &self,
-        req: &BlindRegistrationStartRequest,
-    ) -> Result<BlindRegistrationStartResponse, EchoError> {
-        self.begin_blind_registration_with_invite(req, None)
-    }
-
-    /// Blind Mode 3 `OPAQUE` registration Step 1 with an explicit single-use invite token.
-    pub fn begin_blind_registration_with_invite(
-        &self,
-        req: &BlindRegistrationStartRequest,
-        invite_token: Option<[u8; 32]>,
-    ) -> Result<BlindRegistrationStartResponse, EchoError> {
-        match self.rpc(&EchoRequest::BeginBlindRegistration {
-            request: req.clone(),
-            invite_token,
-        })? {
-            EchoResponse::BlindRegistrationStart(resp) => Ok(resp),
-            _ => Err(EchoError::Protocol(
-                "unexpected BeginBlindRegistration response".to_owned(),
-            )),
-        }
-    }
-
-    /// Blind Mode 3 `OPAQUE` registration Step 2: commits the client-constructed blind user record
-    /// and `OpaqueRegistrationRecord` to the echo.
-    pub fn finish_blind_registration(
-        &self,
-        payload: &BlindRegistrationPayload,
-    ) -> Result<(), EchoError> {
-        self.finish_blind_registration_with_invite(payload, None)
-    }
-
-    /// Blind Mode 3 `OPAQUE` registration Step 2 with an explicit single-use invite token.
-    pub fn finish_blind_registration_with_invite(
-        &self,
-        payload: &BlindRegistrationPayload,
-        invite_token: Option<[u8; 32]>,
-    ) -> Result<(), EchoError> {
-        match self.rpc(&EchoRequest::FinishBlindRegistration {
-            payload: Box::new(payload.clone()),
-            invite_token,
-        })? {
-            EchoResponse::OkEmpty => Ok(()),
-            _ => Err(EchoError::Protocol(
-                "unexpected FinishBlindRegistration response".to_owned(),
-            )),
-        }
-    }
-
-    /// High-level fluent helper executing 2-step `OPAQUE` blind registration strictly client-side
-    /// while enforcing [`Argon2Params::MIN_PRODUCTION`] against the server's proposed parameters.
-    pub fn register_blind_user_opaque(
-        &self,
-        req: &RegisterUserRequest,
-        password_policy: &PasswordPolicy,
-        now_ms: u64,
-    ) -> Result<RegisteredUser, EchoError> {
-        self.register_blind_user_opaque_with_options(
-            req,
-            password_policy,
-            Argon2Params::MIN_PRODUCTION,
-            None,
-            now_ms,
-        )
-    }
-
-    /// Two-step `OPAQUE` blind registration with an explicit minimum [`Argon2Params`] floor
-    /// (e.g., for fast unit tests or explicitly constrained devices).
-    pub fn register_blind_user_opaque_with_floor(
-        &self,
-        req: &RegisterUserRequest,
-        password_policy: &PasswordPolicy,
-        min_argon2_floor: Argon2Params,
-        now_ms: u64,
-    ) -> Result<RegisteredUser, EchoError> {
-        self.register_blind_user_opaque_with_options(
-            req,
-            password_policy,
-            min_argon2_floor,
-            None,
-            now_ms,
-        )
-    }
-
-    /// Two-step `OPAQUE` blind registration presenting a single-use admin-issued invite token.
-    pub fn register_blind_user_opaque_with_invite(
-        &self,
-        req: &RegisterUserRequest,
-        password_policy: &PasswordPolicy,
-        invite_token: [u8; 32],
-        now_ms: u64,
-    ) -> Result<RegisteredUser, EchoError> {
-        self.register_blind_user_opaque_with_options(
-            req,
-            password_policy,
-            Argon2Params::MIN_PRODUCTION,
-            Some(invite_token),
-            now_ms,
-        )
-    }
-
-    /// Two-step `OPAQUE` blind registration with explicit Argon2 floor and optional invite token.
-    pub fn register_blind_user_opaque_with_options(
-        &self,
-        req: &RegisterUserRequest,
-        password_policy: &PasswordPolicy,
-        min_argon2_floor: Argon2Params,
-        invite_token: Option<[u8; 32]>,
-        now_ms: u64,
-    ) -> Result<RegisteredUser, EchoError> {
-        let (client_state, start_req) = OpaqueRegistrationClient::start(req, password_policy)?;
-        let start_resp = self.begin_blind_registration_with_invite(&start_req, invite_token)?;
-        let (payload, registered) =
-            client_state.finish_with_floor(&start_resp, min_argon2_floor, now_ms)?;
-        self.finish_blind_registration_with_invite(&payload, invite_token)?;
-        Ok(registered)
     }
 
     /// Registers a Passkey public credential over encrypted TCP using an authenticated

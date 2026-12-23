@@ -40,6 +40,19 @@ impl RecoveryKit {
         })
     }
 
+    /// Rebuild a kit from the 32 raw bytes of [`Self::as_bytes`].
+    pub fn from_bytes(secret: SecretBytes) -> Result<Self, FermataError> {
+        if secret.len() != RECOVERY_RAW_BYTES {
+            return Err(FermataError::InvalidRecoveryKit);
+        }
+        Ok(Self { secret })
+    }
+
+    /// Raw key bytes, for a private binary file that has its own framing.
+    pub fn as_bytes(&self) -> &[u8] {
+        self.secret.as_slice()
+    }
+
     /// Formats the recovery kit as a printable hyphenated Crockford Base32 string with checksum.
     ///
     /// Example grouping: `XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXX`.

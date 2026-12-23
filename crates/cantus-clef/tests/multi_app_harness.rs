@@ -490,14 +490,17 @@ fn shared_sqlite_db_coexists_with_app_migrations_and_supports_rollback() -> Resu
 #[test]
 fn clef_schema_snapshot_describes_all_tables_and_indexes() -> Result<(), ClefError> {
     let snap = cantus_clef::adapters::migrations::schema_snapshot()?;
-    assert_eq!(snap.tables().len(), 12);
-    assert_eq!(snap.indexes().len(), 8);
+    assert_eq!(snap.tables().len(), 15);
+    assert_eq!(snap.indexes().len(), 9);
     assert!(snap.tables().contains_key("clef_opuses"));
     assert!(snap.tables().contains_key("clef_octaves"));
     assert!(snap.tables().contains_key("clef_users"));
     assert!(snap.tables().contains_key("clef_totp_recovery_codes"));
     assert!(snap.tables().contains_key("clef_opaque_challenges"));
     assert!(snap.tables().contains_key("clef_roster_events"));
+    assert!(snap.tables().contains_key("clef_recovery"));
+    assert!(snap.tables().contains_key("clef_recovery_receipts"));
+    assert!(snap.tables().contains_key("clef_security_events"));
 
     let summary = snap.to_string();
     assert!(summary.contains("TABLE clef_users"));
@@ -1429,8 +1432,9 @@ fn clef_sqlite_challenge_tables_work_matched_and_bounded() -> Result<(), ClefErr
         conn.execute(
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 16384)
              INSERT INTO clef_opaque_challenges
-                 (challenge_id, user_id, opus_id, octave_id, opaque_state, expires_at_ms)
-             SELECT randomblob(16), randomblob(16), zeroblob(16), zeroblob(16), zeroblob(105), ?1
+                 (challenge_id, user_id, opus_id, octave_id, opaque_state, session_generation,
+                  expires_at_ms)
+             SELECT randomblob(16), randomblob(16), zeroblob(16), zeroblob(16), zeroblob(105), 0, ?1
              FROM n",
             rusqlite::params![i64::try_from(t0 + 900_000).unwrap_or(i64::MAX)],
         )
@@ -1579,8 +1583,13 @@ fn run_totp_atomicity_suite<S: ClefStore>(svc: &ClefService<S>) -> Result<(), Cl
     let mut pending = enabled.clone();
     pending.enabled = false;
     pending.last_used_step = None;
+    let revision = svc
+        .store()
+        .get_user(user.user_id)?
+        .ok_or(ClefError::NotFound)?
+        .revision;
     assert_eq!(
-        svc.store().enroll_totp_credential(&pending),
+        svc.store().enroll_totp_credential(&pending, revision),
         Err(ClefError::AlreadyExists)
     );
     assert_eq!(

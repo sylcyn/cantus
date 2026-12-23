@@ -26,6 +26,16 @@ pub enum EchoError {
     Protocol(String),
     /// SQLite persistence or migration error.
     Storage(String),
+    /// The private recovery file could not be saved, read or verified. No account was changed.
+    KitStorage,
+    /// The recovery file is damaged or does not belong to this account.
+    InvalidRecoveryKit,
+    /// The recovery file belongs to a different username.
+    AccountMismatch,
+    /// The relay refused the recovery. Nothing changed.
+    RecoveryRefused,
+    /// The relay may or may not have committed. Keep every recovery file and reconcile.
+    OutcomeUnknown,
 }
 
 impl From<TonicError> for EchoError {
@@ -62,6 +72,11 @@ impl fmt::Display for EchoError {
             Self::Config(msg) => write!(f, "echo configuration error: {msg}"),
             Self::Io(msg) => write!(f, "echo I/O error: {msg}"),
             Self::Protocol(msg) => write!(f, "echo protocol error: {msg}"),
+            Self::KitStorage => f.write_str("recovery file could not be saved, read or verified"),
+            Self::InvalidRecoveryKit => f.write_str("recovery file is damaged or does not match"),
+            Self::AccountMismatch => f.write_str("recovery file belongs to another username"),
+            Self::RecoveryRefused => f.write_str("recovery refused, nothing changed"),
+            Self::OutcomeUnknown => f.write_str("outcome unknown, reconcile before retrying"),
             Self::Storage(msg) => write!(f, "echo storage error: {msg}"),
         }
     }

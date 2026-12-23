@@ -5,9 +5,18 @@ mod support;
 #[path = "../src/task.rs"]
 mod task;
 use cantus::{Cantus, Credentials, EchoTarget, Error, Metric};
+use cantus_cadence::{EncryptedOpEnvelope, SyncTransport};
 use cantus_echo::EchoServer;
-use relay::{directory, hex, now, setup, start, sync};
-use std::{cell::Cell, fs, rc::Rc};
+use relay::{directory, enrol, hex, now, setup, start, sync};
+use std::{
+    cell::Cell,
+    fs,
+    io::{Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    path::Path,
+    rc::Rc,
+    thread,
+};
 use support::{Result, Workspace};
 
 #[test]
@@ -246,5 +255,204 @@ fn oversized_archive_does_not_publish() -> Result<()> {
     );
     assert!(matches!(result, Err(Error::ArchiveTooLarge)));
     assert_eq!(fs::read_dir(&target.0)?.count(), 0);
+    Ok(())
+}
+
+const RESET: &str = "Replaced!Tasks86";
+
+fn text(path: &Path) -> Result<&str> {
+    Ok(path.to_str().ok_or("path")?)
+}
+
+/// Encrypted history held by the relay, in order.
+fn history(server: &EchoServer) -> Result<Vec<EncryptedOpEnvelope>> {
+    let (opus, octave) = (cantus::OpusId::DEFAULT, cantus::OctaveId::DEFAULT);
+    Ok(server.relay().pull_ops(opus, octave, 0, 1_000)?)
+}
+
+/// Device A and the password are lost. Only the recovery file reaches the empty device B.
+#[test]
+fn a_lost_device_and_password_are_recovered() -> Result<()> {
+    let (relay, safe, a, b) = (directory()?, directory()?, directory()?, directory()?);
+    let first = safe.0.join("first");
+    let second = safe.0.join("second");
+    let mut server = start(&relay.0)?;
+    let pin = enrol(&server, &a, &first)?;
+    let id = a.run(&["add", "private title", "--description", "base"], 0)?;
+    let old = a.run(&["add", "finished"], 0)?;
+    a.run(&["complete", &old], 0)?;
+    a.run(&["describe", &id, "base and more"], 0)?;
+    sync(&a, &server.local_addr().to_string(), &pin)?;
+    let before = a.run(&["list", "--all"], 0)?;
+    let ops = history(&server)?;
+
+    // The relay moves to another address but keeps its keys.
+    let old_address = server.local_addr();
+    server.shutdown();
+    let occupied = TcpListener::bind(old_address);
+    server = start(&relay.0)?;
+    drop(occupied);
+    assert_ne!(server.local_addr(), old_address);
+    let addr = server.local_addr().to_string();
+
+    let recover = ["recover-echo", &addr, &pin, "--kit-out", text(&second)?];
+    let current = format!("{}\n", text(&first)?);
+    // Refused without touching the account: bad pin, file inside the workspace, wrong file.
+    let mut bad = recover;
+    let zero = "00".repeat(32);
+    bad[2] = &zero;
+    b.script_as(RESET, &bad, 1, &current)?;
+    let inside = b.0.join("kit");
+    bad = recover;
+    bad[4] = text(&inside)?;
+    b.script_as(RESET, &bad, 1, &current)?;
+    b.script_as(
+        RESET,
+        &recover,
+        2,
+        &format!("{}\n", text(&relay.0.join("echo.keys"))?),
+    )?;
+    b.script_as("short", &recover, 1, &current)?;
+    assert!(!second.exists());
+    assert_eq!(fs::read_dir(&b.0)?.count(), 0);
+
+    let out = b.script_as(RESET, &recover, 0, &current)?;
+    assert!(out.starts_with("Password changed."));
+    // Recovery is not a login. The old password is gone and the old file is spent.
+    assert_eq!(fs::read_dir(&b.0)?.count(), 0);
+    b.script_as("Synthetic!Tasks57", &["connect", &addr, &pin], 4, "")?;
+    let third = safe.0.join("third");
+    let again = ["recover-echo", &addr, &pin, "--kit-out", text(&third)?];
+    b.script_as(RESET, &again, 1, &current)?;
+    assert!(!third.exists());
+
+    let on_b = |args: &[&str]| b.script_as(RESET, args, 0, "");
+    let notice = on_b(&["connect", &addr, &pin])?;
+    assert!(notice.contains("reset with a recovery file 0 days ago"));
+    on_b(&["sync", &addr, &pin])?;
+    assert_eq!(on_b(&["list", "--all"])?, before);
+    assert_eq!(history(&server)?, ops);
+    on_b(&["describe", &id, "edited on B"])?;
+    on_b(&["sync", &addr, &pin])?;
+
+    // A still has its cached lease, but nothing online until it knows the new password.
+    assert_eq!(a.run(&["list", "--all"], 0)?, before);
+    a.script_as("Synthetic!Tasks57", &["sync", &addr, &pin], 4, "")?;
+    a.run(&["add", "written while signed out"], 0)?;
+    let on_a = |args: &[&str]| a.script_as(RESET, args, 0, "");
+    assert!(on_a(&["sync", &addr, &pin])?.contains("Notice:"));
+    let page = on_a(&["list", "--all"])?;
+    assert!(page.contains(&id) && page.contains("edited on B"), "{page}");
+    assert!(page.contains("written while signed out"));
+    a.script_as("Synthetic!Tasks57", &["list"], 4, "")?;
+
+    let status = |file: &Path| b.script_as(text(file)?, &["reconcile-echo", &addr, &pin], 0, "");
+    assert!(status(&second)?.starts_with("Completed. Keep"));
+    assert!(status(&first)?.contains("a later recovery replaced this file"));
+
+    // The replacement file recovers in turn.
+    let current = format!("{}\n", text(&second)?);
+    b.script_as("Another!Tasks29", &again, 0, &current)?;
+    Ok(())
+}
+
+/// Forward one connection. The reply to client frame `cut` is dropped.
+fn lossy(upstream: SocketAddr, cut: usize) -> Result<SocketAddr> {
+    fn frame(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+        let mut bytes = vec![0; 4];
+        stream.read_exact(&mut bytes)?;
+        let len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        bytes.resize(4 + len as usize, 0);
+        stream.read_exact(&mut bytes[4..])?;
+        Ok(bytes)
+    }
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    thread::spawn(move || -> std::io::Result<()> {
+        let (mut client, _) = listener.accept()?;
+        let mut relay = TcpStream::connect(upstream)?;
+        for n in 1.. {
+            relay.write_all(&frame(&mut client)?)?;
+            // The second frame ends the handshake and has no reply.
+            if n != 2 {
+                let reply = frame(&mut relay)?;
+                if n == cut {
+                    break;
+                }
+                client.write_all(&reply)?;
+            }
+        }
+        Ok(())
+    });
+    Ok(address)
+}
+
+/// Every command here is a fresh process, so only the saved file carries the operation.
+#[test]
+fn a_lost_reply_is_settled_after_both_sides_restart() -> Result<()> {
+    let (relay, safe, a) = (directory()?, directory()?, directory()?);
+    let mut server = start(&relay.0)?;
+    server.clef().bootstrap_default_workspace(now()?)?;
+    let pin = hex(server.node_verifying_key().as_bytes());
+    let invite = server.issue_registration_invite(
+        cantus::OpusId::DEFAULT,
+        cantus::OctaveId::DEFAULT,
+        120_000,
+    )?;
+    let invite = format!("{}\n", hex(&invite));
+    // The path takes the place of the password on standard input.
+    let reconcile = |server: &EchoServer, file: &Path| {
+        a.script_as(
+            text(file)?,
+            &["reconcile-echo", &server.local_addr().to_string(), &pin],
+            0,
+            "",
+        )
+    };
+    let connect = |address: SocketAddr, file: &Path, code| -> Result<String> {
+        let address = address.to_string();
+        let args = [
+            "connect",
+            &address,
+            &pin,
+            "--register",
+            "--kit-out",
+            text(file)?,
+        ];
+        a.script(&args, code, &invite)
+    };
+    // Client frames: 1 and 2 handshake, 3 relay details, 4 begin, 5 finish.
+    let begun = safe.0.join("begun");
+    connect(lossy(server.local_addr(), 4)?, &begun, 1)?;
+    assert!(!begun.exists());
+    let first = safe.0.join("first");
+    connect(lossy(server.local_addr(), 5)?, &first, 5)?;
+    server.shutdown();
+    server = start(&relay.0)?;
+    assert!(reconcile(&server, &first)?.starts_with("Completed. Keep"));
+    // The invite was used exactly once, for that account.
+    connect(server.local_addr(), &safe.0.join("other"), 1)?;
+    a.run(&["connect", &server.local_addr().to_string(), &pin], 0)?;
+
+    // Recovery: 4 proof, 5 authorise, 6 stage, 7 commit.
+    let recover = |address: SocketAddr, file: &Path, code| -> Result<String> {
+        let address = address.to_string();
+        let args = ["recover-echo", &address, &pin, "--kit-out", text(file)?];
+        a.script_as(RESET, &args, code, &format!("{}\n", text(&first)?))
+    };
+    let staged = safe.0.join("staged");
+    recover(lossy(server.local_addr(), 6)?, &staged, 1)?;
+    server.shutdown();
+    server = start(&relay.0)?;
+    assert!(reconcile(&server, &staged)?.starts_with("Not completed"));
+    a.run(&["connect", &server.local_addr().to_string(), &pin], 0)?;
+    let second = safe.0.join("second");
+    recover(lossy(server.local_addr(), 7)?, &second, 5)?;
+    server.shutdown();
+    server = start(&relay.0)?;
+    assert!(reconcile(&server, &second)?.starts_with("Completed. Keep"));
+    let addr = server.local_addr().to_string();
+    a.script_as("Synthetic!Tasks57", &["connect", &addr, &pin], 4, "")?;
+    a.script_as(RESET, &["connect", &addr, &pin], 0, "")?;
     Ok(())
 }

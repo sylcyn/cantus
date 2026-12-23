@@ -11,6 +11,7 @@ pub mod client;
 pub mod config;
 pub mod error;
 pub mod protocol;
+pub mod recovery;
 pub mod server;
 pub mod storage;
 
@@ -18,7 +19,8 @@ pub use client::{EchoClient, EchoClientBuilder, EchoWatcher};
 pub use config::{EchoConfig, EchoKeyBundle, PasswordPolicyPreset, RegistrationPolicy};
 pub use error::EchoError;
 pub use protocol::{
-    EchoRequest, EchoResponse, EchoServerInfo, OctaveWatchEvent, TransportSecurity,
+    EchoRequest, EchoResponse, EchoServerInfo, OctaveWatchEvent, RecoveryStatus, TransportSecurity,
 };
+pub use recovery::{EchoKitFile, EchoRecoveryKit, EnrolledUser, KitStore, NewPassword};
 pub use server::{ECHO_CHANNEL_PROLOGUE, EchoServer, EchoServerBuilder, EchoShutdownHandle};
 pub use storage::{ECHO_MIGRATION_COMPONENT, ECHO_MIGRATIONS, EchoRelayStore};

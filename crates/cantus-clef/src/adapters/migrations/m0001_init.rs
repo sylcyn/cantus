@@ -14,6 +14,7 @@ pub const SPEC: MigrationSpec = MigrationSpec {
 pub fn up(m: &mut MigrationBuilder) {
     create_hierarchy_tables(m);
     create_credential_tables(m);
+    create_recovery_tables(m);
     create_challenge_tables(m);
     create_group_tables(m);
 }
@@ -55,6 +56,8 @@ fn create_hierarchy_tables(m: &mut MigrationBuilder) {
         t.bool("disabled").not_null().default_bool(false);
         t.int64("created_at_ms").not_null();
         t.int64("min_token_issued_at_ms").not_null().default_int(0);
+        t.int64("revision").not_null().default_int(0);
+        t.int64("session_generation").not_null().default_int(0);
         t.unique(&["opus_id", "username_lookup_hash"]);
     });
 }
@@ -107,6 +110,48 @@ fn create_credential_tables(m: &mut MigrationBuilder) {
     });
 }
 
+fn create_recovery_tables(m: &mut MigrationBuilder) {
+    m.create_table("clef_recovery", |t| {
+        t.blob("user_id")
+            .primary_key()
+            .references("clef_users", "user_id", OnDelete::Cascade);
+        t.blob("locator").not_null();
+        t.int64("generation").not_null();
+        t.blob("verifying_key").not_null();
+        t.blob("envelope").not_null();
+        t.blob("operation_id").not_null();
+        t.unique(&["locator"]);
+    });
+
+    // The receipt outlives the recovery key it installed.
+    m.create_table("clef_recovery_receipts", |t| {
+        t.blob("operation_id").primary_key();
+        t.int64("purpose").not_null();
+        t.blob("user_id")
+            .not_null()
+            .references("clef_users", "user_id", OnDelete::Cascade);
+        t.blob("fingerprint").not_null();
+        t.blob("verifying_key").not_null();
+        t.int64("generation").not_null();
+        t.int64("committed_at_ms").not_null();
+    });
+    m.create_index(
+        "idx_clef_recovery_receipts_user",
+        "clef_recovery_receipts",
+        &["user_id", "committed_at_ms"],
+    );
+
+    m.create_table("clef_security_events", |t| {
+        t.blob("user_id")
+            .not_null()
+            .references("clef_users", "user_id", OnDelete::Cascade);
+        t.int64("generation").not_null();
+        t.int64("purpose").not_null();
+        t.int64("at_ms").not_null();
+        t.primary_key(&["user_id", "generation"]);
+    });
+}
+
 fn create_challenge_tables(m: &mut MigrationBuilder) {
     m.create_table("clef_login_challenges", |t| {
         t.blob("challenge_id").primary_key();
@@ -120,6 +165,7 @@ fn create_challenge_tables(m: &mut MigrationBuilder) {
         t.int64("argon2_iterations").not_null();
         t.int64("argon2_lanes").not_null();
         t.blob("server_nonce").not_null();
+        t.int64("session_generation").not_null();
         t.int64("expires_at_ms").not_null();
         t.blob("client_tag_hash").nullable();
     });
@@ -130,6 +176,7 @@ fn create_challenge_tables(m: &mut MigrationBuilder) {
         t.blob("opus_id").not_null();
         t.blob("octave_id").not_null();
         t.blob("opaque_state").not_null();
+        t.int64("session_generation").not_null();
         t.int64("expires_at_ms").not_null();
         t.blob("client_tag_hash").nullable();
     });
@@ -209,6 +256,10 @@ pub fn down(m: &mut MigrationBuilder) {
     m.drop_index("idx_clef_login_challenges_expires");
     m.drop_table("clef_opaque_challenges");
     m.drop_table("clef_login_challenges");
+    m.drop_table("clef_security_events");
+    m.drop_index("idx_clef_recovery_receipts_user");
+    m.drop_table("clef_recovery_receipts");
+    m.drop_table("clef_recovery");
     m.drop_table("clef_totp_recovery_codes");
     m.drop_index("idx_clef_passkeys_user");
     m.drop_table("clef_passkey_credentials");

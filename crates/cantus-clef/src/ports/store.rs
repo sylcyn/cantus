@@ -8,6 +8,9 @@ use crate::domain::auth::{
     TotpCredentialRecord,
 };
 use crate::domain::entities::{GroupRecord, OctaveRecord, OpusRecord, UserRecord};
+use crate::domain::recovery::{
+    RecoveryAccount, RecoveryReceipt, RecoveryRecord, RecoveryTransition, SecurityEvent,
+};
 use crate::domain::roster::SignedRosterEvent;
 use crate::error::ClefError;
 
@@ -26,6 +29,10 @@ pub const MAX_CHALLENGES_PER_CLIENT_UNDER_PRESSURE: usize = 8;
 /// Implementations guarantee atomicity on aggregate-level operations (`create_user_with_password`,
 /// `take_challenge`, `save_group_with_event`, `commit_roster_event`) without exposing SQL or ORM
 /// details to the domain or service layers.
+///
+/// A method taking a `revision` changes how an account signs in. It fails with
+/// [`ClefError::StaleRevision`] and writes nothing unless `revision` is the account's current
+/// [`UserRecord::revision`], and advances that revision in the same transaction.
 pub trait ClefStore {
     /// Inserts or updates an `Opus` record.
     fn save_opus(&self, opus: &OpusRecord) -> Result<(), ClefError>;
@@ -58,16 +65,18 @@ pub trait ClefStore {
     ) -> Result<(), ClefError>;
     /// Atomically creates the given new `Opus` and/or `Octave` (create-only, never updating an
     /// existing row) together with a new user and its password credential. Nothing is persisted
-    /// if any insert conflicts ([`ClefError::AlreadyExists`]).
+    /// if any insert conflicts ([`ClefError::AlreadyExists`]). `recovery` adds the account's first
+    /// recovery key with its receipt and security event.
     fn create_registration(
         &self,
         new_opus: Option<&OpusRecord>,
         new_octave: Option<&OctaveRecord>,
         user: &UserRecord,
         cred: &PasswordCredentialRecord,
+        recovery: Option<(&RecoveryRecord, &RecoveryReceipt)>,
     ) -> Result<(), ClefError>;
     /// Updates mutable fields of an existing [`UserRecord`] (encrypted profile, recovery kit,
-    /// `disabled`, `min_token_issued_at_ms`).
+    /// `disabled`, `min_token_issued_at_ms`) if `user.revision` is still current, and advances it.
     fn update_user(&self, user: &UserRecord) -> Result<(), ClefError>;
     /// Retrieves a user by opaque `UserId`.
     fn get_user(&self, user_id: UserId) -> Result<Option<UserRecord>, ClefError>;
@@ -84,16 +93,28 @@ pub trait ClefStore {
         user_id: UserId,
     ) -> Result<Option<PasswordCredentialRecord>, ClefError>;
     /// Atomically replaces a user's password credential (used after password rotation or recovery).
-    fn update_password_credential(&self, cred: &PasswordCredentialRecord) -> Result<(), ClefError>;
+    fn update_password_credential(
+        &self,
+        cred: &PasswordCredentialRecord,
+        revision: u64,
+    ) -> Result<(), ClefError>;
     /// Returns every distinct `Argon2id` parameter set stored on a password credential with the
     /// number of credentials using it, ordered by `(memory_kib, iterations, lanes)`.
     fn count_password_argon2_params(&self) -> Result<Vec<(Argon2Params, u64)>, ClefError>;
 
     /// Persists or updates a user's TOTP credential record.
-    fn save_totp_credential(&self, totp: &TotpCredentialRecord) -> Result<(), ClefError>;
+    fn save_totp_credential(
+        &self,
+        totp: &TotpCredentialRecord,
+        revision: u64,
+    ) -> Result<(), ClefError>;
     /// Atomically stores a pending (not yet enabled) TOTP enrollment, replacing an earlier pending
     /// one. Fails with [`ClefError::AlreadyExists`] when the user already has an enabled factor.
-    fn enroll_totp_credential(&self, totp: &TotpCredentialRecord) -> Result<(), ClefError>;
+    fn enroll_totp_credential(
+        &self,
+        totp: &TotpCredentialRecord,
+        revision: u64,
+    ) -> Result<(), ClefError>;
     /// Retrieves a user's TOTP credential record.
     fn get_totp_credential(
         &self,
@@ -106,12 +127,13 @@ pub trait ClefStore {
     /// both consume one code.
     fn update_totp_last_step(&self, user_id: UserId, step: u64) -> Result<(), ClefError>;
     /// Deletes a user's TOTP credential and all associated single-use recovery code hashes.
-    fn delete_totp_credential(&self, user_id: UserId) -> Result<bool, ClefError>;
+    fn delete_totp_credential(&self, user_id: UserId, revision: u64) -> Result<bool, ClefError>;
     /// Atomically replaces all unused keyed-hash TOTP recovery codes for `user_id`.
     fn replace_totp_recovery_codes(
         &self,
         user_id: UserId,
         code_hashes: &[[u8; 32]],
+        revision: u64,
     ) -> Result<(), ClefError>;
     /// Returns the number of remaining unused TOTP recovery codes for `user_id`.
     fn count_totp_recovery_codes(&self, user_id: UserId) -> Result<usize, ClefError>;
@@ -123,7 +145,11 @@ pub trait ClefStore {
     ) -> Result<bool, ClefError>;
 
     /// Persists a Passkey credential.
-    fn save_passkey(&self, passkey: &PasskeyCredentialRecord) -> Result<(), ClefError>;
+    fn save_passkey(
+        &self,
+        passkey: &PasskeyCredentialRecord,
+        revision: u64,
+    ) -> Result<(), ClefError>;
     /// Retrieves a Passkey credential by its authenticator credential ID.
     fn get_passkey(
         &self,
@@ -145,7 +171,34 @@ pub trait ClefStore {
         new_count: u32,
     ) -> Result<bool, ClefError>;
     /// Removes a Passkey credential owned by `user_id`, returning `true` if deleted.
-    fn delete_passkey(&self, user_id: UserId, credential_id: &[u8]) -> Result<bool, ClefError>;
+    fn delete_passkey(
+        &self,
+        user_id: UserId,
+        credential_id: &[u8],
+        revision: u64,
+    ) -> Result<bool, ClefError>;
+
+    /// Consistent view of the account whose active recovery key has this locator.
+    fn find_recovery_account(
+        &self,
+        locator: &[u8; 32],
+    ) -> Result<Option<RecoveryAccount>, ClefError>;
+    /// Replaces the password and recovery key in one transaction, after rereading the account and
+    /// applying the commit rule at `now_ms`. Removes passkeys, any unconfirmed second factor and
+    /// login challenges, ends earlier sessions, and stores the receipt and security event.
+    /// Nothing changes on failure.
+    fn commit_recovery(
+        &self,
+        transition: &RecoveryTransition,
+        now_ms: u64,
+    ) -> Result<RecoveryReceipt, ClefError>;
+    /// Receipt of a committed enrolment or recovery.
+    fn get_recovery_receipt(
+        &self,
+        operation_id: &[u8; 16],
+    ) -> Result<Option<RecoveryReceipt>, ClefError>;
+    /// Recent enrolment and recovery events of an account, oldest first.
+    fn list_security_events(&self, user_id: UserId) -> Result<Vec<SecurityEvent>, ClefError>;
 
     /// Stores a short-lived one-time Passkey login challenge, pruning expired challenges
     /// (`<= now_ms`) and enforcing the bounds described on [`Self::save_opaque_challenge`].

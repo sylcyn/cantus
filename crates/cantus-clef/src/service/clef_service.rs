@@ -23,6 +23,7 @@ use crate::domain::entities::{
     GroupRecord, OctaveRecord, OpusRecord, UserProfile, UserRecord, Username,
 };
 use crate::domain::password::PasswordPolicy;
+use crate::domain::recovery_policy::advance;
 use crate::domain::roster::{
     RosterEventKind, SignedRosterEvent, WrappedEpochGrant, replay_and_verify_roster,
     verify_roster_chain, wrap_epoch_key_for_recipient,
@@ -672,6 +673,8 @@ impl OpaqueRegistrationClient {
             recovery_wrapped_umk,
             disabled: false,
             min_token_issued_at_ms: 0,
+            revision: 0,
+            session_generation: 0,
             created_at_ms: now_ms,
         };
 
@@ -762,7 +765,7 @@ pub struct ClefService<S: ClefStore> {
     totp_seal_key: EpochKey,
     opaque_setup: Option<OpaqueServerSetup>,
     password_policy: PasswordPolicy,
-    argon2_params: Argon2Params,
+    pub(super) argon2_params: Argon2Params,
     totp_config: TotpConfig,
     token_ttl_ms: u64,
     token_audience: Option<String>,
@@ -851,6 +854,15 @@ impl<S: ClefStore> ClefService<S> {
     /// Returns a reference to the underlying storage adapter.
     pub const fn store(&self) -> &S {
         &self.store
+    }
+
+    /// Parameters given to new password credentials.
+    pub const fn argon2_params(&self) -> Argon2Params {
+        self.argon2_params
+    }
+
+    pub(super) fn reset_login_failures(&self, user_id: UserId, client_tag: Option<&[u8]>) {
+        self.rate_limiter.reset_user_or_pair(user_id, client_tag);
     }
 
     /// Returns the `Opus` authority's `Ed25519` public key for offline token verification.
@@ -1077,6 +1089,7 @@ impl<S: ClefStore> ClefService<S> {
             new_octave.as_ref(),
             &payload.user,
             &payload.credential,
+            None,
         )
     }
 
@@ -1165,68 +1178,82 @@ impl<S: ClefStore> ClefService<S> {
         // Loaded for real and fake logins alike so both do the same storage work.
         let argon2_census = self.argon2_census(now_ms)?;
 
-        let (user_id, octave_id, ke2, sealed_state) = if let Some((user, cred)) = active {
-            self.rate_limiter
-                .check_user_or_pair_allowed(user.user_id, client_tag, now_ms)?;
-            let cred_id = opaque_credential_id(user.opus_id, user.octave_id, user.user_id);
-            let (ke2, sealed_state) = self.with_resolved_opaque_setup(|setup| {
-                let (ke2, state) =
-                    setup.start_login(ke1, &cred.opaque_record, &cred_id, cred.argon2_params)?;
-                let sealed_state = setup.seal_login_state(&challenge_id, &state)?;
-                Ok((ke2, sealed_state))
-            })?;
-            (user.user_id, user.octave_id, ke2, sealed_state)
-        } else {
-            // Unknown or disabled account: answer with a fake KE2 for an identity derived
-            // deterministically from the server-secret OPRF seed and the lookup hash (stable
-            // across repeated queries, unpredictable to clients), and treat that identity exactly
-            // like a real one: same limiter checks, same sealed challenge row (it can never pass
-            // `finish`), so neither lockout behaviour nor storage work reveals whether the
-            // account exists.
-            let mut octave_ids: Vec<OctaveId> = self
-                .store
-                .list_octaves(opus_id)?
-                .iter()
-                .map(|o| o.octave_id)
-                .collect();
-            octave_ids.sort_unstable();
-            self.with_resolved_opaque_setup(|setup| {
-                let mut seed_in = Vec::with_capacity(setup.oprf_seed_bytes().len() + 48);
-                seed_in.extend_from_slice(setup.oprf_seed_bytes());
-                seed_in.extend_from_slice(opus_id.as_bytes());
-                seed_in.extend_from_slice(lookup_hash);
-                let uid_digest = kdf_derive_key("cantus.clef.v1.opaque.fake-uid", &seed_in);
-                let octave_digest = kdf_derive_key("cantus.clef.v1.opaque.fake-octave", &seed_in);
-                let argon2_digest = kdf_derive_key("cantus.clef.v1.opaque.fake-argon2", &seed_in);
-                zeroize_slice(&mut seed_in);
-                let mut uid_bytes = [0u8; 16];
-                uid_bytes.copy_from_slice(&uid_digest[..16]);
-                let fake_uid = UserId::from_bytes(uid_bytes);
-                // Spread fake accounts over the Opus's Octaves like real ones, instead of always
-                // reporting the first Octave.
-                let mut pick_bytes = [0u8; 8];
-                pick_bytes.copy_from_slice(&octave_digest[..8]);
-                let fake_octave_id = pick_fake_octave(&octave_ids, u64::from_be_bytes(pick_bytes));
-
+        let (user_id, octave_id, session_generation, ke2, sealed_state) =
+            if let Some((user, cred)) = active {
                 self.rate_limiter
-                    .check_user_or_pair_allowed(fake_uid, client_tag, now_ms)?;
-                let fake_cred_id = opaque_credential_id(opus_id, fake_octave_id, fake_uid);
-                // Report `Argon2id` parameters drawn from the ones stored on real credentials
-                // (stable per lookup hash), so a change of the server default does not mark
-                // every unknown account.
-                let mut argon2_pick = [0u8; 8];
-                argon2_pick.copy_from_slice(&argon2_digest[..8]);
-                let fake_params = pick_fake_argon2_params(
-                    &argon2_census,
-                    u64::from_be_bytes(argon2_pick),
-                    self.argon2_params,
-                );
-                let (fake_ke2, fake_state) =
-                    setup.start_fake_login(ke1, &fake_cred_id, fake_params)?;
-                let sealed_state = setup.seal_login_state(&challenge_id, &fake_state)?;
-                Ok((fake_uid, fake_octave_id, fake_ke2, sealed_state))
-            })?
-        };
+                    .check_user_or_pair_allowed(user.user_id, client_tag, now_ms)?;
+                let cred_id = opaque_credential_id(user.opus_id, user.octave_id, user.user_id);
+                let (ke2, sealed_state) = self.with_resolved_opaque_setup(|setup| {
+                    let (ke2, state) = setup.start_login(
+                        ke1,
+                        &cred.opaque_record,
+                        &cred_id,
+                        cred.argon2_params,
+                    )?;
+                    let sealed_state = setup.seal_login_state(&challenge_id, &state)?;
+                    Ok((ke2, sealed_state))
+                })?;
+                (
+                    user.user_id,
+                    user.octave_id,
+                    user.session_generation,
+                    ke2,
+                    sealed_state,
+                )
+            } else {
+                // Unknown or disabled account: answer with a fake KE2 for an identity derived
+                // deterministically from the server-secret OPRF seed and the lookup hash (stable
+                // across repeated queries, unpredictable to clients), and treat that identity exactly
+                // like a real one: same limiter checks, same sealed challenge row (it can never pass
+                // `finish`), so neither lockout behaviour nor storage work reveals whether the
+                // account exists.
+                let mut octave_ids: Vec<OctaveId> = self
+                    .store
+                    .list_octaves(opus_id)?
+                    .iter()
+                    .map(|o| o.octave_id)
+                    .collect();
+                octave_ids.sort_unstable();
+                self.with_resolved_opaque_setup(|setup| {
+                    let mut seed_in = Vec::with_capacity(setup.oprf_seed_bytes().len() + 48);
+                    seed_in.extend_from_slice(setup.oprf_seed_bytes());
+                    seed_in.extend_from_slice(opus_id.as_bytes());
+                    seed_in.extend_from_slice(lookup_hash);
+                    let uid_digest = kdf_derive_key("cantus.clef.v1.opaque.fake-uid", &seed_in);
+                    let octave_digest =
+                        kdf_derive_key("cantus.clef.v1.opaque.fake-octave", &seed_in);
+                    let argon2_digest =
+                        kdf_derive_key("cantus.clef.v1.opaque.fake-argon2", &seed_in);
+                    zeroize_slice(&mut seed_in);
+                    let mut uid_bytes = [0u8; 16];
+                    uid_bytes.copy_from_slice(&uid_digest[..16]);
+                    let fake_uid = UserId::from_bytes(uid_bytes);
+                    // Spread fake accounts over the Opus's Octaves like real ones, instead of always
+                    // reporting the first Octave.
+                    let mut pick_bytes = [0u8; 8];
+                    pick_bytes.copy_from_slice(&octave_digest[..8]);
+                    let fake_octave_id =
+                        pick_fake_octave(&octave_ids, u64::from_be_bytes(pick_bytes));
+
+                    self.rate_limiter
+                        .check_user_or_pair_allowed(fake_uid, client_tag, now_ms)?;
+                    let fake_cred_id = opaque_credential_id(opus_id, fake_octave_id, fake_uid);
+                    // Report `Argon2id` parameters drawn from the ones stored on real credentials
+                    // (stable per lookup hash), so a change of the server default does not mark
+                    // every unknown account.
+                    let mut argon2_pick = [0u8; 8];
+                    argon2_pick.copy_from_slice(&argon2_digest[..8]);
+                    let fake_params = pick_fake_argon2_params(
+                        &argon2_census,
+                        u64::from_be_bytes(argon2_pick),
+                        self.argon2_params,
+                    );
+                    let (fake_ke2, fake_state) =
+                        setup.start_fake_login(ke1, &fake_cred_id, fake_params)?;
+                    let sealed_state = setup.seal_login_state(&challenge_id, &fake_state)?;
+                    Ok((fake_uid, fake_octave_id, 0, fake_ke2, sealed_state))
+                })?
+            };
 
         self.store.save_opaque_challenge(
             &StoredOpaqueChallenge {
@@ -1235,6 +1262,7 @@ impl<S: ClefStore> ClefService<S> {
                 opus_id,
                 octave_id,
                 sealed_state,
+                session_generation,
                 expires_at_ms,
             },
             client_tag.map(challenge_client_hash).as_ref(),
@@ -1305,7 +1333,7 @@ impl<S: ClefStore> ClefService<S> {
             .store
             .get_user(stored.user_id)?
             .ok_or(ClefError::AuthenticationFailed)?;
-        if user.disabled {
+        if user.disabled || user.session_generation != stored.session_generation {
             return Err(ClefError::AuthenticationFailed);
         }
         let cred = self
@@ -1413,7 +1441,7 @@ impl<S: ClefStore> ClefService<S> {
             enabled: false,
         };
         // Refused atomically by the store when a factor is already enabled.
-        self.store.enroll_totp_credential(&rec)?;
+        self.store.enroll_totp_credential(&rec, user.revision)?;
         Ok(secret)
     }
 
@@ -1434,7 +1462,7 @@ impl<S: ClefStore> ClefService<S> {
             secret.verify_code(code, unix_secs, rec.last_used_step, self.totp_config)?;
         rec.last_used_step = Some(matched_step);
         rec.enabled = true;
-        self.store.save_totp_credential(&rec)
+        self.store.save_totp_credential(&rec, user.revision)
     }
 
     /// Confirms and activates TOTP and immediately generates `backup_code_count` single-use
@@ -1460,9 +1488,7 @@ impl<S: ClefStore> ClefService<S> {
         user_id: UserId,
         count: usize,
     ) -> Result<Vec<SecretBytes>, ClefError> {
-        if self.store.get_user(user_id)?.is_none() {
-            return Err(ClefError::NotFound);
-        }
+        let user = self.store.get_user(user_id)?.ok_or(ClefError::NotFound)?;
         let n = count.clamp(1, 32);
         let mut printable = Vec::with_capacity(n);
         let mut hashes = Vec::with_capacity(n);
@@ -1471,7 +1497,8 @@ impl<S: ClefStore> ClefService<S> {
             hashes.push(self.totp_recovery_code_hash(user_id, &code)?);
             printable.push(code.to_printable_secret());
         }
-        self.store.replace_totp_recovery_codes(user_id, &hashes)?;
+        self.store
+            .replace_totp_recovery_codes(user_id, &hashes, user.revision)?;
         Ok(printable)
     }
 
@@ -1482,7 +1509,10 @@ impl<S: ClefStore> ClefService<S> {
 
     /// Disables TOTP MFA and deletes all associated single-use recovery code hashes for `user_id`.
     pub fn disable_totp(&self, user_id: UserId) -> Result<bool, ClefError> {
-        self.store.delete_totp_credential(user_id)
+        let Some(user) = self.store.get_user(user_id)? else {
+            return Ok(false);
+        };
+        self.store.delete_totp_credential(user_id, user.revision)
     }
 
     /// Lists all Passkey credentials registered to `user_id`.
@@ -1495,7 +1525,11 @@ impl<S: ClefStore> ClefService<S> {
 
     /// Removes a Passkey credential owned by `user_id`, returning `true` if deleted.
     pub fn remove_passkey(&self, user_id: UserId, credential_id: &[u8]) -> Result<bool, ClefError> {
-        self.store.delete_passkey(user_id, credential_id)
+        let Some(user) = self.store.get_user(user_id)? else {
+            return Ok(false);
+        };
+        self.store
+            .delete_passkey(user_id, credential_id, user.revision)
     }
 
     /// Changes a user's password after verifying `current_password` via `OPAQUE`, re-wrapping
@@ -1547,14 +1581,16 @@ impl<S: ClefStore> ClefService<S> {
                 .map_err(|_| ClefError::AuthenticationFailed)?;
         let umk = UserMasterKey::from_bytes(SecretBytes::from_vec(raw_umk))?;
 
-        let new_version = current_cred.credential_version.saturating_add(1);
+        let new_version =
+            advance(current_cred.credential_version).ok_or(ClefError::CounterExhausted)?;
         let updated = self.build_rotated_opaque_credential(
             &user,
             new_password.as_bytes(),
             &umk,
             new_version,
         )?;
-        self.store.update_password_credential(&updated)?;
+        self.store
+            .update_password_credential(&updated, user.revision)?;
         Ok(umk)
     }
 
@@ -1600,17 +1636,32 @@ impl<S: ClefStore> ClefService<S> {
     /// Administratively enables or disables a user account (disabled users cannot log in or pass
     /// [`Self::verify_session_token`]).
     pub fn set_user_disabled(&self, user_id: UserId, disabled: bool) -> Result<(), ClefError> {
-        let mut user = self.store.get_user(user_id)?.ok_or(ClefError::NotFound)?;
-        user.disabled = disabled;
-        self.store.update_user(&user)
+        self.update_current_user(user_id, |user| user.disabled = disabled)
+    }
+
+    /// Apply an absolute instruction to the current account. A concurrent change must not cancel
+    /// a disable or revocation, so a stale write is retried on the new state.
+    fn update_current_user(
+        &self,
+        user_id: UserId,
+        change: impl Fn(&mut UserRecord),
+    ) -> Result<(), ClefError> {
+        loop {
+            let mut user = self.store.get_user(user_id)?.ok_or(ClefError::NotFound)?;
+            change(&mut user);
+            match self.store.update_user(&user) {
+                Err(ClefError::StaleRevision) => {}
+                other => return other,
+            }
+        }
     }
 
     /// Immediately invalidates all session tokens issued prior to `now_ms` for `user_id`
     /// (stateless stolen-device / sign-out-everywhere revocation).
     pub fn revoke_user_sessions(&self, user_id: UserId, now_ms: u64) -> Result<(), ClefError> {
-        let mut user = self.store.get_user(user_id)?.ok_or(ClefError::NotFound)?;
-        user.min_token_issued_at_ms = user.min_token_issued_at_ms.max(now_ms);
-        self.store.update_user(&user)
+        self.update_current_user(user_id, |user| {
+            user.min_token_issued_at_ms = user.min_token_issued_at_ms.max(now_ms);
+        })
     }
 
     /// Verifies `token`'s `Ed25519` signature, expiration, account enabled status, and session
@@ -1620,6 +1671,12 @@ impl<S: ClefStore> ClefService<S> {
         token: &IdentityToken,
         now_ms: u64,
     ) -> Result<(), ClefError> {
+        self.session_user(token, now_ms).map(|_| ())
+    }
+
+    /// Verify `token` like [`Self::verify_session_token`] and return the account it was checked
+    /// against, so a following write can be conditional on that exact revision.
+    fn session_user(&self, token: &IdentityToken, now_ms: u64) -> Result<UserRecord, ClefError> {
         if let Some(ref aud) = self.token_audience {
             token.verify_audience(&self.authority_verifying_key(), aud, now_ms)?;
         } else {
@@ -1629,10 +1686,10 @@ impl<S: ClefStore> ClefService<S> {
             .store
             .get_user(token.claims.user_id)?
             .ok_or(ClefError::Unauthorized)?;
-        if user.disabled || token.claims.issued_at_ms < user.min_token_issued_at_ms {
+        if !user.accepts_session(&token.claims) {
             return Err(ClefError::Unauthorized);
         }
-        Ok(())
+        Ok(user)
     }
 
     fn totp_recovery_code_hash(
@@ -1657,13 +1714,22 @@ impl<S: ClefStore> ClefService<S> {
     /// [`ClefError::AlreadyExists`] so existing passkeys cannot be silently overwritten.
     /// Network callers must use [`Self::register_passkey_authenticated`].
     pub fn register_passkey(&self, passkey: &PasskeyCredentialRecord) -> Result<(), ClefError> {
+        let user = self
+            .store
+            .get_user(passkey.user_id)?
+            .ok_or(ClefError::NotFound)?;
+        self.save_passkey_at(passkey, user.revision)
+    }
+
+    fn save_passkey_at(
+        &self,
+        passkey: &PasskeyCredentialRecord,
+        revision: u64,
+    ) -> Result<(), ClefError> {
         if passkey.credential_id.is_empty() {
             return Err(ClefError::PasskeyInvalid);
         }
-        if self.store.get_user(passkey.user_id)?.is_none() {
-            return Err(ClefError::NotFound);
-        }
-        self.store.save_passkey(passkey)
+        self.store.save_passkey(passkey, revision)
     }
 
     /// Registers a Passkey credential strictly after verifying that `session_token` is
@@ -1676,11 +1742,11 @@ impl<S: ClefStore> ClefService<S> {
         passkey: &PasskeyCredentialRecord,
         now_ms: u64,
     ) -> Result<(), ClefError> {
-        self.verify_session_token(session_token, now_ms)?;
-        if session_token.claims.user_id != passkey.user_id {
+        let user = self.session_user(session_token, now_ms)?;
+        if user.user_id != passkey.user_id {
             return Err(ClefError::Unauthorized);
         }
-        self.register_passkey(passkey)
+        self.save_passkey_at(passkey, user.revision)
     }
 
     /// Issues a one-time [`LoginChallenge`] directly from a Passkey `credential_id` for
@@ -1715,13 +1781,16 @@ impl<S: ClefStore> ClefService<S> {
             Some(passkey) => self.store.get_user(passkey.user_id)?,
             None => None,
         };
-        let (user_id, opus_id, octave_id) = match user.filter(|u| !u.disabled) {
-            Some(u) => (u.user_id, u.opus_id, u.octave_id),
-            // Unknown credential id or disabled account: issue a challenge for an identity
-            // derived from the server secret and the credential id (stable across repeated
-            // queries). It is stored and limited like a real one and can never pass `finish`.
-            None => self.fake_passkey_identity(credential_id)?,
-        };
+        // Unknown credential id or disabled account: issue a challenge for an identity
+        // derived from the server secret and the credential id (stable across repeated
+        // queries). It is stored and limited like a real one and can never pass `finish`.
+        let (user_id, opus_id, octave_id, session_generation) =
+            if let Some(u) = user.filter(|u| !u.disabled) {
+                (u.user_id, u.opus_id, u.octave_id, u.session_generation)
+            } else {
+                let (user_id, opus_id, octave_id) = self.fake_passkey_identity(credential_id)?;
+                (user_id, opus_id, octave_id, 0)
+            };
         self.rate_limiter
             .check_user_or_pair_allowed(user_id, client_tag, now_ms)?;
         let challenge = LoginChallenge {
@@ -1732,6 +1801,7 @@ impl<S: ClefStore> ClefService<S> {
             pw_salt: [0u8; 16],
             argon2_params: self.argon2_params,
             server_nonce: random_array::<32>()?,
+            session_generation,
             expires_at_ms: now_ms.saturating_add(DEFAULT_CHALLENGE_TTL_MS),
         };
         self.store.save_challenge(
@@ -1856,7 +1926,7 @@ impl<S: ClefStore> ClefService<S> {
             .store
             .get_user(passkey.user_id)?
             .ok_or(ClefError::PasskeyInvalid)?;
-        if user.disabled {
+        if user.disabled || user.session_generation != challenge.session_generation {
             return Err(ClefError::PasskeyInvalid);
         }
 
@@ -1900,14 +1970,16 @@ impl<S: ClefStore> ClefService<S> {
             .ok_or(ClefError::NotFound)?;
 
         let umk = recovery_kit.unwrap_master_key(&user.recovery_wrapped_umk)?;
-        let new_version = current_cred.credential_version.saturating_add(1);
+        let new_version =
+            advance(current_cred.credential_version).ok_or(ClefError::CounterExhausted)?;
         let updated = self.build_rotated_opaque_credential(
             &user,
             new_password.as_bytes(),
             &umk,
             new_version,
         )?;
-        self.store.update_password_credential(&updated)?;
+        self.store
+            .update_password_credential(&updated, user.revision)?;
         Ok(umk)
     }
 
@@ -2205,7 +2277,7 @@ impl<S: ClefStore> ClefService<S> {
         Ok(census)
     }
 
-    fn with_resolved_opaque_setup<T>(
+    pub(super) fn with_resolved_opaque_setup<T>(
         &self,
         f: impl FnOnce(&OpaqueServerSetup) -> Result<T, ClefError>,
     ) -> Result<T, ClefError> {
@@ -2285,6 +2357,7 @@ impl<S: ClefStore> ClefService<S> {
             groups,
             issued_at_ms: now_ms,
             expires_at_ms: now_ms.saturating_add(self.token_ttl_ms),
+            session_generation: user.session_generation,
             audience: self.token_audience.clone(),
         };
         IdentityToken::sign(claims, &self.authority_keypair)

@@ -37,15 +37,19 @@ pub use cantus_fermata::{
 pub use cantus_tonic::{GroupId, OctaveId, OpusId, UserId};
 pub use domain::auth::{
     BlindRegistrationStartRequest, BlindRegistrationStartResponse, LoginChallenge, LoginProof,
-    OpaqueLoginChallenge, PasskeyAssertion, PasskeyCredentialRecord, PasswordCredentialRecord,
-    PendingPasswordLogin, StoredOpaqueChallenge, TotpCredentialRecord, build_passkey_transcript,
-    derive_passkey_prf_kek, opaque_credential_id, unwrap_umk_with_passkey_prf,
-    wrap_umk_with_passkey_prf,
+    MAX_PASSKEYS_PER_USER, OpaqueLoginChallenge, PasskeyAssertion, PasskeyCredentialRecord,
+    PasswordCredentialRecord, PendingPasswordLogin, StoredOpaqueChallenge, TotpCredentialRecord,
+    build_passkey_transcript, derive_passkey_prf_kek, opaque_credential_id,
+    unwrap_umk_with_passkey_prf, wrap_umk_with_passkey_prf,
 };
 pub use domain::entities::{
     AttributeValue, GroupRecord, OctaveRecord, OpusRecord, UserProfile, UserRecord, Username,
 };
 pub use domain::password::{PasswordPolicy, PasswordViolation};
+pub use domain::recovery::{
+    RecoveryAccount, RecoveryPurpose, RecoveryReceipt, RecoveryRecord, RecoveryTransition,
+    SecurityEvent,
+};
 pub use domain::roster::{
     RosterEventKind, SignedRosterEvent, VerifiedRosterState, WrappedEpochGrant,
     replay_and_verify_roster, replay_and_verify_roster_pinned, unwrap_epoch_key_grant,
@@ -63,6 +67,7 @@ pub use service::clef_service::{
     AuthenticatedSession, BlindRegistrationPayload, ClefService, CreateGroupRequest, CreatedGroup,
     OpaqueRegistrationClient, RegisterUserRequest, RegisteredUser, RotatedGroupEpoch,
 };
+pub use service::recovery::{PasswordReplacement, open_credential_master_key};
 
 /// Operating mode for the `Clef` identity provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

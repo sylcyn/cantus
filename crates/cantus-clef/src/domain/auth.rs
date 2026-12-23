@@ -18,6 +18,10 @@ use cantus_tonic::{OctaveId, OpusId, RecordId, SecretBytes, UserId};
 
 use crate::error::ClefError;
 
+/// Most passkeys one account may hold. Each new one makes a recovery in progress stale, so without
+/// a limit someone who knows the password could keep the owner from ever finishing one.
+pub const MAX_PASSKEYS_PER_USER: usize = 32;
+
 const OPAQUE_VAULT_KEK_CTX: &str = "cantus.clef.v1.opaque.vault-kek";
 const OPAQUE_VAULT_KEK_ID_CTX: &str = "cantus.clef.v1.opaque.vault-kek-id";
 const PASSKEY_CHALLENGE_DOMAIN: &[u8] = b"cantus.clef.v1.passkey-assertion";
@@ -148,6 +152,8 @@ pub struct StoredOpaqueChallenge {
     pub octave_id: OctaveId,
     /// `XChaCha20-Poly1305`-sealed `OpaqueServerLoginState` bytes bound to `challenge_id`.
     pub sealed_state: Vec<u8>,
+    /// Account session generation when the challenge was issued. Kept on the server.
+    pub session_generation: u64,
     /// Challenge expiration timestamp in Unix milliseconds.
     pub expires_at_ms: u64,
 }
@@ -260,6 +266,8 @@ pub struct LoginChallenge {
     pub argon2_params: Argon2Params,
     /// Fresh 32-byte server challenge nonce.
     pub server_nonce: [u8; 32],
+    /// Account session generation when the challenge was issued. Not sent to clients.
+    pub session_generation: u64,
     /// Challenge expiration timestamp in Unix milliseconds.
     pub expires_at_ms: u64,
 }

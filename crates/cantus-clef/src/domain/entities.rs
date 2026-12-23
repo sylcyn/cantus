@@ -6,6 +6,7 @@ use cantus_fermata::{HybridPublicKey, VerifyingKey, kdf_derive_key};
 use cantus_tonic::codec::{WireDecoder, WireEncoder};
 use cantus_tonic::{GroupId, OctaveId, OpusId, UserId};
 
+use crate::domain::token::IdentityClaims;
 use crate::error::ClefError;
 
 const USERNAME_LOOKUP_CTX: &str = "cantus.clef.v1.username-lookup";
@@ -235,8 +236,23 @@ pub struct UserRecord {
     /// Minimum `issued_at_ms` required for session tokens to remain valid (supports instant
     /// stateless device/session revocation without persisting server-side session tables).
     pub min_token_issued_at_ms: u64,
+    /// Advances with every account or sign-in method change. Stores refuse a write based on an
+    /// older one.
+    pub revision: u64,
+    /// Sessions, login challenges and tokens from an earlier generation have no online authority.
+    pub session_generation: u64,
     /// Creation timestamp in Unix milliseconds.
     pub created_at_ms: u64,
+}
+
+impl UserRecord {
+    /// Whether an unexpired token with these claims still has online authority.
+    #[must_use]
+    pub const fn accepts_session(&self, claims: &IdentityClaims) -> bool {
+        !self.disabled
+            && claims.issued_at_ms >= self.min_token_issued_at_ms
+            && claims.session_generation == self.session_generation
+    }
 }
 
 #[cfg(test)]

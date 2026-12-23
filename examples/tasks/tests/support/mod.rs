@@ -71,10 +71,11 @@ impl Workspace {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
-        write!(
-            child.stdin.take().ok_or("no stdin")?,
-            "{password}\n{commands}"
-        )?;
+        child
+            .stdin
+            .take()
+            .ok_or("no stdin")?
+            .write_all(format!("{password}\n{commands}").as_bytes())?;
         let result = child.wait_with_output()?;
         let out = String::from_utf8(result.stdout)?;
         let err = String::from_utf8(result.stderr)?;

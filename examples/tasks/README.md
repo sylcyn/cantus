@@ -53,7 +53,7 @@ printf '\n'
 unset password
 ~~~
 
-The kit works for local workspaces only. A workspace connected to Echo has no kit.
+This kit works for local workspaces only. An Echo account has its own [recovery file](#recover-an-echo-account).
 
 ## Watch and status
 
@@ -71,7 +71,7 @@ Each device has its own directory and signs in for itself. Nothing is copied bet
 cargo run --locked -p cantus-echo -- serve --db echo.sqlite --keys echo.keys --key-passphrase-env CANTUS_KEY_PASSPHRASE
 ~~~
 
-Register once with an invite, then sign in from every other device. The CLI reads the password on the first line and any second secret on the next. The user defaults to `local`. Change it with `--user NAME` after `--workspace`.
+Register once with an invite and save the recovery file outside the workspace, then sign in from every other device. The CLI reads the password on the first line and any second secret on the next. The user defaults to `local`. Change it with `--user NAME` after `--workspace`.
 
 ~~~bash
 pin=PASTE_THE_CLIENT_PIN
@@ -85,7 +85,9 @@ on() {
   cargo run --quiet --locked -p cantus-tasks -- --workspace "$dir" "$@"
 }
 invite=$(cargo run --quiet --locked -p cantus-echo -- mint-invite --db echo.sqlite)
-printf '%s\n' "$password" "$invite" | on "$laptop" connect 127.0.0.1:7443 "$pin" --register
+kit_dir=$(mktemp -d)
+printf '%s\n' "$password" "$invite" |
+  on "$laptop" connect 127.0.0.1:7443 "$pin" --register --kit-out "$kit_dir/echo-1"
 printf '%s\n' "$password" | on "$phone" connect 127.0.0.1:7443 "$pin"
 printf '%s\n' "$password" | on "$laptop" add "Review notes"
 printf '%s\n' "$password" | on "$laptop" sync 127.0.0.1:7443 "$pin"
@@ -97,6 +99,26 @@ Only `connect` and `sync` use the network. Everything else works offline until t
 
 Records are sealed under a key personal to the account. Give each account its own Octave. Two accounts in one Octave cannot read each other's records and fill each other's quarantine. A different server key is always refused. Check why it changed before moving to a new server as described below.
 
+## Recover an Echo account
+
+`connect --register` saves a private recovery file. With it, a new device can set a new password when the old password or every other device is lost. Pipe the new password first and the path of the current file second. The new file is saved and checked before anything changes.
+
+~~~bash
+tablet=$(mktemp -d)
+read -rs -p 'New test password: ' new_password
+printf '\n'
+printf '%s\n' "$new_password" "$kit_dir/echo-1" |
+  on "$tablet" recover-echo 127.0.0.1:7443 "$pin" --kit-out "$kit_dir/echo-2"
+printf '%s\n' "$new_password" | on "$tablet" connect 127.0.0.1:7443 "$pin"
+printf '%s\n' "$new_password" | on "$tablet" sync 127.0.0.1:7443 "$pin"
+~~~
+
+- **Guard the whole file.** Anyone holding it can take over the account. Keep it in a password manager or on offline media, away from the devices. An old file stops working on the relay, but with an old copy of the relay database it can still open old data.
+- **What changes.** The old password, passkeys, the used file and every online session stop working. Other devices need the new password at their next sync. Their cached offline access ends at its original expiry. `connect` and `sync` mention a recovery for 30 days.
+- **What stays lost.** Edits that a lost device never synced are gone.
+- **Exit code 5 means the outcome is unknown.** Keep both files and pipe the path of the new one to `reconcile-echo ADDR PIN`. It says whether the change completed, and cancels it if not.
+- **If the command fails after the account was created,** the message says so. Run `connect` without `--register`.
+
 ## Backup and restore
 
 `backup FILE` writes an encrypted archive under a separate passphrase of at least 12 bytes. The record count includes deletion markers so it can exceed the number of visible tasks. The archive preserves those markers without restoring the deleted task contents. Accounts, passwords and relay access stay behind. No command replaces an existing file.
@@ -105,7 +127,7 @@ Records are sealed under a key personal to the account. Give each account its ow
 - `restore-backup FILE --kit-out PATH` creates a new local workspace in an existing empty directory. It verifies every record before the workspace appears. The password on the first line becomes the new local password, and it saves a new recovery kit.
 - `import-backup FILE` merges an archive into the current workspace. Newer edits and permanent deletions win. Importing twice changes nothing.
 
-A local or restored workspace cannot connect in place. To move it to an account, run `connect` in a new directory, then `import-backup` and `sync`. Use the same steps after losing a device or replacing the server. The original workspace stays as it was.
+A local or restored workspace cannot connect in place. To move it to an account, run `connect` in a new directory, then `import-backup` and `sync`. Use the same steps after replacing the server. The original workspace stays as it was.
 
 ~~~bash
 read -rs -p 'Archive passphrase: ' archive_passphrase

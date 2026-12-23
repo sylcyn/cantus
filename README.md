@@ -2,7 +2,7 @@
 
 Rust libraries for local-first applications with shared identity, encrypted records, offline collaboration and optional self-hosted sync.
 
-**[0.1.0 in development](CHANGELOG.md) · Fresh installs only · C ABI 2**
+**[0.1.0 in development](CHANGELOG.md) · Fresh installs only · C ABI 3**
 Start each independent run with a fresh database and keys. Use matching commits across devices. See the [installation and compatibility notes](docs/architecture.md#7-starting-a-fresh-workspace). Contributions are currently closed.
 
 > [!WARNING]
@@ -19,7 +19,7 @@ cargo run --locked -p cantus --example local_workspace
 cargo run --locked -p cantus --features sqlite --example local_workspace -- path/to/new.db
 ```
 
-Use a new path on a local filesystem that supports hard links for each independent run. A local workspace is one encrypted store and the account that owns it. Creating one returns that account's recovery kit. Save it, since a forgotten password cannot be reset without it. Reopen the same store to test persistence within a run.
+Use a new path on a local filesystem that supports hard links for each independent run. A local workspace is one encrypted store and the account that owns it. Creating one returns that account's recovery kit. Save it, since a forgotten password cannot be reset without it. Accounts on an Echo relay use a separate private [recovery file](examples/tasks/README.md#recover-an-echo-account). Reopen the same store to test persistence within a run.
 
 Use Rust 1.100.1 or newer. The first example merges concurrent edits from two simulated devices in memory. The second demonstrates typed records and queries. Neither requires a running server.
 

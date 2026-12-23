@@ -25,7 +25,7 @@ extern "C" {
 #endif
 
 /* Check cantus_abi_version() before using any other entry point. */
-#define CANTUS_ABI_VERSION 2
+#define CANTUS_ABI_VERSION 3
 
 typedef enum CantusStatus {
     CANTUS_OK = 0,
@@ -34,6 +34,7 @@ typedef enum CantusStatus {
     CANTUS_CRYPTO_ERROR = 3,
     CANTUS_DECRYPTION_FAILED = 4,
     CANTUS_NOT_FOUND = 5,
+    CANTUS_OUTCOME_UNKNOWN = 6,
     CANTUS_INTERNAL_PANIC = 99
 } CantusStatus;
 
@@ -365,7 +366,11 @@ int32_t cantus_echo_issue_registration_invite(
     uint64_t ttl_ms,
     uint8_t *out_invite_32
 );
-/* Presents no invite: succeeds only where the relay admits the registration without one. */
+/* Presents no invite: succeeds only where the relay admits the registration without one.
+ * kit_path_ptr is the UTF-8 path of a new file. The private recovery file is saved there and read
+ * back before the account is created. An existing file is refused. Anyone holding the file can
+ * take over the account. After CANTUS_OUTCOME_UNKNOWN keep the file and try to log in. If that
+ * works, the account exists and the file belongs to it. */
 int32_t cantus_echo_client_register_user(
     uint64_t client_handle,
     const uint8_t *opus_id_16,
@@ -374,10 +379,11 @@ int32_t cantus_echo_client_register_user(
     size_t username_len,
     const uint8_t *password_ptr,
     size_t password_len,
+    const uint8_t *kit_path_ptr,
+    size_t kit_path_len,
     uint64_t now_ms,
     uint8_t *out_user_id_16,
-    uint64_t *out_master_handle,
-    CantusBuffer *out_recovery_kit_utf8
+    uint64_t *out_master_handle
 );
 /* Same, presenting the single-use invite at invite_32_nullable (NULL presents none). An invite is
  * required by an invite-only relay and is the only way to join an existing Octave. */
@@ -390,10 +396,11 @@ int32_t cantus_echo_client_register_user_with_invite(
     const uint8_t *password_ptr,
     size_t password_len,
     const uint8_t *invite_32_nullable,
+    const uint8_t *kit_path_ptr,
+    size_t kit_path_len,
     uint64_t now_ms,
     uint8_t *out_user_id_16,
-    uint64_t *out_master_handle,
-    CantusBuffer *out_recovery_kit_utf8
+    uint64_t *out_master_handle
 );
 int32_t cantus_echo_client_login_password(
     uint64_t client_handle,

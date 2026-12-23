@@ -17,6 +17,19 @@ pub enum Error {
     RelayIdentity,
     /// Relay request rejected or incompatible. Check configuration before retrying.
     Relay,
+    /// The private recovery file could not be saved, read or verified. No account changed.
+    KitStorage,
+    /// The recovery file belongs to a different username. Nothing changed.
+    AccountMismatch,
+    /// The relay refused the recovery file or the request. Nothing changed.
+    RecoveryRefused,
+    /// The account change may have completed. Keep every recovery file and reconcile.
+    OutcomeUnknown,
+    /// The account was created, but the first sign-in failed. Sign in again.
+    NeedsLogin(Box<Self>),
+    /// The account was created and signed in, but this device could not be set up.
+    /// Fix the local problem, then sign in again.
+    NeedsBinding(Box<Self>),
     /// Encrypted archive exceeds the facade byte limit.
     ArchiveTooLarge,
     /// Archive or protection rejected.
@@ -56,7 +69,7 @@ pub enum Error {
     UnsupportedLayout,
     /// The selected storage adapter was not compiled.
     UnsupportedFeature,
-    /// Recovery kit text is incomplete or mistyped.
+    /// Recovery kit text or file is damaged, incomplete or mistyped.
     InvalidRecoveryKit,
     /// Invalid local login, recovery kit or failed unlock.
     AuthenticationFailed,
@@ -86,6 +99,16 @@ impl fmt::Display for Error {
             Self::RelayUnavailable => "Echo transport unavailable",
             Self::RelayIdentity => "Echo identity verification failed",
             Self::Relay => "Echo request rejected",
+            Self::KitStorage => "recovery file could not be saved, read or verified",
+            Self::AccountMismatch => "recovery file belongs to another username",
+            Self::RecoveryRefused => "recovery refused, nothing changed",
+            Self::OutcomeUnknown => {
+                "outcome unknown, keep every recovery file and reconcile before retrying"
+            }
+            Self::NeedsLogin(error) => return write!(f, "account created, sign in again: {error}"),
+            Self::NeedsBinding(error) => {
+                return write!(f, "account created, but this device is not set up: {error}");
+            }
             Self::ArchiveTooLarge => "archive exceeds the supported size",
             Self::Recovery => "archive verification failed",
             Self::Schema(error) => return error.fmt(f),
@@ -125,6 +148,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Schema(e) => Some(e),
+            Self::NeedsLogin(e) | Self::NeedsBinding(e) => Some(e),
             Self::Identity(e) => Some(e),
             Self::Data(e) => Some(e),
             Self::Protection(e) => Some(e),

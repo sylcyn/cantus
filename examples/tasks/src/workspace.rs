@@ -1,13 +1,23 @@
 use crate::{
     cli::{self, Failure, Request},
     commands::{self, Command},
+    echo::reserve,
     task::Task,
 };
-use cantus::{Cantus, Config, Error, Protection, RecoveryKitFile, Session};
+use cantus::{Cantus, Config, Protection, RecoveryKitFile, Session};
+use std::path::Path;
 
-pub(crate) fn execute(config: Config, user: &str, request: Request) -> Result<(), Failure> {
+pub(crate) fn execute(
+    config: Config,
+    directory: &Path,
+    user: &str,
+    request: Request,
+) -> Result<(), Failure> {
     if let Request::WithPasskey(label, command) = request {
         return crate::passkeys::run(&config, &label, command);
+    }
+    if let Request::ReconcileEcho(target) = request {
+        return crate::echo::reconcile(config, target);
     }
     let login = cli::credentials(user)?;
     match request {
@@ -50,34 +60,14 @@ pub(crate) fn execute(config: Config, user: &str, request: Request) -> Result<()
             file.save(&kit).map_err(|_| Failure::KitWrite)?;
             println!("Restored {count} records.");
         }
-        Request::Connect(target, register) => {
-            let mut replica = config.replica()?;
-            let session = if register {
-                replica.enroll(target, login, cli::hex(&cli::secret()?)?)?
-            } else {
-                replica.login_remote(target, login)?
-            };
-            session.lock();
-            println!("Connected.");
+        Request::Enroll(target, out) => {
+            crate::echo::enroll(config, target, login, reserve(directory, &out)?)?;
         }
-        Request::Sync(target) => {
-            if !config.is_replica()? {
-                return Err(Error::UnsupportedOperation.into());
-            }
-            let mut replica = config.replica()?;
-            let mut session = replica.login_remote(target, login)?;
-            let summary = session.sync()?;
-            println!(
-                "pushed={} applied={} skipped={} rejected={} quarantined={} retry_failures={} more_pending={}",
-                summary.pushed_ops,
-                summary.applied_remote_ops,
-                summary.skipped_push_ops,
-                summary.rejected_ops,
-                summary.quarantined_ops,
-                summary.failed_quarantine_retries,
-                summary.more_pending
-            );
+        Request::RecoverEcho(target, out) => {
+            crate::echo::recover(config, target, login, reserve(directory, &out)?)?;
         }
+        Request::Connect(target) => crate::echo::connect(config, target, login)?,
+        Request::Sync(target) => crate::echo::sync(config, target, login)?,
         other => {
             if config.is_replica()? {
                 let mut replica = config.replica()?;

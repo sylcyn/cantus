@@ -13,6 +13,7 @@ cantus = { workspace = true, features = ["sqlite", "echo", "windows-passkeys"] }
 [dev-dependencies]
 p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 sha2 = "0.11"
+cantus-cadence.workspace = true
 cantus-echo.workspace = true
 cantus = { workspace = true, features = ["governance"] }
 cantus-fermata.workspace = true

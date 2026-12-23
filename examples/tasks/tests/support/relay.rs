@@ -49,17 +49,30 @@ pub fn hex(bytes: &[u8]) -> String {
     })
 }
 pub fn setup(server: &EchoServer, a: &Workspace, b: &Workspace) -> Result<String> {
+    let kit = directory()?;
+    let pin = enrol(server, a, &kit.0.join("recovery"))?;
+    b.run(&["connect", &server.local_addr().to_string(), &pin], 0)?;
+    Ok(pin)
+}
+/// Create the account from one device and save its recovery file at `kit`.
+pub fn enrol(server: &EchoServer, a: &Workspace, kit: &Path) -> Result<String> {
     server.clef().bootstrap_default_workspace(now()?)?;
     let invite = server.issue_registration_invite(OpusId::DEFAULT, OctaveId::DEFAULT, 120_000)?;
     let addr = server.local_addr().to_string();
     let pin = hex(server.node_verifying_key().as_bytes());
     let output = a.script(
-        &["connect", &addr, &pin, "--register"],
+        &[
+            "connect",
+            &addr,
+            &pin,
+            "--register",
+            "--kit-out",
+            kit.to_str().ok_or("path")?,
+        ],
         0,
         &format!("{}\n", hex(&invite)),
     )?;
     assert!(!output.contains(&hex(&invite)));
-    b.run(&["connect", &addr, &pin], 0)?;
     Ok(pin)
 }
 pub fn sync(client: &Workspace, addr: &str, pin: &str) -> Result<()> {

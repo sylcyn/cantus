@@ -10,8 +10,7 @@ use cantus_tonic::{GroupId, OctaveId, OpusId, UserId};
 use crate::error::ClefError;
 
 const TOKEN_MAGIC: &[u8; 4] = b"CLFT";
-const TOKEN_VERSION_V1: u8 = 1;
-const TOKEN_VERSION_V2: u8 = 2;
+const TOKEN_VERSION: u8 = 3;
 
 /// Maximum permitted future clock skew on `IdentityClaims::issued_at_ms` (5 minutes).
 pub const MAX_TOKEN_CLOCK_SKEW_MS: u64 = 5 * 60 * 1_000;
@@ -37,6 +36,8 @@ pub struct IdentityClaims {
     pub issued_at_ms: u64,
     /// Token expiration timestamp in Unix milliseconds.
     pub expires_at_ms: u64,
+    /// Account session generation this sign-in belongs to. The issuer refuses older ones.
+    pub session_generation: u64,
     /// Optional target service/app audience (e.g., `Some("cantus-echo")` or `Some("app:todo")`)
     /// bound into the `Ed25519` signature to prevent cross-service token replay.
     pub audience: Option<String>,
@@ -52,12 +53,7 @@ impl IdentityClaims {
         let group_count = u32::try_from(self.groups.len()).map_err(|_| ClefError::TokenInvalid)?;
         let mut enc = WireEncoder::with_capacity(144 + self.groups.len() * 17);
         enc.write_bytes(TOKEN_MAGIC)?;
-        let version = if self.audience.is_some() {
-            TOKEN_VERSION_V2
-        } else {
-            TOKEN_VERSION_V1
-        };
-        enc.write_u8(version);
+        enc.write_u8(TOKEN_VERSION);
         enc.write_bytes(&self.token_id)?;
         enc.write_id16(self.user_id.as_bytes());
         enc.write_id16(self.opus_id.as_bytes());
@@ -68,6 +64,8 @@ impl IdentityClaims {
         }
         enc.write_u64(self.issued_at_ms);
         enc.write_u64(self.expires_at_ms);
+        enc.write_u64(self.session_generation);
+        enc.write_bool(self.audience.is_some());
         if let Some(ref aud) = self.audience {
             enc.write_str(aud)?;
         }
@@ -79,8 +77,7 @@ impl IdentityClaims {
         if dec.read_bytes()? != TOKEN_MAGIC {
             return Err(ClefError::TokenInvalid);
         }
-        let ver = dec.read_u8()?;
-        if ver != TOKEN_VERSION_V1 && ver != TOKEN_VERSION_V2 {
+        if dec.read_u8()? != TOKEN_VERSION {
             return Err(ClefError::TokenInvalid);
         }
         let token_id: [u8; 16] = dec
@@ -101,7 +98,8 @@ impl IdentityClaims {
         dec.exit_array();
         let issued_at_ms = dec.read_u64()?;
         let expires_at_ms = dec.read_u64()?;
-        let audience = if ver == TOKEN_VERSION_V2 {
+        let session_generation = dec.read_u64()?;
+        let audience = if dec.read_bool()? {
             Some(dec.read_str()?.to_owned())
         } else {
             None
@@ -116,6 +114,7 @@ impl IdentityClaims {
             groups,
             issued_at_ms,
             expires_at_ms,
+            session_generation,
             audience,
         })
     }
@@ -275,6 +274,7 @@ mod tests {
             groups: vec![admins],
             issued_at_ms: 1_000,
             expires_at_ms: 5_000,
+            session_generation: 7,
             audience: Some("cantus-echo".to_owned()),
         };
 
@@ -315,6 +315,7 @@ mod tests {
                 groups: vec![admins],
                 issued_at_ms: 10_000_000,
                 expires_at_ms: 20_000_000,
+                session_generation: 0,
                 audience: None,
             },
             &authority,

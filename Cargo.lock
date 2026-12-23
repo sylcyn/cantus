@@ -190,6 +190,7 @@ name = "cantus-tasks"
 version = "0.1.0"
 dependencies = [
  "cantus",
+ "cantus-cadence",
  "cantus-echo",
  "cantus-fermata",
  "cantus-score",

@@ -5,7 +5,8 @@
 //! A **workspace** is one app's encrypted store on one device. A local workspace also holds the
 //! one user account that owns it, so [`Config::create`] makes both. The [`RecoveryKit`] belongs
 //! to that account. With `echo` the account lives on the relay and each device has its own
-//! workspace. Those accounts have no kit yet.
+//! workspace. Its recovery file is a separate [`EchoRecoveryKit`], saved by [`Replica::enroll`]
+//! and used by [`Replica::recover_with_kit`].
 //!
 //! - `passkeys` verifies local credentials. `windows-passkeys` adds the native prompt.
 //! - `sqlite` persists a workspace and adds encrypted record archives.
@@ -37,10 +38,14 @@ mod remote;
 pub use cantus_cadence::SyncSummary;
 #[cfg(feature = "ipc")]
 pub use cantus_clef::{IpcTokenScope, LocalIpcDescriptor};
+#[cfg(feature = "echo")]
+pub use cantus_clef::{RecoveryPurpose, RecoveryReceipt, SecurityEvent};
+#[cfg(feature = "echo")]
+pub use cantus_echo::{EchoKitFile, EchoRecoveryKit, KitStore, RecoveryStatus};
 #[cfg(any(feature = "ipc", feature = "echo"))]
 pub use cantus_fermata::VerifyingKey;
 #[cfg(feature = "echo")]
-pub use remote::EchoTarget;
+pub use remote::{EchoTarget, Enrolled};
 #[cfg(feature = "sqlite")]
 pub use session::recovery::{MAX_ARCHIVE_BYTES, Protection};
 #[cfg(feature = "sqlite")]

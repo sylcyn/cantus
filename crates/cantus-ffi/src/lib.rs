@@ -1,4 +1,4 @@
-//! `cantus-ffi` — C ABI 2 for native hosts and an experimental WebAssembly subset.
+//! `cantus-ffi` — C ABI 3 for native hosts and an experimental WebAssembly subset.
 //!
 //! Long-lived keys stay inside Rust zeroizing memory behind opaque numeric handles. Values the
 //! caller asks for (decrypted plaintext, recovery kits, IPC controller descriptors) are copied out
@@ -19,7 +19,7 @@ pub use c_api::{CantusBuffer, CantusStatus};
 
 /// Returns the ABI protocol version exposed by the compiled native library.
 pub const fn abi_version() -> u32 {
-    2
+    3
 }
 
 /// Returns the compile-time `SemVer`, four-part build number, and git commit metadata.

@@ -7,14 +7,19 @@ use std::sync::{Arc, Mutex};
 
 use cantus_fermata::{Argon2Params, HybridPublicKey, OpaqueRegistrationRecord, VerifyingKey};
 use cantus_tonic::{GroupId, MigrationReport, MigrationSpec, OctaveId, OpusId, UserId};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::adapters::migrations::{MIGRATION_COMPONENT, MIGRATIONS};
 use crate::domain::auth::{
-    LoginChallenge, PasskeyCredentialRecord, PasswordCredentialRecord, StoredOpaqueChallenge,
-    TotpCredentialRecord,
+    LoginChallenge, MAX_PASSKEYS_PER_USER, PasskeyCredentialRecord, PasswordCredentialRecord,
+    StoredOpaqueChallenge, TotpCredentialRecord,
 };
 use crate::domain::entities::{GroupRecord, OctaveRecord, OpusRecord, UserRecord};
+use crate::domain::recovery::{
+    MAX_RECEIPTS_PER_USER, RECEIPT_RETENTION_MS, RecoveryAccount, RecoveryPurpose, RecoveryReceipt,
+    RecoveryRecord, RecoveryTransition, SecurityEvent,
+};
+use crate::domain::recovery_policy::advance;
 use crate::domain::roster::SignedRosterEvent;
 use crate::error::ClefError;
 use crate::ports::store::{
@@ -147,6 +152,7 @@ impl SqliteClefStore {
         new_octave: Option<&OctaveRecord>,
         user: &UserRecord,
         cred: &PasswordCredentialRecord,
+        recovery: Option<(&RecoveryRecord, &RecoveryReceipt)>,
         also: F,
     ) -> Result<(), ClefError>
     where
@@ -161,6 +167,9 @@ impl SqliteClefStore {
             insert_octave(&tx, octave)?;
         }
         insert_user_with_password(&tx, user, cred)?;
+        if let Some((record, receipt)) = recovery {
+            put_recovery(&tx, record, receipt)?;
+        }
         also(&tx)?;
         tx.commit().map_err(map_sql_err)
     }
@@ -381,8 +390,9 @@ fn insert_user_with_password(
         "INSERT INTO clef_users (
             user_id, opus_id, octave_id, username_lookup_hash,
             enc_x25519_pk, enc_mlkem_ek, signing_verifying_key,
-            encrypted_profile, recovery_wrapped_umk, disabled, min_token_issued_at_ms, created_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            encrypted_profile, recovery_wrapped_umk, disabled, min_token_issued_at_ms, created_at_ms,
+            revision, session_generation
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             user.user_id.as_bytes().as_slice(),
             user.opus_id.as_bytes().as_slice(),
@@ -396,6 +406,8 @@ fn insert_user_with_password(
             i64::from(user.disabled),
             u64_to_i64(user.min_token_issued_at_ms),
             u64_to_i64(user.created_at_ms),
+            u64_to_i64(user.revision),
+            u64_to_i64(user.session_generation),
         ],
     )
     .map_err(map_sql_err)?;
@@ -418,6 +430,203 @@ fn insert_user_with_password(
     )
     .map_err(map_sql_err)?;
     Ok(())
+}
+
+/// Advance an account's revision if `expected` is still current.
+///
+/// It writes first. A transaction that reads first fails at once, instead of waiting, when another
+/// process commits in between.
+fn advance_revision(conn: &Connection, user_id: UserId, expected: u64) -> Result<(), ClefError> {
+    if let Some(next) = advance(expected) {
+        let changed = conn
+            .execute(
+                "UPDATE clef_users SET revision = ?2 WHERE user_id = ?1 AND revision = ?3",
+                params![
+                    user_id.as_bytes().as_slice(),
+                    u64_to_i64(next),
+                    u64_to_i64(expected)
+                ],
+            )
+            .map_err(map_sql_err)?;
+        if changed == 1 {
+            return Ok(());
+        }
+    }
+    let current: i64 = conn
+        .query_row(
+            "SELECT revision FROM clef_users WHERE user_id = ?1",
+            params![user_id.as_bytes().as_slice()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_sql_err)?
+        .ok_or(ClefError::NotFound)?;
+    if i64_to_u64(current) != expected {
+        return Err(ClefError::StaleRevision);
+    }
+    Err(ClefError::CounterExhausted)
+}
+
+fn update_password(conn: &Connection, cred: &PasswordCredentialRecord) -> Result<(), ClefError> {
+    let changed = conn
+        .execute(
+            "UPDATE clef_password_credentials SET
+                argon2_memory_kib = ?2,
+                argon2_iterations = ?3,
+                argon2_lanes = ?4,
+                opaque_record = ?5,
+                encrypted_umk = ?6,
+                credential_version = ?7
+             WHERE user_id = ?1",
+            params![
+                cred.user_id.as_bytes().as_slice(),
+                i64::from(cred.argon2_params.memory_kib),
+                i64::from(cred.argon2_params.iterations),
+                i64::from(cred.argon2_params.lanes),
+                cred.opaque_record.to_bytes().as_slice(),
+                cred.encrypted_umk.as_slice(),
+                u64_to_i64(cred.credential_version),
+            ],
+        )
+        .map_err(map_sql_err)?;
+    if changed == 0 {
+        return Err(ClefError::NotFound);
+    }
+    Ok(())
+}
+
+/// Install a recovery key with its receipt and event. A reused locator or operation fails.
+fn put_recovery(
+    conn: &Connection,
+    record: &RecoveryRecord,
+    receipt: &RecoveryReceipt,
+) -> Result<(), ClefError> {
+    let user = record.user_id.as_bytes().as_slice();
+    let now = receipt.committed_at_ms;
+    conn.execute(
+        "INSERT INTO clef_recovery (
+            user_id, locator, generation, verifying_key, envelope, operation_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(user_id) DO UPDATE SET
+           locator = excluded.locator,
+           generation = excluded.generation,
+           verifying_key = excluded.verifying_key,
+           envelope = excluded.envelope,
+           operation_id = excluded.operation_id",
+        params![
+            user,
+            record.locator.as_slice(),
+            u64_to_i64(record.generation),
+            record.verifying_key.as_bytes().as_slice(),
+            record.envelope.as_slice(),
+            record.operation_id.as_slice(),
+        ],
+    )
+    .map_err(map_sql_err)?;
+    conn.execute(
+        "INSERT INTO clef_recovery_receipts (
+            operation_id, purpose, user_id, fingerprint, verifying_key, generation, committed_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            receipt.operation_id.as_slice(),
+            i64::from(receipt.purpose.to_u8()),
+            user,
+            receipt.fingerprint.as_slice(),
+            receipt.verifying_key.as_bytes().as_slice(),
+            u64_to_i64(receipt.generation),
+            u64_to_i64(now),
+        ],
+    )
+    .map_err(map_sql_err)?;
+    let keep = i64::try_from(MAX_RECEIPTS_PER_USER).unwrap_or(i64::MAX);
+    // The receipt just written belongs to the active key, so it always stays.
+    conn.execute(
+        "DELETE FROM clef_recovery_receipts
+         WHERE user_id = ?1 AND operation_id <> ?2 AND (
+             committed_at_ms <= ?3 OR operation_id NOT IN (
+                 SELECT operation_id FROM clef_recovery_receipts
+                 WHERE user_id = ?1 AND operation_id <> ?2
+                 ORDER BY committed_at_ms DESC, generation DESC LIMIT ?4
+             )
+         )",
+        params![
+            user,
+            receipt.operation_id.as_slice(),
+            now.checked_sub(RECEIPT_RETENTION_MS).map_or(-1, u64_to_i64),
+            keep - 1,
+        ],
+    )
+    .map_err(map_sql_err)?;
+    conn.execute(
+        "INSERT INTO clef_security_events (user_id, generation, purpose, at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            user,
+            u64_to_i64(receipt.generation),
+            i64::from(receipt.purpose.to_u8()),
+            u64_to_i64(now),
+        ],
+    )
+    .map_err(map_sql_err)?;
+    conn.execute(
+        "DELETE FROM clef_security_events WHERE user_id = ?1 AND generation NOT IN (
+             SELECT generation FROM clef_security_events
+             WHERE user_id = ?1 ORDER BY generation DESC LIMIT ?2
+         )",
+        params![user, keep],
+    )
+    .map_err(map_sql_err)?;
+    Ok(())
+}
+
+/// Load the account that owns the recovery key whose `column` (a fixed name) equals `value`.
+fn load_recovery_account(
+    conn: &Connection,
+    column: &'static str,
+    value: &[u8],
+) -> Result<Option<RecoveryAccount>, ClefError> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT u.user_id, u.opus_id, u.octave_id, u.username_lookup_hash,
+                    u.enc_x25519_pk, u.enc_mlkem_ek, u.signing_verifying_key,
+                    u.encrypted_profile, u.recovery_wrapped_umk, u.disabled,
+                    u.min_token_issued_at_ms, u.created_at_ms, u.revision, u.session_generation,
+                    r.locator, r.generation, r.verifying_key, r.envelope, r.operation_id,
+                    p.credential_version,
+                    EXISTS(SELECT 1 FROM clef_totp_credentials t
+                           WHERE t.user_id = u.user_id AND t.enabled <> 0)
+             FROM clef_recovery r
+             JOIN clef_users u ON u.user_id = r.user_id
+             JOIN clef_password_credentials p ON p.user_id = r.user_id
+             WHERE r.{column} = ?1"
+        ))
+        .map_err(map_sql_err)?;
+    let mut rows = stmt.query(params![value]).map_err(map_sql_err)?;
+    let Some(row) = rows.next().map_err(map_sql_err)? else {
+        return Ok(None);
+    };
+    let user = decode_user_row(row)?;
+    let bytes = |i: usize| row.get::<_, Vec<u8>>(i).map_err(map_sql_err);
+    Ok(Some(RecoveryAccount {
+        recovery: RecoveryRecord {
+            user_id: user.user_id,
+            locator: to_arr(&bytes(14)?)?,
+            generation: i64_to_u64(row.get(15).map_err(map_sql_err)?),
+            verifying_key: VerifyingKey::from_bytes(to_arr(&bytes(16)?)?),
+            envelope: bytes(17)?,
+            operation_id: to_arr(&bytes(18)?)?,
+        },
+        user,
+        credential_version: i64_to_u64(row.get(19).map_err(map_sql_err)?),
+        second_factor: row.get(20).map_err(map_sql_err)?,
+    }))
+}
+
+fn purpose_from_i64(value: i64) -> Result<RecoveryPurpose, ClefError> {
+    u8::try_from(value)
+        .ok()
+        .and_then(RecoveryPurpose::from_u8)
+        .ok_or_else(|| ClefError::Storage("unknown recovery purpose".to_owned()))
 }
 
 fn decode_user_row(row: &rusqlite::Row<'_>) -> Result<UserRecord, ClefError> {
@@ -445,6 +654,8 @@ fn decode_user_row(row: &rusqlite::Row<'_>) -> Result<UserRecord, ClefError> {
         recovery_wrapped_umk,
         disabled: disabled != 0,
         min_token_issued_at_ms: i64_to_u64(min_token_issued_at_ms),
+        revision: i64_to_u64(row.get(12).map_err(map_sql_err)?),
+        session_generation: i64_to_u64(row.get(13).map_err(map_sql_err)?),
         created_at_ms: i64_to_u64(created_at_ms),
     })
 }
@@ -635,7 +846,7 @@ impl ClefStore for SqliteClefStore {
         user: &UserRecord,
         cred: &PasswordCredentialRecord,
     ) -> Result<(), ClefError> {
-        self.create_registration(None, None, user, cred)
+        self.create_registration(None, None, user, cred, None)
     }
 
     fn create_registration(
@@ -644,33 +855,33 @@ impl ClefStore for SqliteClefStore {
         new_octave: Option<&OctaveRecord>,
         user: &UserRecord,
         cred: &PasswordCredentialRecord,
+        recovery: Option<(&RecoveryRecord, &RecoveryReceipt)>,
     ) -> Result<(), ClefError> {
-        self.create_registration_with(new_opus, new_octave, user, cred, |_| Ok(()))
+        self.create_registration_with(new_opus, new_octave, user, cred, recovery, |_| Ok(()))
     }
 
     fn update_user(&self, user: &UserRecord) -> Result<(), ClefError> {
-        let conn = self.lock_conn()?;
-        let changed = conn
-            .execute(
-                "UPDATE clef_users SET
+        let mut conn = self.lock_conn()?;
+        // Account writes use savepoints, so a caller may group them in its own transaction.
+        let tx = conn.savepoint().map_err(map_sql_err)?;
+        advance_revision(&tx, user.user_id, user.revision)?;
+        tx.execute(
+            "UPDATE clef_users SET
                     encrypted_profile = ?2,
                     recovery_wrapped_umk = ?3,
                     disabled = ?4,
                     min_token_issued_at_ms = ?5
                  WHERE user_id = ?1",
-                params![
-                    user.user_id.as_bytes().as_slice(),
-                    user.encrypted_profile.as_slice(),
-                    user.recovery_wrapped_umk.as_slice(),
-                    i64::from(user.disabled),
-                    u64_to_i64(user.min_token_issued_at_ms),
-                ],
-            )
-            .map_err(map_sql_err)?;
-        if changed == 0 {
-            return Err(ClefError::NotFound);
-        }
-        Ok(())
+            params![
+                user.user_id.as_bytes().as_slice(),
+                user.encrypted_profile.as_slice(),
+                user.recovery_wrapped_umk.as_slice(),
+                i64::from(user.disabled),
+                u64_to_i64(user.min_token_issued_at_ms),
+            ],
+        )
+        .map_err(map_sql_err)?;
+        tx.commit().map_err(map_sql_err)
     }
 
     fn get_user(&self, user_id: UserId) -> Result<Option<UserRecord>, ClefError> {
@@ -679,7 +890,8 @@ impl ClefStore for SqliteClefStore {
             .prepare(
                 "SELECT user_id, opus_id, octave_id, username_lookup_hash,
                         enc_x25519_pk, enc_mlkem_ek, signing_verifying_key,
-                        encrypted_profile, recovery_wrapped_umk, disabled, min_token_issued_at_ms, created_at_ms
+                        encrypted_profile, recovery_wrapped_umk, disabled, min_token_issued_at_ms, created_at_ms,
+                        revision, session_generation
                  FROM clef_users WHERE user_id = ?1",
             )
             .map_err(map_sql_err)?;
@@ -702,7 +914,8 @@ impl ClefStore for SqliteClefStore {
             .prepare(
                 "SELECT user_id, opus_id, octave_id, username_lookup_hash,
                         enc_x25519_pk, enc_mlkem_ek, signing_verifying_key,
-                        encrypted_profile, recovery_wrapped_umk, disabled, min_token_issued_at_ms, created_at_ms
+                        encrypted_profile, recovery_wrapped_umk, disabled, min_token_issued_at_ms, created_at_ms,
+                        revision, session_generation
                  FROM clef_users WHERE opus_id = ?1 AND username_lookup_hash = ?2",
             )
             .map_err(map_sql_err)?;
@@ -761,34 +974,16 @@ impl ClefStore for SqliteClefStore {
         }))
     }
 
-    fn update_password_credential(&self, cred: &PasswordCredentialRecord) -> Result<(), ClefError> {
-        let conn = self.lock_conn()?;
-        let opaque_bytes = cred.opaque_record.to_bytes();
-        let changed = conn
-            .execute(
-                "UPDATE clef_password_credentials SET
-                    argon2_memory_kib = ?2,
-                    argon2_iterations = ?3,
-                    argon2_lanes = ?4,
-                    opaque_record = ?5,
-                    encrypted_umk = ?6,
-                    credential_version = ?7
-                 WHERE user_id = ?1",
-                params![
-                    cred.user_id.as_bytes().as_slice(),
-                    i64::from(cred.argon2_params.memory_kib),
-                    i64::from(cred.argon2_params.iterations),
-                    i64::from(cred.argon2_params.lanes),
-                    opaque_bytes.as_slice(),
-                    cred.encrypted_umk.as_slice(),
-                    u64_to_i64(cred.credential_version),
-                ],
-            )
-            .map_err(map_sql_err)?;
-        if changed == 0 {
-            return Err(ClefError::NotFound);
-        }
-        Ok(())
+    fn update_password_credential(
+        &self,
+        cred: &PasswordCredentialRecord,
+        revision: u64,
+    ) -> Result<(), ClefError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.savepoint().map_err(map_sql_err)?;
+        advance_revision(&tx, cred.user_id, revision)?;
+        update_password(&tx, cred)?;
+        tx.commit().map_err(map_sql_err)
     }
 
     fn count_password_argon2_params(&self) -> Result<Vec<(Argon2Params, u64)>, ClefError> {
@@ -826,9 +1021,14 @@ impl ClefStore for SqliteClefStore {
         Ok(out)
     }
 
-    fn enroll_totp_credential(&self, totp: &TotpCredentialRecord) -> Result<(), ClefError> {
-        let conn = self.lock_conn()?;
-        let changed = conn
+    fn enroll_totp_credential(
+        &self,
+        totp: &TotpCredentialRecord,
+        revision: u64,
+    ) -> Result<(), ClefError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.savepoint().map_err(map_sql_err)?;
+        let changed = tx
             .execute(
                 "INSERT INTO clef_totp_credentials (user_id, encrypted_secret, last_used_step, enabled)
                  VALUES (?1, ?2, ?3, 0)
@@ -847,12 +1047,19 @@ impl ClefStore for SqliteClefStore {
         if changed == 0 {
             return Err(ClefError::AlreadyExists);
         }
-        Ok(())
+        advance_revision(&tx, totp.user_id, revision)?;
+        tx.commit().map_err(map_sql_err)
     }
 
-    fn save_totp_credential(&self, totp: &TotpCredentialRecord) -> Result<(), ClefError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
+    fn save_totp_credential(
+        &self,
+        totp: &TotpCredentialRecord,
+        revision: u64,
+    ) -> Result<(), ClefError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.savepoint().map_err(map_sql_err)?;
+        advance_revision(&tx, totp.user_id, revision)?;
+        tx.execute(
             "INSERT INTO clef_totp_credentials (user_id, encrypted_secret, last_used_step, enabled)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(user_id) DO UPDATE SET
@@ -867,7 +1074,7 @@ impl ClefStore for SqliteClefStore {
             ],
         )
         .map_err(map_sql_err)?;
-        Ok(())
+        tx.commit().map_err(map_sql_err)
     }
 
     fn get_totp_credential(
@@ -905,7 +1112,7 @@ impl ClefStore for SqliteClefStore {
 
     fn update_totp_last_step(&self, user_id: UserId, step: u64) -> Result<(), ClefError> {
         let mut conn = self.lock_conn()?;
-        let tx = conn.transaction().map_err(map_sql_err)?;
+        let tx = conn.savepoint().map_err(map_sql_err)?;
         let changed = tx
             .execute(
                 "UPDATE clef_totp_credentials SET last_used_step = ?2
@@ -930,9 +1137,9 @@ impl ClefStore for SqliteClefStore {
         tx.commit().map_err(map_sql_err)
     }
 
-    fn delete_totp_credential(&self, user_id: UserId) -> Result<bool, ClefError> {
+    fn delete_totp_credential(&self, user_id: UserId, revision: u64) -> Result<bool, ClefError> {
         let mut conn = self.lock_conn()?;
-        let tx = conn.transaction().map_err(map_sql_err)?;
+        let tx = conn.savepoint().map_err(map_sql_err)?;
         let c1 = tx
             .execute(
                 "DELETE FROM clef_totp_credentials WHERE user_id = ?1",
@@ -945,17 +1152,23 @@ impl ClefStore for SqliteClefStore {
                 params![user_id.as_bytes().as_slice()],
             )
             .map_err(map_sql_err)?;
+        if c1 == 0 && c2 == 0 {
+            return Ok(false);
+        }
+        advance_revision(&tx, user_id, revision)?;
         tx.commit().map_err(map_sql_err)?;
-        Ok(c1 > 0 || c2 > 0)
+        Ok(true)
     }
 
     fn replace_totp_recovery_codes(
         &self,
         user_id: UserId,
         code_hashes: &[[u8; 32]],
+        revision: u64,
     ) -> Result<(), ClefError> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction().map_err(map_sql_err)?;
+        advance_revision(&tx, user_id, revision)?;
         tx.execute(
             "DELETE FROM clef_totp_recovery_codes WHERE user_id = ?1",
             params![user_id.as_bytes().as_slice()],
@@ -1026,9 +1239,14 @@ impl ClefStore for SqliteClefStore {
         Ok(deleted > 0)
     }
 
-    fn save_passkey(&self, passkey: &PasskeyCredentialRecord) -> Result<(), ClefError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
+    fn save_passkey(
+        &self,
+        passkey: &PasskeyCredentialRecord,
+        revision: u64,
+    ) -> Result<(), ClefError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.savepoint().map_err(map_sql_err)?;
+        tx.execute(
             "INSERT INTO clef_passkey_credentials (
                 credential_id, user_id, rp_id, public_key, sign_count, prf_wrapped_umk, created_at_ms
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -1043,7 +1261,18 @@ impl ClefStore for SqliteClefStore {
             ],
         )
         .map_err(map_sql_err)?;
-        Ok(())
+        let owned: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM clef_passkey_credentials WHERE user_id = ?1",
+                params![passkey.user_id.as_bytes().as_slice()],
+                |row| row.get(0),
+            )
+            .map_err(map_sql_err)?;
+        if i64_to_u64(owned) > MAX_PASSKEYS_PER_USER as u64 {
+            return Err(ClefError::TooManyPasskeys);
+        }
+        advance_revision(&tx, passkey.user_id, revision)?;
+        tx.commit().map_err(map_sql_err)
     }
 
     fn get_passkey(
@@ -1156,15 +1385,126 @@ impl ClefStore for SqliteClefStore {
         }
     }
 
-    fn delete_passkey(&self, user_id: UserId, credential_id: &[u8]) -> Result<bool, ClefError> {
-        let conn = self.lock_conn()?;
-        let deleted = conn
+    fn delete_passkey(
+        &self,
+        user_id: UserId,
+        credential_id: &[u8],
+        revision: u64,
+    ) -> Result<bool, ClefError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.savepoint().map_err(map_sql_err)?;
+        let deleted = tx
             .execute(
                 "DELETE FROM clef_passkey_credentials WHERE user_id = ?1 AND credential_id = ?2",
                 params![user_id.as_bytes().as_slice(), credential_id],
             )
             .map_err(map_sql_err)?;
-        Ok(deleted > 0)
+        if deleted == 0 {
+            return Ok(false);
+        }
+        advance_revision(&tx, user_id, revision)?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(true)
+    }
+
+    fn find_recovery_account(
+        &self,
+        locator: &[u8; 32],
+    ) -> Result<Option<RecoveryAccount>, ClefError> {
+        load_recovery_account(&*self.lock_conn()?, "locator", locator)
+    }
+
+    fn commit_recovery(
+        &self,
+        transition: &RecoveryTransition,
+        now_ms: u64,
+    ) -> Result<RecoveryReceipt, ClefError> {
+        let id = transition.recovery.user_id.as_bytes().as_slice();
+        let mut conn = self.lock_conn()?;
+        // Take the write lock before reading, so another process can't get in between.
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        let current = load_recovery_account(&tx, "user_id", id)?.ok_or(ClefError::Unauthorized)?;
+        let (user, receipt) = transition.plan(&current, now_ms)?;
+        tx.execute(
+            "UPDATE clef_users SET revision = ?2, session_generation = ?3 WHERE user_id = ?1",
+            params![
+                id,
+                u64_to_i64(user.revision),
+                u64_to_i64(user.session_generation)
+            ],
+        )
+        .map_err(map_sql_err)?;
+        update_password(&tx, &transition.credential)?;
+        for table in [
+            "clef_totp_credentials",
+            "clef_totp_recovery_codes",
+            "clef_passkey_credentials",
+            "clef_login_challenges",
+            "clef_opaque_challenges",
+        ] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE user_id = ?1"),
+                params![id],
+            )
+            .map_err(map_sql_err)?;
+        }
+        put_recovery(&tx, &transition.recovery, &receipt)?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(receipt)
+    }
+
+    fn get_recovery_receipt(
+        &self,
+        operation_id: &[u8; 16],
+    ) -> Result<Option<RecoveryReceipt>, ClefError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT purpose, user_id, fingerprint, verifying_key, generation, committed_at_ms
+                 FROM clef_recovery_receipts WHERE operation_id = ?1",
+            )
+            .map_err(map_sql_err)?;
+        let mut rows = stmt
+            .query(params![operation_id.as_slice()])
+            .map_err(map_sql_err)?;
+        let Some(row) = rows.next().map_err(map_sql_err)? else {
+            return Ok(None);
+        };
+        let bytes = |i: usize| row.get::<_, Vec<u8>>(i).map_err(map_sql_err);
+        Ok(Some(RecoveryReceipt {
+            operation_id: *operation_id,
+            purpose: purpose_from_i64(row.get(0).map_err(map_sql_err)?)?,
+            user_id: UserId::from_bytes(to_arr(&bytes(1)?)?),
+            fingerprint: to_arr(&bytes(2)?)?,
+            verifying_key: VerifyingKey::from_bytes(to_arr(&bytes(3)?)?),
+            generation: i64_to_u64(row.get(4).map_err(map_sql_err)?),
+            committed_at_ms: i64_to_u64(row.get(5).map_err(map_sql_err)?),
+        }))
+    }
+
+    fn list_security_events(&self, user_id: UserId) -> Result<Vec<SecurityEvent>, ClefError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT purpose, at_ms FROM clef_security_events
+                 WHERE user_id = ?1 ORDER BY generation",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map(params![user_id.as_bytes().as_slice()], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(map_sql_err)?;
+        rows.map(|row| {
+            let (purpose, at) = row.map_err(map_sql_err)?;
+            Ok(SecurityEvent {
+                purpose: purpose_from_i64(purpose)?,
+                at_ms: i64_to_u64(at),
+            })
+        })
+        .collect()
     }
 
     fn save_challenge(
@@ -1186,8 +1526,8 @@ impl ClefStore for SqliteClefStore {
             "INSERT INTO clef_login_challenges (
                 challenge_id, user_id, opus_id, octave_id, pw_salt,
                 argon2_memory_kib, argon2_iterations, argon2_lanes, server_nonce, expires_at_ms,
-                client_tag_hash
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                client_tag_hash, session_generation
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 challenge.challenge_id.as_slice(),
                 challenge.user_id.as_bytes().as_slice(),
@@ -1200,6 +1540,7 @@ impl ClefStore for SqliteClefStore {
                 challenge.server_nonce.as_slice(),
                 u64_to_i64(challenge.expires_at_ms),
                 client_tag_hash.map(<[u8; 32]>::as_slice),
+                u64_to_i64(challenge.session_generation),
             ],
         )
         .map_err(map_sql_err)?;
@@ -1213,7 +1554,8 @@ impl ClefStore for SqliteClefStore {
         let row_opt = tx
             .query_row(
                 "SELECT challenge_id, user_id, opus_id, octave_id, pw_salt,
-                        argon2_memory_kib, argon2_iterations, argon2_lanes, server_nonce, expires_at_ms
+                        argon2_memory_kib, argon2_iterations, argon2_lanes, server_nonce, expires_at_ms,
+                        session_generation
                  FROM clef_login_challenges WHERE challenge_id = ?1",
                 params![challenge_id.as_slice()],
                 |row| {
@@ -1228,13 +1570,15 @@ impl ClefStore for SqliteClefStore {
                         row.get::<_, i64>(7)?,
                         row.get::<_, Vec<u8>>(8)?,
                         row.get::<_, i64>(9)?,
+                        row.get::<_, i64>(10)?,
                     ))
                 },
             )
             .optional()
             .map_err(map_sql_err)?;
 
-        let Some((cid, uid, oid, oct, salt, mem, iter, lanes, nonce, exp)) = row_opt else {
+        let Some((cid, uid, oid, oct, salt, mem, iter, lanes, nonce, exp, generation)) = row_opt
+        else {
             return Ok(None);
         };
         tx.execute(
@@ -1256,6 +1600,7 @@ impl ClefStore for SqliteClefStore {
                 lanes: u32_from_i64(lanes)?,
             },
             server_nonce: to_arr::<32>(&nonce)?,
+            session_generation: i64_to_u64(generation),
             expires_at_ms: i64_to_u64(exp),
         }))
     }
@@ -1279,8 +1624,8 @@ impl ClefStore for SqliteClefStore {
         tx.execute(
             "INSERT INTO clef_opaque_challenges (
                 challenge_id, user_id, opus_id, octave_id, opaque_state, expires_at_ms,
-                client_tag_hash
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                client_tag_hash, session_generation
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 challenge.challenge_id.as_slice(),
                 challenge.user_id.as_bytes().as_slice(),
@@ -1289,6 +1634,7 @@ impl ClefStore for SqliteClefStore {
                 challenge.sealed_state.as_slice(),
                 u64_to_i64(challenge.expires_at_ms),
                 client_tag_hash.map(<[u8; 32]>::as_slice),
+                u64_to_i64(challenge.session_generation),
             ],
         )
         .map_err(map_sql_err)?;
@@ -1304,7 +1650,8 @@ impl ClefStore for SqliteClefStore {
         let tx = conn.transaction().map_err(map_sql_err)?;
         let row_opt = tx
             .query_row(
-                "SELECT challenge_id, user_id, opus_id, octave_id, opaque_state, expires_at_ms
+                "SELECT challenge_id, user_id, opus_id, octave_id, opaque_state, expires_at_ms,
+                        session_generation
                  FROM clef_opaque_challenges WHERE challenge_id = ?1",
                 params![challenge_id.as_slice()],
                 |row| {
@@ -1315,13 +1662,14 @@ impl ClefStore for SqliteClefStore {
                         row.get::<_, Vec<u8>>(3)?,
                         row.get::<_, Vec<u8>>(4)?,
                         row.get::<_, i64>(5)?,
+                        row.get::<_, i64>(6)?,
                     ))
                 },
             )
             .optional()
             .map_err(map_sql_err)?;
 
-        let Some((cid, uid, oid, oct, state_b, exp)) = row_opt else {
+        let Some((cid, uid, oid, oct, state_b, exp, generation)) = row_opt else {
             return Ok(None);
         };
         tx.execute(
@@ -1337,6 +1685,7 @@ impl ClefStore for SqliteClefStore {
             opus_id: OpusId::from_bytes(to_arr::<16>(&oid)?),
             octave_id: OctaveId::from_bytes(to_arr::<16>(&oct)?),
             sealed_state: state_b,
+            session_generation: i64_to_u64(generation),
             expires_at_ms: i64_to_u64(exp),
         }))
     }

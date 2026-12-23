@@ -14,10 +14,12 @@ use crate::error::ClefError;
 
 /// Configures SQLite durability/concurrency PRAGMAs and creates `_cantus_migrations`.
 pub fn ensure_migration_infrastructure(conn: &Connection) -> Result<(), ClefError> {
+    // FULL, because an owner deletes the old recovery file once told that the new one works.
+    // NORMAL could lose that commit in a power failure.
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;
          PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
+         PRAGMA synchronous = FULL;
          PRAGMA busy_timeout = 5000;",
     )
     .map_err(|e| ClefError::MigrationFailed(e.to_string()))?;
