@@ -2,6 +2,7 @@ use crate::task::Task;
 use cantus::{Error, Metric, RecordId, Session, Status, SyncAttempt};
 
 pub(crate) enum Command {
+    Passkeys,
     Watch,
     Status,
     Add(Task),
@@ -22,6 +23,14 @@ pub(crate) enum View {
 
 pub(crate) fn execute(session: &mut Session<'_>, command: Command) -> Result<(), Error> {
     match command {
+        Command::Passkeys => {
+            for method in session.sign_in_methods()? {
+                match method {
+                    cantus::SignInMethod::Password => println!("Password"),
+                    cantus::SignInMethod::Passkey(label) => println!("Passkey: {label}"),
+                }
+            }
+        }
         Command::Watch => crate::watch::run(session)?,
         Command::Status => render_status(session.status()?),
         Command::Add(task) => {

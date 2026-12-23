@@ -38,6 +38,8 @@ pub(crate) enum Records<'a> {
 
 /// An authenticated local grant. Dropping it releases its application key.
 pub struct Session<'a> {
+    #[cfg(feature = "passkeys")]
+    pub(crate) local_app: Option<&'a crate::App>,
     config: &'a Config,
     pub(crate) grant: Grant,
     pub(crate) records: Records<'a>,
@@ -86,11 +88,23 @@ impl<'a> Session<'a> {
         self.profile
     }
 
+    pub(crate) fn local(app: &'a crate::App, grant: Grant, records: Records<'a>) -> Self {
+        let session = Self::new(&app.config, grant, records);
+        #[cfg(feature = "passkeys")]
+        let session = Self {
+            local_app: Some(app),
+            ..session
+        };
+        session
+    }
+
     pub(crate) fn new(config: &'a Config, grant: Grant, records: Records<'a>) -> Self {
         Self {
             config,
             grant,
             records,
+            #[cfg(feature = "passkeys")]
+            local_app: None,
             profile: SessionProfile::Local,
             #[cfg(feature = "echo")]
             online: None,

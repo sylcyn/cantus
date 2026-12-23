@@ -8,9 +8,11 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-cantus = { workspace = true, features = ["sqlite", "echo"] }
+cantus = { workspace = true, features = ["sqlite", "echo", "windows-passkeys"] }
 
 [dev-dependencies]
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
+sha2 = "0.11"
 cantus-echo.workspace = true
 cantus = { workspace = true, features = ["governance"] }
 cantus-fermata.workspace = true

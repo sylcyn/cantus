@@ -3,10 +3,21 @@ use crate::{
     commands::{self, Command},
     task::Task,
 };
-use cantus::{Cantus, Config, Credentials, Error, Protection, RecoveryKitFile, Session};
+use cantus::{Cantus, Config, Error, Protection, RecoveryKitFile, Session};
 
-pub(crate) fn execute(config: Config, login: Credentials, request: Request) -> Result<(), Failure> {
+pub(crate) fn execute(config: Config, user: &str, request: Request) -> Result<(), Failure> {
+    if let Request::WithPasskey(label, command) = request {
+        return crate::passkeys::run(&config, &label, command);
+    }
+    let login = cli::credentials(user)?;
     match request {
+        Request::AddPasskey(label) => crate::passkeys::add(&config, login, &label)?,
+        Request::RemovePasskey(label) => {
+            config.open()?.remove_passkey(login, &label)?;
+            println!(
+                "Local enrolment removed. Delete the matching provider credential separately."
+            );
+        }
         Request::Help => return Err(Failure::Usage),
         Request::Init(out) => {
             let file = RecoveryKitFile::create(&out).map_err(|_| Failure::KitDestination)?;

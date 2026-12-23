@@ -1,3 +1,5 @@
+#[cfg(feature = "passkeys")]
+pub(crate) mod passkeys;
 use crate::{
     Capabilities, Config, Credentials, Error, RecoveryKit, Session, UserId, config::Adapter,
     session::Records,
@@ -20,6 +22,8 @@ use std::{
 pub struct MemoryStore(Rc<OnceCell<Memory>>);
 
 struct Memory {
+    #[cfg(feature = "passkeys")]
+    methods: RefCell<passkeys::Registry>,
     scope: String,
     clef: ClefService<MemoryClefStore>,
     engine: RefCell<CadenceEngine<MemoryCadenceStore>>,
@@ -76,6 +80,8 @@ impl App {
                 store
                     .0
                     .set(Memory {
+                        #[cfg(feature = "passkeys")]
+                        methods: RefCell::default(),
                         scope: config.scope(),
                         clef: service,
                         engine: RefCell::new(CadenceEngine::new(
@@ -155,7 +161,7 @@ impl App {
             Adapter::Sqlite(_) => return Err(Error::UnsupportedFeature),
         };
         drop(credentials);
-        Ok(Session::new(config, grant, records))
+        Ok(Session::local(self, grant, records))
     }
 
     /// Set a new password for the account with its recovery kit. Cancels the old password and the used kit,
@@ -171,6 +177,10 @@ impl App {
                 let memory = store.0.get().ok_or(Error::MissingStore)?;
                 let next = recover(&self.config, &memory.clef, kit, &new_login)?;
                 memory.kit_confirmed.set(false);
+                #[cfg(feature = "passkeys")]
+                {
+                    memory.methods.borrow_mut().revision += 1;
+                }
                 Ok(next)
             }
             #[cfg(feature = "sqlite")]
@@ -195,6 +205,10 @@ impl App {
                 let (master, claims) = unlock(&self.config, &memory.clef, &login, now)?;
                 let next = memory.clef.rotate_recovery_kit(claims.user_id, &master)?;
                 memory.kit_confirmed.set(false);
+                #[cfg(feature = "passkeys")]
+                {
+                    memory.methods.borrow_mut().revision += 1;
+                }
                 Ok(RecoveryKit(next))
             }
             #[cfg(feature = "sqlite")]

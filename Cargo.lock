@@ -97,6 +97,7 @@ dependencies = [
 name = "cantus"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "cantus-cadence",
  "cantus-clef",
  "cantus-echo",
@@ -105,6 +106,7 @@ dependencies = [
  "cantus-score",
  "cantus-tonic",
  "rusqlite",
+ "windows-sys",
 ]
 
 [[package]]
@@ -191,6 +193,8 @@ dependencies = [
  "cantus-echo",
  "cantus-fermata",
  "cantus-score",
+ "p256",
+ "sha2",
 ]
 
 [[package]]
@@ -1345,6 +1349,21 @@ name = "vcpkg"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
+
+[[package]]
+name = "windows-link"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
+
+[[package]]
+name = "windows-sys"
+version = "0.61.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
+dependencies = [
+ "windows-link",
+]
 
 [[package]]
 name = "wnaf"

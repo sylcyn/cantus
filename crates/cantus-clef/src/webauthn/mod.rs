@@ -53,6 +53,33 @@ impl RelyingParty {
         ))
     }
 
+    /// Restore an authenticated record. Never take verification state from a prompt.
+    pub fn restore(
+        &self,
+        owner: UserId,
+        id: &[u8],
+        state: &[u8; 82],
+    ) -> Result<Credential, ClefError> {
+        require((1..=MAX_ID).contains(&id.len()) && state[81] <= 1)?;
+        check_key(&state[..77])?;
+        let counter = u32::from_be_bytes(
+            state[77..81]
+                .try_into()
+                .map_err(|_| ClefError::PasskeyInvalid)?,
+        );
+        let mut key = PasskeyCredential::new(
+            passkey_auth::CredentialId(id.to_vec()),
+            passkey_auth::CosePublicKey(state[..77].to_vec()),
+            counter,
+        );
+        key.backup_eligible = Some(state[81] == 1);
+        Ok(Credential {
+            owner,
+            domain: self.0.rp_id().to_owned(),
+            key,
+        })
+    }
+
     /// Start creation for the authenticated owner. Request ES256 (-7), resident
     /// credentials, user verification and no identifying attestation.
     pub fn register(&self, owner: UserId, now_ms: u64) -> Result<Registration<'_>, ClefError> {
@@ -117,7 +144,29 @@ pub struct Credential {
     key: PasskeyCredential,
 }
 
+fn check_key(cose: &[u8]) -> Result<(), ClefError> {
+    // WebAuthn §6.5.1 requires CTAP2 canonical COSE with no optional
+    // parameters. After protocol verification restrict to EC2, ES256,
+    // P-256 and exactly two 32-byte coordinates (labels -2 and -3).
+
+    require(
+        cose.len() == 77
+            && cose.starts_with(&[0xa5, 1, 2, 3, 0x26, 0x20, 1, 0x21, 0x58, 32])
+            && cose[42..45] == [0x22, 0x58, 32],
+    )
+}
+
 impl Credential {
+    /// Public verification state for authenticated storage alongside owner,
+    /// RP and credential ID. Includes counter and backup eligibility.
+    pub fn verification_state(&self) -> [u8; 82] {
+        let mut out = [0; 82];
+        out[..77].copy_from_slice(self.key.public_key_cose.as_bytes());
+        out[77..81].copy_from_slice(&self.counter().to_be_bytes());
+        out[81] = u8::from(self.key.backup_eligible == Some(true));
+        out
+    }
+
     /// Opaque identifier returned by the authenticator.
     pub fn id(&self) -> &[u8] {
         self.key.id.as_bytes()
@@ -168,15 +217,7 @@ impl Registration<'_> {
             .finish_registration(&state, &response)
             .map_err(|_| ClefError::PasskeyInvalid)?;
         require(key.id.as_bytes() == id)?;
-        // WebAuthn §6.5.1 requires CTAP2 canonical COSE with no optional
-        // parameters. After protocol verification restrict to EC2, ES256,
-        // P-256 and exactly two 32-byte coordinates (labels -2 and -3).
-        let cose = key.public_key_cose.as_bytes();
-        require(
-            cose.len() == 77
-                && cose.starts_with(&[0xa5, 1, 2, 3, 0x26, 0x20, 1, 0x21, 0x58, 32])
-                && cose[42..45] == [0x22, 0x58, 32],
-        )?;
+        check_key(key.public_key_cose.as_bytes())?;
         Ok(Credential {
             owner: self.owner,
             domain: rp.rp_id().to_owned(),

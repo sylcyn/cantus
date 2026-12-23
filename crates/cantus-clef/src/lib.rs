@@ -39,7 +39,8 @@ pub use domain::auth::{
     BlindRegistrationStartRequest, BlindRegistrationStartResponse, LoginChallenge, LoginProof,
     OpaqueLoginChallenge, PasskeyAssertion, PasskeyCredentialRecord, PasswordCredentialRecord,
     PendingPasswordLogin, StoredOpaqueChallenge, TotpCredentialRecord, build_passkey_transcript,
-    opaque_credential_id, unwrap_umk_with_passkey_prf, wrap_umk_with_passkey_prf,
+    derive_passkey_prf_kek, opaque_credential_id, unwrap_umk_with_passkey_prf,
+    wrap_umk_with_passkey_prf,
 };
 pub use domain::entities::{
     AttributeValue, GroupRecord, OctaveRecord, OpusRecord, UserProfile, UserRecord, Username,

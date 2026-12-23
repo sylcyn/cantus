@@ -1,5 +1,7 @@
 //! Fresh single-user stores. SQLite holds a sealed local authority, never raw seeds.
-//! The local password or the recovery kit opens the authority. It is not a remote server setup.
+//! Password and kit share one envelope. Each active passkey has an independent envelope.
+#[cfg(feature = "passkeys")]
+mod passkeys;
 use crate::{
     Config, Credentials, Error, RecordId, RecoveryKit,
     app::{self, Grant},
@@ -41,7 +43,7 @@ pub(crate) fn local_device(path: &Path) -> Result<crate::DeviceId, Error> {
 
 pub(crate) struct Disk {
     clef: SqliteClefStore,
-    engine: RefCell<CadenceEngine<SqliteCadenceStore>>,
+    pub(crate) engine: RefCell<CadenceEngine<SqliteCadenceStore>>,
 }
 
 /// The stored identity row. Read it for each use, since another process may replace it.
@@ -159,8 +161,17 @@ impl Authority {
         owner: &Username,
         clef: SqliteClefStore,
     ) -> Result<ClefService<SqliteClefStore>, Error> {
+        self.service_for_hash(config, owner.lookup_hash(config.opus), clef)
+    }
+
+    fn service_for_hash(
+        &self,
+        config: &Config,
+        hash: [u8; 32],
+        clef: SqliteClefStore,
+    ) -> Result<ClefService<SqliteClefStore>, Error> {
         let bytes = self.0.as_slice();
-        if bytes[80..112] != owner.lookup_hash(config.opus) {
+        if bytes.get(112..) != Some(config.scope().as_bytes()) || bytes[80..112] != hash {
             return Err(Error::AuthenticationFailed);
         }
         let signing = SigningKeyPair::from_seed(SecretBytes::from_vec(bytes[..32].to_vec()))?;
@@ -239,7 +250,10 @@ pub(crate) fn create(
             "CREATE TABLE cantus_local (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL,
  scope TEXT NOT NULL, salt BLOB NOT NULL, sealed BLOB NOT NULL,
- kit_confirmed INTEGER NOT NULL DEFAULT 0);",
+ kit_confirmed INTEGER NOT NULL DEFAULT 0, method_revision INTEGER NOT NULL DEFAULT 0);
+ CREATE TABLE cantus_passkeys (
+ label TEXT PRIMARY KEY NOT NULL, credential BLOB NOT NULL UNIQUE,
+ domain TEXT NOT NULL, salt BLOB NOT NULL, sealed BLOB NOT NULL);",
         )?;
         db.execute(
             "INSERT INTO cantus_local(singleton,version,scope,salt,sealed) VALUES(1,1,?1,?2,?3)",
@@ -353,7 +367,7 @@ impl Disk {
         let kit = change(&authority.service(config, &login.user, self.clef.clone())?)?;
         let (salt, sealed) = authority.seal(config, login, &kit)?;
         locked(&write.0)?.execute(
-            "UPDATE cantus_local SET salt=?1,sealed=?2,kit_confirmed=0 WHERE singleton=1",
+            "UPDATE cantus_local SET salt=?1,sealed=?2,kit_confirmed=0,method_revision=method_revision+1 WHERE singleton=1",
             params![salt, sealed],
         )?;
         write.commit()?;

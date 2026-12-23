@@ -7,14 +7,23 @@
 //! to that account. With `echo` the account lives on the relay and each device has its own
 //! workspace. Those accounts have no kit yet.
 //!
+//! - `passkeys` verifies local credentials. `windows-passkeys` adds the native prompt.
 //! - `sqlite` persists a workspace and adds encrypted record archives.
 //! - `echo` signs in to a pinned relay and syncs independent devices.
 //! - `ipc` borrows an app-scoped grant from a local identity broker.
 //! - `governance` checks a trusted policy and queues audit delivery. Governed sessions
 //!   cannot sync.
 mod app;
+#[cfg(feature = "passkeys")]
+pub use app::passkeys::{PasskeyCreation, PasskeyPrompt, PasskeyResponse, SignInMethod};
+#[cfg(feature = "passkeys")]
+pub use cantus_tonic::SecretBytes as PasskeySecret;
+#[cfg(all(windows, feature = "windows-passkeys"))]
+mod windows_passkeys;
 #[cfg(feature = "governance")]
 pub use session::governed::*;
+#[cfg(all(windows, feature = "windows-passkeys"))]
+pub use windows_passkeys::WindowsPasskeys;
 mod config;
 mod error;
 #[cfg(any(feature = "echo", feature = "ipc"))]

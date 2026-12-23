@@ -7,6 +7,10 @@ use std::fmt;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
+    /// The provider did not return a usable passkey secret.
+    MissingPrf,
+    /// The user cancelled the prompt or the authenticator was unavailable.
+    PasskeyPrompt,
     /// Transport failed. Reconnect without changing the trusted identity.
     RelayUnavailable,
     /// The pinned channel could not be verified. Check the endpoint and pin out of band.
@@ -77,6 +81,8 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::MissingPrf => "passkey provider did not return the required PRF output",
+            Self::PasskeyPrompt => "passkey prompt cancelled or unavailable",
             Self::RelayUnavailable => "Echo transport unavailable",
             Self::RelayIdentity => "Echo identity verification failed",
             Self::Relay => "Echo request rejected",

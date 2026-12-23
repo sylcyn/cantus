@@ -60,7 +60,15 @@ pub struct RecoveryKitFile(std::fs::File);
 impl RecoveryKitFile {
     /// Fail before credential changes if the destination cannot be created.
     pub fn create(path: &std::path::Path) -> std::io::Result<Self> {
-        cantus_tonic::os_security::create_owner_only_file(path).map(Self)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            cantus_tonic::os_security::create_owner_only_file(path).map(Self)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = path;
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
     }
 
     /// Write one printable kit and flush it to disk. On failure use the
@@ -93,6 +101,8 @@ pub struct Capabilities {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Feature {
+    /// Local WebAuthn support. Prompt availability depends on the host.
+    Passkeys,
     /// Persistent storage and archive support.
     Sqlite,
     /// Personal relay sessions.
@@ -106,6 +116,7 @@ impl Capabilities {
     /// Build support only. A session may still require credentials, storage or permission.
     pub const fn supports(self, feature: Feature) -> bool {
         match feature {
+            Feature::Passkeys => cfg!(feature = "passkeys"),
             Feature::Sqlite => cfg!(feature = "sqlite"),
             Feature::Echo => cfg!(feature = "echo"),
             Feature::Ipc => cfg!(feature = "ipc"),
@@ -120,6 +131,8 @@ impl Cantus {
     /// Select a stable device ID before creating or opening it.
     pub fn local(namespace: impl Into<String>) -> Config {
         Config {
+            #[cfg(feature = "passkeys")]
+            domain: None,
             schemas: std::collections::BTreeMap::new(),
             namespace: namespace.into(),
             opus: OpusId::DEFAULT,
@@ -144,6 +157,8 @@ pub(crate) enum Adapter {
 #[must_use]
 #[derive(Clone)]
 pub struct Config {
+    #[cfg(feature = "passkeys")]
+    pub(crate) domain: Option<String>,
     pub(crate) schemas: std::collections::BTreeMap<&'static str, crate::EntitySchema>,
     pub(crate) namespace: String,
     pub(crate) opus: OpusId,

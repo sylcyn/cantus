@@ -12,6 +12,11 @@ use std::{
 
 pub(crate) const HELP: &str = "Usage: cantus-tasks [--workspace DIR] [--user NAME] COMMAND
 
+  passkey-add LABEL         Register and test a new local passkey (requires password)
+  passkey-remove LABEL      Remove one enrolment (requires password)
+  passkeys                  List enrolled sign-in methods
+  --passkey LABEL COMMAND   Run a local task command or passkeys without a password
+
   connect ADDR PIN [--register]   Sign in to pinned Echo, optionally with an invite
   sync ADDR PIN             Sign in and exchange one batch
   describe ID TEXT          Edit collaborative description
@@ -33,10 +38,13 @@ pub(crate) const HELP: &str = "Usage: cantus-tasks [--workspace DIR] [--user NAM
   restore ID                Restore a trashed task
   delete ID                 Permanently delete a trashed task
 
-Pipe one password line on standard input. The directory defaults to the current directory.";
+Unless using --passkey, pipe one password line on standard input. The directory defaults to the current directory.";
 
 pub(crate) enum Request {
     Help,
+    AddPasskey(String),
+    RemovePasskey(String),
+    WithPasskey(String, Command),
     Init(PathBuf),
     ConfirmKit,
     ReplaceKit(PathBuf),
@@ -132,6 +140,7 @@ fn parse(args: &[String]) -> Result<Command, Failure> {
             Command::Describe(id(value)?, text.clone())
         }
         ("watch", []) => Command::Watch,
+        ("passkeys", []) => Command::Passkeys,
         ("status", []) => Command::Status,
         ("list", []) => Command::List(View::Open),
         ("list", [flag]) if flag == "--all" => Command::List(View::All),
@@ -221,6 +230,11 @@ pub(crate) fn request() -> Result<(PathBuf, String, Request), Failure> {
         other => ("local".to_owned(), other),
     };
     let request = match args {
+        [v, label] if v == "passkey-add" => Request::AddPasskey(label.clone()),
+        [v, label] if v == "passkey-remove" => Request::RemovePasskey(label.clone()),
+        [v, label, rest @ ..] if v == "--passkey" => {
+            Request::WithPasskey(label.clone(), parse(rest)?)
+        }
         [v] if v == "--help" || v == "-h" => Request::Help,
         [v, flag, out] if v == "init" && flag == "--kit-out" => Request::Init(out.into()),
         [v] if v == "confirm-kit" => Request::ConfirmKit,

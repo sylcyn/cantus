@@ -1,6 +1,6 @@
 # Cantus Tasks
 
-A personal, offline-first CLI. It depends only on `cantus` with the `sqlite` and `echo` features. Use disposable data on a local filesystem that supports hard links. Sync through Echo is optional. There is no audit delivery.
+A personal, offline-first CLI. It depends only on `cantus` with the `sqlite`, `echo` and `windows-passkeys` features. Use disposable data on a local filesystem that supports hard links. Sync through Echo is optional. There is no audit delivery.
 
 Run `cargo run --locked -p cantus-tasks -- --help` from the repository root to explore the commands. This Bash example reads a password silently once and pipes it to each process. Use a long, mixed-case test password with digits and punctuation. Task arguments and list output are visible to your shell.
 
@@ -122,3 +122,21 @@ Run `cargo test --locked -p cantus-tasks --test governed` for the [governed exam
 ## Combined workflow
 
 Run `cargo test --locked -p cantus-tasks --test rehearsal` for the [combined workflow](tests/rehearsal.rs). Two devices sync through a relay under different mappings. An editor has one batch denied, crashes after another commits, then delivers its audit event once. A restricted viewer sees only the task assigned to them.
+
+## Local passkeys on Windows
+
+Build with `cargo build --locked -p cantus-tasks`. In a fresh local workspace, save the recovery kit and a task first. Keep the password and kit available. Tasks uses the disposable RP `cantus-tasks.test`. For your own app configure a stable domain you control. Changing the RP makes existing credentials unavailable for that login.
+
+Use these PowerShell commands with your workspace directory in `$workspace` and the existing test password supplied privately in `$password`. Labels are visible in the provider and database.
+
+~~~powershell
+$tasks = ".\target\debug\cantus-tasks.exe"
+$password | & $tasks --workspace $workspace passkey-add Desk
+& $tasks --workspace $workspace --passkey Desk list
+& $tasks --workspace $workspace --passkey Desk passkeys
+$password | & $tasks --workspace $workspace passkey-remove Desk
+~~~
+
+Choose the same provider for creation and two verification prompts. Enrolment requires a discoverable ES256 credential, user verification and repeatable PRF output. Try Windows Hello on this device, a compatible security key or a phone via QR. Each `--passkey` command starts a new process without a password. The password still works for local administration. Echo login remains separate.
+
+If interrupted, run `passkeys` with the password first. If the new label is missing, delete only the unused credential for that label and RP in the provider, then retry. Removing a local enrolment leaves the provider entry and other devices alone. Existing open sessions keep their grants until lock or expiry.
