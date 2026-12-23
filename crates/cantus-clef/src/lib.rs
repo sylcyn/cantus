@@ -18,6 +18,8 @@ pub mod error;
 pub mod federation;
 pub mod ports;
 pub mod service;
+#[cfg(feature = "webauthn")]
+pub mod webauthn;
 
 pub use adapters::ipc::{AppSessionGrant, LocalIdentityBroker};
 #[cfg(not(target_arch = "wasm32"))]
