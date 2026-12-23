@@ -16,15 +16,15 @@ pub(crate) const HELP: &str = "Usage: cantus-tasks [--workspace DIR] [--user NAM
   sync ADDR PIN             Sign in and exchange one batch
   describe ID TEXT          Edit collaborative description
   backup FILE               Export with a separate passphrase
-  restore-backup FILE       Restore to a fresh empty directory
+  restore-backup FILE --kit-out PATH   Restore to a fresh empty directory
   import-backup FILE        Merge into the current workspace
 
   watch                     Follow up to 20 open tasks, then read commands from stdin
   status                    Show local diagnostics
-  init                      Create a workspace and print its recovery kit
+  init --kit-out PATH       Create a workspace and save the recovery kit
   confirm-kit               Check the kit you saved, read after the password
-  replace-kit               Cancel the kit and print a new one
-  recover                   Set a new password, then read the kit
+  replace-kit --kit-out PATH   Cancel the kit and save a new one
+  recover --kit-out PATH    Read the new password and old kit, save a new kit
   add NAME                  Print the saved ID
       [--priority N] [--due YYYY-MM-DD] [--description TEXT]
   list [--all | --trash]    Show open, all active or trashed tasks
@@ -37,21 +37,23 @@ Pipe one password line on standard input. The directory defaults to the current 
 
 pub(crate) enum Request {
     Help,
-    Init,
+    Init(PathBuf),
     ConfirmKit,
-    ReplaceKit,
-    ResetPassword,
+    ReplaceKit(PathBuf),
+    ResetPassword(PathBuf),
     Run(Command),
     Connect(EchoTarget, bool),
     Sync(EchoTarget),
     Backup(PathBuf),
-    Recover(PathBuf),
+    Recover(PathBuf, PathBuf),
     Import(PathBuf),
 }
 
 pub(crate) enum Failure {
     Usage,
     Password,
+    KitDestination,
+    KitWrite,
     Workspace(Error),
 }
 
@@ -220,12 +222,18 @@ pub(crate) fn request() -> Result<(PathBuf, String, Request), Failure> {
     };
     let request = match args {
         [v] if v == "--help" || v == "-h" => Request::Help,
-        [v] if v == "init" => Request::Init,
+        [v, flag, out] if v == "init" && flag == "--kit-out" => Request::Init(out.into()),
         [v] if v == "confirm-kit" => Request::ConfirmKit,
-        [v] if v == "replace-kit" => Request::ReplaceKit,
-        [v] if v == "recover" => Request::ResetPassword,
+        [v, flag, out] if v == "replace-kit" && flag == "--kit-out" => {
+            Request::ReplaceKit(out.into())
+        }
+        [v, flag, out] if v == "recover" && flag == "--kit-out" => {
+            Request::ResetPassword(out.into())
+        }
         [v, path] if v == "backup" => Request::Backup(path.into()),
-        [v, path] if v == "restore-backup" => Request::Recover(path.into()),
+        [v, path, flag, out] if v == "restore-backup" && flag == "--kit-out" => {
+            Request::Recover(path.into(), out.into())
+        }
         [v, path] if v == "import-backup" => Request::Import(path.into()),
         [v, addr, pin] if v == "connect" => Request::Connect(target(addr, pin)?, false),
         [v, addr, pin, flag] if v == "connect" && flag == "--register" => {
@@ -243,6 +251,16 @@ impl Failure {
             Self::Usage => {
                 eprintln!("{HELP}");
                 2
+            }
+            Self::KitDestination => {
+                eprintln!("Choose a new kit file in a trusted directory.");
+                1
+            }
+            Self::KitWrite => {
+                eprintln!(
+                    "Account changed, but kit storage failed. Use the current password with replace-kit --kit-out NEW_FILE."
+                );
+                1
             }
             Self::Password => {
                 eprintln!("Pipe a password on standard input.");

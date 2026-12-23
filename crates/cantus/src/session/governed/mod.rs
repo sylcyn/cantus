@@ -136,6 +136,14 @@ impl GovernedSession<'_> {
         self.rules.source.current(&self.inner, self.rules.max_age)
     }
     pub(in crate::session) fn can_inspect(&self) -> Result<bool, Error> {
+        self.workspace_access(false)
+    }
+
+    fn can_deliver(&self) -> Result<bool, Error> {
+        self.workspace_access(true)
+    }
+
+    fn workspace_access(&self, delivery: bool) -> Result<bool, Error> {
         let policy = self.policy()?;
         let user = cantus_keysig::PrincipalContext::new(
             self.inner.grant.user,
@@ -152,7 +160,12 @@ impl GovernedSession<'_> {
         Ok(policy
             .engine
             .evaluate(&user, "workspace:status", &resource)
-            .is_allowed())
+            .is_allowed()
+            && (!delivery
+                || policy
+                    .engine
+                    .evaluate(&user, "workspace:audit:deliver", &resource)
+                    .is_allowed()))
     }
 
     /// Index a logical field without exposing the number of stored records.

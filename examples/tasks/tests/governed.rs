@@ -21,7 +21,10 @@ fn host() -> Result<(App, Governance), Box<dyn std::error::Error>> {
     let (mut app, _kit) = config.create(login()?)?;
     app.register_schema(Task::schema()?)?;
     let mut engine = PolicyEngine::new();
-    engine.add_policy(PolicyStatement::allow("operations").actions(&["workspace:status"]))?;
+    engine.add_policy(
+        PolicyStatement::allow("operations")
+            .actions(&["workspace:status", "workspace:audit:deliver"]),
+    )?;
     engine.add_policy(
         PolicyStatement::allow("editor")
             .actions(&["tasks:*"])

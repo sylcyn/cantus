@@ -110,20 +110,22 @@ impl GovernedSession<'_> {
         })
     }
 
+    /// Requires both `workspace:status` and `workspace:audit:deliver`.
     /// Deliver up to `limit` slots in order per destination. An unavailable
     /// destination blocks its successors only. A crash before acknowledgement
     /// can repeat the same event ID. Never retry the business write.
     pub fn flush_audit(&mut self, limit: usize) -> Result<FlushReport, Error> {
-        if !self.can_inspect()? {
+        if !self.can_deliver()? {
             return Err(Error::Denied);
         }
         self.deliver(self.pending()?, limit)
     }
 
+    /// Requires the same permissions as [`Self::flush_audit`].
     /// Retry a transaction and any still-pending predecessors through that ID.
     /// Already acknowledged or unknown IDs perform no work.
     pub fn retry_audit(&mut self, transaction_id: [u8; 16]) -> Result<FlushReport, Error> {
-        if !self.can_inspect()? {
+        if !self.can_deliver()? {
             return Err(Error::Denied);
         }
         let mut pending = self.pending()?;
@@ -146,7 +148,7 @@ impl GovernedSession<'_> {
             if blocked.contains(&dest) {
                 continue;
             }
-            if !self.can_inspect()? {
+            if !self.can_deliver()? {
                 return Err(Error::Denied);
             }
             let raw = VaultEnvelope::open_with_epoch(

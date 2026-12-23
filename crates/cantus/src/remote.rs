@@ -136,6 +136,7 @@ impl Replica {
         )?;
         self.bind(&binding, previous.as_ref())?;
         let mut session = Session::new(&self.config, grant, self.records()?);
+        session.echo_replica = true;
         session.online = Some(online);
         session.now()?;
         drop(credentials);
@@ -143,7 +144,9 @@ impl Replica {
     }
 
     /// Unlock a cached personal grant without establishing a network session.
-    /// Offline revocations are observable only when reconnecting or on expiry.
+    /// Online revocation does not cancel a cached lease. It remains valid until
+    /// its original expiry according to the trusted local clock. Only a successful
+    /// remote login refreshes the cached lease.
     pub fn login_offline(&mut self, credentials: Credentials) -> Result<Session<'_>, Error> {
         let b = self.binding(2)?.ok_or(Error::MissingStore)?;
         let config = &self.config;
@@ -179,11 +182,9 @@ impl Replica {
         let key = EpochKey::from_bytes(id, 0, SecretBytes::from_vec(bytes[..32].to_vec()))?;
         self.bind(&b, Some(&b))?;
         drop(credentials);
-        Ok(Session::new(
-            &self.config,
-            Grant { key, user, expires },
-            self.records()?,
-        ))
+        let mut session = Session::new(&self.config, Grant { key, user, expires }, self.records()?);
+        session.echo_replica = true;
+        Ok(session)
     }
 }
 

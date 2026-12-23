@@ -11,7 +11,8 @@ printf '\n'
 tasks() {
   printf '%s\n' "$password" | cargo run --quiet --locked -p cantus-tasks -- --workspace "$workspace" "$@"
 }
-tasks init    # prints the recovery kit
+kit_dir=$(mktemp -d)
+tasks init --kit-out "$kit_dir/first"
 id=$(tasks add "Review notes" --priority 5 --description "Check dates" --due 2028-02-29)
 tasks list
 tasks complete "$id"
@@ -34,21 +35,22 @@ Start with [main](src/main.rs) for the workspace lifecycle, [task](src/task.rs) 
 
 ## Recovery kit
 
-`init` creates your account and the workspace that holds it, `tasks.sqlite`. `restore-backup` creates a new account too. Both print that account's recovery kit once. Tasks keeps no copy. Save it away from the computer. Anyone holding both the kit and `tasks.sqlite` can read the tasks. Your terminal history may also keep it.
+`init` creates your account and the workspace that holds it, `tasks.sqlite`. `restore-backup` creates a new account too. All four commands that issue a kit require `--kit-out PATH`. Choose a new file in a trusted private directory outside the workspace. Tasks reserves it with owner-only permissions before making changes and refuses to overwrite an existing file. Store it separately from the database. Anyone holding both can read the tasks.
+
+A failed command may leave an empty or incomplete file. If saving fails after the account changes, use the current password (the new password after recovery) with `replace-kit --kit-out NEW_PATH`. Confirm the replacement before relying on it. Keep these plaintext files out of logs and source control.
 
 - `confirm-kit` checks the kit you saved. `status` shows whether you have done this.
-- `recover` sets a new password with the kit. It cancels the old password and the used kit, then prints a new kit.
-- `replace-kit` cancels the current kit and prints a new one.
+- `recover` sets a new password with the kit. It cancels the old password and the used kit, then saves a new kit.
+- `replace-kit` cancels the current kit and saves a new one.
 
 A copy of `tasks.sqlite` made before a change still opens with the password and kit from that time. Pipe the password first and the kit second. For `recover`, the first line is the new password.
 
 ~~~bash
 read -rs -p 'Test password: ' password
 printf '\n'
-read -rs -p 'Recovery kit: ' kit
-printf '\n'
-printf '%s\n' "$password" "$kit" | cargo run --quiet --locked -p cantus-tasks -- --workspace "$workspace" confirm-kit
-unset password kit
+{ printf '%s\n' "$password"; cat "$kit_dir/first"; } |
+  cargo run --quiet --locked -p cantus-tasks -- --workspace "$workspace" confirm-kit
+unset password
 ~~~
 
 The kit works for local workspaces only. A workspace connected to Echo has no kit.
@@ -59,7 +61,7 @@ The kit works for local workspaces only. A workspace connected to Echo has no ki
 
 Edits through the session update the page automatically. Use `refresh` for changes made by another process. The watch checks expiry while idle. Exiting drops its page, but previously printed rows remain in terminal history.
 
-`status` counts visible fields with conflicts and shows current queue depths. A measured zero differs from `Disabled` for inactive features and `Unavailable` for restricted or unsupported metrics. The last sync result lives only in the process that performed the sync. Check the output of `sync` for that result. A later offline `status` can report `Disabled` even on a connected device.
+`status` counts visible fields with conflicts and shows current queue depths. A measured zero differs from `Disabled` for inactive features and `Unavailable` for restricted or unsupported metrics. The last sync result lives only in the process that performed the sync. Check the output of `sync` for that result. A connected device with no attempt in this process reports `Unavailable`. Per-peer pending counts are also unavailable. A local-only workspace reports `Disabled` for both.
 
 ## Devices and sync
 
@@ -91,7 +93,7 @@ printf '%s\n' "$password" | on "$phone" sync 127.0.0.1:7443 "$pin"
 printf '%s\n' "$password" | on "$phone" list
 ~~~
 
-Only `connect` and `sync` use the network. Everything else works offline until the session from the last sign-in expires. Revocation reaches an offline device when it next connects or that session ends. A failed sync keeps local changes, so run it again. Repeat while it prints `more_pending=true`. A nonzero `quarantined`, `rejected` or `skipped` count means some changes did not arrive.
+Only `connect` and `sync` use the network. Everything else works offline until the session from the last sign-in expires. Revocation can stop online operations immediately. A cached offline lease remains usable until its original expiry according to the trusted local clock, even after an online rejection or restart. Only a successful remote sign-in renews it. A failed sync keeps local changes, so run it again. Repeat while it prints `more_pending=true`. A nonzero `quarantined`, `rejected` or `skipped` count means some changes did not arrive.
 
 Records are sealed under a key personal to the account. Give each account its own Octave. Two accounts in one Octave cannot read each other's records and fill each other's quarantine. A different server key is always refused. Check why it changed before moving to a new server as described below.
 
@@ -99,7 +101,7 @@ Records are sealed under a key personal to the account. Give each account its ow
 
 `backup FILE` writes an encrypted archive under a separate passphrase of at least 12 bytes. The record count includes deletion markers so it can exceed the number of visible tasks. The archive preserves those markers without restoring the deleted task contents. Accounts, passwords and relay access stay behind. No command replaces an existing file.
 
-- `restore-backup FILE` creates a new local workspace in an existing empty directory. It verifies every record before the workspace appears. The password on the first line becomes the new local password, and it prints a new recovery kit.
+- `restore-backup FILE --kit-out PATH` creates a new local workspace in an existing empty directory. It verifies every record before the workspace appears. The password on the first line becomes the new local password, and it saves a new recovery kit.
 - `import-backup FILE` merges an archive into the current workspace. Newer edits and permanent deletions win. Importing twice changes nothing.
 
 A local or restored workspace cannot connect in place. To move it to an account, run `connect` in a new directory, then `import-backup` and `sync`. Use the same steps after losing a device or replacing the server. The original workspace stays as it was.

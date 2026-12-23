@@ -4,7 +4,7 @@ mod relay;
 mod support;
 #[path = "../src/task.rs"]
 mod task;
-use cantus::{Cantus, Credentials, EchoTarget, Error};
+use cantus::{Cantus, Credentials, EchoTarget, Error, Metric};
 use cantus_echo::EchoServer;
 use relay::{directory, hex, now, setup, start, sync};
 use std::{cell::Cell, fs, rc::Rc};
@@ -91,7 +91,7 @@ fn verify_expiry_and_revocation(server: &EchoServer, a: &Workspace) -> Result<()
             let offset = offset.clone();
             move || now().unwrap_or_default() + offset.get()
         });
-    let mut app = config.replica()?;
+    let mut app = config.clone().replica()?;
     app.register_schema(task::Task::schema()?)?;
     let target = EchoTarget {
         address: server.local_addr(),
@@ -100,6 +100,11 @@ fn verify_expiry_and_revocation(server: &EchoServer, a: &Workspace) -> Result<()
     let login = || Credentials::new("local", "Synthetic!Tasks57");
     {
         let mut session = app.login_remote(target, login()?)?;
+        assert_eq!(session.status()?.last_sync, Metric::Unavailable);
+        assert_eq!(session.status()?.pending_local, Metric::Unavailable);
+        session.sync()?;
+        assert!(matches!(session.status()?.last_sync, Metric::Value(_)));
+        assert_eq!(session.status()?.pending_local, Metric::Unavailable);
         let plan = session.query::<task::Task>().take(5).into_watch_plan()?;
         let (_, mut watch) = session.subscribe(plan)?;
         session.poll(&mut watch)?;
@@ -118,13 +123,27 @@ fn verify_expiry_and_revocation(server: &EchoServer, a: &Workspace) -> Result<()
         .revoke_user_sessions(session.user_id()?, now()? + 1)?;
     assert!(session.poll(&mut watch).is_err());
     assert!(session.sync().is_err());
+    let expires = session.expires_at_ms();
+    session.lock();
+    drop(app);
+    let mut reopened = config.replica()?;
+    let offline = reopened.login_offline(login()?)?;
+    assert_eq!(offline.expires_at_ms(), expires);
+    assert_eq!(offline.status()?.last_sync, Metric::Unavailable);
+    assert_eq!(offline.status()?.pending_local, Metric::Unavailable);
+    offline.lock();
+    offset.set(expires - now()?);
+    assert!(matches!(
+        reopened.login_offline(login()?),
+        Err(Error::Expired)
+    ));
     Ok(())
 }
 
 #[test]
 fn recovery_round_trip() -> Result<()> {
     let (source, target) = (directory()?, directory()?);
-    source.run(&["init"], 0)?;
+    source.issue(&["init"], 0, "")?;
     source.run(
         &["add", "private title", "--description", "private notes"],
         0,
@@ -142,11 +161,12 @@ fn recovery_round_trip() -> Result<()> {
         "Backed up 2 records."
     );
     assert!(!fs::read(&archive)?.windows(7).any(|s| s == b"private"));
-    target.script(&["restore-backup", path], 1, "Incorrect!Recovery88\n")?;
+    target.issue(&["restore-backup", path], 1, "Incorrect!Recovery88\n")?;
     assert_eq!(fs::read_dir(&target.0)?.count(), 0);
-    let restored = target.script(&["restore-backup", path], 0, recovery)?;
-    assert!(restored.starts_with("Restored 2 records.\n"));
-    target.script(&["restore-backup", path], 1, recovery)?;
+    let (restored, kit) = target.issue(&["restore-backup", path], 0, recovery)?;
+    assert_eq!(restored, "Restored 2 records.");
+    target.script(&["confirm-kit"], 0, &kit)?;
+    target.issue(&["restore-backup", path], 1, recovery)?;
     assert_eq!(target.run(&["list"], 0)?, original);
     assert_eq!(target.run(&["list", "--trash"], 0)?, "No tasks.");
     assert_eq!(source.run(&["list"], 0)?, original);
@@ -158,7 +178,7 @@ fn recovery_round_trip() -> Result<()> {
 fn import_into_connected_devices() -> Result<()> {
     const ARCHIVE: &str = "Synthetic!Archive72\n";
     let (local, relay, a, b) = (directory()?, directory()?, directory()?, directory()?);
-    local.run(&["init"], 0)?;
+    local.issue(&["init"], 0, "")?;
     local.run(
         &["add", "private title", "--description", "private notes"],
         0,

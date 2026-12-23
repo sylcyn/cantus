@@ -53,6 +53,27 @@ impl fmt::Debug for RecoveryKit {
         f.write_str("RecoveryKit([REDACTED])")
     }
 }
+/// A new owner-only file reserved before issuing a recovery kit.
+/// Use a trusted directory outside the workspace. A failed operation may
+/// leave an empty or incomplete file. Always choose a fresh path on retry.
+pub struct RecoveryKitFile(std::fs::File);
+impl RecoveryKitFile {
+    /// Fail before credential changes if the destination cannot be created.
+    pub fn create(path: &std::path::Path) -> std::io::Result<Self> {
+        cantus_tonic::os_security::create_owner_only_file(path).map(Self)
+    }
+
+    /// Write one printable kit and flush it to disk. On failure use the
+    /// current password to replace the kit and save it to a different path.
+    pub fn save(mut self, kit: &RecoveryKit) -> std::io::Result<()> {
+        use std::io::Write;
+        let text = SecretBytes::from_vec(kit.to_printable().into_bytes());
+        self.0.write_all(text.as_slice())?;
+        self.0.write_all(b"\n")?;
+        self.0.sync_all()
+    }
+}
+
 /// Storage configured for an application.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Storage {
@@ -204,4 +225,29 @@ impl Config {
     pub fn open(&self) -> Result<App, Error> {
         App::open(self.clone())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn replace_after_kit_output_failure() -> Result<(), Box<dyn std::error::Error>> {
+    let login = || Credentials::new("alice", "Synthetic!Tasks57");
+    let (mut app, first) = Cantus::local("org.test")
+        .device(DeviceId::from_bytes([3; 16]))
+        .create(login()?)?;
+    let rotated = app.replace_recovery_kit(login()?)?;
+    let path = std::env::temp_dir().join(format!("kit-test-{}", crate::new_record_id()?));
+    drop(RecoveryKitFile::create(&path)?);
+    let read_only = RecoveryKitFile(std::fs::File::open(&path)?);
+    assert!(read_only.save(&rotated).is_err());
+    assert_eq!(std::fs::metadata(&path)?.len(), 0);
+    std::fs::remove_file(&path)?;
+    let file = RecoveryKitFile::create(&path)?;
+    let replacement = app.replace_recovery_kit(login()?)?;
+    file.save(&replacement)?;
+    let saved = RecoveryKit::parse(std::fs::read_to_string(&path)?.trim())?;
+    std::fs::remove_file(&path)?;
+    assert!(app.confirm_recovery_kit(&first).is_err());
+    assert!(app.confirm_recovery_kit(&rotated).is_err());
+    app.confirm_recovery_kit(&saved)?;
+    Ok(())
 }

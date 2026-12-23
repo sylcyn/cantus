@@ -3,15 +3,16 @@ use crate::{
     commands::{self, Command},
     task::Task,
 };
-use cantus::{Cantus, Config, Credentials, Error, Protection, RecoveryKit, Session};
+use cantus::{Cantus, Config, Credentials, Error, Protection, RecoveryKitFile, Session};
 
 pub(crate) fn execute(config: Config, login: Credentials, request: Request) -> Result<(), Failure> {
     match request {
         Request::Help => return Err(Failure::Usage),
-        Request::Init => {
+        Request::Init(out) => {
+            let file = RecoveryKitFile::create(&out).map_err(|_| Failure::KitDestination)?;
             let (_, kit) = config.create(login)?;
+            file.save(&kit).map_err(|_| Failure::KitWrite)?;
             println!("Workspace created.");
-            show(&kit);
         }
         Request::ConfirmKit => {
             let mut app = config.open()?;
@@ -19,21 +20,24 @@ pub(crate) fn execute(config: Config, login: Credentials, request: Request) -> R
             app.confirm_recovery_kit(&cli::kit()?)?;
             println!("Recovery kit confirmed.");
         }
-        Request::ReplaceKit => {
+        Request::ReplaceKit(out) => {
+            let file = RecoveryKitFile::create(&out).map_err(|_| Failure::KitDestination)?;
             let kit = config.open()?.replace_recovery_kit(login)?;
+            file.save(&kit).map_err(|_| Failure::KitWrite)?;
             println!("The previous kit no longer works.");
-            show(&kit);
         }
-        Request::ResetPassword => {
+        Request::ResetPassword(out) => {
+            let file = RecoveryKitFile::create(&out).map_err(|_| Failure::KitDestination)?;
             let kit = config.open()?.recover(&cli::kit()?, login)?;
+            file.save(&kit).map_err(|_| Failure::KitWrite)?;
             println!("Password changed. The previous kit no longer works.");
-            show(&kit);
         }
-        Request::Recover(path) => {
+        Request::Recover(path, out) => {
+            let file = RecoveryKitFile::create(&out).map_err(|_| Failure::KitDestination)?;
             let (count, kit) =
                 Cantus::restore_into_empty(config, &path, Protection::new(cli::secret()?)?, login)?;
+            file.save(&kit).map_err(|_| Failure::KitWrite)?;
             println!("Restored {count} records.");
-            show(&kit);
         }
         Request::Connect(target, register) => {
             let mut replica = config.replica()?;
@@ -88,12 +92,6 @@ pub(crate) fn execute(config: Config, login: Credentials, request: Request) -> R
         }
     }
     Ok(())
-}
-
-/// The only time the kit is shown. Tasks keeps no copy.
-fn show(kit: &RecoveryKit) {
-    println!("Save this recovery kit away from this computer, then run confirm-kit:");
-    println!("{}", kit.to_printable());
 }
 
 fn local(mut session: Session<'_>, request: Request) -> Result<(), Failure> {

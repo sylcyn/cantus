@@ -42,6 +42,8 @@ pub struct Session<'a> {
     pub(crate) grant: Grant,
     pub(crate) records: Records<'a>,
     #[cfg(feature = "echo")]
+    pub(crate) echo_replica: bool,
+    #[cfg(feature = "echo")]
     pub(crate) online: Option<crate::remote::Online>,
     #[cfg(feature = "ipc")]
     pub(crate) broker: Option<crate::replica::Broker>,
@@ -69,6 +71,8 @@ impl<'a> Session<'a> {
             config,
             grant,
             records,
+            #[cfg(feature = "echo")]
+            echo_replica: false,
             #[cfg(feature = "echo")]
             online: None,
             #[cfg(feature = "ipc")]

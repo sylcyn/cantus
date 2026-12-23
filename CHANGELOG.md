@@ -4,6 +4,8 @@
 
 **Fresh installs only.** Identify builds by commit. Use a new database, configuration and keys for each independent run.
 
+- Tasks requires `--kit-out PATH` for init, recover, replace-kit and restore-backup. Choose a fresh file outside the workspace.
+- Audit dispatch requires both `workspace:status` and `workspace:audit:deliver`. Echo sessions without a sync observation report `Unavailable`. Online revocation leaves existing offline leases valid until expiry.
 - The new `cantus` crate wires identity, records, recovery and sync together for one account. Add `echo` for independent devices, `ipc` for a shared local identity and `governance` for policy and audit delivery.
 - [Tasks](examples/tasks/README.md) demonstrates independent devices, recovery, and [a combined workflow](examples/tasks/tests/rehearsal.rs) with a restricted viewer and interrupted audit delivery.
 - The [two guides](AGENTS.md) cover implementation and review through direct files or supported slash commands.

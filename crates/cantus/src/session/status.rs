@@ -62,8 +62,14 @@ impl Session<'_> {
             if operations {
                 status.quarantine = Metric::Value(engine.persisted_quarantined_ops()?.len());
                 status.pending_purges = Metric::Value(engine.pending_purges()?.len());
-                status.last_sync = engine.last_sync().map_or(Metric::Disabled, Metric::Value);
-                if engine.last_sync().is_none() {
+                #[cfg(feature = "echo")]
+                let replica = self.echo_replica;
+                #[cfg(not(feature = "echo"))]
+                let replica = false;
+                if let Some(attempt) = engine.last_sync() {
+                    status.last_sync = Metric::Value(attempt);
+                } else if !replica {
+                    status.last_sync = Metric::Disabled;
                     status.pending_local = Metric::Disabled;
                 }
             }

@@ -72,7 +72,10 @@ fn logger(sink: &Arc<Sink>) -> Result<ScoreLogger, Box<dyn std::error::Error>> {
 }
 fn policy(revision: u64) -> Result<Policy, Box<dyn std::error::Error>> {
     let mut engine = PolicyEngine::new();
-    engine.add_policy(PolicyStatement::allow("operations").actions(&["workspace:status"]))?;
+    engine.add_policy(
+        PolicyStatement::allow("operations")
+            .actions(&["workspace:status", "workspace:audit:deliver"]),
+    )?;
     engine.add_policy(
         PolicyStatement::allow("own")
             .actions(&["items:*"])
@@ -495,5 +498,41 @@ fn status_and_watch_respect_revocation() -> Test {
     assert!(matches!(s.poll(&mut watch)?,Some(WatchUpdate::Reset{rows,..}) if rows.is_empty()));
     assert!(s.poll(&mut watch)?.is_none());
     assert_eq!(s.query::<Item>().count()?, 0);
+    Ok(())
+}
+
+#[test]
+fn audit_delivery_requires_both_permissions_after_refresh() -> Test {
+    let (mut app, _kit) = Cantus::local("org.test")
+        .device(DeviceId::from_bytes([4; 16]))
+        .with_clock(|| NOW)
+        .create(credentials()?)?;
+    let source = PolicySource::default();
+    source.refresh(policy(1)?)?;
+    let sink = Arc::new(Sink::default());
+    let rules = Governance::new(source.clone()).destination(1, logger(&sink)?)?;
+    let mut s = app.login_governed(credentials()?, rules)?;
+    let receipt = s.save(&item(A, s.user_id()?))?;
+    for (revision, action) in [(2, "workspace:status"), (3, "workspace:audit:deliver")] {
+        let mut limited = policy(revision)?;
+        limited.engine = PolicyEngine::new();
+        limited
+            .engine
+            .add_policy(PolicyStatement::allow("limited").actions(&[action]))?;
+        source.refresh(limited)?;
+        if revision == 2 {
+            assert_eq!(s.backlog()?.remaining, 1);
+        }
+        assert!(matches!(s.flush_audit(1), Err(Error::Denied)));
+        assert!(matches!(
+            s.retry_audit(receipt.transaction_id),
+            Err(Error::Denied)
+        ));
+        assert!(sink.ids.lock().map_err(|_| "lock")?.is_empty());
+    }
+    source.refresh(policy(4)?)?;
+    assert_eq!(s.backlog()?.remaining, 1);
+    assert_eq!(s.retry_audit(receipt.transaction_id)?.delivered, 1);
+    assert_eq!(s.backlog()?.remaining, 0);
     Ok(())
 }

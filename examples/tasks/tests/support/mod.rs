@@ -17,6 +17,38 @@ impl Drop for Workspace {
 }
 
 impl Workspace {
+    /// Save a kit outside the workspace and verify neither stream contains it.
+    pub fn issue(&self, args: &[&str], code: i32, input: &str) -> Result<(String, String)> {
+        self.issue_as(PASSWORD, args, code, input)
+    }
+    pub fn issue_as(
+        &self,
+        password: &str,
+        args: &[&str],
+        code: i32,
+        input: &str,
+    ) -> Result<(String, String)> {
+        let path = self
+            .0
+            .with_file_name(format!("kit-{}", cantus::new_record_id()?));
+        let mut command = args.to_vec();
+        command.extend(["--kit-out", path.to_str().ok_or("invalid path")?]);
+        let out = self.script_as(password, &command, code, input)?;
+        let kit = fs::read_to_string(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        }
+        fs::remove_file(&path)?;
+        if code == 0 {
+            let _validated = cantus::RecoveryKit::parse(kit.trim())?;
+            assert!(!out.contains(kit.trim()));
+        } else {
+            assert_eq!(kit.len(), 0);
+        }
+        Ok((out, kit))
+    }
     pub fn run(&self, args: &[&str], code: i32) -> Result<String> {
         self.script(args, code, "")
     }
@@ -48,6 +80,10 @@ impl Workspace {
         let err = String::from_utf8(result.stderr)?;
         for secret in [password, PASSWORD] {
             assert!(!out.contains(secret) && !err.contains(secret));
+        }
+        if matches!(args.first(), Some(&"recover" | &"confirm-kit")) && !commands.trim().is_empty()
+        {
+            assert!(!out.contains(commands.trim()) && !err.contains(commands.trim()));
         }
         assert_eq!(result.status.code(), Some(code), "{args:?} {err}");
         assert_eq!(err.is_empty(), code == 0);

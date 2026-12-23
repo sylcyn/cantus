@@ -104,7 +104,10 @@ fn governance(engine: PolicyEngine, sink: &Arc<Destination>) -> Result<Governanc
 /// Full access except that titles are fixed.
 fn editor(sink: &Arc<Destination>) -> Result<Governance> {
     let mut engine = PolicyEngine::new();
-    engine.add_policy(PolicyStatement::allow("operations").actions(&["workspace:status"]))?;
+    engine.add_policy(
+        PolicyStatement::allow("operations")
+            .actions(&["workspace:status", "workspace:audit:deliver"]),
+    )?;
     engine.add_policy(PolicyStatement::allow("editor").actions(&["tasks:*"]))?;
     engine.add_policy(
         PolicyStatement::deny("fixed-title")
@@ -174,7 +177,7 @@ fn every_milestone_in_one_workflow() -> Result<()> {
     let archive = a.0.join("backup.cantus");
     let path = archive.to_str().ok_or("path")?;
     a.script(&["backup", path], 0, &format!("{ARCHIVE}\n"))?;
-    restored.script(&["restore-backup", path], 0, &format!("{ARCHIVE}\n"))?;
+    restored.issue(&["restore-backup", path], 0, &format!("{ARCHIVE}\n"))?;
     assert_eq!(restored.run(&["list", "--all"], 0)?, agreed);
 
     let (_, _kit) = Cantus::restore_into_empty(
